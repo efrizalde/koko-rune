@@ -987,6 +987,15 @@ pub enum Event {
         /// Raw daemon result, or its error line.
         result: Result<Value, String>,
     },
+    /// A skill completion call settled
+    /// (`skills.list`/`skills.read`, #857);
+    /// `call` echoes the request.
+    SkillText {
+        /// The call that settled.
+        call: Box<crate::skill_text::Call>,
+        /// Raw daemon result, or its error line.
+        result: Result<Value, String>,
+    },
 }
 
 /// UI → client commands, checked between read ticks. Dropping
@@ -1127,6 +1136,10 @@ pub enum Command {
         /// Message to unpin.
         message_id: String,
     },
+    /// Run one skill completion call
+    /// (`crate::skill_text`): list or read, on
+    /// the chat's machine (relay when remote).
+    SkillText(Box<crate::skill_text::Call>),
 }
 
 /// UI-side handle: drain `events` in `poll`, send `commands`.
@@ -4172,6 +4185,14 @@ impl Client<'_> {
                     message_id,
                     result: answered.map(|_| ()),
                 })
+            }
+            Command::SkillText(call) => {
+                let (method, params) = call.rpc();
+                let result = match call.machine() {
+                    Some(machine) => self.remote_call(machine, method, params)?,
+                    None => self.call_rpc(method, params)?,
+                };
+                self.post(Event::SkillText { call, result })
             }
             Command::PalsRemote { machine_id, action } => {
                 let answered = self.remote_call(&machine_id, action.method(), action.params());

@@ -94,6 +94,7 @@ mod search_rpc;
 mod secret;
 mod sessions;
 mod settings;
+mod skill_text;
 #[cfg_attr(
     not(test),
     expect(
@@ -1715,6 +1716,7 @@ pub(crate) fn escape_stops_turn(s: &State) -> bool {
         && !s.interaction_open
         && !s.add_menu_open
         && !s.delivery_menu_open
+        && skill_menu(s).is_none()
         && s.secret_queue.is_empty()
         && s.features.queued_editing.is_none()
         && !(s.settings.requests_open && !s.settings.requests.is_empty())
@@ -1775,6 +1777,245 @@ fn recall_step(s: &mut State, dir: recall::Dir) -> bool {
         }
         recall::Step::Stay => true,
         recall::Step::None => false,
+    }
+}
+
+/// Where the skill list comes from (v1
+/// `listMachine`/`listProject`/`provider`): the
+/// thread's machine and own project, else the
+/// new-chat draft's project on this machine; a
+/// free chat lists under the free-chat id.
+struct SkillContext {
+    key: String,
+    machine: Option<String>,
+    project_id: String,
+    provider: String,
+    instance: String,
+}
+
+fn skill_context(s: &State) -> SkillContext {
+    let thread_id = current_thread_id(s);
+    let mut machine = None;
+    let mut project_id = None;
+    let mut provider = None;
+    if !thread_id.is_empty() {
+        for project in &s.projects {
+            if let Some(th) = project.threads.iter().find(|th| th.id == thread_id) {
+                machine = th.machine_id.clone();
+                project_id = th
+                    .own_project_id
+                    .clone()
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| (!project.id.is_empty()).then(|| project.id.clone()));
+                provider = (!th.provider_kind.is_empty()).then(|| th.provider_kind.clone());
+                break;
+            }
+        }
+        if provider.is_none()
+            && let Some(th) = s.recents.iter().find(|th| th.id == thread_id)
+        {
+            machine = th.machine_id.clone();
+            project_id = th.own_project_id.clone().filter(|id| !id.is_empty());
+            provider = (!th.provider_kind.is_empty()).then(|| th.provider_kind.clone());
+        }
+    } else {
+        project_id = s.draft_project.clone();
+    }
+    let project_id = project_id.unwrap_or_else(|| daemon::FREE_CHAT_PROJECT_ID.to_owned());
+    let provider = provider.unwrap_or_else(|| agent_kind(s, s.agent).to_owned());
+    let instance = s
+        .instance
+        .clone()
+        .unwrap_or_else(|| agent_instance(s, s.agent));
+    let key = format!(
+        "{}:{project_id}:{provider}:{instance}",
+        machine.as_deref().unwrap_or_default()
+    );
+    SkillContext {
+        key,
+        machine,
+        project_id,
+        provider,
+        instance,
+    }
+}
+
+/// The open skill list, if the draft's caret
+/// stands in a `$`/`/` trigger on the plain
+/// composer surface (v1 `open`): trigger, rows
+/// (empty while the catalog loads or nothing
+/// matches), highlighted row, loading flag.
+fn skill_menu(s: &State) -> Option<(skill_text::Trigger, Vec<skill_text::Skill>, usize, bool)> {
+    if s.rest.page != rest::Page::Home
+        || s.rest.dialog.is_some()
+        || s.rest.palette_open
+        || s.rest.find_open
+        || s.sessions.open
+        || s.settings.open
+        || s.picker_open
+        || s.perm_open
+        || s.interaction_open
+        || s.add_menu_open
+        || s.delivery_menu_open
+        || s.pals_ui.open_group.is_some()
+        || current_problem(s).is_some()
+    {
+        return None;
+    }
+    let trigger = skill_text::trigger_at(&s.draft.text, s.draft.focus)?;
+    if s.skills.dismissed.as_deref() == Some(trigger.menu_key().as_str()) {
+        return None;
+    }
+    let context = skill_context(s);
+    let loading = s.skills.catalog_key != context.key;
+    let rows = if loading {
+        Vec::new()
+    } else {
+        skill_text::rows(&s.skills.catalog, &trigger)
+    };
+    let sig = format!(
+        "{}:{}",
+        trigger.menu_key(),
+        rows.iter()
+            .map(|row| row.path.as_str())
+            .collect::<Vec<_>>()
+            .join("|")
+    );
+    let index = s.skills.index(&sig, rows.len());
+    Some((trigger, rows, index, loading))
+}
+
+/// Queue a `skills.list` for the open trigger's
+/// context when the held catalog answers for
+/// another chat (v1 catalog effect); called
+/// from poll, seeded scenes never fetch (no
+/// client, and no seeded draft triggers).
+fn skill_list_tick(s: &mut State) {
+    if s.client.is_none() || skill_menu(s).is_none() {
+        return;
+    }
+    let context = skill_context(s);
+    if s.skills.catalog_key == context.key
+        || s.skills.loading_key.as_deref() == Some(context.key.as_str())
+    {
+        return;
+    }
+    s.skills.loading_key = Some(context.key.clone());
+    s.skills.outbox.push(skill_text::Call::List {
+        key: context.key,
+        machine: context.machine,
+        project_id: context.project_id,
+        provider: context.provider,
+        instance: context.instance,
+    });
+}
+
+/// Pick a skill row (v1 `pick` skill arm): the
+/// trigger gives way to the `$name` token plus
+/// its trailing space, which whitespace after
+/// the caret stands in for and closing
+/// punctuation hugs (v1 `replace`).
+fn pick_skill(s: &mut State, trigger: &skill_text::Trigger, skill: &skill_text::Skill) {
+    let caret = s.draft.focus.min(s.draft.text.len());
+    let mut token = format!("${} ", skill.name);
+    let mut end = caret;
+    match s.draft.text[caret..].chars().next() {
+        Some(ch) if ch.is_whitespace() => {
+            end = caret + ch.len_utf8();
+            token = format!("${}{ch}", skill.name);
+        }
+        Some(ch) if "，。．、；：？！｡､)]}）］｝】」』》〉〕〗〙〛｠".contains(ch) =>
+        {
+            token = format!("${}", skill.name);
+        }
+        _ => {}
+    }
+    s.draft.set_selection(trigger.start, end);
+    s.draft.insert(&token);
+}
+
+/// Shift+Enter on a skill row (v1
+/// `insertSkillText`, #857): read the body
+/// through `skills.read` on the chat's
+/// machine; the settle replaces the typed
+/// trigger, or refuses with a plain notice.
+fn insert_skill_text(s: &mut State, trigger: &skill_text::Trigger, skill: &skill_text::Skill) {
+    if s.skills.inserting.is_some() {
+        return;
+    }
+    if s.client.is_none() {
+        s.rest.notice = Some(format!(
+            "Couldn't insert {}: its computer is offline.",
+            skill.name
+        ));
+        return;
+    }
+    let caret = s.draft.focus.min(s.draft.text.len());
+    let typed = s.draft.text[trigger.start..caret].to_owned();
+    let context = skill_context(s);
+    s.skills.inserting = Some(skill.path.clone());
+    s.skills.outbox.push(skill_text::Call::Read {
+        machine: context.machine,
+        project_id: context.project_id,
+        provider: context.provider,
+        instance: context.instance,
+        name: skill.name.clone(),
+        path: skill.path.clone(),
+        start: trigger.start,
+        typed,
+    });
+}
+
+/// Keys the composer editor forwards while the
+/// skill list is up (v1 `onKey` skill arms):
+/// ↑/↓ move, Enter/Tab pick, Shift+Enter
+/// inserts as text, Escape dismisses that
+/// trigger. True = consumed; an empty list
+/// claims only Escape, so Enter still sends.
+fn skill_menu_key(s: &mut State, ev: &KeyEvent) -> bool {
+    let Some((trigger, rows, index, _loading)) = skill_menu(s) else {
+        return false;
+    };
+    if ev.key == Key::Escape && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+        s.skills.dismissed = Some(trigger.menu_key());
+        return true;
+    }
+    if rows.is_empty() {
+        return false;
+    }
+    let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+    match ev.key {
+        Key::Down | Key::Up if plain => {
+            let step = if ev.key == Key::Down {
+                1
+            } else {
+                rows.len() - 1
+            };
+            let sig = format!(
+                "{}:{}",
+                trigger.menu_key(),
+                rows.iter()
+                    .map(|row| row.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            );
+            s.skills.sel_sig = sig;
+            s.skills.sel_index = (index + step) % rows.len();
+            true
+        }
+        Key::Enter if plain => {
+            pick_skill(s, &trigger, &rows[index].clone());
+            true
+        }
+        Key::Enter if ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => {
+            insert_skill_text(s, &trigger, &rows[index].clone());
+            true
+        }
+        Key::Tab if plain => {
+            pick_skill(s, &trigger, &rows[index].clone());
+            true
+        }
+        _ => false,
     }
 }
 
@@ -2005,6 +2246,14 @@ fn send_with(s: &mut State, steer_once: Option<DeliveryPick>) {
     // name form instead).
     if !s.secret_queue.is_empty() {
         s.send_error = Some(secret_held_line(s.secret_queue.len()).to_owned());
+        return;
+    }
+    // A skill's instructions still on their way
+    // into the draft (#857): sending now would
+    // leave them out (v1 submit feedback).
+    if s.skills.inserting.is_some() {
+        s.send_error =
+            Some("The skill text is still loading. Send once it is in the draft.".to_owned());
         return;
     }
     // Slash commands first (v1): `/btw` asks a side question
@@ -4406,6 +4655,9 @@ struct State {
     /// src/recall.rs): frozen history + saved
     /// draft for the open thread's composer.
     recall: recall::Recall,
+    /// `$`/`/` skill completion + insert-as-text
+    /// (v1 #857, src/skill_text.rs).
+    skills: skill_text::Completion,
     /// R3 right dock (src/dock.rs). The six surface
     /// states are boxed: inline they made State so
     /// large that constructing/moving it overflowed
@@ -4554,6 +4806,7 @@ impl Default for State {
             draft_project: None,
             sent: Vec::new(),
             recall: recall::Recall::default(),
+            skills: skill_text::Completion::default(),
             dock: Box::default(),
             projects_ui: Box::default(),
             settings: Box::default(),
@@ -5720,6 +5973,51 @@ impl State {
                     send_image_fetch(self, fallback);
                 }
             }
+            daemon::Event::SkillText { call, result } => match *call {
+                skill_text::Call::List { key, .. } => {
+                    if self.skills.loading_key.as_deref() == Some(key.as_str()) {
+                        self.skills.loading_key = None;
+                    }
+                    // A failed list reads as no
+                    // skills for this context (v1
+                    // catalog catch), never a spinner.
+                    self.skills.catalog = result
+                        .map(|value| skill_text::parse_skills(&value))
+                        .unwrap_or_default();
+                    self.skills.catalog_key = key;
+                }
+                skill_text::Call::Read {
+                    name, start, typed, ..
+                } => {
+                    self.skills.inserting = None;
+                    match result {
+                        Ok(value) => {
+                            let read = skill_text::parse_read(&value);
+                            match skill_text::insertion(
+                                &name,
+                                &read,
+                                &self.draft.text.clone(),
+                                start,
+                                &typed,
+                            ) {
+                                Ok((from, to, body)) => {
+                                    // One undoable edit
+                                    // (v1 token editor
+                                    // edit): trigger out,
+                                    // body in, caret after.
+                                    self.draft.set_selection(from, to);
+                                    self.draft.insert(&body);
+                                }
+                                Err(refusal) => self.rest.notice = Some(refusal),
+                            }
+                        }
+                        Err(reason) => {
+                            self.rest.notice =
+                                Some(format!("Couldn't insert {name} as text: {reason}"));
+                        }
+                    }
+                }
+            },
             daemon::Event::UploadSettled { key, result } => {
                 if settle_group_upload(self, key, &result) {
                     // The group batch took it.
@@ -9586,6 +9884,13 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             // move lives on the tray rows, Shift+↑
             // selection) pass through untouched.
             .on_key_preview(|s: &mut State, ev: &KeyEvent, _tx: &mut Tx| {
+                // Skill list first (v1 completion
+                // onKey): ↑/↓/Enter/Tab/Shift+Enter/
+                // Escape claim before recall, the
+                // steer chord and submit.
+                if skill_menu_key(s, ev) {
+                    return true;
+                }
                 // ⌘↵ / Ctrl+Enter (AltGr-safe: Alt
                 // excluded): steer one send while
                 // running, send in place while idle.
@@ -11041,6 +11346,150 @@ fn delivery_menu(s: &State, t: Tokens) -> El {
         );
     }
     menu.absolute(842.0, 618.0)
+}
+
+/// Skill completion list (v1 `CompletionList`
+/// skill rows): one opaque list floating 8px
+/// above the composer at its full width, 36px
+/// rows, 16px icon, title in full ink and the
+/// description muted on one line, source label
+/// trailing; the highlighted row names
+/// Shift+Enter, and the row being read says
+/// "Inserting text…" instead (#857). A skill
+/// already standing in the draft carries the
+/// attached check. Click picks; hover does not
+/// move the highlight yet (no mouse-move claim
+/// in this surface, named delta).
+fn skill_menu_el(s: &State, t: Tokens) -> Option<El> {
+    let (trigger, rows, index, loading) = skill_menu(s)?;
+    let narrow = s.dock.open || s.rest.terminal_open || s.rest.panes.len() == 2;
+    let (x, width, bottom) = if narrow {
+        (364.0, 312.0, 700.0)
+    } else if s.new_chat {
+        (394.0, 792.0, 430.0)
+    } else if s.transcript.is_empty() {
+        (394.0, 792.0, 700.0)
+    } else {
+        (422.0, 736.0, 700.0)
+    };
+    // Ten 36px rows + the 6px list padding (v1
+    // listMax 402 with a section label; skill
+    // rows carry none here).
+    let visible = rows.len().min(10);
+    let height = if rows.is_empty() {
+        48.0
+    } else {
+        #[expect(clippy::cast_precision_loss, reason = "visible rows capped at ten")]
+        {
+            visible as f32 * 36.0 + 12.0
+        }
+    };
+    let mut menu = col()
+        .key("completion")
+        .role("listbox")
+        .label("Skills")
+        .w(width)
+        .padding(6.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    if rows.is_empty() {
+        let empty = if loading {
+            "Loading agent skills"
+        } else if trigger.sigil == skill_text::Sigil::Dollar {
+            "No matching skills"
+        } else {
+            "No matching commands or skills"
+        };
+        menu = menu.child(
+            row()
+                .key("completion-empty")
+                .h(36.0)
+                .items_center()
+                .px(10.0)
+                .child(label(empty, 13.0, 400.0, t.dim(0.6))),
+        );
+    }
+    // Keep the highlighted row in the painted
+    // window when the list outgrows ten rows.
+    let first = index
+        .saturating_sub(9)
+        .min(rows.len().saturating_sub(visible));
+    for (offset, skill) in rows.iter().skip(first).take(visible).enumerate() {
+        let i = first + offset;
+        let active = i == index;
+        let token = format!("${}", skill.name);
+        let attached = s
+            .draft
+            .text
+            .match_indices(&token)
+            .any(|(at, _)| at + token.len() <= trigger.start || at >= s.draft.focus);
+        let inserting = s.skills.inserting.as_deref() == Some(skill.path.as_str());
+        let hint = if inserting {
+            Some("Inserting text\u{2026}")
+        } else if active && s.skills.inserting.is_none() {
+            Some("\u{21e7}\u{21b5} Insert as text")
+        } else {
+            None
+        };
+        let trigger_row = trigger.clone();
+        let skill_row = skill.clone();
+        let mut row_el = row()
+            .key(format!("completion-{i}"))
+            .role("option")
+            .label(skill.title())
+            .a11y_selected(active)
+            .h(36.0)
+            .items_center()
+            .gap(10.0)
+            .px(10.0)
+            .radius(8.0)
+            .hover(t.wash(0.05))
+            .on_press(move |s: &mut State| pick_skill(s, &trigger_row, &skill_row))
+            .child(
+                el().size(16.0, 16.0)
+                    .center()
+                    .child(icon(&SPARKLE, 16.0).color(if active { t.text } else { t.dim(0.85) })),
+            )
+            .child(label(&skill.title(), 13.0, 400.0, t.text).truncate());
+        if let Some(description) = &skill.description
+            && description != &skill.title()
+        {
+            row_el = row_el.child(
+                label(description, 13.0, 400.0, t.dim(0.55))
+                    .truncate()
+                    .grow(1.0)
+                    .shrink(),
+            );
+        } else {
+            row_el = row_el.child(el().grow(1.0));
+        }
+        if let Some(hint) = hint {
+            row_el = row_el.child(
+                label(hint, 13.0, 400.0, t.dim(0.45))
+                    .key(if inserting {
+                        "completion-skill-text-loading"
+                    } else {
+                        "completion-insert-text"
+                    })
+                    .truncate(),
+            );
+        }
+        row_el = row_el.child(label(&skill.source_label(), 13.0, 400.0, t.dim(0.45)).truncate());
+        if attached {
+            row_el = row_el.child(
+                icon(&CHECK, 14.0)
+                    .color(t.accent())
+                    .key(format!("completion-attached-{i}")),
+            );
+        }
+        if active || attached {
+            row_el = row_el.fill(t.wash(if active { 0.08 } else { 0.05 }));
+        }
+        menu = menu.child(row_el);
+    }
+    Some(menu.absolute(x, bottom - height))
 }
 
 /// Interaction menu (#111): v1 416px wide, 44px two-line
@@ -17358,6 +17807,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if s.delivery_menu_open {
         root = root.child(delivery_menu(s, t));
     }
+    if let Some(menu) = skill_menu_el(s, t) {
+        root = root.child(menu);
+    }
     if s.interaction_open {
         root = root.child(interaction_menu(s, t));
     }
@@ -18339,6 +18791,38 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     reason: "daemon client stopped".to_owned(),
                 };
                 projects::settle_add(s, &req, Err("daemon client stopped".to_owned()));
+                changed = true;
+            }
+        }
+    }
+    // Skill completion: list for the open
+    // trigger's context, then drain list/read
+    // calls (#857). A stopped client settles
+    // named, never a held Send or spinner.
+    skill_list_tick(s);
+    if !s.skills.outbox.is_empty() {
+        let outbox = std::mem::take(&mut s.skills.outbox);
+        for call in outbox {
+            let sent = s.client.as_ref().is_some_and(|client| {
+                client
+                    .commands
+                    .send(daemon::Command::SkillText(Box::new(call.clone())))
+                    .is_ok()
+            });
+            if !sent {
+                s.client = None;
+                s.conn = daemon::Conn::Unavailable {
+                    reason: "daemon client stopped".to_owned(),
+                };
+                match call {
+                    skill_text::Call::List { .. } => s.skills.loading_key = None,
+                    skill_text::Call::Read { name, .. } => {
+                        s.skills.inserting = None;
+                        s.rest.notice = Some(format!(
+                            "Couldn't insert {name} as text: daemon client stopped"
+                        ));
+                    }
+                }
                 changed = true;
             }
         }
@@ -21613,6 +22097,79 @@ mod tests {
             naming: false,
         });
         assert!(!recall_step(&mut s, recall::Dir::Up));
+    }
+
+    #[test]
+    fn skill_completion_pick_insert_and_send_hold() {
+        // v1 #857: $ lists skills, Enter picks the
+        // $name token, Shift+Enter reads the body
+        // in as editable text (front matter out),
+        // and Send waits while the read runs.
+        let mut s = State::default();
+        s.new_chat = true;
+        let (commands_tx, _commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        let context = skill_context(&s);
+        s.skills.catalog_key = context.key;
+        s.skills.catalog = skill_text::parse_skills(&serde_json::json!({"skills": [
+            {"name": "release-notes", "description": "Draft release notes", "path": "/skills/release-notes", "scope": "user", "enabled": true},
+            {"name": "review", "description": "Review code", "path": "/skills/review", "scope": "user", "enabled": true},
+        ]}));
+        let key = |key: Key, shift: bool| KeyEvent {
+            key,
+            mods: rune::Mods {
+                shift,
+                ..rune::Mods::default()
+            },
+        };
+        // Enter picks the highlighted skill token.
+        s.draft = TextEdit::new("Please $rel");
+        s.draft.set_caret(s.draft.text.len());
+        assert!(skill_menu(&s).is_some());
+        assert!(skill_menu_key(&mut s, &key(Key::Enter, false)));
+        assert_eq!(s.draft.text, "Please $release-notes ");
+        // Shift+Enter queues skills.read and holds Send.
+        s.draft = TextEdit::new("Please $rel");
+        s.draft.set_caret(s.draft.text.len());
+        assert!(skill_menu_key(&mut s, &key(Key::Enter, true)));
+        assert_eq!(s.skills.inserting.as_deref(), Some("/skills/release-notes"));
+        let Some(skill_text::Call::Read { path, typed, .. }) = s.skills.outbox.first().cloned()
+        else {
+            unreachable!("expected skills.read call");
+        };
+        assert_eq!(path, "/skills/release-notes");
+        assert_eq!(typed, "$rel");
+        send(&mut s);
+        assert_eq!(
+            s.send_error.as_deref(),
+            Some("The skill text is still loading. Send once it is in the draft.")
+        );
+        assert_eq!(s.draft.text, "Please $rel", "draft intact while held");
+        // The read lands: body replaces the trigger.
+        let call = s.skills.outbox.remove(0);
+        s.apply(daemon::Event::SkillText {
+            call: Box::new(call),
+            result: Ok(serde_json::json!({"read": {
+                "content": "---\nname: release-notes\n---\n\n# Release notes\n\nDraft them.\n",
+                "truncated": false,
+                "binary": false,
+            }})),
+        });
+        assert_eq!(s.draft.text, "Please # Release notes\n\nDraft them.");
+        assert!(s.skills.inserting.is_none());
+        // Escape dismisses that trigger; a fresh
+        // trigger elsewhere lists again.
+        s.draft = TextEdit::new("$rev");
+        s.draft.set_caret(4);
+        assert!(skill_menu_key(&mut s, &key(Key::Escape, false)));
+        assert!(skill_menu(&s).is_none());
+        s.draft = TextEdit::new("x $rev");
+        s.draft.set_caret(6);
+        assert!(skill_menu(&s).is_some());
     }
 
     #[test]
