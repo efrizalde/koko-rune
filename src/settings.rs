@@ -23030,7 +23030,10 @@ mod tests {
             })),
         );
         assert!(!st.wt_confirming && !st.wt_freeing);
-        assert_eq!(st.wt_outcome.as_deref(), Some("Freed 1 worktree."));
+        assert_eq!(
+            st.wt_outcome.as_deref(),
+            Some("Freed 1 worktree, about 100 bytes.")
+        );
         assert_eq!(st.outbox, vec![Out::Call(Call::StorageWorktrees)]);
         // Refused list read paints the error line state.
         st.apply_call(&Call::StorageWorktrees, Err("nope".to_owned()));
