@@ -19575,6 +19575,13 @@ fn main() {
                 s.settings
                     .toggle_select_menu(settings::SelectMenu::DefaultAgent);
             }),
+            ("settings-general-settle-select", |s: &mut State| {
+                seed_settings_tab(s, Mode::Light, 0);
+                s.settings.older_after = Some("seven_days".to_owned());
+                s.settings.archive_settled_after = Some("never".to_owned());
+                s.settings
+                    .toggle_select_menu(settings::SelectMenu::OlderAfter);
+            }),
             ("settings-appearance", |s: &mut State| {
                 seed_settings_tab(s, Mode::Light, 1)
             }),
@@ -20101,6 +20108,43 @@ mod tests {
             xs[0] < xs[1] && xs[1] < xs[2],
             "cards left to right: {xs:?}"
         );
+    }
+
+    #[test]
+    fn settle_select_popover_aligns_over_trigger() {
+        // Threads settle rows (r52): the popover's
+        // selected row sits over its trigger
+        // (v1 alignItemWithTrigger), 210 wide ending
+        // 1px right of the 190 trigger.
+        for (menu, trigger, selected) in [
+            (settings::SelectMenu::OlderAfter, "settings-older-after", 5),
+            (
+                settings::SelectMenu::ArchiveSettledAfter,
+                "settings-archive-settled-after",
+                1,
+            ),
+        ] {
+            let mut state = State::default();
+            state.settings.open = true;
+            state.settings.tab = 0;
+            state.settings.older_after = Some("seven_days".to_owned());
+            state.settings.archive_settled_after = Some("seven_days".to_owned());
+            state.settings.toggle_select_menu(menu);
+            let env = Env {
+                system_dark: false,
+                scale: 1.0,
+            };
+            let mut rt = Runtime::new(state, view, (1280.0, 1400.0), env);
+            rt.frame(0.0);
+            let (tx, ty) = rt.find(trigger).expect(trigger);
+            let key = format!("settings-select-option-{selected}");
+            let (ox, oy) = rt.find(&key).expect(&key);
+            assert!(
+                (oy - ty).abs() < 6.0,
+                "{trigger}: option y {oy} vs trigger y {ty}"
+            );
+            assert!(ox > tx, "{trigger}: option x {ox} right of trigger x {tx}");
+        }
     }
 
     #[test]

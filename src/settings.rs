@@ -3275,6 +3275,10 @@ pub enum SelectMenu {
     DefaultAgent,
     /// New threads > Default permissions.
     DefaultPermission,
+    /// Threads > Auto-settle inactive threads.
+    OlderAfter,
+    /// Threads > Archive settled threads.
+    ArchiveSettledAfter,
 }
 
 impl SelectMenu {
@@ -3283,8 +3287,19 @@ impl SelectMenu {
         match self {
             Self::DefaultAgent => AGENTS.len(),
             Self::DefaultPermission => PERMISSION_LABELS.len(),
+            Self::OlderAfter => OLDER_AFTER_CHOICES.len(),
+            Self::ArchiveSettledAfter => ARCHIVE_SETTLED_AFTER_CHOICES.len(),
         }
     }
+}
+
+/// Index of a settle wire value in its choices; an
+/// absent or unknown value paints the first choice,
+/// as the settle row trigger already did.
+fn settle_index(choices: &[(&str, &str)], current: Option<&str>) -> usize {
+    current
+        .and_then(|v| choices.iter().position(|(value, _)| *value == v))
+        .unwrap_or(0)
 }
 
 impl Settings {
@@ -3336,6 +3351,13 @@ impl Settings {
         self.select_active = match menu {
             SelectMenu::DefaultAgent => self.default_provider,
             SelectMenu::DefaultPermission => self.default_permission,
+            SelectMenu::OlderAfter => {
+                settle_index(&OLDER_AFTER_CHOICES, self.older_after.as_deref())
+            }
+            SelectMenu::ArchiveSettledAfter => settle_index(
+                &ARCHIVE_SETTLED_AFTER_CHOICES,
+                self.archive_settled_after.as_deref(),
+            ),
         };
         self.select_menu = Some(menu);
     }
@@ -3373,6 +3395,24 @@ impl Settings {
             SelectMenu::DefaultPermission if index != self.default_permission => {
                 self.default_permission = index;
                 self.patch("default_permission_mode", PERMISSION_LABELS[index]);
+            }
+            SelectMenu::OlderAfter
+                if index != settle_index(&OLDER_AFTER_CHOICES, self.older_after.as_deref()) =>
+            {
+                let next = OLDER_AFTER_CHOICES[index].0;
+                self.older_after = Some(next.to_owned());
+                self.patch("older_after", next);
+            }
+            SelectMenu::ArchiveSettledAfter
+                if index
+                    != settle_index(
+                        &ARCHIVE_SETTLED_AFTER_CHOICES,
+                        self.archive_settled_after.as_deref(),
+                    ) =>
+            {
+                let next = ARCHIVE_SETTLED_AFTER_CHOICES[index].0;
+                self.archive_settled_after = Some(next.to_owned());
+                self.patch("archive_settled_after", next);
             }
             _ => {}
         }
@@ -7500,10 +7540,10 @@ fn nav(s: &State, t: Tokens) -> El {
 }
 
 /// One settle select row (v1 primary.tsx Threads): the
-/// press cycles the choices like every select here (the
-/// popover menu is owed repo-wide) and patches the daemon
-/// document at the wire field, so the write rides
-/// `settings.update` through the settings outbox.
+/// press opens the kit Select popover (r52, same seam
+/// as Default agent/permissions); a pick patches the
+/// daemon document at the wire field, so the write
+/// rides `settings.update` through the settings outbox.
 fn settle_row(
     title: &str,
     desc: &str,
@@ -7527,17 +7567,10 @@ fn settle_row(
             choices[idx].1,
             t,
             move |s: &mut State| {
-                let slot = match key {
-                    "older_after" => &mut s.settings.older_after,
-                    _ => &mut s.settings.archive_settled_after,
-                };
-                let cur = slot
-                    .as_deref()
-                    .and_then(|v| choices.iter().position(|(value, _)| *value == v))
-                    .unwrap_or(0);
-                let next = choices[(cur + 1) % choices.len()].0;
-                *slot = Some(next.to_owned());
-                s.settings.patch(key, next);
+                s.settings.toggle_select_menu(match key {
+                    "older_after" => SelectMenu::OlderAfter,
+                    _ => SelectMenu::ArchiveSettledAfter,
+                });
             },
         )
         .w(190.0),
@@ -7690,8 +7723,8 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
     // up to the trigger) so it paints above the cards
     // below and never pushes flow, like the memory
     // scope menu.
-    if let Some(menu) = select_menu_view(st, t) {
-        sections.insert(1, menu);
+    if let Some((at, menu)) = select_menu_view(st, t) {
+        sections.insert(at, menu);
     }
     sections
 }
@@ -7700,19 +7733,63 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
 /// surface at 7d6028d): radius 10, 1px border,
 /// popover fill, no body padding, 21px rows with
 /// 10px sides and a 12px check on the selected row;
-/// width is the trigger (144) + 20, item-aligned so
-/// the selected row sits over the trigger, clamped
-/// to the pane top. Trigger geometry: 680 column,
-/// row pr 19, first section header 36 + 79.4 rows.
-fn select_menu_view(st: &Settings, t: Tokens) -> Option<El> {
+/// width is the trigger + 20 (144 New threads, 190
+/// settle rows), item-aligned so the selected row
+/// sits over the trigger. Trigger geometry: 680
+/// column, row pr 19.
+fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
     let menu = st.select_menu?;
-    let (options, selected, center): (Vec<&str>, usize, f32) = match menu {
-        SelectMenu::DefaultAgent => (AGENTS.to_vec(), st.default_provider, 75.7),
-        SelectMenu::DefaultPermission => (PERMISSION_LABELS.to_vec(), st.default_permission, 155.1),
+    // (options, selected, trigger width, insert index,
+    // trigger-centre offset from the anchor). New
+    // threads anchors after its section (index 1) with
+    // the r48 pane-relative centres folded in below;
+    // Threads anchors after its section (index 3) and
+    // offsets up over the rows below the trigger:
+    // 101.8 two-line-desc rows (archive/tell/ask),
+    // half the trigger row, card pad 1, section pad
+    // 29, 1px dividers. Frame-tested alignment.
+    let (options, selected, width, at, center): (Vec<&str>, usize, f32, usize, f32) = match menu {
+        SelectMenu::DefaultAgent => (AGENTS.to_vec(), st.default_provider, 144.0, 1, 75.7),
+        SelectMenu::DefaultPermission => (
+            PERMISSION_LABELS.to_vec(),
+            st.default_permission,
+            144.0,
+            1,
+            155.1,
+        ),
+        SelectMenu::OlderAfter => (
+            OLDER_AFTER_CHOICES.iter().map(|(_, l)| *l).collect(),
+            settle_index(&OLDER_AFTER_CHOICES, st.older_after.as_deref()),
+            190.0,
+            3,
+            // Anchor-relative: -(half row + rows below
+            // + pads); archive row only when present.
+            -(50.9
+                + if st.archive_settled_after.is_some() {
+                    102.8
+                } else {
+                    0.0
+                }
+                + 102.8 * 2.0
+                + 30.0),
+        ),
+        SelectMenu::ArchiveSettledAfter => (
+            ARCHIVE_SETTLED_AFTER_CHOICES
+                .iter()
+                .map(|(_, l)| *l)
+                .collect(),
+            settle_index(
+                &ARCHIVE_SETTLED_AFTER_CHOICES,
+                st.archive_settled_after.as_deref(),
+            ),
+            190.0,
+            3,
+            -(50.9 + 102.8 * 2.0 + 30.0),
+        ),
     };
     let mut popup = col()
         .key("settings-select-menu")
-        .w(164.0)
+        .w(width + 20.0)
         .radius(10.0)
         .fill(t.popover)
         .border(1.0, t.wash(0.08))
@@ -7749,17 +7826,24 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<El> {
                 .child(label(option, 14.0, 400.0, t.text).truncate()),
         );
     }
-    // Item-aligned top, clamped into the pane. The
-    // anchor sits right after the first section:
-    // wrapper pad 1 + header 36 + three 79.4 rows +
-    // card pad 1 + section pad 29.
+    // Item-aligned top. New threads: pane-relative
+    // centre clamped to the pane top, anchor after
+    // the first section (wrapper pad 1 + header 36 +
+    // three 79.4 rows + card pad 1 + section pad
+    // 29). Threads: centre is already anchor-relative
+    // and far below the pane top, no clamp.
     #[expect(clippy::cast_precision_loss, reason = "option index is small")]
-    let top = (center - (selected as f32 * 21.0 + 10.5)).max(0.0);
-    let anchor_y = 1.0 + 36.0 + 79.4 * 3.0 + 1.0 + 29.0;
-    Some(
+    let top = center - (selected as f32 * 21.0 + 10.5);
+    let y = if at == 1 {
+        top.max(0.0) - (1.0 + 36.0 + 79.4 * 3.0 + 1.0 + 29.0)
+    } else {
+        top
+    };
+    Some((
+        at,
         el().h(0.0)
-            .child(popup.absolute(680.0 - 19.0 - 164.0 + 1.0, top - anchor_y)),
-    )
+            .child(popup.absolute(680.0 - 19.0 - (width + 20.0) + 1.0, y)),
+    ))
 }
 
 /// Segmented control (v1 kit Segmented): track wash, thumb
@@ -22556,5 +22640,41 @@ mod tests {
         assert_eq!(st.select_menu, None);
         assert_eq!(st.default_provider, 0);
         assert_eq!(st.patches.len(), 1);
+    }
+
+    #[test]
+    fn settle_select_popovers_pick_and_patch() {
+        let mut st = Settings::default();
+        st.older_after = Some("seven_days".to_owned());
+        st.archive_settled_after = Some("never".to_owned());
+        // Opens highlighting the saved choice (7 days
+        // is index 5), arrows clamp, pick patches the
+        // wire field once.
+        st.toggle_select_menu(SelectMenu::OlderAfter);
+        assert_eq!(st.select_active, 5);
+        st.move_select_active(isize::MAX);
+        assert_eq!(st.select_active, OLDER_AFTER_CHOICES.len() - 1);
+        st.pick_select(1);
+        assert_eq!(st.select_menu, None);
+        assert_eq!(st.older_after.as_deref(), Some("thirty_minutes"));
+        assert_eq!(st.patches, vec!["older_after=thirty_minutes".to_owned()]);
+        // Picking the current archive value closes
+        // without a patch; a new one patches.
+        st.toggle_select_menu(SelectMenu::ArchiveSettledAfter);
+        assert_eq!(st.select_active, 0);
+        st.pick_select(0);
+        assert_eq!(st.patches.len(), 1);
+        st.toggle_select_menu(SelectMenu::ArchiveSettledAfter);
+        st.pick_select(2);
+        assert_eq!(st.archive_settled_after.as_deref(), Some("thirty_days"));
+        assert_eq!(st.patches.len(), 2);
+        assert_eq!(st.patches[1], "archive_settled_after=thirty_days");
+        // Re-press closes; unknown saved value opens
+        // on the first choice like the trigger paints.
+        st.older_after = Some("bogus".to_owned());
+        st.toggle_select_menu(SelectMenu::OlderAfter);
+        assert_eq!(st.select_active, 0);
+        st.toggle_select_menu(SelectMenu::OlderAfter);
+        assert_eq!(st.select_menu, None);
     }
 }
