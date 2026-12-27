@@ -2611,6 +2611,13 @@ pub struct Settings {
     // General
     pub default_provider: usize,
     pub default_permission: usize,
+    /// Open General select popover (v1 kit Select,
+    /// settings surface); `None` = closed. Session-only.
+    pub select_menu: Option<SelectMenu>,
+    /// Highlighted option in the open popover (v1
+    /// `active`): opens on the selected option, arrows
+    /// clamp at the ends, Enter/Space pick it.
+    pub select_active: usize,
     pub worktrees_default: bool,
     pub fetch_base_branch: bool,
     pub automatic_worktree_cleanup: bool,
@@ -2991,6 +2998,8 @@ impl Default for Settings {
             query: TextEdit::default(),
             default_provider: 1, // Claude Code, v1 fresh-install default
             default_permission: 0,
+            select_menu: None,
+            select_active: 0,
             worktrees_default: false,
             fetch_base_branch: true,
             automatic_worktree_cleanup: false,
@@ -3158,6 +3167,28 @@ pub struct DeclinedReturn {
     pub attachments: Vec<QuestionDraftAttachment>,
 }
 
+/// Which General select popover is open (v1 kit
+/// Select on the settings surface). The remaining
+/// cycle-on-press selects keep their press until
+/// their popover lands the same way.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SelectMenu {
+    /// New threads > Default agent.
+    DefaultAgent,
+    /// New threads > Default permissions.
+    DefaultPermission,
+}
+
+impl SelectMenu {
+    /// Option count behind the popover.
+    fn len(self) -> usize {
+        match self {
+            Self::DefaultAgent => AGENTS.len(),
+            Self::DefaultPermission => PERMISSION_LABELS.len(),
+        }
+    }
+}
+
 impl Settings {
     pub fn tab_label(&self) -> &'static str {
         TABS[self.tab.min(TABS.len() - 1)].label
@@ -3193,6 +3224,59 @@ impl Settings {
             && let Err(reason) = save_device_pref(&path, pref_key, pref_value)
         {
             eprintln!("device preference {pref_key} not saved: {reason}");
+        }
+    }
+
+    /// Trigger press (v1 Select onClick): opens the
+    /// popover highlighting the selected option, or
+    /// closes it when already open on this trigger.
+    pub fn toggle_select_menu(&mut self, menu: SelectMenu) {
+        if self.select_menu == Some(menu) {
+            self.select_menu = None;
+            return;
+        }
+        self.select_active = match menu {
+            SelectMenu::DefaultAgent => self.default_provider,
+            SelectMenu::DefaultPermission => self.default_permission,
+        };
+        self.select_menu = Some(menu);
+    }
+
+    /// Highlight move (v1 `move`): clamps at both
+    /// ends, never wraps. `step` is -1, +1, or the
+    /// Home/End extremes passed as `isize::MIN/MAX`
+    /// sentinels folded by the clamp.
+    pub fn move_select_active(&mut self, step: isize) {
+        let Some(menu) = self.select_menu else {
+            return;
+        };
+        let last = menu.len().saturating_sub(1);
+        self.select_active = self
+            .select_active
+            .saturating_add_signed(step.clamp(-64, 64))
+            .min(last);
+    }
+
+    /// Option pick (v1 `pick`/`commit`): closes, and
+    /// patches the daemon document only when the
+    /// value actually changed.
+    pub fn pick_select(&mut self, index: usize) {
+        let Some(menu) = self.select_menu.take() else {
+            return;
+        };
+        if index >= menu.len() {
+            return;
+        }
+        match menu {
+            SelectMenu::DefaultAgent if index != self.default_provider => {
+                self.default_provider = index;
+                self.patch("default_provider", AGENTS[index]);
+            }
+            SelectMenu::DefaultPermission if index != self.default_permission => {
+                self.default_permission = index;
+                self.patch("default_permission_mode", PERMISSION_LABELS[index]);
+            }
+            _ => {}
         }
     }
 
@@ -7047,6 +7131,7 @@ fn nav(s: &State, t: Tokens) -> El {
                 .hover(t.wash(0.037))
                 .on_press(move |s: &mut State| {
                     s.settings.tab = i;
+                    s.settings.select_menu = None;
                     if let Some(id) = deep_id {
                         s.settings.open_section(id);
                     }
@@ -7198,7 +7283,7 @@ fn settle_row(
 
 fn general_pane(s: &State, t: Tokens) -> Vec<El> {
     let st = &s.settings;
-    vec![
+    let mut sections = vec![
         // First section sits 1px taller in the refs:
         // Worktrees header/card and Threads header all
         // paint 1px below the unadjusted flow.
@@ -7214,10 +7299,7 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
                         Some((&MARK_CLAUDE, hue(0x00D9_7757))),
                         t,
                         |s: &mut State| {
-                            s.settings.default_provider =
-                                (s.settings.default_provider + 1) % AGENTS.len();
-                            let name = AGENTS[s.settings.default_provider];
-                            s.settings.patch("default_provider", name);
+                            s.settings.toggle_select_menu(SelectMenu::DefaultAgent);
                         },
                     )
                     .w(144.0),
@@ -7231,10 +7313,8 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
                         PERMISSION_LABELS[st.default_permission],
                         t,
                         |s: &mut State| {
-                            s.settings.default_permission =
-                                (s.settings.default_permission + 1) % PERMISSION_MODES.len();
-                            let name = PERMISSION_LABELS[s.settings.default_permission];
-                            s.settings.patch("default_permission_mode", name);
+                            s.settings
+                                .toggle_select_menu(SelectMenu::DefaultPermission);
                         },
                     )
                     .w(144.0),
@@ -7340,7 +7420,81 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
             )],
             t,
         ),
-    ]
+    ];
+    // Select popover floats over the pane (zero-height
+    // anchor right after its own section, offset back
+    // up to the trigger) so it paints above the cards
+    // below and never pushes flow, like the memory
+    // scope menu.
+    if let Some(menu) = select_menu_view(st, t) {
+        sections.insert(1, menu);
+    }
+    sections
+}
+
+/// General select popover (v1 kit Select, settings
+/// surface at 7d6028d): radius 10, 1px border,
+/// popover fill, no body padding, 21px rows with
+/// 10px sides and a 12px check on the selected row;
+/// width is the trigger (144) + 20, item-aligned so
+/// the selected row sits over the trigger, clamped
+/// to the pane top. Trigger geometry: 680 column,
+/// row pr 19, first section header 36 + 79.4 rows.
+fn select_menu_view(st: &Settings, t: Tokens) -> Option<El> {
+    let menu = st.select_menu?;
+    let (options, selected, center): (Vec<&str>, usize, f32) = match menu {
+        SelectMenu::DefaultAgent => (AGENTS.to_vec(), st.default_provider, 75.7),
+        SelectMenu::DefaultPermission => (PERMISSION_LABELS.to_vec(), st.default_permission, 155.1),
+    };
+    let mut popup = col()
+        .key("settings-select-menu")
+        .w(164.0)
+        .radius(10.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.08))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    for (i, option) in options.iter().enumerate() {
+        let checked = i == selected;
+        let active = i == st.select_active;
+        popup = popup.child(
+            row()
+                .key(format!("settings-select-option-{i}"))
+                .role("menuitem")
+                .label((*option).to_owned())
+                .a11y_selected(checked)
+                .h(21.0)
+                .items_center()
+                .gap(12.0)
+                .px(10.0)
+                .radius(10.0)
+                .hover(t.wash(0.037))
+                .fill(if active {
+                    t.wash(0.037)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut State| {
+                    s.settings.select_active = i;
+                    s.settings.pick_select(i);
+                })
+                .child(if checked {
+                    icon(&CHECK, 12.0).color(t.text)
+                } else {
+                    el().size(12.0, 12.0)
+                })
+                .child(label(option, 14.0, 400.0, t.text).truncate()),
+        );
+    }
+    // Item-aligned top, clamped into the pane. The
+    // anchor sits right after the first section:
+    // wrapper pad 1 + header 36 + three 79.4 rows +
+    // card pad 1 + section pad 29.
+    let top = (center - (selected as f32 * 21.0 + 10.5)).max(0.0);
+    let anchor_y = 1.0 + 36.0 + 79.4 * 3.0 + 1.0 + 29.0;
+    Some(
+        el().h(0.0)
+            .child(popup.absolute(680.0 - 19.0 - 164.0 + 1.0, top - anchor_y)),
+    )
 }
 
 /// Segmented control (v1 kit Segmented): track wash, thumb
@@ -21376,5 +21530,40 @@ mod tests {
         close_factory_reset(&mut s);
         assert_eq!(s.settings.reset_step, ResetStep::Running);
         assert_eq!(s.settings.outbox.len(), 1);
+    }
+
+    #[test]
+    fn select_popover_toggle_pick_and_clamp() {
+        let mut st = Settings::default();
+        // Opens highlighting the selected option;
+        // pressing the same trigger closes (v1 Select).
+        st.toggle_select_menu(SelectMenu::DefaultAgent);
+        assert_eq!(st.select_menu, Some(SelectMenu::DefaultAgent));
+        assert_eq!(st.select_active, st.default_provider);
+        st.toggle_select_menu(SelectMenu::DefaultAgent);
+        assert_eq!(st.select_menu, None);
+        // Highlight clamps at both ends, never wraps.
+        st.toggle_select_menu(SelectMenu::DefaultPermission);
+        st.move_select_active(isize::MIN);
+        assert_eq!(st.select_active, 0);
+        st.move_select_active(isize::MAX);
+        assert_eq!(st.select_active, PERMISSION_LABELS.len() - 1);
+        st.move_select_active(1);
+        assert_eq!(st.select_active, PERMISSION_LABELS.len() - 1);
+        // Picking the current value closes without a
+        // patch (v1 commit); a new value patches once.
+        st.pick_select(st.default_permission);
+        assert_eq!(st.select_menu, None);
+        assert!(st.patches.is_empty());
+        st.toggle_select_menu(SelectMenu::DefaultAgent);
+        st.pick_select(0);
+        assert_eq!(st.default_provider, 0);
+        assert_eq!(st.patches, vec!["default_provider=Codex".to_owned()]);
+        // Out-of-range pick closes, changes nothing.
+        st.toggle_select_menu(SelectMenu::DefaultAgent);
+        st.pick_select(99);
+        assert_eq!(st.select_menu, None);
+        assert_eq!(st.default_provider, 0);
+        assert_eq!(st.patches.len(), 1);
     }
 }
