@@ -763,6 +763,9 @@ struct Thread {
     /// only group threads raise mention reminders (v1
     /// `mentionReminderFromEvent`).
     group_members: bool,
+    /// Person's own labels (wire `tags`, #307); the
+    /// sidebar Tag filter reads them. Empty for seed rows.
+    tags: Vec<String>,
 }
 
 impl Thread {
@@ -846,6 +849,7 @@ impl From<&SeedThread> for Thread {
             subagent: false,
             last_seq: 0,
             group_members: false,
+            tags: Vec::new(),
         }
     }
 }
@@ -5205,6 +5209,7 @@ impl State {
                 subagent: t.subagent,
                 last_seq: t.last_seq,
                 group_members: t.group_members,
+                tags: t.tags.clone(),
             }
         };
         // Pal-owned threads stay out of the ordinary
@@ -7226,7 +7231,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
     if let Some(summary) = ui.summary() {
         section = section
             .child(label("·", 14.0, 400.0, t.dim(0.58)))
-            .child(label(summary, 14.0, 400.0, t.dim(0.7)).truncate());
+            .child(label(&summary, 14.0, 400.0, t.dim(0.7)).truncate());
     }
     // Active space name follows the section label (v1
     // `SectionLabel`, 12px secondary) once a second space
@@ -17135,6 +17140,7 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             subagent: false,
             last_seq: 0,
             group_members: false,
+            tags: Vec::new(),
         })
         .collect();
 }
@@ -19772,6 +19778,7 @@ mod tests {
                     inbound: false,
                     last_seq: 0,
                     group_members: false,
+                    tags: Vec::new(),
                 },
                 daemon::ThreadRow {
                     id: "t2".to_owned(),
@@ -19799,6 +19806,7 @@ mod tests {
                     inbound: false,
                     last_seq: 0,
                     group_members: false,
+                    tags: Vec::new(),
                 },
                 daemon::ThreadRow {
                     id: "t3".to_owned(),
@@ -19826,6 +19834,7 @@ mod tests {
                     inbound: false,
                     last_seq: 0,
                     group_members: false,
+                    tags: Vec::new(),
                 },
             ],
             archived_projects: vec!["p1".to_owned()],
@@ -19957,6 +19966,7 @@ mod tests {
             inbound: false,
             last_seq: 0,
             group_members: false,
+            tags: Vec::new(),
         };
         s.apply(lists(true, vec![row("t1"), row("t2")]));
         s.projects[0].threads[1].draft = "keep me".to_owned();
@@ -20004,6 +20014,7 @@ mod tests {
             inbound: false,
             last_seq: 0,
             group_members: false,
+            tags: Vec::new(),
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: Vec::new(),
