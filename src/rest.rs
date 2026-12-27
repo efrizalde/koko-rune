@@ -5901,6 +5901,7 @@ impl Rest {
                 }
                 self.spaces = restored;
                 self.dialog_error = Some(format!("Unable to reorder spaces. ({reason})"));
+                self.notice = Some(format!("Move space failed: {reason}"));
             }
             (
                 PaletteCall::PlaceProject {

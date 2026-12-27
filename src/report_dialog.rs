@@ -82,7 +82,10 @@ fn re(pattern: &str) -> Regex {
     // redaction tests fail loudly if that ever happens.
     match Regex::new(pattern) {
         Ok(regex) => regex,
-        Err(_) => re(r"[^\s\S]"),
+        Err(err) => {
+            debug_assert!(false, "report pattern: {err}");
+            re(r"[^\s\S]")
+        }
     }
 }
 
@@ -244,11 +247,11 @@ fn strip_paths(input: &str) -> String {
     text = re(r"\\\\[A-Za-z0-9_.$-]+\\[^\s\x22'`<>|*?\r\n]*")
         .replace_all(&text, "<path>")
         .into_owned();
-    text = re(r"(^|[\s\x22'`(=:[,])~[\\/][^\s\x22'`)<>\r\n]*")
+    text = re(r"(^|[\s\x22'`(=:\[,])~[\\/][^\s\x22'`)<>\r\n]*")
         .replace_all(&text, "$1<path>")
         .into_owned();
     re(&format!(
-        r"(^|[\s\x22'`(=:[,])/(?:{roots})/[^\s\x22'`)<>\r\n]*"
+        r"(^|[\s\x22'`(=:\[,])/(?:{roots})/[^\s\x22'`)<>\r\n]*"
     ))
     .replace_all(&text, "$1<path>")
     .into_owned()
