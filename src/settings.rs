@@ -3719,7 +3719,7 @@ impl Settings {
         let tmp = path.with_extension("json.tmp");
         let saved = path
             .parent()
-            .map(|root| std::fs::create_dir_all(root))
+            .map(std::fs::create_dir_all)
             .transpose()
             .and_then(|_| std::fs::write(&tmp, doc.to_string()))
             .and_then(|()| std::fs::rename(&tmp, &path));
