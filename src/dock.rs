@@ -8233,10 +8233,14 @@ fn diff_line_text(
     text: &str,
     segments: Option<&[crate::dock_rpc::WordSegment]>,
     ink: Color,
-    split: bool,
+    split: On,
     t: Tokens,
 ) -> El {
-    let (size, lh) = if split { (12.0, 19.8) } else { (13.0, 21.45) };
+    let (size, lh) = if split == On::Yes {
+        (12.0, 19.8)
+    } else {
+        (13.0, 21.45)
+    };
     let Some(segments) = segments.filter(|segs| segs.iter().any(|seg| seg.changed)) else {
         return label(text, size, 400.0, t.text)
             .font(font(size, 400.0).mono().lh(lh))
@@ -8575,7 +8579,7 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On,
                             text,
                             segments.get(&(start + side_at)).map(Vec::as_slice),
                             ink_of(*kind),
-                            true,
+                            On::Yes,
                             t,
                         ))
                     };
@@ -8649,7 +8653,7 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On,
                             text,
                             segments.get(&at).map(Vec::as_slice),
                             ink_of(*kind),
-                            false,
+                            On::No,
                             t,
                         )),
                 );
