@@ -88,4 +88,16 @@ steer and Stop landed r49/r50.
   carry no `prompt`); no parity number
   claimed. Not release-ready: unsigned, no
   device test, scroll retest still pending.
-- Gate: recorded below after CI.
+- Gate: `cargo fmt --check` clean; ohmyrust
+  audit `--changed` 0 errors; CI 52096484151
+  linux green (fmt + clippy `--all-targets`
+  `-D warnings` + full test 685+12 passed incl.
+  7 new recall tests: walk/history unit cases
+  mirroring v1's, fold token rebuild, scripted
+  `recall_step` over a live-thread state),
+  windows in progress at record time. Local
+  targeted test compile OOM-killed under
+  12-lane contention, superseded by CI linux.
+  First CI linux (52094640273) failed clippy
+  `fn_params_excessive_bools` on the bool
+  direction; fixed as `recall::Dir` enum.
