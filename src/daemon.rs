@@ -1512,7 +1512,7 @@ fn palette_call_rpc(call: &PaletteCall) -> (&'static str, Value) {
             "threads.update",
             json!({ "thread_id": thread_id, "title": title }),
         ),
-        PaletteCall::CreateSpace { name } => ("spaces.create", json!({ "name": name })),
+        PaletteCall::CreateSpace { name, .. } => ("spaces.create", json!({ "name": name })),
         PaletteCall::ListSpaces => ("spaces.list", json!({})),
         PaletteCall::UpdateSpace {
             space_id,
@@ -8386,6 +8386,7 @@ mod tests {
             space_id: "sp0".into(),
             space_name: "Personal".into(),
             previous: Some("sp1".into()),
+            offer_undo: true,
         };
         assert_eq!(
             palette_call_rpc(&place),
@@ -8405,6 +8406,7 @@ mod tests {
             space_id: "sp0".into(),
             space_name: "Personal".into(),
             previous: Some("sp1".into()),
+            offer_undo: true,
         };
         assert_eq!(
             palette_call_rpc(&fallback),
@@ -8648,6 +8650,7 @@ mod tests {
             &handle,
             PaletteCall::CreateSpace {
                 name: "Work".into(),
+                move_project: None,
             },
         )
         .unwrap();
