@@ -4451,6 +4451,21 @@ impl Client<'_> {
                 )?
                 .map(|_| DockData::Notice(notice))
             }
+            DockFetch::GitHunk {
+                thread_id,
+                verb,
+                path,
+                patch,
+                index,
+            } => {
+                let verb = *verb;
+                let notice = format!("{} hunk {} in {}", verb.done(), index + 1, path);
+                self.call_rpc(
+                    verb.method(),
+                    json!({ "thread_id": thread_id, "paths": [path], "patch": patch }),
+                )?
+                .map(|_| DockData::Notice(notice))
+            }
             DockFetch::Git { thread_id, action } => {
                 let action: GitAction = *action;
                 self.call_rpc(action.method(), json!({ "thread_id": thread_id }))?
