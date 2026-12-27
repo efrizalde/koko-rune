@@ -1993,6 +1993,109 @@ pub fn provider_name(kind: &str) -> &str {
     }
 }
 
+/// A model id the catalog has not listed yet, made
+/// readable (v1 `composer/modelName.ts`
+/// `uncataloguedName`, 7d6028d): `claude-fable-5-1`
+/// reads "Claude Fable 5.1", `grok-4.7[fast=true]`
+/// "Grok 4.7", `muse-spark-1.3` "Muse Spark 1.3";
+/// other ids show as they are.
+pub fn uncatalogued_name(model: &str) -> String {
+    // v1 grok/composer: ^(grok|composer)-(\d+(\.\d+)?)
+    // (\[[^\]]*=[^\]]*\])?$
+    for head in ["grok", "composer"] {
+        if let Some(rest) = model
+            .strip_prefix(head)
+            .and_then(|rest| rest.strip_prefix('-'))
+        {
+            let (version, tail) = match rest.split_once('[') {
+                Some((version, tail)) => (version, Some(tail)),
+                None => (rest, None),
+            };
+            let tail_ok = tail.is_none_or(|tail| {
+                tail.strip_suffix(']')
+                    .is_some_and(|inner| inner.contains('=') && !inner.contains(']'))
+            });
+            if tail_ok && is_version(version) {
+                let mut chars = head.chars();
+                let title = chars
+                    .next()
+                    .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+                    .unwrap_or_default();
+                return format!("{title} {version}");
+            }
+        }
+    }
+    // v1 muse: ^muse(-[a-z]+)+-\d+(\.\d+)?$
+    if let Some(rest) = model.strip_prefix("muse-") {
+        let parts: Vec<&str> = rest.split('-').collect();
+        if parts.len() >= 2
+            && parts[..parts.len() - 1]
+                .iter()
+                .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase()))
+            && is_version(parts[parts.len() - 1])
+        {
+            return model
+                .split('-')
+                .map(|word| {
+                    let mut chars = word.chars();
+                    chars.next().map_or_else(String::new, |first| {
+                        first.to_uppercase().collect::<String>() + chars.as_str()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+    }
+    // v1 claude: ^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?
+    // (?:-\d{6,})?$
+    if let Some(rest) = model.strip_prefix("claude-") {
+        let parts: Vec<&str> = rest.split('-').collect();
+        let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        if parts.len() >= 2
+            && !parts[0].is_empty()
+            && parts[0].bytes().all(|b| b.is_ascii_lowercase())
+            && digits(parts[1])
+        {
+            let mut minor = None;
+            let mut ok = true;
+            match parts.len() {
+                2 => {}
+                3 if digits(parts[2]) && parts[2].len() >= 6 => {}
+                3 if digits(parts[2]) && parts[2].len() <= 2 => minor = Some(parts[2]),
+                4 if digits(parts[2])
+                    && parts[2].len() <= 2
+                    && digits(parts[3])
+                    && parts[3].len() >= 6 =>
+                {
+                    minor = Some(parts[2]);
+                }
+                _ => ok = false,
+            }
+            if ok {
+                let mut chars = parts[0].chars();
+                let title = chars
+                    .next()
+                    .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+                    .unwrap_or_default();
+                return match minor {
+                    Some(minor) => format!("Claude {title} {}.{minor}", parts[1]),
+                    None => format!("Claude {title} {}", parts[1]),
+                };
+            }
+        }
+    }
+    model.to_owned()
+}
+
+/// `\d+(\.\d+)?` (v1 model-id version tail).
+fn is_version(part: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    match part.split_once('.') {
+        Some((major, minor)) => digits(major) && digits(minor),
+        None => digits(part),
+    }
+}
+
 const PRIMARY_SESSION: [&str; 8] = [
     "five_hour",
     "five hour",
@@ -8493,6 +8596,30 @@ mod tests {
         );
         assert!(f.queued_editing.is_none());
         assert!(note.is_some_and(|n| n.notice.contains("left the queue")));
+    }
+
+    #[test]
+    fn uncatalogued_model_names_read_like_v1() {
+        // v1 modelName.test.ts cases (7d6028d).
+        assert_eq!(uncatalogued_name("muse-spark-1.3"), "Muse Spark 1.3");
+        assert_eq!(
+            uncatalogued_name("muse-spark-1.3[x=1]"),
+            "muse-spark-1.3[x=1]"
+        );
+        assert_eq!(
+            uncatalogued_name("grok-4.7[context=500000,fast=true]"),
+            "Grok 4.7"
+        );
+        assert_eq!(uncatalogued_name("composer-2.5"), "Composer 2.5");
+        assert_eq!(
+            uncatalogued_name("grok-4.7-high-fast"),
+            "grok-4.7-high-fast"
+        );
+        assert_eq!(uncatalogued_name("claude-opus-5-6"), "Claude Opus 5.6");
+        assert_eq!(uncatalogued_name("claude-fable-5-1"), "Claude Fable 5.1");
+        assert_eq!(uncatalogued_name("claude-opus-5-20260101"), "Claude Opus 5");
+        assert_eq!(uncatalogued_name("opus-5-6"), "opus-5-6");
+        assert_eq!(uncatalogued_name("muse-1.3"), "muse-1.3");
     }
 
     #[test]

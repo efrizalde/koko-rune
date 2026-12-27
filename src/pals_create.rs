@@ -918,7 +918,10 @@ pub(crate) fn model_field(
     let model_name = model.model.as_deref().map(|id| {
         provider_row
             .and_then(|row| row.models.iter().find(|model| model.id == id))
-            .map_or_else(|| id.to_owned(), |model| model.display_name.clone())
+            .map_or_else(
+                || crate::features::uncatalogued_name(id),
+                |model| model.display_name.clone(),
+            )
     });
     let sub = if chosen {
         let mut parts = vec![provider_row.map_or_else(
