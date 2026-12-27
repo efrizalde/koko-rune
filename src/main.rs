@@ -400,6 +400,32 @@ impl Tokens {
         Color::srgb((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
     }
 
+    /// Window material opacity taking effect (v1
+    /// `materialVars` coats): while translucent, the
+    /// sidebar and content coats paint at their opacity
+    /// over the frame coat, so the Sidebar/Content
+    /// sliders move pixels. Sidebar-only is content
+    /// opacity 100, so the content stays opaque exactly
+    /// as v1's sidebar scope. Rune has no OS
+    /// translucency substrate (vibrancy/DWM owed), so
+    /// the coat stacks over the in-window frame instead
+    /// of the desktop; the frame itself stays opaque.
+    /// Solid (every seeded scene) is untouched. An
+    /// active backdrop's scrim alpha replaces these
+    /// (`with_backdrop` runs after).
+    fn with_material(mut self, material: settings::VariantMaterial) -> Self {
+        if !material.translucent {
+            return self;
+        }
+        self.sidebar = self
+            .sidebar
+            .alpha(f32::from(material.sidebar_opacity) / 100.0);
+        self.content = self
+            .content
+            .alpha(f32::from(material.content_opacity) / 100.0);
+        self
+    }
+
     /// Backdrop scrim: sidebar/content paint at the
     /// readability-tint alpha over the backdrop layer (v1
     /// `effectiveWindowState` opacities). Window scope
@@ -15790,7 +15816,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         Some(sheet) if !sheet.import && sheet.draft.variant == variant => sheet.draft_def(),
         _ => s.settings.theme_studio.active(variant),
     };
-    let t = Tokens::of_theme(s.mode, &active).with_backdrop(s.settings.backgrounds.get(variant));
+    let t = Tokens::of_theme(s.mode, &active)
+        .with_material(s.settings.window_material[usize::from(!variant.is_dark())])
+        .with_backdrop(s.settings.backgrounds.get(variant));
     let mut card = row()
         .key("card")
         .grow(1.0)
@@ -19505,6 +19533,27 @@ mod tests {
     }
 
     #[test]
+    fn window_material_opacity_paints_coats() {
+        // Solid (seeded): tokens untouched.
+        let solid = Tokens::of(Mode::Dark).with_material(settings::VariantMaterial::SEEDED);
+        assert_eq!(solid.sidebar.a, 1.0);
+        assert_eq!(solid.content.a, 1.0);
+        // Translucent sidebar-only (v1 default): sidebar
+        // coat at its opacity, content opaque.
+        let mut mat = settings::VariantMaterial::SEEDED;
+        mat.translucent = true;
+        let glass = Tokens::of(Mode::Dark).with_material(mat);
+        assert_eq!(glass.sidebar.a, 0.8);
+        assert_eq!(glass.content.a, 1.0);
+        assert_eq!(glass.frame.a, 1.0, "frame coat stays opaque");
+        // Whole-window: content coat follows its slider.
+        mat.content_opacity = 90;
+        let glass = Tokens::of(Mode::Light).with_material(mat);
+        assert_eq!(glass.sidebar.a, 0.8);
+        assert_eq!(glass.content.a, 0.9);
+    }
+
+    #[test]
     fn composer_shapes_place_footer_controls() {
         // Attached/flat: add + send in the editor row.
         // Legacy: both move into the footer inside the
@@ -19542,6 +19591,37 @@ mod tests {
                 assert!(perm_y > editor_y + 20.0, "style {style} permission in tab");
             }
         }
+    }
+
+    #[test]
+    fn composer_style_cards_offer_all_three_shapes() {
+        // Settings > Appearance > Workspace: v1's three
+        // preview cards, Legacy included (the old 2-way
+        // segmented painted it as Flat).
+        let mut state = State::default();
+        state.settings.open = true;
+        state.settings.tab = settings::APPEARANCE_TAB;
+        state.settings.appearance_page = 4;
+        state.settings.composer_style = 2;
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        let mut xs = Vec::new();
+        for key in [
+            "settings-composer-attached",
+            "settings-composer-flat",
+            "settings-composer-legacy",
+        ] {
+            let (x, _) = rt.find(key).unwrap_or_else(|| panic!("{key} card"));
+            xs.push(x);
+        }
+        assert!(
+            xs[0] < xs[1] && xs[1] < xs[2],
+            "cards left to right: {xs:?}"
+        );
     }
 
     #[test]
