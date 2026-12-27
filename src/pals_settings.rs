@@ -441,10 +441,10 @@ impl ChannelDraft {
             id: channel.id.clone(),
             bot: TextEdit::default(),
             app: TextEdit::default(),
-            owner: TextEdit::new(&format_ids(&channel.owner_user_ids)),
-            people: TextEdit::new(&format_ids(&channel.allowed_user_ids)),
-            chats: TextEdit::new(&format_ids(&channel.allowed_chat_ids)),
-            limit: TextEdit::new(&channel.guest_reply_limit.to_string()),
+            owner: TextEdit::new(format_ids(&channel.owner_user_ids)),
+            people: TextEdit::new(format_ids(&channel.allowed_user_ids)),
+            chats: TextEdit::new(format_ids(&channel.allowed_chat_ids)),
+            limit: TextEdit::new(channel.guest_reply_limit.to_string()),
             saved_owner: format_ids(&channel.owner_user_ids),
             saved_people: format_ids(&channel.allowed_user_ids),
             saved_chats: format_ids(&channel.allowed_chat_ids),
@@ -3076,7 +3076,7 @@ fn commit_limit(s: &mut State, channel_id: &str) {
         return;
     };
     let Ok(parsed) = draft.limit.text.trim().parse::<u32>() else {
-        draft.limit = TextEdit::new(&current.to_string());
+        draft.limit = TextEdit::new(current.to_string());
         return;
     };
     let limit = parsed.clamp(1, 50);
@@ -3426,7 +3426,7 @@ fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
         On::Yes,
         channel.id.clone(),
         |draft| &mut draft.bot,
-        |s, id| save_tokens(s, id),
+        save_tokens,
         t,
     ));
     if slack {
@@ -3442,7 +3442,7 @@ fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
             On::Yes,
             channel.id.clone(),
             |draft| &mut draft.app,
-            |s, id| save_tokens(s, id),
+            save_tokens,
             t,
         ));
     }
@@ -3756,7 +3756,7 @@ fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
                         On::No,
                         channel.id.clone(),
                         |draft| &mut draft.limit,
-                        |s, id| commit_limit(s, id),
+                        commit_limit,
                         t,
                     ))),
             );
