@@ -11677,13 +11677,14 @@ fn report_overlay(s: &State, t: Tokens) -> Option<El> {
                         |s: &mut State| s.features.report_from_crash(),
                     )),
             ),
-        report_dialog::Dialog::Sheet {
-            title,
-            body: draft_body,
-            diagnostics,
-            diagnostics_added,
-            ..
-        } => {
+        report_dialog::Dialog::Sheet(sheet) => {
+            let report_dialog::Sheet {
+                title,
+                body: draft_body,
+                diagnostics,
+                diagnostics_added,
+                ..
+            } = &**sheet;
             let can_submit = dialog.can_submit();
             let mut sheet = col()
                 .key("report-problem")
@@ -11852,14 +11853,14 @@ fn report_overlay(s: &State, t: Tokens) -> Option<El> {
 /// scratch field rather than panic.
 fn report_title_edit(s: &mut State) -> &mut TextEdit {
     match &mut s.features.report {
-        Some(report_dialog::Dialog::Sheet { title, .. }) => title,
+        Some(report_dialog::Dialog::Sheet(sheet)) => &mut sheet.title,
         _ => &mut s.features.report_scratch,
     }
 }
 
 fn report_body_edit(s: &mut State) -> &mut TextEdit {
     match &mut s.features.report {
-        Some(report_dialog::Dialog::Sheet { body, .. }) => body,
+        Some(report_dialog::Dialog::Sheet(sheet)) => &mut sheet.body,
         _ => &mut s.features.report_scratch,
     }
 }

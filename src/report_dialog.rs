@@ -78,7 +78,7 @@ pub struct Draft {
 fn re(pattern: &str) -> Regex {
     // Patterns are literals in this file; a bad one is a
     // build-time bug the tests catch, never user input.
-    #[allow(clippy::expect_used, reason = "literal pattern, covered by unit tests")]
+    #[expect(clippy::expect_used, reason = "literal pattern, covered by unit tests")]
     Regex::new(pattern).expect("report pattern")
 }
 
@@ -182,9 +182,9 @@ fn strip_secrets(input: &str) -> String {
     ))
     .replace_all(&text, "$1<secret>$2")
     .into_owned();
-    text = re(&format!(
-        r"(?i)([\w.-]*?(?:token|secret|passw(?:or)?d|passwd|pwd|api[_-]?key|apikey|auth(?:orization)?|credential|cookie|session|private[_-]?key|signature|bearer)[\w.-]*\s*[:=]\s*)(?:(?:Bearer|Basic|Token)\s+)?[^\s\x22',;&]+"
-    ))
+    text = re(
+        r"(?i)([\w.-]*?(?:token|secret|passw(?:or)?d|passwd|pwd|api[_-]?key|apikey|auth(?:orization)?|credential|cookie|session|private[_-]?key|signature|bearer)[\w.-]*\s*[:=]\s*)(?:(?:Bearer|Basic|Token)\s+)?[^\s\x22',;&]+",
+    )
     .replace_all(&text, "$1<secret>")
     .into_owned();
     // A long run of letters and digits that is not a
@@ -880,6 +880,25 @@ pub fn install_crash_recorder(dir: PathBuf, app_version: &'static str) {
     }));
 }
 
+/// The review sheet's state (boxed in [`Dialog`]).
+#[derive(Debug)]
+pub struct Sheet {
+    /// Editable issue title.
+    pub title: TextEdit,
+    /// Editable issue body.
+    pub body: TextEdit,
+    /// Unrecognized events the daemon offered.
+    pub diagnostics: Vec<Diagnostic>,
+    /// The section already joined the body.
+    pub diagnostics_added: bool,
+    /// Names for redacting the diagnostics section.
+    pub names: Names,
+    /// Last spoken action (v1 `reportProblemSpoken`).
+    pub spoken: Option<Spoken>,
+    /// Diagnostics request id; stale settles drop.
+    pub request: u64,
+}
+
 /// The open dialog (v1 `crash` / `report` kinds).
 #[derive(Debug)]
 pub enum Dialog {
@@ -890,22 +909,7 @@ pub enum Dialog {
     },
     /// The review sheet (560 wide): editable title and
     /// body, diagnostics offer, Copy / Cancel / Open.
-    Sheet {
-        /// Editable issue title.
-        title: TextEdit,
-        /// Editable issue body.
-        body: TextEdit,
-        /// Unrecognized events the daemon offered.
-        diagnostics: Vec<Diagnostic>,
-        /// The section already joined the body.
-        diagnostics_added: bool,
-        /// Names for redacting the diagnostics section.
-        names: Names,
-        /// Last spoken action (v1 `reportProblemSpoken`).
-        spoken: Option<Spoken>,
-        /// Diagnostics request id; stale settles drop.
-        request: u64,
-    },
+    Sheet(Box<Sheet>),
 }
 
 /// Spoken action kept as data; `spoken::ReportProblem`
@@ -925,7 +929,7 @@ impl Dialog {
     /// The sheet for one draft; the diagnostics fetch
     /// queues via the returned request id.
     pub fn sheet(draft: Draft, names: Names, request: u64) -> Self {
-        Self::Sheet {
+        Self::Sheet(Box::new(Sheet {
             title: TextEdit::new(draft.title),
             body: TextEdit::new(draft.body),
             diagnostics: Vec::new(),
@@ -933,50 +937,38 @@ impl Dialog {
             names,
             spoken: None,
             request,
-        }
+        }))
     }
 
     /// Folds the diagnostics settle; stale or closed
     /// sheets drop, a refusal stays silent (v1 catch:
     /// an older daemon has none to offer).
     pub fn apply_diagnostics(&mut self, request: u64, entries: Vec<Diagnostic>) {
-        if let Self::Sheet {
-            diagnostics,
-            spoken,
-            request: mine,
-            ..
-        } = self
-            && *mine == request
+        if let Self::Sheet(sheet) = self
+            && sheet.request == request
         {
             if !entries.is_empty() {
-                *spoken = Some(Spoken::Diagnostics {
+                sheet.spoken = Some(Spoken::Diagnostics {
                     count: entries.len(),
                 });
             }
-            *diagnostics = entries;
+            sheet.diagnostics = entries;
         }
     }
 
     /// "Add to report": the section lands in the
     /// editable body, once.
     pub fn add_diagnostics(&mut self) {
-        if let Self::Sheet {
-            body,
-            diagnostics,
-            diagnostics_added,
-            names,
-            spoken,
-            ..
-        } = self
-            && !*diagnostics_added
+        if let Self::Sheet(sheet) = self
+            && !sheet.diagnostics_added
         {
-            let section = diagnostics_section(diagnostics, names);
+            let section = diagnostics_section(&sheet.diagnostics, &sheet.names);
             if section.is_empty() {
                 return;
             }
-            body.text = format!("{}\n\n{section}", body.text.trim_end());
-            *diagnostics_added = true;
-            *spoken = Some(Spoken::DiagnosticsAdded);
+            sheet.body.text = format!("{}\n\n{section}", sheet.body.text.trim_end());
+            sheet.diagnostics_added = true;
+            sheet.spoken = Some(Spoken::DiagnosticsAdded);
         }
     }
 
@@ -985,9 +977,9 @@ impl Dialog {
     pub fn composed(&self) -> Option<Draft> {
         match self {
             Self::Crash { .. } => None,
-            Self::Sheet { title, body, .. } => Some(Draft {
-                title: title.text.trim().to_owned(),
-                body: body.text.clone(),
+            Self::Sheet(sheet) => Some(Draft {
+                title: sheet.title.text.trim().to_owned(),
+                body: sheet.body.text.clone(),
             }),
         }
     }
@@ -1001,7 +993,7 @@ impl Dialog {
     pub fn spoken(&self) -> String {
         match self {
             Self::Crash { .. } => String::new(),
-            Self::Sheet { spoken, .. } => crate::spoken::report_problem_spoken(match spoken {
+            Self::Sheet(sheet) => crate::spoken::report_problem_spoken(match &sheet.spoken {
                 None => None,
                 Some(Spoken::Diagnostics { count }) => {
                     Some(ReportProblem::Diagnostics { count: *count })
