@@ -115,6 +115,13 @@ pub struct ToolCall {
 pub struct Turn {
     /// User prompt text (markdown-lite: plain).
     pub user: String,
+    /// The prompt as sent, tokens inline (v1
+    /// `partsToDraft` text): `@path`, `$skill`,
+    /// `@"label"`, `#42` rebuilt from the parts
+    /// the bubble text drops. Prompt recall
+    /// walks this; empty on seeded/continuation
+    /// turns and attachment-only prompts.
+    pub prompt: String,
     /// User footer clock, e.g. "9:15 AM" (hover overlay).
     pub user_at: String,
     /// Assistant markdown body.
@@ -5695,6 +5702,97 @@ fn epoch_now_ms() -> i64 {
 
 // ------------------------------------------------------------ daemon fold
 
+/// Whitespace-collapsed chip label (v1
+/// `formatMentionReference`/`threadReferenceLabel`).
+fn chip_label(raw: &str, fallback: &str) -> String {
+    let label = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if label.is_empty() {
+        fallback.to_owned()
+    } else {
+        label
+    }
+}
+
+/// One user part as recall text (v1 `partsToDraft`
+/// text half): text as-is, chips as their tokens
+/// (`@path`, `$name`, `@"label"`, `#42`), a
+/// second repository's `#42` as `#42 · repo` and
+/// a repeated label from another target as
+/// `@"label (2)"`, so a token never silently
+/// retargets. `seen` holds (identity, token) for
+/// the prompt being rebuilt; the same target
+/// reuses its token. Attachments, images, media
+/// and system rows contribute no text.
+fn prompt_token(part: &serde_json::Value, seen: &mut Vec<(String, String)>) -> String {
+    let field = |name: &str| {
+        part.get(name)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    };
+    let quoted = |label: &str| {
+        format!(
+            "@{}",
+            serde_json::to_string(label).unwrap_or_else(|_| "\"\"".to_owned())
+        )
+    };
+    let unique = |seen: &mut Vec<(String, String)>, identity: String, label: String| {
+        if let Some((_, token)) = seen.iter().find(|(id, _)| *id == identity) {
+            return token.clone();
+        }
+        let mut token = quoted(&label);
+        let mut index = 2;
+        while seen.iter().any(|(_, used)| *used == token) {
+            token = quoted(&format!("{label} ({index})"));
+            index += 1;
+        }
+        seen.push((identity, token.clone()));
+        token
+    };
+    match part.get("type").and_then(serde_json::Value::as_str) {
+        Some("text") => field("text").to_owned(),
+        Some("file_mention") => format!("@{}", field("path")),
+        Some("skill") => format!("${}", field("name")),
+        Some("mention") => {
+            let label = chip_label(
+                if field("display_name").is_empty() {
+                    field("name")
+                } else {
+                    field("display_name")
+                },
+                "Untitled",
+            );
+            unique(seen, format!("mention:{}", field("path")), label)
+        }
+        Some("thread_reference") => {
+            let label = chip_label(field("title"), "Untitled thread");
+            unique(seen, format!("thread:{}", field("thread_id")), label)
+        }
+        Some("pull_request_reference") => {
+            let number = part
+                .get("number")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let identity = format!("pull:{}/{}#{number}", field("owner"), field("repo"));
+            if let Some((_, token)) = seen.iter().find(|(id, _)| *id == identity) {
+                return token.clone();
+            }
+            let mut token = format!("#{number}");
+            if seen.iter().any(|(_, used)| *used == token) {
+                let repo = chip_label(field("repo"), "");
+                token = format!("#{number} \u{00b7} {repo}");
+                let mut index = 2;
+                while seen.iter().any(|(_, used)| *used == token) {
+                    token = format!("#{number} \u{00b7} {repo} ({index})");
+                    index += 1;
+                }
+            }
+            seen.push((identity, token.clone()));
+            token
+        }
+        _ => String::new(),
+    }
+}
+
 /// Folds `threads.get` transcript entries (fakedaemon/v1
 /// shapes: user message parts, assistant text/parts,
 /// turn_summary) into turns. Unknown roles/parts are skipped,
@@ -5715,6 +5813,8 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
         match role {
             Some("user") => {
                 let mut text = String::new();
+                let mut prompt = String::new();
+                let mut prompt_seen: Vec<(String, String)> = Vec::new();
                 let mut attachment = false;
                 if let Some(parts) = entry
                     .get("message")
@@ -5722,6 +5822,12 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                     .and_then(serde_json::Value::as_array)
                 {
                     for part in parts {
+                        // Recall text (v1 `partsToDraft`):
+                        // chips rebuild as their tokens,
+                        // parts Koko added itself
+                        // (system rows, forwarded or
+                        // delegated results) stay out.
+                        prompt.push_str(&prompt_token(part, &mut prompt_seen));
                         match part.get("type").and_then(serde_json::Value::as_str) {
                             Some("text") => {
                                 if let Some(s) =
@@ -5740,6 +5846,7 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                 }
                 turns.push(Turn {
                     user: text,
+                    prompt,
                     user_at: at,
                     attachment,
                     user_seq: seq,
@@ -6305,6 +6412,45 @@ mod tests {
             .map(|turn| interaction_marker(&turn.interaction_mode))
             .collect();
         assert_eq!(markers, [Some("Plan"), Some("Debug"), None, None, None]);
+    }
+
+    #[test]
+    fn fold_rebuilds_prompt_tokens_for_recall() {
+        // v1 partsToDraft text: chips return as
+        // tokens, system rows stay out, a second
+        // repo's #42 and a repeated label from
+        // another target disambiguate instead of
+        // silently retargeting.
+        let turns = fold_entries(&[json!({"role":"user","id":"m1",
+        "at":"2026-12-09T09:15:00Z","message":{"parts":[
+            {"type":"system_row","kind":"schedule","text":"Scheduled"},
+            {"type":"text","text":"fix "},
+            {"type":"file_mention","path":"src/app.ts"},
+            {"type":"text","text":" with "},
+            {"type":"skill","name":"review","path":"/skills/review"},
+            {"type":"text","text":" for "},
+            {"type":"mention","name":"login-task","path":"tasks/login","display_name":"Fix login"},
+            {"type":"text","text":" see "},
+            {"type":"thread_reference","thread_id":"a","title":"Plan"},
+            {"type":"text","text":" and "},
+            {"type":"thread_reference","thread_id":"b","title":"Plan"},
+            {"type":"text","text":" review "},
+            {"type":"pull_request_reference","owner":"acme","repo":"app","number":42},
+            {"type":"text","text":" with "},
+            {"type":"pull_request_reference","owner":"acme","repo":"web","number":42},
+            {"type":"attachment","asset_id":"a1","name":"log.txt","media_type":"text/plain","size":3}
+        ]}})]);
+        assert_eq!(
+            turns[0].prompt,
+            "fix @src/app.ts with $review for @\"Fix login\" see @\"Plan\" and @\"Plan (2)\" review #42 with #42 \u{00b7} web"
+        );
+        // Attachment-only prompt rebuilds to no
+        // text: recall history skips it (v1).
+        let turns = fold_entries(&[json!({"role":"user","id":"m2",
+        "at":"2026-12-09T09:15:00Z","message":{"parts":[
+            {"type":"attachment","asset_id":"a1","name":"log.txt","media_type":"text/plain","size":3}
+        ]}})]);
+        assert_eq!(turns[0].prompt, "");
     }
 
     fn target(seq: i64, part: &str, occurrence: usize) -> FindTarget {
