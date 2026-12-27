@@ -128,7 +128,9 @@ use rune::{
 };
 
 use crate::dock::{Link, Load};
-use crate::machines_rpc::{DoctorReport, FoundRow, MachineAction, MachineOutcome, OutboxItem};
+use crate::machines_rpc::{
+    DoctorReport, FoundRow, MachineAction, MachineOutcome, OutboxItem, UpdateAllResult,
+};
 use crate::search_rpc::{
     ArchivedRow, FIND_DEBOUNCE, FIND_LIMIT, FIND_RENDER_PAGE, FindHit, FindPage, FindStep,
     FindTarget, MAX_JUMP_PROBES, PALETTE_DEBOUNCE, SearchData, SearchFetch, SearchHitPage,
@@ -619,6 +621,8 @@ pub struct Machine {
     pub online: bool,
     pub local: bool,
     pub paused: bool,
+    /// Reported version, for the Updates rows.
+    pub version: Option<String>,
 }
 
 /// Modal dialog kinds (v1 `dialogs/Dialogs.tsx` subset).
@@ -1290,6 +1294,14 @@ pub struct Rest {
     pub doctor_report: Option<DoctorReport>,
     /// A doctor check is in flight (Run check busy, v1).
     pub doctor_busy: bool,
+    /// Last `network.update_all` answer; rows stay on
+    /// the Updates section until the next run (v1).
+    pub update_result: Option<UpdateAllResult>,
+    /// Refused update-all, shown as the Updates summary
+    /// (v1 `error || summary`); cleared on the next run.
+    pub update_error: Option<String>,
+    /// An update-all is in flight (button busy, v1).
+    pub update_busy: bool,
     /// `outbox.list` items (work waiting for a machine).
     pub outbox_items: Vec<OutboxItem>,
     /// Outbox item with a retry/cancel in flight (v1
@@ -1581,6 +1593,9 @@ impl Default for Rest {
             machines_outbox: Vec::new(),
             doctor_report: None,
             doctor_busy: false,
+            update_result: None,
+            update_error: None,
+            update_busy: false,
             outbox_items: Vec::new(),
             outbox_busy: None,
             clipboard_auto: None,
@@ -2571,6 +2586,11 @@ impl Rest {
             self.machines_busy = true;
             self.join_busy = matches!(action, MachineAction::Join { .. });
             self.doctor_busy = matches!(action, MachineAction::Doctor);
+            self.update_busy = matches!(action, MachineAction::UpdateAll);
+            if self.update_busy {
+                // v1 run(): the old error clears first.
+                self.update_error = None;
+            }
             self.clipboard_auto_busy = matches!(action, MachineAction::SetClipboardAuto { .. });
             self.outbox_busy = match &action {
                 MachineAction::OutboxRetry { id } | MachineAction::OutboxCancel { id } => {
@@ -2737,6 +2757,9 @@ impl Rest {
         if matches!(action, MachineAction::Doctor) {
             self.doctor_busy = false;
         }
+        if matches!(action, MachineAction::UpdateAll) {
+            self.update_busy = false;
+        }
         if matches!(action, MachineAction::Rename { .. }) {
             self.name_hint_busy = None;
         }
@@ -2762,6 +2785,7 @@ impl Rest {
                         online: row.online,
                         local: row.local,
                         paused: row.paused,
+                        version: row.version,
                     })
                     .collect();
                 self.found_machines = status.found;
@@ -2793,6 +2817,11 @@ impl Rest {
             }
             Ok(MachineOutcome::Doctor(report)) => {
                 self.doctor_report = Some(*report);
+                self.machines_problem = None;
+            }
+            Ok(MachineOutcome::UpdateAll(result)) => {
+                self.update_result = Some(*result);
+                self.update_error = None;
                 self.machines_problem = None;
             }
             Ok(MachineOutcome::Outbox(items)) => {
@@ -2865,6 +2894,10 @@ impl Rest {
                     self.notice = Some(format!("Unable to send the clipboard to {name}: {reason}"));
                 } else if let MachineAction::ClipboardPaste { name, .. } = action {
                     self.notice = Some(format!("Unable to paste from {name}: {reason}"));
+                } else if matches!(action, MachineAction::UpdateAll) {
+                    // v1: the Updates summary line, not
+                    // the pane problem; last rows stand.
+                    self.update_error = Some(reason);
                 } else if matches!(action, MachineAction::OutboxList) {
                     // v1 `loadOutbox` catch: a daemon without
                     // the outbox paints nothing waiting; the
@@ -2975,6 +3008,7 @@ impl Rest {
                 online: true,
                 local: true,
                 paused: false,
+                version: None,
             },
             Machine {
                 id: "seed-studio".to_owned(),
@@ -2984,6 +3018,7 @@ impl Rest {
                 online: false,
                 local: false,
                 paused: false,
+                version: None,
             },
         ];
         self.machines_loaded = true;
@@ -16079,6 +16114,8 @@ mod tests {
                     online: true,
                     local: true,
                     paused: false,
+                    version: None,
+                    ts_name: None,
                 }],
                 found: Vec::new(),
                 tailscale_note: None,
@@ -16240,6 +16277,7 @@ mod tests {
             online: true,
             local,
             paused: false,
+            version: None,
         };
         let mut rest = Rest {
             machines: vec![
@@ -16302,6 +16340,8 @@ mod tests {
                     online: true,
                     local: true,
                     paused: false,
+                    version: None,
+                    ts_name: None,
                 }],
                 found: Vec::new(),
                 tailscale_note: None,
@@ -16336,6 +16376,40 @@ mod tests {
     }
 
     #[test]
+    fn update_all_busy_result_and_error_summary_fold() {
+        use crate::machines_rpc::{UpdateAllResult, UpdateSkipped};
+        let mut rest = Rest {
+            update_error: Some("old refusal".into()),
+            ..Rest::default()
+        };
+        // Queue clears the old error, busy-guards twins.
+        assert!(rest.queue_machine(MachineAction::UpdateAll));
+        assert!(rest.update_busy && rest.machines_busy);
+        assert!(rest.update_error.is_none());
+        assert!(!rest.queue_machine(MachineAction::UpdateAll));
+        rest.apply_machines(
+            &MachineAction::UpdateAll,
+            Ok(MachineOutcome::UpdateAll(Box::new(UpdateAllResult {
+                started: vec!["m-studio".into()],
+                skipped: vec![UpdateSkipped {
+                    machine_id: "m-off".into(),
+                    reason: "Offline".into(),
+                }],
+            }))),
+        );
+        assert!(!rest.update_busy && !rest.machines_busy);
+        assert_eq!(rest.update_result.as_ref().unwrap().started, ["m-studio"]);
+        assert!(rest.machines_problem.is_none());
+        // Refusal lands on the Updates summary, rows stand,
+        // pane problem untouched (v1 error || summary).
+        assert!(rest.queue_machine(MachineAction::UpdateAll));
+        rest.apply_machines(&MachineAction::UpdateAll, Err("daemon is busy".into()));
+        assert_eq!(rest.update_error.as_deref(), Some("daemon is busy"));
+        assert!(rest.update_result.is_some());
+        assert!(rest.machines_problem.is_none());
+    }
+
+    #[test]
     fn name_your_machines_hint_renames_and_dismisses() {
         let machine = |id: &str, name: &str, local: bool| Machine {
             id: id.into(),
@@ -16345,6 +16419,7 @@ mod tests {
             online: true,
             local,
             paused: false,
+            version: None,
         };
         let mut rest = Rest {
             machines: vec![
@@ -18072,6 +18147,7 @@ mod tests {
             online,
             local,
             paused: false,
+            version: None,
         };
         let mut s = State::default();
         let mut tx = rune::Tx::default();

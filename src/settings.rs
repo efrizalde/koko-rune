@@ -12893,7 +12893,7 @@ fn machines_doctor_results(s: &State, t: Tokens) -> Option<El> {
 /// keep-reachable (`network.keep_reachable.set`),
 /// keep-network-data (whole-document `settings.update`)
 /// and Check the network (`network.doctor`).
-/// Update-all/SSH-add/clipboard-auto stay owed
+/// SSH-add stays owed; clipboard-auto landed r41
 /// (docs/machines-rpc.md).
 fn machines_sections(s: &State, t: Tokens) -> Vec<El> {
     let mut sections = crate::rest::machines_pane(s, t);
@@ -12966,12 +12966,67 @@ fn machines_sections(s: &State, t: Tokens) -> Vec<El> {
             t,
         ));
     }
-    // Updates (v1 settings/Updates.tsx follow row): the
-    // switch is disabled until a status answer reports
-    // `follow_updates` (v1 `following === undefined`), then
-    // queues `network.follow_updates.set`, single-flight
-    // like keep-reachable. Update-all / per-machine rows
-    // stay owed: their answers are not a status.
+    // Updates (v1 settings/Updates.tsx + Machines.tsx
+    // `Updates`): "Update all machines" queues
+    // `network.update_all`; summary is the refusal, else
+    // the last result, else behind-count / check line;
+    // rows are the result rows, else per-machine
+    // Offline / Ready to update / Check for updates.
+    // Follow switch disabled until `follow_updates`
+    // reports (v1 `following === undefined`).
+    // Update-run phases/retry/persist stay owed.
+    let latest = s
+        .rest
+        .machines
+        .iter()
+        .find(|m| m.local)
+        .and_then(|m| m.version.clone());
+    let behind = s
+        .rest
+        .machines
+        .iter()
+        .filter(|m| {
+            !m.local && crate::machines_rpc::is_behind(m.version.as_deref(), latest.as_deref())
+        })
+        .count();
+    let summary = if let Some(error) = &s.rest.update_error {
+        error.clone()
+    } else if let Some(result) = &s.rest.update_result {
+        crate::machines_rpc::update_summary(result)
+    } else if behind > 0 {
+        format!("{behind} machines can update")
+    } else {
+        "Check for updates on your machines.".to_owned()
+    };
+    let update_rows: Vec<crate::machines_rpc::UpdateRow> =
+        if let Some(result) = &s.rest.update_result {
+            let names: Vec<(&str, &str, Option<&str>)> = s
+                .rest
+                .machines
+                .iter()
+                .map(|m| (m.id.as_str(), m.name.as_str(), m.version.as_deref()))
+                .collect();
+            crate::machines_rpc::update_result_rows(result, &names)
+        } else {
+            s.rest
+                .machines
+                .iter()
+                .map(|m| crate::machines_rpc::UpdateRow {
+                    machine_id: m.id.clone(),
+                    name: m.name.clone(),
+                    text: if !m.online {
+                        "Offline".to_owned()
+                    } else if !m.local
+                        && crate::machines_rpc::is_behind(m.version.as_deref(), latest.as_deref())
+                    {
+                        "Ready to update".to_owned()
+                    } else {
+                        "Check for updates".to_owned()
+                    },
+                    version: m.version.clone(),
+                })
+                .collect()
+        };
     let follow_control = match st.follow_updates {
         Some(on) => switch(
             "machines-follow-updates",
@@ -13004,14 +13059,38 @@ fn machines_sections(s: &State, t: Tokens) -> Vec<El> {
                     .absolute(2.0, 2.0),
             ),
     };
-    sections.push(section(
-        "Updates",
-        vec![setting_row(
-            "Keep all machines on the same version",
-            "A machine updates itself, once it is idle, when another one runs a newer version. A deb or rpm install shows the command to run instead.",
-            follow_control,
+    let mut update_section_rows = vec![setting_row("", &summary, el(), t)];
+    for row in update_rows {
+        let version = row.version.clone().unwrap_or_default();
+        update_section_rows.push(setting_row(
+            &row.name,
+            &row.text,
+            label(&version, 13.0, 400.0, t.dim(0.62)),
             t,
-        )],
+        ));
+    }
+    update_section_rows.push(setting_row(
+        "Keep all machines on the same version",
+        "A machine updates itself, once it is idle, when another one runs a newer version. A deb or rpm install shows the command to run instead.",
+        follow_control,
+        t,
+    ));
+    sections.push(section_trailing(
+        "Updates",
+        Some(if s.rest.update_busy {
+            disabled_button("machines-update-all", "Update all machines", t)
+        } else {
+            button(
+                "machines-update-all",
+                "Update all machines",
+                t,
+                |s: &mut State| {
+                    s.rest
+                        .queue_machine(crate::machines_rpc::MachineAction::UpdateAll);
+                },
+            )
+        }),
+        update_section_rows,
         t,
     ));
     let mut rows = Vec::new();

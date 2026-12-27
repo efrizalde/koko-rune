@@ -8049,6 +8049,12 @@ mod tests {
                         assert_eq!(params, &json!({"found_id": "f1"}));
                         status(true)
                     }
+                    "network.update_all" => {
+                        assert_eq!(params, &json!({}));
+                        json!({"started": ["m-studio"],
+                               "skipped": [{"machine_id": "m-off",
+                                            "reason": "Offline"}]})
+                    }
                     "network.doctor" => {
                         assert_eq!(params, &json!({"machine_id": null}));
                         json!({"checks": [
@@ -8211,6 +8217,12 @@ mod tests {
         assert!(run(&handle, MachineAction::Refresh).is_ok());
         // Doctor/outbox answers are not a status; each
         // settles in its own outcome arm.
+        let MachineOutcome::UpdateAll(updated) = run(&handle, MachineAction::UpdateAll).unwrap()
+        else {
+            unreachable!("expected update outcome");
+        };
+        assert_eq!(updated.started, ["m-studio"]);
+        assert_eq!(updated.skipped[0].reason, "Offline");
         let MachineOutcome::Doctor(report) = run(&handle, MachineAction::Doctor).unwrap() else {
             unreachable!("expected doctor outcome");
         };
