@@ -8905,6 +8905,7 @@ mod tests {
             last_seen_at: None,
             origin: None,
             worktree_branch: None,
+            worktree_path: None,
             updated_at: String::new(),
             provider_kind: "claude-code".to_owned(),
             interaction_mode: String::new(),

@@ -167,16 +167,31 @@ fn filter_menu(s: &State, t: Tokens, dy: f32) -> El {
         ));
     }
     if ui.view == View::Projects {
-        menu = menu.child(separator(t)).child(menu_item(
-            "filter-hide-empty",
-            None,
-            "Hide empty projects",
-            Some(ui.hide_empty),
-            t,
-            |s: &mut State| {
-                s.projects_ui.hide_empty = !s.projects_ui.hide_empty;
-            },
-        ));
+        menu = menu
+            .child(separator(t))
+            .child(menu_item(
+                "filter-hide-empty",
+                None,
+                "Hide empty projects",
+                Some(ui.hide_empty),
+                t,
+                |s: &mut State| {
+                    s.projects_ui.hide_empty = !s.projects_ui.hide_empty;
+                },
+            ))
+            // v1 `filter-group-by-worktree` checkbox
+            // (a29d4c6 #267), beside hide-empty; picking
+            // keeps the menu open like its neighbour.
+            .child(menu_item(
+                "filter-group-by-worktree",
+                None,
+                "Group by worktree",
+                Some(ui.group_by_worktree),
+                t,
+                |s: &mut State| {
+                    s.projects_ui.group_by_worktree = !s.projects_ui.group_by_worktree;
+                },
+            ));
     }
     // v1 Agent/Tag dimensions (`rows.tsx` SectionLabel):
     // Agent lists only past one kind, Tag only with tags

@@ -310,6 +310,11 @@ pub struct ThreadRow {
     /// Worktree branch (wire `worktree.branch`), when the
     /// thread runs in its own git worktree.
     pub worktree_branch: Option<String>,
+    /// Worktree folder (wire `worktree.path`); `Some`
+    /// whenever the wire carries a worktree at all, even
+    /// with an empty path (v1 `worktreeOf` then groups by
+    /// `cwd`, a29d4c6 `sidebar/worktreeGroups.ts`).
+    pub worktree_path: Option<String>,
     /// Last update (wire `updated_at`, ISO).
     pub updated_at: String,
     /// Harness kind (wire `provider.kind`); names the agent
@@ -2128,6 +2133,16 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         .map(str::trim)
                         .filter(|branch| !branch.is_empty())
                         .map(str::to_owned),
+                    // Presence is the signal: a recorded
+                    // worktree with no path still groups
+                    // (by `cwd`), so keep `Some("")`.
+                    worktree_path: row.get("worktree").filter(|w| w.is_object()).map(|w| {
+                        w.get("path")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .trim()
+                            .to_owned()
+                    }),
                     updated_at: str_field(row, "updated_at").to_owned(),
                     provider_kind: row
                         .get("provider")
@@ -6360,6 +6375,8 @@ mod tests {
         assert_eq!(lists.threads.len(), 6);
         assert!(lists.threads[0].pinned);
         assert_eq!(lists.threads[0].worktree_branch.as_deref(), Some("koko/t1"));
+        assert_eq!(lists.threads[0].worktree_path.as_deref(), Some("/wt/t1"));
+        assert_eq!(lists.threads[1].worktree_path, None);
         assert_eq!(lists.threads[0].updated_at, "2026-11-02T09:00:00Z");
         assert_eq!(lists.threads[1].worktree_branch, None);
         assert!(lists.threads[1].failed);

@@ -218,6 +218,14 @@ pub struct Ui {
     /// into view (v1 `focusRow`).
     pub pill_scroll: Option<String>,
     pub hide_empty: bool,
+    /// Group each project's threads by worktree (v1
+    /// nav `groupByWorktree`, a29d4c6 #267): main-checkout
+    /// threads keep the plain list, each worktree follows
+    /// as a labeled cluster. View-only; default off.
+    pub group_by_worktree: bool,
+    /// Worktree clusters folded shut, by
+    /// [`worktree_fold_key`] (v1 `worktreeFolded`).
+    pub worktree_folded: std::collections::BTreeSet<String>,
     /// The reader's project order (v1 nav
     /// `projectOrder`): ids in sidebar order;
     /// projects it does not mention follow
@@ -392,6 +400,12 @@ pub fn prefs_json(ui: &Ui) -> serde_json::Value {
             "tag": ui.tag,
         },
         "hide-empty": ui.hide_empty,
+        "group-by-worktree": ui.group_by_worktree,
+        "worktree-folded": ui
+            .worktree_folded
+            .iter()
+            .map(|key| (key.clone(), serde_json::json!(true)))
+            .collect::<serde_json::Map<String, serde_json::Value>>(),
     })
 }
 
@@ -441,6 +455,24 @@ pub fn prefs_parse(ui: &mut Ui, value: &serde_json::Value) {
     }
     if let Some(hide) = value.get("hide-empty").and_then(serde_json::Value::as_bool) {
         ui.hide_empty = hide;
+    }
+    // v1 `groupByWorktree: prefs.groupByWorktree === true`,
+    // folded map adopted as recorded (only `true` folds).
+    if let Some(group) = value
+        .get("group-by-worktree")
+        .and_then(serde_json::Value::as_bool)
+    {
+        ui.group_by_worktree = group;
+    }
+    if let Some(folded) = value
+        .get("worktree-folded")
+        .and_then(serde_json::Value::as_object)
+    {
+        ui.worktree_folded = folded
+            .iter()
+            .filter(|(_, kept)| kept.as_bool() == Some(true))
+            .map(|(key, _)| key.clone())
+            .collect();
     }
 }
 
@@ -519,6 +551,119 @@ pub fn project_visible(p: &crate::Project, ui: &Ui) -> bool {
         return true;
     }
     !ui.filtering() && !ui.hide_empty && p.threads.is_empty()
+}
+
+/// One worktree's cluster inside its project (v1
+/// `WorktreeCluster`, a29d4c6 `sidebar/worktreeGroups.ts`):
+/// row indices in list order, `count` top-level threads
+/// (children ride with their parent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeCluster {
+    /// The worktree folder, or for a thread whose
+    /// worktree path wasn't recorded, its own folder.
+    pub key: String,
+    /// The branch, else the folder's name. Never blank.
+    pub label: String,
+    pub rows: Vec<usize>,
+    pub count: usize,
+}
+
+/// Where a thread belongs (v1 `worktreeOf`): `None` for
+/// the main checkout. `path` is `Some` whenever a
+/// worktree is recorded, even empty — then `cwd` is the
+/// key. The label is the branch, else the folder name.
+pub fn worktree_place(
+    branch: Option<&str>,
+    path: Option<&str>,
+    cwd: &str,
+) -> Option<(String, String)> {
+    let path = path?;
+    let key = if path.is_empty() { cwd } else { path };
+    if key.is_empty() {
+        return None;
+    }
+    let label = match branch {
+        Some(branch) if !branch.is_empty() => branch.to_owned(),
+        _ => {
+            let name = derive_name(key);
+            if name.is_empty() {
+                key.to_owned()
+            } else {
+                name
+            }
+        }
+    };
+    Some((key.to_owned(), label))
+}
+
+/// Split rows into the main checkout's and one cluster
+/// per worktree, in the order each first appears (v1
+/// `worktreeClusters`). A child row (`depth > 0`) follows
+/// the top-level thread above it. `None` when no row has
+/// a worktree, so the plain list is left untouched.
+pub fn worktree_clusters(
+    places: &[Option<(String, String)>],
+    depths: &[usize],
+) -> Option<(Vec<usize>, Vec<WorktreeCluster>)> {
+    let mut main: Vec<usize> = Vec::new();
+    let mut clusters: Vec<WorktreeCluster> = Vec::new();
+    let mut current: Option<usize> = None;
+    for (row, place) in places.iter().enumerate() {
+        if depths.get(row).copied().unwrap_or(0) == 0 {
+            current = match place {
+                Some((key, label)) => {
+                    let at = clusters.iter().position(|kept| &kept.key == key);
+                    let at = match at {
+                        Some(at) => at,
+                        None => {
+                            clusters.push(WorktreeCluster {
+                                key: key.clone(),
+                                label: label.clone(),
+                                rows: Vec::new(),
+                                count: 0,
+                            });
+                            clusters.len() - 1
+                        }
+                    };
+                    clusters[at].count += 1;
+                    Some(at)
+                }
+                None => None,
+            };
+        }
+        match current {
+            Some(at) => clusters[at].rows.push(row),
+            None => main.push(row),
+        }
+    }
+    (!clusters.is_empty()).then_some((main, clusters))
+}
+
+/// The key a cluster's folded state is kept under, per
+/// project (v1 `worktreeFoldKey`).
+pub fn worktree_fold_key(project_id: &str, cluster: &str) -> String {
+    format!("{project_id}:{cluster}")
+}
+
+impl Ui {
+    /// Fold or unfold one worktree cluster (v1
+    /// `toggleWorktreeFold`); persisted with the prefs.
+    pub fn toggle_worktree_fold(&mut self, project_id: &str, cluster: &str) {
+        let key = worktree_fold_key(project_id, cluster);
+        if !self.worktree_folded.remove(&key) {
+            self.worktree_folded.insert(key);
+        }
+    }
+
+    /// A cluster paints open unless folded. The caller
+    /// keeps the open chat's cluster open regardless, so
+    /// selecting or revealing a thread never lands on a
+    /// hidden row (v1 `buildRows`).
+    pub fn worktree_open(&self, project_id: &str, cluster: &str) -> bool {
+        !self
+            .worktree_folded
+            .contains(&worktree_fold_key(project_id, cluster))
+    }
 }
 
 /// v1 `providerLabel` (`sidebar/model.ts`).
@@ -1604,6 +1749,89 @@ mod tests {
         );
         assert_eq!(provider_label("omp"), "Oh My Pi");
         assert_eq!(provider_label("custom"), "custom");
+    }
+
+    #[test]
+    fn group_by_worktree_clusters_match_v1() {
+        // v1 worktreeGroups.test.ts (a29d4c6): no worktree
+        // threads leaves the list untouched.
+        let place =
+            |branch: Option<&str>, path: Option<&str>, cwd: &str| worktree_place(branch, path, cwd);
+        assert_eq!(
+            worktree_clusters(
+                &[place(None, None, "/repo"), place(None, None, "/repo")],
+                &[0, 0]
+            ),
+            None
+        );
+        // Two worktrees cluster in first-appearance order,
+        // main stays with the project, a child rides with
+        // the top-level thread above it, an empty branch
+        // labels by folder.
+        let places = [
+            place(Some("koko/one"), Some("/w/one"), "/w/one"),
+            place(None, None, "/repo"),
+            place(None, None, "/repo"),
+            place(Some(""), Some("/w/two"), "/w/two"),
+            place(Some("koko/one"), Some("/w/one"), "/w/one"),
+        ];
+        let (main, clusters) = worktree_clusters(&places, &[0, 1, 0, 0, 0]).expect("clusters");
+        assert_eq!(main, [2]);
+        assert_eq!(clusters.len(), 2);
+        assert_eq!(
+            (
+                clusters[0].label.as_str(),
+                clusters[0].count,
+                &clusters[0].rows
+            ),
+            ("koko/one", 2, &vec![0, 1, 4])
+        );
+        assert_eq!(
+            (
+                clusters[1].label.as_str(),
+                clusters[1].count,
+                &clusters[1].rows
+            ),
+            ("two", 1, &vec![3])
+        );
+        // No recorded path groups by its own folder, never
+        // a blank label; no worktree is the main checkout.
+        assert_eq!(
+            place(Some(""), Some(""), "/w/three/"),
+            Some(("/w/three/".to_owned(), "three".to_owned()))
+        );
+        assert_eq!(place(None, None, "/repo"), None);
+        assert_eq!(place(Some(""), Some(""), ""), None);
+        // Fold state: per project+cluster, prefs
+        // round-trip (v1 nav `groupByWorktree`/
+        // `worktreeFolded`); the open chat's cluster
+        // staying open is the render call site's rule.
+        let mut ui = Ui {
+            group_by_worktree: true,
+            ..Ui::default()
+        };
+        assert!(ui.worktree_open("p", "/w/one"));
+        ui.toggle_worktree_fold("p", "/w/one");
+        assert!(!ui.worktree_open("p", "/w/one"));
+        assert!(ui.worktree_open("q", "/w/one"), "per project");
+        let mut back = Ui::default();
+        prefs_parse(&mut back, &prefs_json(&ui));
+        assert!(back.group_by_worktree);
+        assert!(!back.worktree_open("p", "/w/one"));
+        ui.toggle_worktree_fold("p", "/w/one");
+        assert!(ui.worktree_open("p", "/w/one"));
+        // Only `true` folds read back.
+        let mut bad = Ui::default();
+        prefs_parse(
+            &mut bad,
+            &serde_json::json!({
+                "group-by-worktree": "yes",
+                "worktree-folded": { "p:/w/one": false, "p:/w/two": true },
+            }),
+        );
+        assert!(!bad.group_by_worktree);
+        assert!(bad.worktree_open("p", "/w/one"));
+        assert!(!bad.worktree_open("p", "/w/two"));
     }
 
     #[test]
