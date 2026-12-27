@@ -98,8 +98,8 @@ pub(crate) enum Action {
 }
 
 /// Decide once per connection (v1 `introAction`).
-pub(crate) fn intro_action(decided: bool, status: NetStatus, onboarding: On) -> Action {
-    if decided {
+pub(crate) fn intro_action(decided: On, status: NetStatus, onboarding: On) -> Action {
+    if decided == On::Yes {
         return Action::None;
     }
     // An older daemon without the network: nothing to
@@ -169,8 +169,8 @@ pub(crate) enum Note {
     Connected,
 }
 
-pub(crate) fn tailscale_note(state: Option<&TailscaleState>, failed: bool) -> Note {
-    if failed {
+pub(crate) fn tailscale_note(state: Option<&TailscaleState>, failed: On) -> Note {
+    if failed == On::Yes {
         return Note::Failed;
     }
     let Some(state) = state else {
@@ -403,16 +403,20 @@ impl Intro {
         connected: On,
         onboarding: On,
         status: NetStatus,
-        tailscale_running: bool,
-        poll_paused: bool,
+        tailscale_running: On,
+        poll_paused: On,
         dt: f32,
     ) -> Tick {
         let mut tick = Tick::default();
         if self.open.is_some() {
             self.elapsed += dt;
             tick.changed = true;
-            if self.dir.is_some() && !poll_paused {
-                let cadence = if tailscale_running { 30.0 } else { 6.0 };
+            if self.dir.is_some() && poll_paused == On::No {
+                let cadence = if tailscale_running == On::Yes {
+                    30.0
+                } else {
+                    6.0
+                };
                 match self.next_poll {
                     None => self.next_poll = Some(now + cadence),
                     Some(due) if now >= due => {
@@ -463,7 +467,7 @@ impl Intro {
             tick.changed = true;
             return tick;
         }
-        match intro_action(intro_choice(&dir).is_some(), status, onboarding) {
+        match intro_action(intro_choice(&dir).is_some().into(), status, onboarding) {
             Action::Show => {
                 self.settled = true;
                 self.due = None;
@@ -526,10 +530,12 @@ fn badge(id: &str, name: &str, size: f32, t: Tokens) -> El {
         ))
 }
 
-fn status_dot(good: bool, t: Tokens) -> El {
-    el().size(8.0, 8.0)
-        .radius(4.0)
-        .fill(if good { t.green } else { t.dim(0.45) })
+fn status_dot(good: On, t: Tokens) -> El {
+    el().size(8.0, 8.0).radius(4.0).fill(if good == On::Yes {
+        t.green
+    } else {
+        t.dim(0.45)
+    })
 }
 
 /// One hero machine line (v1 `MachineLine`).
@@ -552,7 +558,7 @@ fn machine_line(id: &str, name: &str, note: &str, t: Tokens) -> El {
             row()
                 .items_center()
                 .gap(6.0)
-                .child(status_dot(true, t))
+                .child(status_dot(On::Yes, t))
                 .child(label(note, 12.0, 400.0, t.muted(1.0))),
         )
 }
@@ -674,12 +680,16 @@ fn pill(parts: Vec<El>, t: Tokens) -> El {
     pill
 }
 
-fn pill_text(text: &str, strong: bool, t: Tokens) -> El {
+fn pill_text(text: &str, strong: On, t: Tokens) -> El {
     label(
         text,
         12.0,
-        if strong { 500.0 } else { 400.0 },
-        if strong { t.text } else { t.muted(1.0) },
+        if strong == On::Yes { 500.0 } else { 400.0 },
+        if strong == On::Yes {
+            t.text
+        } else {
+            t.muted(1.0)
+        },
     )
 }
 
@@ -714,7 +724,7 @@ fn features(t: Tokens) -> El {
         pill(
             vec![
                 badge(EXAMPLE_WINDOWS.0, EXAMPLE_WINDOWS.1, 14.0, t),
-                pill_text(EXAMPLE_WINDOWS.1, true, t),
+                pill_text(EXAMPLE_WINDOWS.1, On::Yes, t),
                 piece_icon(&ARROW_UP, t),
             ],
             t,
@@ -727,9 +737,9 @@ fn features(t: Tokens) -> El {
         pill(
             vec![
                 piece_icon(&FORK, t),
-                pill_text("Continue on", false, t),
+                pill_text("Continue on", On::No, t),
                 badge(EXAMPLE_SERVER.0, EXAMPLE_SERVER.1, 14.0, t),
-                pill_text(EXAMPLE_SERVER.1, true, t),
+                pill_text(EXAMPLE_SERVER.1, On::Yes, t),
             ],
             t,
         ),
@@ -741,8 +751,8 @@ fn features(t: Tokens) -> El {
         pill(
             vec![
                 piece_icon(&TERMINAL, t),
-                pill_text("zsh", true, t),
-                pill_text("on", false, t),
+                pill_text("zsh", On::Yes, t),
+                pill_text("on", On::No, t),
                 badge(EXAMPLE_LAPTOP.0, EXAMPLE_LAPTOP.1, 14.0, t),
             ],
             t,
@@ -757,7 +767,7 @@ fn features(t: Tokens) -> El {
                 badge(EXAMPLE_LAPTOP.0, EXAMPLE_LAPTOP.1, 14.0, t),
                 piece_icon(&ARROW_RIGHT, t),
                 badge(EXAMPLE_SERVER.0, EXAMPLE_SERVER.1, 14.0, t),
-                pill_text("Koko", true, t),
+                pill_text("Koko", On::Yes, t),
             ],
             t,
         ),
@@ -774,7 +784,7 @@ fn features(t: Tokens) -> El {
 fn requirement(s: &State, t: Tokens) -> El {
     let note = tailscale_note(
         s.rest.tailscale_state.as_ref(),
-        s.rest.network_status_failed,
+        s.rest.network_status_failed.into(),
     );
     let guide = tailscale_guide(note);
     let here = if note == Note::Connected {
@@ -791,7 +801,7 @@ fn requirement(s: &State, t: Tokens) -> El {
         .py(10.0)
         .radius(13.0)
         .border(1.0, t.wash(0.08))
-        .child(status_dot(note == Note::Connected, t))
+        .child(status_dot((note == Note::Connected).into(), t))
         .child(
             col()
                 .gap(2.0)
@@ -830,7 +840,7 @@ fn dialog_button(
     key: &str,
     text: &str,
     primary: On,
-    busy: bool,
+    busy: On,
     t: Tokens,
     press: fn(&mut State),
 ) -> El {
@@ -851,7 +861,7 @@ fn dialog_button(
             500.0,
             if primary { t.content } else { t.text },
         ));
-    if busy {
+    if busy == On::Yes {
         button = button.opacity(0.55);
     } else {
         button = button.on_press(press);
@@ -910,7 +920,7 @@ fn intro_step(s: &State, t: Tokens) -> El {
             "network-intro-done",
             "Done",
             On::Yes,
-            false,
+            On::No,
             t,
             |s: &mut State| s.network_intro.close(),
         )]
@@ -924,7 +934,7 @@ fn intro_step(s: &State, t: Tokens) -> El {
                     "Not now"
                 },
                 On::No,
-                false,
+                On::No,
                 t,
                 |s: &mut State| s.network_intro.dismiss(),
             ),
@@ -932,7 +942,7 @@ fn intro_step(s: &State, t: Tokens) -> El {
                 "network-intro-on",
                 "Turn on Koko network",
                 On::Yes,
-                busy,
+                busy.into(),
                 t,
                 |s: &mut State| {
                     // Split borrow: the press queues on
@@ -952,7 +962,7 @@ fn intro_step(s: &State, t: Tokens) -> El {
 fn on_step(s: &State, t: Tokens) -> El {
     let note = tailscale_note(
         s.rest.tailscale_state.as_ref(),
-        s.rest.network_status_failed,
+        s.rest.network_status_failed.into(),
     );
     let guide = tailscale_guide(note);
     let joined = s.rest.machines.iter().filter(|m| !m.local).count();
@@ -984,7 +994,7 @@ fn on_step(s: &State, t: Tokens) -> El {
                 "network-intro-settings",
                 "Open Machines",
                 On::No,
-                false,
+                On::No,
                 t,
                 |s: &mut State| {
                     s.network_intro.close();
@@ -995,7 +1005,7 @@ fn on_step(s: &State, t: Tokens) -> El {
                 "network-intro-done",
                 "Done",
                 On::Yes,
-                false,
+                On::No,
                 t,
                 |s: &mut State| s.network_intro.close(),
             ),
@@ -1072,17 +1082,17 @@ mod tests {
     fn action_matches_v1_cases() {
         let off = NetStatus::Enabled(false);
         let on = NetStatus::Enabled(true);
-        assert_eq!(intro_action(false, off, On::No), Action::Show);
-        assert_eq!(intro_action(false, off, On::Yes), Action::Wait);
+        assert_eq!(intro_action(On::No, off, On::No), Action::Show);
+        assert_eq!(intro_action(On::No, off, On::Yes), Action::Wait);
         assert_eq!(
-            intro_action(false, NetStatus::Unknown, On::No),
+            intro_action(On::No, NetStatus::Unknown, On::No),
             Action::Wait
         );
-        assert_eq!(intro_action(true, off, On::No), Action::None);
-        assert_eq!(intro_action(false, on, On::No), Action::RecordOn);
-        assert_eq!(intro_action(false, on, On::Yes), Action::RecordOn);
+        assert_eq!(intro_action(On::Yes, off, On::No), Action::None);
+        assert_eq!(intro_action(On::No, on, On::No), Action::RecordOn);
+        assert_eq!(intro_action(On::No, on, On::Yes), Action::RecordOn);
         assert_eq!(
-            intro_action(false, NetStatus::Unavailable, On::No),
+            intro_action(On::No, NetStatus::Unavailable, On::No),
             Action::None
         );
     }
@@ -1110,14 +1120,14 @@ mod tests {
             issue: None,
             detail: None,
         };
-        assert_eq!(tailscale_note(None, false), Note::Checking);
+        assert_eq!(tailscale_note(None, On::No), Note::Checking);
         assert_eq!(
             tailscale_note(
                 Some(&TailscaleState {
                     running: true,
                     ..idle.clone()
                 }),
-                true
+                On::Yes
             ),
             Note::Failed
         );
@@ -1127,7 +1137,7 @@ mod tests {
                     installed: false,
                     ..idle.clone()
                 }),
-                false
+                On::No
             ),
             Note::Missing
         );
@@ -1137,7 +1147,7 @@ mod tests {
                     running: true,
                     ..idle.clone()
                 }),
-                false
+                On::No
             ),
             Note::Connected
         );
@@ -1155,7 +1165,7 @@ mod tests {
                 issue: Some(issue.to_owned()),
                 ..idle.clone()
             };
-            assert_eq!(tailscale_note(Some(&state), false), note);
+            assert_eq!(tailscale_note(Some(&state), On::No), note);
             assert!(!tailscale_guide(note).1.is_empty());
         }
         for (detail, note) in [
@@ -1168,14 +1178,14 @@ mod tests {
                 detail: Some(detail.to_owned()),
                 ..idle.clone()
             };
-            assert_eq!(tailscale_note(Some(&state), false), note);
+            assert_eq!(tailscale_note(Some(&state), On::No), note);
         }
         let state = TailscaleState {
             issue: Some("offline".to_owned()),
             detail: Some("Tailscale is NoState".to_owned()),
             ..idle
         };
-        assert_eq!(tailscale_note(Some(&state), false), Note::Offline);
+        assert_eq!(tailscale_note(Some(&state), On::No), Note::Offline);
     }
 
     #[test]

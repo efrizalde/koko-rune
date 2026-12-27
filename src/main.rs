@@ -17502,8 +17502,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 (s.conn == daemon::Conn::Connected).into(),
                 s.rest.onboard.is_some().into(),
                 status,
-                running,
-                paused,
+                running.into(),
+                paused.into(),
                 dt as f32,
             );
             if tick.refresh {
