@@ -20011,6 +20011,13 @@ fn main() {
                 s.settings
                     .toggle_select_menu(settings::SelectMenu::OlderAfter);
             }),
+            ("settings-general-threads-select", |s: &mut State| {
+                seed_settings_tab(s, Mode::Light, 0);
+                s.settings.older_after = Some("seven_days".to_owned());
+                s.settings.archive_settled_after = Some("never".to_owned());
+                s.settings
+                    .toggle_select_menu(settings::SelectMenu::TitleAgent);
+            }),
             ("settings-appearance", |s: &mut State| {
                 seed_settings_tab(s, Mode::Light, 1)
             }),
@@ -20577,6 +20584,73 @@ mod tests {
             assert!(
                 ((ox + 105.0) - (tx + 95.0) - 1.0).abs() < 2.0,
                 "{trigger}: option x {ox} vs trigger x {tx}"
+            );
+        }
+    }
+
+    #[test]
+    fn threads_notes_select_popovers_align_over_triggers() {
+        // Title agent / stop-silent / global notes
+        // (r53): selected popover row over its trigger,
+        // with and without the settle rows between.
+        for (menu, trigger, selected, settle, idle) in [
+            (
+                settings::SelectMenu::TitleAgent,
+                "settings-title-agent",
+                0,
+                true,
+                "provider_default",
+            ),
+            (
+                settings::SelectMenu::TitleAgent,
+                "settings-title-agent",
+                0,
+                false,
+                "off",
+            ),
+            (
+                settings::SelectMenu::AcpIdleLimit,
+                "settings-acp-idle-limit",
+                0,
+                true,
+                "provider_default",
+            ),
+            (
+                settings::SelectMenu::AcpIdleLimit,
+                "settings-acp-idle-limit",
+                8,
+                false,
+                "off",
+            ),
+            (
+                settings::SelectMenu::GlobalNotes,
+                "settings-global-notes",
+                0,
+                true,
+                "provider_default",
+            ),
+        ] {
+            let mut state = State::default();
+            state.settings.open = true;
+            state.settings.tab = 0;
+            state.settings.acp_idle_limit = idle.to_owned();
+            if settle {
+                state.settings.older_after = Some("seven_days".to_owned());
+                state.settings.archive_settled_after = Some("never".to_owned());
+            }
+            state.settings.toggle_select_menu(menu);
+            let env = Env {
+                system_dark: false,
+                scale: 1.0,
+            };
+            let mut rt = Runtime::new(state, view, (1280.0, 1600.0), env);
+            rt.frame(0.0);
+            let (_, ty) = rt.find(trigger).expect(trigger);
+            let key = format!("settings-select-option-{selected}");
+            let (_, oy) = rt.find(&key).expect(&key);
+            assert!(
+                (oy - ty).abs() < 6.0,
+                "{trigger} settle={settle} idle={idle}: option y {oy} vs trigger y {ty}"
             );
         }
     }

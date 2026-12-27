@@ -519,6 +519,15 @@ const SEARCH_ENTRIES: &[SearchEntry] = &[
         keywords: "search edit delete memory entries preferences projects references feedback",
         tab: MEMORY_TAB,
     },
+    // General > Threads title agent (v1 primary.tsx
+    // searchId title-agent), landing on General.
+    SearchEntry {
+        id: "title-agent",
+        section: "general-threads",
+        title: "Title agent",
+        keywords: "thread titles recaps generate provider",
+        tab: 0,
+    },
     // Agent providers (v1 sections.ts at 7d6028d).
     SearchEntry {
         id: "muse",
@@ -2887,6 +2896,20 @@ pub struct Settings {
     pub fetch_base_branch: bool,
     pub automatic_worktree_cleanup: bool,
     pub generate_titles: bool,
+    /// Daemon `title_provider` (v1 Title agent): `None`
+    /// = the thread's own agent (wire null); a kind the
+    /// seeded rail does not name is kept verbatim so the
+    /// trigger paints it and a pick can still clear it.
+    pub title_provider: Option<String>,
+    /// Daemon `acp_idle_limit` (v1 Stop silent agents);
+    /// absent/null/unknown reads `provider_default`
+    /// (acpIdleLimit.ts `acpIdleLimit`).
+    pub acp_idle_limit: String,
+    /// Global notes home (v1 notes/home.ts): false =
+    /// shared across environments, true = separate per
+    /// environment; persisted in `notes-preferences.json`
+    /// beside the device prefs, never the daemon doc.
+    pub global_notes_separate: bool,
     /// Daemon `older_after` (v1 Auto-settle inactive
     /// threads); `None` = field absent from the settings
     /// document, so the row stays hidden exactly as v1
@@ -3295,6 +3318,9 @@ impl Default for Settings {
             fetch_base_branch: true,
             automatic_worktree_cleanup: false,
             generate_titles: true,
+            title_provider: None,
+            acp_idle_limit: "provider_default".to_owned(),
+            global_notes_separate: false,
             older_after: None,
             archive_settled_after: None,
             thread_cleanup: serde_json::json!({}),
@@ -3478,6 +3504,12 @@ pub enum SelectMenu {
     OlderAfter,
     /// Threads > Archive settled threads.
     ArchiveSettledAfter,
+    /// Threads > Title agent.
+    TitleAgent,
+    /// Threads > Stop silent agents.
+    AcpIdleLimit,
+    /// Notes > Global notes.
+    GlobalNotes,
 }
 
 impl SelectMenu {
@@ -3488,6 +3520,9 @@ impl SelectMenu {
             Self::DefaultPermission => PERMISSION_LABELS.len(),
             Self::OlderAfter => OLDER_AFTER_CHOICES.len(),
             Self::ArchiveSettledAfter => ARCHIVE_SETTLED_AFTER_CHOICES.len(),
+            Self::TitleAgent => AGENTS.len() + 1,
+            Self::AcpIdleLimit => ACP_IDLE_LIMIT_CHOICES.len(),
+            Self::GlobalNotes => 2,
         }
     }
 }
@@ -3557,6 +3592,11 @@ impl Settings {
                 &ARCHIVE_SETTLED_AFTER_CHOICES,
                 self.archive_settled_after.as_deref(),
             ),
+            SelectMenu::TitleAgent => self.title_agent_index(),
+            SelectMenu::AcpIdleLimit => {
+                settle_index(&ACP_IDLE_LIMIT_CHOICES, Some(&self.acp_idle_limit))
+            }
+            SelectMenu::GlobalNotes => usize::from(self.global_notes_separate),
         };
         self.select_menu = Some(menu);
     }
@@ -3613,7 +3653,78 @@ impl Settings {
                 self.archive_settled_after = Some(next.to_owned());
                 self.patch("archive_settled_after", next);
             }
+            SelectMenu::TitleAgent => {
+                let next = (index > 0).then(|| AGENT_KINDS[index - 1].to_owned());
+                if next != self.title_provider {
+                    self.title_provider = next;
+                    let wire = self.title_provider.as_deref().unwrap_or("");
+                    self.patch("title_provider", wire);
+                }
+            }
+            SelectMenu::AcpIdleLimit
+                if index != settle_index(&ACP_IDLE_LIMIT_CHOICES, Some(&self.acp_idle_limit)) =>
+            {
+                let next = ACP_IDLE_LIMIT_CHOICES[index].0;
+                self.acp_idle_limit = next.to_owned();
+                self.patch("acp_idle_limit", next);
+            }
+            SelectMenu::GlobalNotes if (index == 1) != self.global_notes_separate => {
+                self.global_notes_separate = index == 1;
+                self.patch(
+                    "global_notes",
+                    if self.global_notes_separate {
+                        "separate"
+                    } else {
+                        "shared"
+                    },
+                );
+                self.save_global_notes_home();
+            }
             _ => {}
+        }
+    }
+
+    /// Title-agent option index: 0 = Thread's agent,
+    /// then the seeded rail; an unknown saved kind
+    /// highlights 0 (its trigger still paints the kind).
+    fn title_agent_index(&self) -> usize {
+        self.title_provider
+            .as_deref()
+            .and_then(|kind| AGENT_KINDS.iter().position(|k| *k == kind))
+            .map_or(0, |i| i + 1)
+    }
+
+    /// Persist the global-notes home (v1
+    /// `setGlobalNotesHome`): `notes-preferences.json`
+    /// `{globalHome}` beside the device prefs, temp +
+    /// rename; seeded scenes (no path) write nothing.
+    /// The shared-home notes routing across
+    /// environments is owed with multi-environment
+    /// support; this build has the one bundled daemon.
+    fn save_global_notes_home(&self) {
+        let Some(path) = self
+            .device_prefs_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|root| root.join("notes-preferences.json"))
+        else {
+            return;
+        };
+        let value = if self.global_notes_separate {
+            "separate"
+        } else {
+            "shared"
+        };
+        let doc = serde_json::json!({ "globalHome": value });
+        let tmp = path.with_extension("json.tmp");
+        let saved = path
+            .parent()
+            .map(|root| std::fs::create_dir_all(root))
+            .transpose()
+            .and_then(|_| std::fs::write(&tmp, doc.to_string()))
+            .and_then(|()| std::fs::rename(&tmp, &path));
+        if let Err(reason) = saved {
+            eprintln!("global notes home not saved: {reason}");
         }
     }
 
@@ -4005,6 +4116,15 @@ impl Settings {
             (self.balance_enabled, self.balance_weights) =
                 crate::machines_rpc::parse_balance_prefs(doc.get("koko.machines.balance"));
         }
+        // v1 notes/home.ts readHome: only literal
+        // "separate" separates; anything else shared.
+        if let Some(root) = path.parent() {
+            let home = std::fs::read_to_string(root.join("notes-preferences.json"))
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+            self.global_notes_separate = home.as_ref().and_then(|doc| doc.get("globalHome"))
+                == Some(&serde_json::json!("separate"));
+        }
         self.device_prefs_path = Some(path);
     }
 
@@ -4157,6 +4277,20 @@ impl Settings {
         if let Some(v) = get_bool("generate_titles") {
             self.generate_titles = v;
         }
+        // Title agent / stop-silent (v1 primary.tsx
+        // Threads): title_provider null/absent = the
+        // thread's agent; acp_idle_limit absent reads
+        // the daemon default.
+        self.title_provider = doc
+            .get("title_provider")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        self.acp_idle_limit = doc
+            .get("acp_idle_limit")
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| ACP_IDLE_LIMIT_CHOICES.iter().any(|(value, _)| value == v))
+            .unwrap_or("provider_default")
+            .to_owned();
         // Settle rows (v1 primary.tsx): painted only when
         // the daemon document carries the field; a null
         // value reads as the daemon default (older.ts
@@ -6726,6 +6860,38 @@ fn save_device_pref(
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
+/// v1 `ACP_IDLE_LIMIT_CHOICES` (koko-client
+/// acpIdleLimit.ts), menu order: wire value + label.
+const ACP_IDLE_LIMIT_CHOICES: [(&str, &str); 9] = [
+    ("provider_default", "Agent default"),
+    ("five_minutes", "5 minutes"),
+    ("ten_minutes", "10 minutes"),
+    ("fifteen_minutes", "15 minutes"),
+    ("twenty_minutes", "20 minutes"),
+    ("thirty_minutes", "30 minutes"),
+    ("sixty_minutes", "60 minutes"),
+    ("two_hours", "2 hours"),
+    ("off", "Off"),
+];
+
+/// v1 `acpIdleLimitHint`: Off states the hang risk.
+fn acp_idle_hint(value: &str) -> &'static str {
+    if value == "off" {
+        "Off: an agent that stops responding can hold its turn, and the messages queued behind it, until you stop it yourself."
+    } else {
+        "An agent that makes no progress for this long has its turn failed as stopped responding, so queued messages can run. Waiting on you or on a running tool never counts. Applies to new turns."
+    }
+}
+
+/// Threads-row pitch by description lines (17+15 pad,
+/// 21 title, 4 gap, 22.4/line, 1 divider): two-line
+/// rows pitch 102.8, the stop-silent hint wraps four
+/// lines (three for Off) at the 451 desc width.
+/// Frame-tested against the popover anchor below.
+fn acp_row_pitch(value: &str) -> f32 {
+    if value == "off" { 125.2 } else { 147.6 }
+}
+
 /// v1 `OLDER_AFTER_CHOICES` (koko-client older.ts), menu
 /// order: wire value + label.
 const OLDER_AFTER_CHOICES: [(&str, &str); 7] = [
@@ -6877,6 +7043,18 @@ fn apply_patch_to_doc(doc: &mut serde_json::Value, key: &str, value: &str) {
                 .iter()
                 .any(|(v, _)| *v == value) =>
         {
+            obj.insert(key.to_owned(), serde_json::Value::String(value.to_owned()));
+        }
+        // Title agent (v1 updateSettings({title_provider})):
+        // empty = Thread's agent writes wire null, a known
+        // kind writes itself; anything else writes nothing.
+        "title_provider" if value.is_empty() => {
+            obj.insert(key.to_owned(), serde_json::Value::Null);
+        }
+        "title_provider" if AGENT_KINDS.contains(&value) => {
+            obj.insert(key.to_owned(), serde_json::Value::String(value.to_owned()));
+        }
+        "acp_idle_limit" if ACP_IDLE_LIMIT_CHOICES.iter().any(|(v, _)| *v == value) => {
             obj.insert(key.to_owned(), serde_json::Value::String(value.to_owned()));
         }
         "ask_deadlines" => {
@@ -7879,9 +8057,9 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
         section_general(
             "Threads",
             {
-                // v1 order: titles, (title agent / helper /
-                // stop-silent owed), auto-settle, archive
-                // settled, tell agents, ask before closing.
+                // v1 order: titles, title agent, (helper
+                // health owed), stop silent, auto-settle,
+                // archive settled, tell agents, ask.
                 // Settle rows paint only when the daemon
                 // document carries the field (v1
                 // `!== undefined`), so seeded scenes and
@@ -7893,6 +8071,44 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
                     st,
                     t,
                 )];
+                rows.push(setting_row(
+                    "Title agent",
+                    "Generates thread titles and recaps first; the thread's own agent covers when it cannot.",
+                    select(
+                        "settings-title-agent",
+                        match st.title_provider.as_deref() {
+                            None => "Thread's agent",
+                            Some(kind) => AGENT_KINDS
+                                .iter()
+                                .position(|k| *k == kind)
+                                .map_or(kind, |i| AGENTS[i]),
+                        },
+                        t,
+                        |s: &mut State| {
+                            s.settings.toggle_select_menu(SelectMenu::TitleAgent);
+                        },
+                    )
+                    .w(190.0),
+                    t,
+                ));
+                rows.push(setting_row(
+                    "Stop silent agents",
+                    acp_idle_hint(&st.acp_idle_limit),
+                    select(
+                        "settings-acp-idle-limit",
+                        ACP_IDLE_LIMIT_CHOICES[settle_index(
+                            &ACP_IDLE_LIMIT_CHOICES,
+                            Some(&st.acp_idle_limit),
+                        )]
+                        .1,
+                        t,
+                        |s: &mut State| {
+                            s.settings.toggle_select_menu(SelectMenu::AcpIdleLimit);
+                        },
+                    )
+                    .w(190.0),
+                    t,
+                ));
                 if let Some(current) = &st.older_after {
                     rows.push(settle_row(
                         "Auto-settle inactive threads",
@@ -7938,6 +8154,33 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
                 "Long lines in file tabs wrap at the tab's width. Off, they scroll sideways.",
                 "wrap_lines",
                 st,
+                t,
+            )],
+            t,
+        ),
+        // v1 Notes section after Files (primary.tsx);
+        // Source control / Preview folders still owed.
+        section_general(
+            "Notes",
+            vec![setting_row(
+                "Global notes",
+                &format!(
+                    "Notes that belong to no project. Shared keeps one set {} for every environment window. Switching never moves or deletes a note.",
+                    on_this_computer()
+                ),
+                select(
+                    "settings-global-notes",
+                    if st.global_notes_separate {
+                        "Separate per environment"
+                    } else {
+                        "Shared across environments"
+                    },
+                    t,
+                    |s: &mut State| {
+                        s.settings.toggle_select_menu(SelectMenu::GlobalNotes);
+                    },
+                )
+                .w(224.0),
                 t,
             )],
             t,
@@ -8010,6 +8253,51 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
             190.0,
             3,
             -(50.9 + 102.8 * 2.0 + 30.0),
+        ),
+        // Title agent / stop-silent sit above the
+        // settle rows: rows below add the stop-silent
+        // pitch (title only), present settle rows, and
+        // tell/ask. Global notes anchors after its own
+        // section (index 5), nothing below it.
+        SelectMenu::TitleAgent => (
+            std::iter::once("Thread's agent")
+                .chain(AGENTS.iter().copied())
+                .collect(),
+            st.title_agent_index(),
+            190.0,
+            3,
+            -(50.9
+                + acp_row_pitch(&st.acp_idle_limit)
+                + if st.older_after.is_some() { 102.8 } else { 0.0 }
+                + if st.archive_settled_after.is_some() {
+                    102.8
+                } else {
+                    0.0
+                }
+                + 102.8 * 2.0
+                + 30.0),
+        ),
+        SelectMenu::AcpIdleLimit => (
+            ACP_IDLE_LIMIT_CHOICES.iter().map(|(_, l)| *l).collect(),
+            settle_index(&ACP_IDLE_LIMIT_CHOICES, Some(&st.acp_idle_limit)),
+            190.0,
+            3,
+            -((acp_row_pitch(&st.acp_idle_limit) - 1.0) / 2.0
+                + if st.older_after.is_some() { 102.8 } else { 0.0 }
+                + if st.archive_settled_after.is_some() {
+                    102.8
+                } else {
+                    0.0
+                }
+                + 102.8 * 2.0
+                + 30.0),
+        ),
+        SelectMenu::GlobalNotes => (
+            vec!["Shared across environments", "Separate per environment"],
+            usize::from(st.global_notes_separate),
+            224.0,
+            5,
+            -(62.1 + 30.0),
         ),
     };
     let mut popup = col()
@@ -23147,5 +23435,74 @@ mod tests {
         assert_eq!(st.select_active, 0);
         st.toggle_select_menu(SelectMenu::OlderAfter);
         assert_eq!(st.select_menu, None);
+    }
+
+    #[test]
+    fn threads_and_notes_selects_pick_patch_and_persist() {
+        // Doc read (v1 primary.tsx Threads/Notes):
+        // title_provider kind + acp_idle_limit land;
+        // null/absent title = Thread's agent, unknown
+        // idle limit reads the daemon default.
+        let mut st = Settings::default();
+        st.apply_doc(serde_json::json!({
+            "title_provider": "codex",
+            "acp_idle_limit": "off",
+        }));
+        assert_eq!(st.title_provider.as_deref(), Some("codex"));
+        assert_eq!(st.acp_idle_limit, "off");
+        assert!(acp_idle_hint(&st.acp_idle_limit).starts_with("Off:"));
+        st.apply_doc(serde_json::json!({
+            "title_provider": null,
+            "acp_idle_limit": "bogus",
+        }));
+        assert_eq!(st.title_provider, None);
+        assert_eq!(st.acp_idle_limit, "provider_default");
+
+        // Picks patch the wire fields into the held
+        // document (settings.update outbox), change-only.
+        st.apply_doc(serde_json::json!({}));
+        st.toggle_select_menu(SelectMenu::TitleAgent);
+        assert_eq!(st.select_active, 0);
+        st.pick_select(0);
+        assert!(st.patches.is_empty(), "current value: no patch");
+        st.toggle_select_menu(SelectMenu::TitleAgent);
+        st.pick_select(2); // Claude Code
+        assert_eq!(st.title_provider.as_deref(), Some("claude-code"));
+        assert_eq!(st.doc.as_ref().unwrap()["title_provider"], "claude-code");
+        st.toggle_select_menu(SelectMenu::TitleAgent);
+        assert_eq!(st.select_active, 2);
+        st.pick_select(0);
+        assert_eq!(st.title_provider, None);
+        assert!(st.doc.as_ref().unwrap()["title_provider"].is_null());
+        st.toggle_select_menu(SelectMenu::AcpIdleLimit);
+        st.pick_select(8); // Off
+        assert_eq!(st.doc.as_ref().unwrap()["acp_idle_limit"], "off");
+
+        // Unknown saved title kind survives the read and
+        // a Thread's-agent pick still clears it.
+        st.apply_doc(serde_json::json!({ "title_provider": "acp-x" }));
+        assert_eq!(st.title_provider.as_deref(), Some("acp-x"));
+        st.toggle_select_menu(SelectMenu::TitleAgent);
+        st.pick_select(0);
+        assert_eq!(st.title_provider, None);
+
+        // Global notes: local file, not the daemon doc.
+        let dir = std::env::temp_dir().join(format!("koko-rune-notes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = Settings::default();
+        st.load_device_prefs_from(dir.join("device-prefs.json"));
+        assert!(!st.global_notes_separate);
+        st.toggle_select_menu(SelectMenu::GlobalNotes);
+        st.pick_select(1);
+        assert!(st.global_notes_separate);
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("notes-preferences.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["globalHome"], "separate");
+        let mut reloaded = Settings::default();
+        reloaded.load_device_prefs_from(dir.join("device-prefs.json"));
+        assert!(reloaded.global_notes_separate, "home reads back");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
