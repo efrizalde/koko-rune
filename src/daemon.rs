@@ -246,6 +246,12 @@ pub struct ThreadRow {
     /// Inbound thread (wire `inbound`): never a
     /// comparison run for labelling (v1 `comparisonLabels`).
     pub inbound: bool,
+    /// Last event sequence (wire `last_seq`); attention
+    /// dismissals cover claims up to it.
+    pub last_seq: i64,
+    /// Group thread (wire `members` snapshot non-empty);
+    /// only group threads raise mention reminders.
+    pub group_members: bool,
 }
 
 /// "Compare 1 of 3" per live comparison run, oldest first
@@ -1843,6 +1849,11 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                     },
                     created_at: str_field(row, "created_at").to_owned(),
                     inbound: row.get("inbound").and_then(Value::as_bool).unwrap_or(false),
+                    last_seq: row.get("last_seq").and_then(Value::as_i64).unwrap_or(0),
+                    group_members: row
+                        .get("members")
+                        .and_then(Value::as_array)
+                        .is_some_and(|members| !members.is_empty()),
                 })
                 .collect()
         })
