@@ -1059,8 +1059,16 @@ pub enum Dialog {
         /// Advanced (data directory) section open.
         advanced: bool,
     },
-    /// Snooze the selected thread (`dialogs/Snooze.tsx`).
-    Snooze,
+    /// Snooze a thread (`dialogs/Snooze.tsx`): flat
+    /// index + daemon id (empty = seeded row), so the
+    /// menu's Custom\u{2026} targets its row, not the
+    /// selection.
+    Snooze {
+        /// Flat thread index at open.
+        idx: usize,
+        /// Daemon thread id; empty for seeded rows.
+        id: String,
+    },
     /// Name a new space (v1 new-space entry; commit sends
     /// `spaces.create {name}` live, appends locally seeded).
     NewSpace,
@@ -6814,57 +6822,305 @@ fn snooze_until(preset: usize, now: i64) -> Option<String> {
     Some(crate::daemon::rfc3339_utc(at))
 }
 
-/// Apply a snooze preset to the selected thread (#1490):
-/// optimistic snoozed flag, live `threads.update` patch
-/// queued (error rolls back in main's Palette fold), then
-/// advance to the next active thread, wrapping like settle
-/// (v1 snoozeAdvanceTarget). Seeded: local flag + notice.
-pub(crate) fn apply_snooze(s: &mut State, preset: usize) {
-    let Some(th) = s.thread_at(s.selected) else {
+/// Preset label (v1 `snoozePresetLabel`): a choice a
+/// week or more out names its date ("Next week ·
+/// Dec 22"); near presets keep the short label. UTC,
+/// like the deadlines themselves (no local-timezone
+/// source in this build).
+fn snooze_preset_label(preset: usize, now: i64) -> String {
+    let base = SNOOZE_PRESETS.get(preset).copied().unwrap_or_default();
+    let Some(until) = snooze_until(preset, now).and_then(|u| rfc3339_secs(&u)) else {
+        return base.to_owned();
+    };
+    if until.div_euclid(86_400) - now.div_euclid(86_400) < 7 {
+        return base.to_owned();
+    }
+    let stamp = crate::daemon::rfc3339_utc(until);
+    let month: usize = stamp[5..7].parse().unwrap_or(1);
+    let day = stamp[8..10].trim_start_matches('0');
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!("{base} \u{b7} {} {day}", MONTHS[(month - 1).min(11)])
+}
+
+/// Wake wording (v1 `wakeLabel`): "indefinitely",
+/// "until 3:30 PM", "until tomorrow 9:00 AM",
+/// "until Mon 9:00 AM", "until Dec 22 9:00 AM".
+/// Clock is UTC, matching the preset deadlines.
+pub(crate) fn wake_label(until: Option<&str>, indefinitely: bool, now: i64) -> String {
+    if indefinitely {
+        return "indefinitely".to_owned();
+    }
+    let Some(at) = until.and_then(rfc3339_secs) else {
+        return String::new();
+    };
+    let secs = at.rem_euclid(86_400);
+    let (hour24, minute) = (secs / 3600, (secs % 3600) / 60);
+    let (hour, meridiem) = match hour24 {
+        0 => (12, "AM"),
+        1..=11 => (hour24, "AM"),
+        12 => (12, "PM"),
+        _ => (hour24 - 12, "PM"),
+    };
+    let clock = format!("{hour}:{minute:02} {meridiem}");
+    let days = at.div_euclid(86_400) - now.div_euclid(86_400);
+    if days <= 0 {
+        format!("until {clock}")
+    } else if days == 1 {
+        format!("until tomorrow {clock}")
+    } else if days < 7 {
+        // 1970-01-01 was a Thursday.
+        const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        let weekday =
+            WEEKDAYS[usize::try_from((at.div_euclid(86_400) + 4).rem_euclid(7)).unwrap_or(0)];
+        format!("until {weekday} {clock}")
+    } else {
+        let stamp = crate::daemon::rfc3339_utc(at);
+        let month: usize = stamp[5..7].parse().unwrap_or(1);
+        let day = stamp[8..10].trim_start_matches('0');
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        format!("until {} {day} {clock}", MONTHS[(month - 1).min(11)])
+    }
+}
+
+/// Read a custom snooze (v1 `parseCustomSnooze`): a
+/// duration ("45m", "2 hours", "3d"), "tomorrow" /
+/// "tomorrow 9am", "next week", "indefinitely", or an
+/// RFC 3339 / `YYYY-MM-DD HH:MM` instant. Outer `None`
+/// = unreadable (snooze nothing, never reuse a prior
+/// duration); inner `None` = indefinitely. v1 also
+/// takes whatever the platform date parser reads;
+/// that breadth stays owed.
+fn parse_custom_snooze(text: &str, now: i64) -> Option<Option<String>> {
+    let input = text.trim().to_lowercase();
+    if input.is_empty() {
+        return None;
+    }
+    if matches!(input.as_str(), "indefinitely" | "indefinite" | "forever") {
+        return Some(None);
+    }
+    if input == "tomorrow"
+        || matches!(
+            input.as_str(),
+            "tomorrow 9" | "tomorrow 9am" | "tomorrow 9 am" | "tomorrow morning"
+        )
+    {
+        return Some(snooze_until(3, now));
+    }
+    if input == "next week" {
+        return Some(snooze_until(4, now));
+    }
+    // Duration: number (fraction allowed) + unit word.
+    // A bare instant has no unit word; it falls
+    // through to the date parse below.
+    let (amount, unit) = match input.find(|c: char| c.is_alphabetic()) {
+        Some(split) => input.split_at(split),
+        None => (input.as_str(), ""),
+    };
+    if let Ok(amount) = amount.trim().parse::<f64>() {
+        let unit_secs = match unit.trim() {
+            "m" | "min" | "mins" | "minute" | "minutes" => Some(60.0),
+            "h" | "hr" | "hrs" | "hour" | "hours" => Some(3600.0),
+            "d" | "day" | "days" => Some(86_400.0),
+            "w" | "week" | "weeks" => Some(604_800.0),
+            _ => None,
+        };
+        if let Some(unit_secs) = unit_secs {
+            let secs = amount * unit_secs;
+            if amount > 0.0 && secs > 0.0 {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "custom snooze durations are human-scale; f64 seconds fit i64"
+                )]
+                let at = now + secs as i64;
+                return Some(Some(crate::daemon::rfc3339_utc(at)));
+            }
+            return None;
+        }
+    }
+    // An explicit instant: RFC 3339, or a bare local
+    // `YYYY-MM-DD HH:MM` read as UTC like the presets.
+    let stamp = if input.len() == 16 && input.as_bytes()[10] == b' ' {
+        format!("{}T{}:00Z", &input[..10], &input[11..])
+    } else {
+        text.trim().to_owned()
+    };
+    match rfc3339_secs(&stamp) {
+        Some(at) if at > now => Some(Some(crate::daemon::rfc3339_utc(at))),
+        _ => None,
+    }
+}
+
+/// Raise the snooze dialog on a specific row (v1
+/// `showDialog({kind:'snooze', threadId})`); the
+/// custom field starts empty, error cleared.
+pub(crate) fn open_snooze_dialog(s: &mut State, idx: usize) {
+    let Some(th) = s.thread_at(idx) else { return };
+    let id = th.id.clone();
+    s.rest.dialog_input = TextEdit::default();
+    s.rest.dialog_error = None;
+    s.rest.dialog = Some(Dialog::Snooze { idx, id });
+}
+
+/// Resolve the snooze dialog's target row (by daemon
+/// id when it has one, else the captured index).
+fn snooze_dialog_idx(s: &State) -> Option<usize> {
+    let Some(Dialog::Snooze { idx, id }) = &s.rest.dialog else {
+        return None;
+    };
+    menu_thread_idx(s, *idx, id)
+}
+
+/// Commit the dialog's custom snooze field (v1
+/// `applyCustom`): unreadable text errors inline and
+/// snoozes nothing; a read choice snoozes the target
+/// row and closes.
+fn commit_custom_snooze(s: &mut State) {
+    let Some(idx) = snooze_dialog_idx(s) else {
+        s.rest.dialog = None;
         return;
     };
-    let (id, title) = (th.id.clone(), th.title.clone());
-    if let Some(th) = s.thread_at_mut(s.selected) {
-        th.snoozed = true;
+    match parse_custom_snooze(&s.rest.dialog_input.text, crate::daemon::now_unix()) {
+        Some(until) => {
+            snooze_at(s, idx, until);
+            s.rest.dialog = None;
+            s.rest.dialog_error = None;
+        }
+        None => {
+            s.rest.dialog_error = Some(
+                "That time could not be read. Try \u{201c}45m\u{201d}, \u{201c}2 hours\u{201d}, \u{201c}tomorrow 9am\u{201d}, or a date and time."
+                    .to_owned(),
+            );
+        }
     }
-    if s.client.is_some() && !id.is_empty() {
+}
+
+/// Snooze a specific row to `until` (None =
+/// indefinitely; v1 `snoozeThread`): optimistic
+/// flags, live `threads.update` patch queued (error
+/// rolls back in main's Palette fold). Snoozing the
+/// open thread advances to the next active one,
+/// wrapping (v1 `snoozeAdvanceTarget`); snoozing any
+/// other row leaves the selection alone. Seeded:
+/// local flags + notice.
+fn snooze_at(s: &mut State, idx: usize, until: Option<String>) {
+    let Some(th) = s.thread_at(idx) else { return };
+    let (id, title) = (th.id.clone(), th.title.clone());
+    if s.client.is_some() && id.is_empty() {
+        s.rest.notice = Some("Snooze failed: this thread is not on the daemon.".to_owned());
+        return;
+    }
+    if let Some(th) = s.thread_at_mut(idx) {
+        th.snoozed = true;
+        th.snoozed_indefinitely = until.is_none();
+        th.snoozed_until.clone_from(&until);
+    }
+    if s.client.is_some() {
         s.rest.palette_outbox.push(PaletteCall::Snooze {
             thread_id: id,
-            until: snooze_until(preset, crate::daemon::now_unix()),
+            until,
         });
     } else {
         s.rest.notice = Some(format!("\u{201c}{title}\u{201d} snoozed."));
     }
-    // Advance: next non-snoozed, non-settled row after the
-    // snoozed one, wrapping; stay when it is the only one.
+    if idx != s.selected {
+        return;
+    }
+    // Advance: next non-snoozed, non-settled row after
+    // the snoozed one, wrapping; stay when it is the
+    // only one.
     let count = s.thread_count();
     for step in 1..count {
-        let idx = (s.selected + step) % count;
-        if s.thread_at(idx)
+        let next = (s.selected + step) % count;
+        if s.thread_at(next)
             .is_some_and(|th| !th.snoozed && !th.settled)
         {
-            s.select_thread(idx);
+            s.select_thread(next);
             break;
         }
     }
 }
 
-/// Wake the selected snoozed thread (#1490): optimistic
-/// flag clear, live WAKE_PATCH queued.
-pub(crate) fn wake_selected(s: &mut State) {
-    let Some(th) = s.thread_at(s.selected) else {
-        return;
-    };
+/// Apply a snooze preset to a specific row (menu /
+/// dialog pick).
+fn snooze_preset_at(s: &mut State, idx: usize, preset: usize) {
+    let until = snooze_until(preset, crate::daemon::now_unix());
+    snooze_at(s, idx, until);
+}
+
+/// Apply a snooze preset to the selected thread
+/// (#1490, dialog/palette entry).
+pub(crate) fn apply_snooze(s: &mut State, preset: usize) {
+    snooze_preset_at(s, s.selected, preset);
+}
+
+/// Wake a specific snoozed row (v1 `wakeThread`):
+/// optimistic flag clear, live WAKE_PATCH queued.
+fn wake_at(s: &mut State, idx: usize) {
+    let Some(th) = s.thread_at(idx) else { return };
     let (id, title) = (th.id.clone(), th.title.clone());
-    if let Some(th) = s.thread_at_mut(s.selected) {
-        th.snoozed = false;
+    if s.client.is_some() && id.is_empty() {
+        s.rest.notice = Some("Wake failed: this thread is not on the daemon.".to_owned());
+        return;
     }
-    if s.client.is_some() && !id.is_empty() {
+    if let Some(th) = s.thread_at_mut(idx) {
+        th.snoozed = false;
+        th.snoozed_until = None;
+        th.snoozed_indefinitely = false;
+    }
+    if s.client.is_some() {
         s.rest
             .palette_outbox
             .push(PaletteCall::Wake { thread_id: id });
     } else {
         s.rest.notice = Some(format!("\u{201c}{title}\u{201d} woken."));
+    }
+}
+
+/// Wake the selected snoozed thread (#1490).
+pub(crate) fn wake_selected(s: &mut State) {
+    wake_at(s, s.selected);
+}
+
+/// The text Copy reference puts on the clipboard (v1
+/// `threadCopyReference`): title + id, folder, agent
+/// (harness, plus model when set), `koko://thread`
+/// link (machine-scoped for remote rows). Pasting it
+/// into a composer inserts the thread chip.
+fn thread_copy_reference(th: &crate::Thread) -> String {
+    let label = th.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let label = if label.is_empty() {
+        "Untitled thread".to_owned()
+    } else {
+        label
+    };
+    let harness = crate::sessions::provider_display_name(&th.provider_kind);
+    let model = th.model.trim();
+    let agent = if model.is_empty() {
+        harness.to_owned()
+    } else {
+        format!("{harness} \u{b7} {model}")
+    };
+    let link = match &th.machine_id {
+        Some(machine) => format!("koko://thread/{machine}/{}", th.id),
+        None => format!("koko://thread/{}", th.id),
+    };
+    format!(
+        "\u{201c}{label}\u{201d} (thread {})\nFolder: {}\nAgent: {agent}\n{link}",
+        th.id, th.cwd
+    )
+}
+
+/// Copy a row's reference to the clipboard (v1 menu
+/// `copyText`); only a refusal is named.
+fn copy_reference_at(s: &mut State, idx: usize) {
+    let Some(th) = s.thread_at(idx) else { return };
+    let text = thread_copy_reference(th);
+    if let Err(reason) = crate::copy_file::write_clipboard_text(&text) {
+        s.rest.notice = Some(format!("Copy reference failed: {reason}"));
     }
 }
 
@@ -7074,7 +7330,7 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
                 archive_thread: Some((s.selected, thread_id)),
             });
         }
-        PaletteAction::SnoozeThread => s.rest.dialog = Some(Dialog::Snooze),
+        PaletteAction::SnoozeThread => open_snooze_dialog(s, s.selected),
         PaletteAction::WakeThread => wake_selected(s),
         PaletteAction::OpenSettings => {
             s.record_nav();
@@ -14682,14 +14938,32 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                 t,
             )
         }
-        Some(Dialog::Snooze) => {
+        Some(Dialog::Snooze { .. }) => {
+            // v1 SnoozeDialog on the target row: preset
+            // rows, a custom field, Wake now while
+            // snoozed; title/desc flip to Change snooze.
+            let target = snooze_dialog_idx(s).and_then(|idx| s.thread_at(idx));
+            let snoozed = target.is_some_and(|th| th.snoozed);
+            let now = crate::daemon::now_unix();
+            let desc = if snoozed {
+                format!(
+                    "Snoozed {}. Pick a new time, or wake it now.",
+                    target.map_or_else(String::new, |th| {
+                        wake_label(th.snoozed_until.as_deref(), th.snoozed_indefinitely, now)
+                    })
+                )
+            } else {
+                "It leaves the active list and wakes then, or sooner if it needs approval, asks a question, fails, or gets a message."
+                    .to_owned()
+            };
             let mut options = col().px(8.0).pb(4.0);
-            for (i, name) in SNOOZE_PRESETS.iter().enumerate() {
+            for i in 0..SNOOZE_PRESETS.len() {
+                let name = snooze_preset_label(i, now);
                 options = options.child(
                     row()
                         .key(format!("snooze-{i}"))
                         .role("button")
-                        .label((*name).to_owned())
+                        .label(name.clone())
                         .h(36.0)
                         .items_center()
                         .gap(10.0)
@@ -14697,26 +14971,95 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                         .radius(9.0)
                         .hover(t.wash(0.05))
                         .on_press(move |s: &mut State| {
-                            apply_snooze(s, i);
+                            if let Some(idx) = snooze_dialog_idx(s) {
+                                snooze_preset_at(s, idx, i);
+                            }
                             s.rest.dialog = None;
                         })
                         .child(icon(&MOON, 15.0).color(t.pack(0x0070_B8F3)))
-                        .child(label(name, 14.0, 400.0, t.text)),
+                        .child(label(&name, 14.0, 400.0, t.text)),
                 );
             }
-            dialog_shell_nav(
-                "Snooze thread",
-                "It leaves the active list and wakes then, or sooner if it needs approval, asks a question, fails, or gets a message.",
-                options,
-                dialog_button(
-                    "dialog-cancel",
-                    "Cancel",
+            options = options.child(
+                row()
+                    .key("snooze-custom-row")
+                    .items_center()
+                    .gap(8.0)
+                    .px(10.0)
+                    .pt(8.0)
+                    .child(
+                        row()
+                            .h(36.0)
+                            .items_center()
+                            .px(12.0)
+                            .radius(9.0)
+                            .fill(t.popover_field)
+                            .border(1.0, t.wash(0.08))
+                            .grow(1.0)
+                            .shrink()
+                            .child(
+                                text_input(&s.rest.dialog_input, font(14.0, 400.0))
+                                    .single_line()
+                                    .key("snooze-custom-input")
+                                    .label("Custom snooze time")
+                                    .color(t.text)
+                                    .placeholder("Custom: 45m, 2 hours, tomorrow 9am…", t.dim(0.4))
+                                    .on_edit(|s: &mut State| &mut s.rest.dialog_input)
+                                    .on_submit(|s: &mut State, _| commit_custom_snooze(s))
+                                    .grow(1.0)
+                                    .shrink(),
+                            ),
+                    )
+                    .child(dialog_button(
+                        "snooze-custom-apply",
+                        "Snooze",
+                        DialogButton::Primary,
+                        t,
+                        |s: &mut State| commit_custom_snooze(s),
+                    )),
+            );
+            if let Some(error) = &s.rest.dialog_error {
+                options = options.child(
+                    label(error, 13.0, 400.0, t.red)
+                        .key("snooze-custom-error")
+                        .px(10.0)
+                        .pt(6.0)
+                        .wrap(),
+                );
+            }
+            let mut footer = row().gap(8.0);
+            if snoozed {
+                footer = footer.child(dialog_button(
+                    "snooze-wake-now",
+                    "Wake now",
                     DialogButton::Secondary,
                     t,
                     |s: &mut State| {
-                        close_dialog(s);
+                        if let Some(idx) = snooze_dialog_idx(s) {
+                            wake_at(s, idx);
+                        }
+                        s.rest.dialog = None;
                     },
-                ),
+                ));
+            }
+            footer = footer.child(dialog_button(
+                "dialog-cancel",
+                "Cancel",
+                DialogButton::Secondary,
+                t,
+                |s: &mut State| {
+                    close_dialog(s);
+                },
+            ));
+            dialog_shell_nav(
+                if snoozed {
+                    "Change snooze"
+                } else {
+                    "Snooze thread"
+                },
+                &desc,
+                options,
+                footer,
                 t,
             )
         }
@@ -16372,9 +16715,9 @@ fn menu_row(key: &'static str, label: &str, glyph: &'static Icon) -> SidebarMenu
 }
 
 /// Rows for the open menu, in v1 order. Only rows with
-/// a real backing action paint — snooze submenu,
-/// copy-reference, handoff, split-open and the rest of
-/// v1's long menu stay owed rather than inert.
+/// a real backing action paint — handoff, migrate,
+/// split-open and the rest of v1's long menu stay
+/// owed rather than inert.
 fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
     let Some(menu) = &s.rest.sidebar_menu else {
         return Vec::new();
@@ -16413,11 +16756,59 @@ fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
                 if th.pinned { "Unpin" } else { "Pin" },
                 &PIN,
             ));
+            // v1 SnoozeMenuItems, inline after Pin: while
+            // snoozed a "Snoozed <wake>" label + Wake,
+            // then the preset section (labelled Snooze /
+            // Change time), Custom… opening the dialog
+            // on this row, and a separator.
+            let now = crate::daemon::now_unix();
+            if th.snoozed {
+                rows.push(SidebarMenuRow {
+                    enabled: false,
+                    note: true,
+                    ..menu_row(
+                        "thread-menu-snoozed-label",
+                        &format!(
+                            "Snoozed {}",
+                            wake_label(th.snoozed_until.as_deref(), th.snoozed_indefinitely, now)
+                        ),
+                        &MOON,
+                    )
+                });
+                rows.push(menu_row("thread-menu-wake", "Wake", &ALARM));
+            }
+            rows.push(SidebarMenuRow {
+                enabled: false,
+                note: true,
+                ..menu_row(
+                    "thread-menu-snooze-label",
+                    if th.snoozed { "Change time" } else { "Snooze" },
+                    &MOON,
+                )
+            });
+            const SNOOZE_KEYS: [&str; 6] = [
+                "thread-menu-snooze-30m",
+                "thread-menu-snooze-1h",
+                "thread-menu-snooze-2h",
+                "thread-menu-snooze-tomorrow",
+                "thread-menu-snooze-next-week",
+                "thread-menu-snooze-indefinitely",
+            ];
+            for (preset, key) in SNOOZE_KEYS.iter().enumerate() {
+                rows.push(menu_row(key, &snooze_preset_label(preset, now), &MOON));
+            }
+            rows.push(menu_row("thread-menu-snooze-custom", "Custom…", &ALARM));
             rows.push(SidebarMenuRow {
                 enabled: !th.unread,
+                separator_before: true,
                 ..menu_row("thread-menu-mark-unread", "Mark unread", &MAIL)
             });
             if !th.id.is_empty() {
+                rows.push(menu_row(
+                    "thread-menu-copy-reference",
+                    "Copy reference",
+                    &COPY,
+                ));
                 rows.push(menu_row("thread-menu-export", "Export thread…", &DOWNLOAD));
             }
             rows.push(SidebarMenuRow {
@@ -16842,7 +17233,16 @@ fn pick_sidebar_menu(s: &mut State, tx: &mut rune::Tx, at: usize) {
                 }
                 "thread-menu-settlement" => settle_at(s, idx),
                 "thread-menu-pin" => toggle_pin_at(s, idx),
+                "thread-menu-wake" => wake_at(s, idx),
+                "thread-menu-snooze-30m" => snooze_preset_at(s, idx, 0),
+                "thread-menu-snooze-1h" => snooze_preset_at(s, idx, 1),
+                "thread-menu-snooze-2h" => snooze_preset_at(s, idx, 2),
+                "thread-menu-snooze-tomorrow" => snooze_preset_at(s, idx, 3),
+                "thread-menu-snooze-next-week" => snooze_preset_at(s, idx, 4),
+                "thread-menu-snooze-indefinitely" => snooze_preset_at(s, idx, 5),
+                "thread-menu-snooze-custom" => open_snooze_dialog(s, idx),
                 "thread-menu-mark-unread" => mark_unread_at(s, idx),
+                "thread-menu-copy-reference" => copy_reference_at(s, idx),
                 "thread-menu-export" => {
                     if let Some(th) = s.thread_at(idx) {
                         let (thread_id, machine, title) =
@@ -19820,7 +20220,10 @@ mod tests {
                 drop_task: None,
                 archive_thread: None,
             },
-            Dialog::Snooze,
+            Dialog::Snooze {
+                idx: 0,
+                id: String::new(),
+            },
             Dialog::MoveProject {
                 project_id: "p".into(),
             },
@@ -19940,18 +20343,28 @@ mod tests {
             .iter()
             .map(|row| row.label.clone())
             .collect();
+        // v1 order with the inline snooze section after
+        // Pin; seeded row: no copy-reference/export
+        // without a daemon id. Next week's label carries
+        // its date, so it is checked by prefix.
         assert_eq!(
-            labels,
+            labels[..11],
             [
                 "Rename thread",
                 "Tags\u{2026}",
                 "Settle thread",
                 "Pin",
-                "Mark unread",
-                "Archive"
-            ],
-            "seeded row: no export without a daemon id"
+                "Snooze",
+                "30 minutes",
+                "1 hour",
+                "2 hours",
+                "Tomorrow morning",
+                labels[9].as_str(),
+                "Indefinitely",
+            ]
         );
+        assert!(labels[9].starts_with("Next week \u{b7} "), "{}", labels[9]);
+        assert_eq!(labels[11..], ["Custom\u{2026}", "Mark unread", "Archive"]);
         pick_sidebar_menu(&mut s, &mut tx, 3);
         assert!(s.thread_at(1).is_some_and(|th| th.pinned), "pin lands");
         assert_eq!(s.selected, 2, "selection untouched");
@@ -20654,7 +21067,7 @@ mod tests {
         close_split(&mut s);
         // Snooze opens the dialog; unread marks.
         assert!(key(&mut s, &cmd_shift('z'), &mut tx));
-        assert!(matches!(s.rest.dialog, Some(Dialog::Snooze)));
+        assert!(matches!(s.rest.dialog, Some(Dialog::Snooze { .. })));
         s.rest.dialog = None;
         assert!(key(&mut s, &cmd_shift('u'), &mut tx));
         assert!(s.thread_at(s.selected).is_some_and(|th| th.unread));
@@ -21115,6 +21528,113 @@ mod tests {
         );
         assert_eq!(snooze_until(5, 1_700_000_000), None);
         assert!(snooze_until(3, 1_700_000_000).is_some_and(|u| u.ends_with("T09:00:00Z")));
+    }
+
+    #[test]
+    fn thread_menu_snooze_wake_custom_and_copy_reference() {
+        let mut s = State::default();
+        let mut tx = rune::Tx::default();
+        // Snooze a non-selected row from its menu: the
+        // row snoozes, selection stays (v1 advance is
+        // for the open thread only).
+        open_thread_menu(&mut s, 1, 40.0, 40.0);
+        let at = sidebar_menu_rows(&s)
+            .iter()
+            .position(|row| row.label == "1 hour")
+            .expect("preset row");
+        pick_sidebar_menu(&mut s, &mut tx, at);
+        let th = s.thread_at(1).expect("row");
+        assert!(th.snoozed && !th.snoozed_indefinitely && th.snoozed_until.is_some());
+        assert_eq!(s.selected, 2, "selection untouched");
+        // Reopened menu: Snoozed label + Wake + Change
+        // time; Wake clears every snooze field.
+        open_thread_menu(&mut s, 1, 40.0, 40.0);
+        let labels: Vec<String> = sidebar_menu_rows(&s)
+            .iter()
+            .map(|row| row.label.clone())
+            .collect();
+        assert!(
+            labels.iter().any(|l| l.starts_with("Snoozed until ")),
+            "{labels:?}"
+        );
+        assert!(labels.iter().any(|l| l == "Change time"));
+        let at = labels.iter().position(|l| l == "Wake").expect("wake row");
+        pick_sidebar_menu(&mut s, &mut tx, at);
+        let th = s.thread_at(1).expect("row");
+        assert!(!th.snoozed && th.snoozed_until.is_none() && !th.snoozed_indefinitely);
+        // Custom… opens the dialog on that row; an
+        // unreadable value errors and snoozes nothing,
+        // a duration snoozes it.
+        open_thread_menu(&mut s, 1, 40.0, 40.0);
+        let at = sidebar_menu_rows(&s)
+            .iter()
+            .position(|row| row.label == "Custom\u{2026}")
+            .expect("custom row");
+        pick_sidebar_menu(&mut s, &mut tx, at);
+        assert!(matches!(s.rest.dialog, Some(Dialog::Snooze { idx: 1, .. })));
+        s.rest.dialog_input = TextEdit::new("whenever lol");
+        commit_custom_snooze(&mut s);
+        assert!(s.rest.dialog.is_some() && s.rest.dialog_error.is_some());
+        assert!(!s.thread_at(1).is_some_and(|th| th.snoozed));
+        s.rest.dialog_input = TextEdit::new("45m");
+        commit_custom_snooze(&mut s);
+        assert!(s.rest.dialog.is_none());
+        assert!(s.thread_at(1).is_some_and(|th| th.snoozed));
+        // Custom parsing (v1 parseCustomSnooze cases).
+        let now = 1_700_000_000;
+        assert_eq!(parse_custom_snooze("indefinitely", now), Some(None));
+        assert_eq!(
+            parse_custom_snooze("2 hours", now).flatten().as_deref(),
+            Some("2023-11-15T00:13:20Z")
+        );
+        assert!(
+            parse_custom_snooze("tomorrow 9am", now)
+                .flatten()
+                .is_some_and(|u| u.ends_with("T09:00:00Z"))
+        );
+        assert_eq!(parse_custom_snooze("", now), None);
+        assert_eq!(parse_custom_snooze("0m", now), None);
+        assert_eq!(parse_custom_snooze("2020-01-01 09:00", now), None, "past");
+        // Wake labels (v1 wakeLabel) + preset date.
+        assert_eq!(wake_label(None, true, now), "indefinitely");
+        assert_eq!(
+            wake_label(Some("2023-11-14T23:30:00Z"), false, now),
+            "until 11:30 PM"
+        );
+        assert_eq!(
+            wake_label(Some("2023-11-15T09:00:00Z"), false, now),
+            "until tomorrow 9:00 AM"
+        );
+        assert_eq!(
+            wake_label(Some("2023-11-17T09:00:00Z"), false, now),
+            "until Fri 9:00 AM"
+        );
+        assert_eq!(
+            wake_label(Some("2023-11-22T09:00:00Z"), false, now),
+            "until Nov 22 9:00 AM"
+        );
+        assert_eq!(snooze_preset_label(4, now), "Next week \u{b7} Nov 21");
+        assert_eq!(snooze_preset_label(0, now), "30 minutes");
+        // Copy reference text (v1 threadCopyReference),
+        // machine-scoped link for remote rows.
+        let th = s.thread_at_mut(1).expect("row");
+        th.id = "t-1".to_owned();
+        th.title = "  Fix   the thing ".to_owned();
+        th.cwd = "/w/app".to_owned();
+        th.provider_kind = "codex".to_owned();
+        th.model = "gpt-x".to_owned();
+        th.machine_id = Some("mac-1".to_owned());
+        assert_eq!(
+            thread_copy_reference(s.thread_at(1).expect("row")),
+            "\u{201c}Fix the thing\u{201d} (thread t-1)\nFolder: /w/app\nAgent: Codex \u{b7} gpt-x\nkoko://thread/mac-1/t-1"
+        );
+        open_thread_menu(&mut s, 1, 40.0, 40.0);
+        assert!(
+            sidebar_menu_rows(&s)
+                .iter()
+                .any(|row| row.label == "Copy reference"),
+            "daemon row carries copy reference"
+        );
     }
 
     #[test]

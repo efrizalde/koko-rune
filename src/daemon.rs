@@ -252,6 +252,19 @@ pub struct ThreadRow {
     /// Snoozed now (`snoozed_indefinitely`, or a future
     /// `snoozed_until`; #1490).
     pub snoozed: bool,
+    /// Wake deadline (wire `snoozed_until`); the wake
+    /// label and Snoozed order read it (v1 `wakeLabel`,
+    /// `compareSnoozed`).
+    pub snoozed_until: Option<String>,
+    /// Snoozed with no deadline (wire
+    /// `snoozed_indefinitely`).
+    pub snoozed_indefinitely: bool,
+    /// Folder the thread works in (wire `cwd`); Copy
+    /// reference names it (v1 `threadCopyReference`).
+    pub cwd: String,
+    /// Model the thread runs (wire `model`, empty when
+    /// unset); Copy reference's agent line.
+    pub model: String,
     /// Archived threads hide from the list.
     pub archived: bool,
     /// Subagent/delegated child: hidden from top-level lists.
@@ -2062,6 +2075,16 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         .and_then(Value::as_bool)
                         .unwrap_or(false)
                         || is_future_rfc3339(str_field(row, "snoozed_until")),
+                    snoozed_until: {
+                        let until = str_field(row, "snoozed_until").trim();
+                        (!until.is_empty()).then(|| until.to_owned())
+                    },
+                    snoozed_indefinitely: row
+                        .get("snoozed_indefinitely")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    cwd: str_field(row, "cwd").to_owned(),
+                    model: str_field(row, "model").to_owned(),
                     archived: str_field(row, "status").trim() == "archived",
                     child: row.get("subagent").is_some_and(|v| !v.is_null())
                         || row.get("delegation").is_some_and(|v| !v.is_null()),
