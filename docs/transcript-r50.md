@@ -65,3 +65,11 @@ Escape is consumed with no second interrupt.
   `composer_running` is false and no Stop
   paints); no parity number claimed.
 - Not release-ready: unsigned, no device test.
+- Gate: `cargo fmt --check` clean; ohmyrust
+  audit `--changed` exit 0 (pre-existing
+  warnings only); CI 52081251943 linux green
+  (fmt + clippy `-D warnings` + test incl. the
+  new stop test), windows in progress at
+  record time. Local targeted test compile
+  killed after ~20 min under 12-lane load
+  (load ~18), superseded by CI linux.
