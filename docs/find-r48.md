@@ -67,10 +67,23 @@ during the session; named deviation.
 ## Measured
 
 Behaviour slice, seeded paint untouched by
-construction (handler is Live-only): no parity
-gain claimed, find stays 95.5400
-(95.71/95.37) unless CI snaps say otherwise.
-Gate numbers recorded in the port-map row.
+construction (handler is Live-only), and measured
+so: CI 52055491090 linux green at `8a1e15a`
+(fmt + clippy `-D warnings` + test + snaps),
+snaps artifact eye-checked light against the ref
+(panel/geometry on-ref, no breakage) and scored
+Δ8/255 whole-frame vs `reference-7d6028d`:
+find light 95.7127, dark 95.3729 — the r47
+merged 95.71/95.37 exactly, delta 0.0000, no
+regression and no gain claimed. First CI
+52053542204 caught the new test failing (freeze
+ran before the thread-switch reset cleared it on
+first open); fixed in `8a1e15a`, 640 other tests
+passed there. Local cargo never ran to completion
+(shared-target lock queue across r48 lanes + disk
+quota on a fresh target); CI is the gate of
+record, named plainly. Windows job still in
+progress at record time, no windows claim.
 
 ## Left (named, not hidden)
 
