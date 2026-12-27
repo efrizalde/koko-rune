@@ -20,10 +20,10 @@
 //! Card press runs `pals.open {pal_id}` and opens the
 //! canonical thread it answers; New Pal opens the
 //! create dialog (`src/pals_create.rs`, r38); presses
-//! whose surface is not built yet (set-up/import/group
-//! chat/new group) and any press with no daemon behind
-//! it (seeded scenes) settle as a named refusal
-//! notice, never a faked surface. Settings/detail
+//! whose surface is not built yet and any press
+//! with no daemon behind it (seeded scenes) settle
+//! as a named refusal notice, never a faked
+//! surface. Settings/detail
 //! surfaces, drag reorder, working/unread marks from
 //! thread state, and the multi-computer filter land
 //! in their own lanes. Card menu (r39): right-click,
@@ -46,10 +46,12 @@
 //! `pals.groups.changed` re-reads the list plus, for
 //! the open group, the messages after the last held
 //! `seq` (a deletion drops the group and closes it).
-//! Presses whose surface is not built yet (set-up Pal)
-//! and any press with no daemon behind it (seeded
-//! scenes) settle as a named refusal notice, never a
-//! faked surface. Transfer (r39, `crate::pals_transfer`):
+//! Set-up Pal (r48): "Set up Pals…" opens the
+//! onboarding dialog (`crate::pals_onboarding`);
+//! offline it refuses named. Any press with no
+//! daemon behind it (seeded scenes) settles as a
+//! named refusal notice, never a faked surface.
+//! Transfer (r39, `crate::pals_transfer`):
 //! export/import/inspect/install/update/move dialogs
 //! plus the multi-computer filter — another computer's
 //! Pals read over the daemon relay (`pals.list` per
@@ -808,6 +810,13 @@ pub struct PalsUi {
     pub groups: Vec<Group>,
     /// New Pal dialog open (`src/pals_create.rs`).
     pub create_open: bool,
+    /// Pals onboarding dialog, while open
+    /// (`src/pals_onboarding.rs`).
+    pub onboarding: Option<Box<crate::pals_onboarding::Form>>,
+    /// Onboarding finished through "Set up chat
+    /// apps": this Pal's drawer opens on Chat apps
+    /// once its `pals.open` settles (v1).
+    pub onboarding_apps: Option<String>,
     /// Create form state, reset on each open.
     pub create: Box<CreateForm>,
     pub expanded: bool,
@@ -985,6 +994,16 @@ pub enum Effect {
     },
     /// Open the Pal settings drawer for this Pal.
     OpenSettings(String),
+    /// Onboarding chat-apps finish: the Pal opened,
+    /// its settings drawer opens on Chat apps (v1
+    /// `openPal` then `openPalSettings(id,
+    /// 'chat-apps')`).
+    OpenThreadChatApps {
+        /// Pal that was opened.
+        pal_id: String,
+        /// Its canonical thread id.
+        thread_id: String,
+    },
     /// Group row menu Settings (v1
     /// `openGroup(id, 'settings')`): show the group
     /// with its settings sheet up (seeded here).
@@ -2008,6 +2027,252 @@ impl PalsUi {
         self.queue(action);
     }
 
+    /// Open the onboarding dialog seeded from the
+    /// held Pals/presets (v1 `openPalOnboarding`).
+    pub fn open_onboarding(&mut self) {
+        self.onboarding = Some(Box::new(crate::pals_onboarding::Form::open(
+            &self.details,
+            &self.presets,
+        )));
+    }
+
+    /// Pick an onboarding starter card (v1
+    /// `pickChoice`).
+    pub fn pick_onboarding(&mut self, choice: crate::pals_onboarding::Choice) {
+        if let Some(form) = &mut self.onboarding {
+            form.pick(&self.details, &self.presets, choice);
+        }
+    }
+
+    /// Dismiss onboarding (v1 `dismiss`): record the
+    /// done flag, close. Never while a finish save
+    /// is in flight (create-dialog precedent).
+    pub fn dismiss_onboarding(&mut self) {
+        if self.onboarding.as_ref().is_some_and(|form| form.busy) {
+            return;
+        }
+        self.write_onboarding_done();
+        self.onboarding = None;
+    }
+
+    /// "Create custom Pal" (v1): dismiss (done flag
+    /// recorded), then the New Pal dialog on the
+    /// selected computer.
+    pub fn onboarding_custom(&mut self) {
+        if self.onboarding.as_ref().is_some_and(|form| form.busy) {
+            return;
+        }
+        self.write_onboarding_done();
+        self.onboarding = None;
+        *self.create = CreateForm::default();
+        self.create_machine = self.choice().machine_id;
+        self.create_open = true;
+    }
+
+    /// Record v1 `koko.pals.onboarding.done`, live
+    /// only (seeded scenes never write the file).
+    fn write_onboarding_done(&self) {
+        if self.order_loaded {
+            save_onboarding_done(&onboarding_path());
+        }
+    }
+
+    /// Finish onboarding (v1 `finish`): explicit
+    /// model required, then `pals.update` for an
+    /// existing Pal (capabilities merged over its
+    /// own) or `pals.create` from a preset. No
+    /// starter card at all closes, v1 exactly.
+    pub fn submit_onboarding(&mut self, open_apps_after: On) {
+        use crate::pals_onboarding::{Choice, Finishing};
+        let Some(form) = &mut self.onboarding else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        let Some(choice) = form.resolved(&self.details, &self.presets) else {
+            self.dismiss_onboarding();
+            return;
+        };
+        let display_name = form.display_name(&self.details, &self.presets);
+        if !crate::pals_create::has_explicit_model(&form.model) {
+            form.error = format!("Choose a model for {display_name} before finishing.");
+            return;
+        }
+        form.busy = true;
+        form.error.clear();
+        form.open_apps_after = open_apps_after == On::Yes;
+        let capabilities = form.capabilities();
+        let about = form.about.text.clone();
+        match choice {
+            Choice::Pal(pal_id) => {
+                let Some(detail) = self.details.iter().find(|pal| pal.id == pal_id) else {
+                    // Resolved from the held list, so this
+                    // is unreachable; refuse named anyway.
+                    if let Some(form) = &mut self.onboarding {
+                        form.busy = false;
+                        form.error = "That Pal is no longer available.".to_owned();
+                    }
+                    return;
+                };
+                let expected_version = detail.version;
+                // v1 spreads the Pal's own capabilities
+                // under the onboarding switches/model;
+                // those are every field there is.
+                if let Some(form) = &mut self.onboarding {
+                    form.finishing = Some(Finishing::Update(pal_id.clone()));
+                }
+                self.queue(PalAction::Update(Box::new(crate::pals_rpc::UpdatePal {
+                    pal_id,
+                    expected_version,
+                    name: Some(display_name),
+                    user_context: Some(about),
+                    capabilities: Some(capabilities),
+                    ..crate::pals_rpc::UpdatePal::default()
+                })));
+            }
+            Choice::Preset(preset_id) => {
+                let Some(preset) = self.presets.iter().find(|preset| preset.id == preset_id) else {
+                    if let Some(form) = &mut self.onboarding {
+                        form.busy = false;
+                        form.error = "That preset is no longer available.".to_owned();
+                    }
+                    return;
+                };
+                let params = crate::pals_rpc::CreatePal {
+                    name: display_name,
+                    description: preset.description.clone(),
+                    avatar: Some(preset.avatar.clone()),
+                    hue: preset.hue,
+                    soul: preset.soul.clone(),
+                    user_context: about,
+                    capabilities: Some(capabilities),
+                    draft_id: None,
+                };
+                if let Some(form) = &mut self.onboarding {
+                    form.finishing = Some(Finishing::Create);
+                }
+                self.queue(PalAction::Create(Box::new(params)));
+            }
+        }
+    }
+
+    /// Settle the onboarding finish save. `None`
+    /// when the call is not onboarding's (the create
+    /// dialog / drawer settle their own).
+    fn onboarding_settled(
+        &mut self,
+        action: &PalAction,
+        result: Result<Value, String>,
+    ) -> Option<Option<Effect>> {
+        use crate::pals_onboarding::{Choice, Finishing};
+        let form = self.onboarding.as_deref()?;
+        if !form.busy {
+            return None;
+        }
+        let ours = match (&form.finishing, action) {
+            (Some(Finishing::Update(pal_id)), PalAction::Update(params)) => {
+                &params.pal_id == pal_id
+            }
+            (Some(Finishing::Create), PalAction::Create(_)) => true,
+            (None, PalAction::AvatarSet { pal_id, .. }) => {
+                form.pending_open.as_deref() == Some(pal_id.as_str())
+            }
+            _ => false,
+        };
+        if !ours {
+            return None;
+        }
+        match (action, result) {
+            (PalAction::AvatarSet { pal_id, .. }, result) => {
+                let pal_id = pal_id.clone();
+                self.finish_onboarding_open(&pal_id);
+                Some(match result {
+                    Ok(_) => None,
+                    Err(reason) => Some(Effect::Notice(format!(
+                        "Couldn't set the Pal's picture: {reason}"
+                    ))),
+                })
+            }
+            (_, Ok(value)) => match action.parse_outcome(&value) {
+                Ok(PalOutcome::Pal(pal)) => {
+                    self.put(fold_pal(&pal));
+                    self.selected_pal = Some(pal.id.clone());
+                    self.selected_group = None;
+                    // A preset finish uploads its bundled
+                    // portrait before opening (v1
+                    // `createPal`); Riri's travels in
+                    // create, an update uploads nothing.
+                    let portrait = match self
+                        .onboarding
+                        .as_deref()
+                        .and_then(|form| form.resolved(&self.details, &self.presets))
+                    {
+                        Some(Choice::Preset(preset_id)) if preset_id != "riri" => {
+                            crate::pals_portraits::read_preset_portrait(Some(&preset_id))
+                        }
+                        _ => None,
+                    };
+                    let created = matches!(
+                        self.onboarding
+                            .as_deref()
+                            .and_then(|form| form.finishing.as_ref()),
+                        Some(Finishing::Create)
+                    );
+                    if created && let Some((mime, data_base64)) = portrait {
+                        if let Some(form) = &mut self.onboarding {
+                            form.finishing = None;
+                            form.pending_open = Some(pal.id.clone());
+                        }
+                        self.queue(PalAction::AvatarSet {
+                            pal_id: pal.id.clone(),
+                            expected_version: pal.version,
+                            mime,
+                            data_base64,
+                        });
+                    } else {
+                        self.finish_onboarding_open(&pal.id);
+                    }
+                    Some(None)
+                }
+                _ => {
+                    self.onboarding_failed("The daemon did not save your Pal setup.");
+                    Some(None)
+                }
+            },
+            (_, Err(reason)) => {
+                // Fields kept for another press (v1).
+                self.onboarding_failed(&reason);
+                Some(None)
+            }
+        }
+    }
+
+    fn onboarding_failed(&mut self, reason: &str) {
+        if let Some(form) = &mut self.onboarding {
+            form.busy = false;
+            form.finishing = None;
+            form.pending_open = None;
+            form.error = reason.to_owned();
+        }
+    }
+
+    /// v1 finish tail: done flag, close, open the
+    /// Pal; the chat-apps finish remembers to land
+    /// in its drawer once the open settles.
+    fn finish_onboarding_open(&mut self, pal_id: &str) {
+        let apps = self
+            .onboarding
+            .as_deref()
+            .is_some_and(|form| form.open_apps_after);
+        self.write_onboarding_done();
+        self.onboarding = None;
+        self.onboarding_apps = apps.then(|| pal_id.to_owned());
+        self.queue(PalAction::Open {
+            pal_id: pal_id.to_owned(),
+        });
+    }
+
     /// Consume the recorded press intent. `live` is a
     /// connected daemon behind the shell; without one
     /// (seeded scene / offline) every press refuses
@@ -2053,7 +2318,13 @@ impl PalsUi {
                     refusal("That Pal isn't loaded yet — its settings were not opened.")
                 }
             }
-            Intent::SetUpPals => refusal("Setting up Pals isn't in this build yet."),
+            Intent::SetUpPals => {
+                if live == Link::Offline {
+                    return refusal("Not connected to kokod \u{2014} Pals were not set up.");
+                }
+                self.open_onboarding();
+                None
+            }
             Intent::ImportPal => {
                 if live == Link::Offline {
                     return refusal("Not connected to kokod \u{2014} a Pal was not imported.");
@@ -2577,6 +2848,9 @@ impl PalsUi {
                 self.deleting = None;
             }
         }
+        if let Some(effect) = self.onboarding_settled(action, result.clone()) {
+            return effect;
+        }
         match (action, result) {
             (PalAction::List, Ok(value)) => {
                 if let Ok(PalOutcome::List(list)) = action.parse_outcome(&value) {
@@ -2831,10 +3105,18 @@ impl PalsUi {
                         self.put(folded);
                         self.selected_pal = Some(opened.pal.id.clone());
                         self.selected_group = None;
-                        Some(Effect::OpenThread {
-                            pal_id: opened.pal.id,
-                            thread_id: opened.thread_id,
-                        })
+                        if self.onboarding_apps.as_deref() == Some(opened.pal.id.as_str()) {
+                            self.onboarding_apps = None;
+                            Some(Effect::OpenThreadChatApps {
+                                pal_id: opened.pal.id,
+                                thread_id: opened.thread_id,
+                            })
+                        } else {
+                            Some(Effect::OpenThread {
+                                pal_id: opened.pal.id,
+                                thread_id: opened.thread_id,
+                            })
+                        }
                     }
                     Err(reason) => Some(Effect::Notice(reason)),
                     _ => Some(Effect::Notice(
@@ -2844,6 +3126,9 @@ impl PalsUi {
             }
             (PalAction::Open { pal_id }, Err(reason)) => {
                 self.opening = None;
+                if self.onboarding_apps.as_deref() == Some(pal_id.as_str()) {
+                    self.onboarding_apps = None;
+                }
                 if self.selected_pal.as_deref() == Some(pal_id.as_str()) {
                     self.selected_pal = None;
                 }
@@ -3657,6 +3942,25 @@ fn save_sections(path: &std::path::Path, collapsed: (bool, bool)) {
     }
 }
 
+/// Onboarding done-flag file (v1 localStorage
+/// `koko.pals.onboarding.done`; ours in the app
+/// root).
+fn onboarding_path() -> std::path::PathBuf {
+    crate::bundle::app_root().join("pals-onboarding.json")
+}
+
+/// Tmp file + rename, best effort (v1 prefs write).
+fn save_onboarding_done(path: &std::path::Path) {
+    if let Some(parent) = path.parent() {
+        drop(std::fs::create_dir_all(parent));
+    }
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::json!({ "done": true }).to_string();
+    if std::fs::write(&tmp, body).is_ok() {
+        drop(std::fs::rename(&tmp, path));
+    }
+}
+
 /// v1 `usePalsMark`: the one mark a folded Pals
 /// section shows for every Pal inside it — waiting
 /// beats a problem, work and unread; paused stays
@@ -4088,6 +4392,7 @@ pub(crate) fn avatar_for(
     hue: Option<u32>,
     built_in: On,
     size: f32,
+    ring: Option<Mark>,
     t: Tokens,
 ) -> El {
     let pal = Pal {
@@ -4117,7 +4422,7 @@ pub(crate) fn avatar_for(
         model_label: String::new(),
         draft: String::new(),
     };
-    avatar(&pal, size, None, t)
+    avatar(&pal, size, ring, t)
 }
 
 fn icon_btn(key: &str, glyph: &'static Icon, name: &str, t: Tokens) -> El {
@@ -7396,8 +7701,13 @@ mod tests {
         assert_eq!(effect, Some(Effect::Notice("Pal is paused".into())));
         assert_eq!(ui.selected_pal, None);
         ui.intent = Some(Intent::SetUpPals);
+        assert_eq!(ui.take_intent(Link::Online), None);
+        assert!(ui.onboarding.is_some());
+        ui.dismiss_onboarding();
+        assert!(ui.onboarding.is_none());
+        ui.intent = Some(Intent::SetUpPals);
         assert!(matches!(
-            ui.take_intent(Link::Online),
+            ui.take_intent(Link::Offline),
             Some(Effect::Notice(_))
         ));
         // Import opens the picker for this computer;
@@ -7927,6 +8237,216 @@ mod tests {
                 pal_id: "nova".into()
             }]
         );
+    }
+
+    #[test]
+    fn onboarding_finish_updates_opens_and_lands_chat_apps() {
+        let mut ui = PalsUi::seeded();
+        ui.open_onboarding();
+        // Seeded Riri carries an explicit model, so
+        // finish queues pals.update at her version.
+        ui.submit_onboarding(On::Yes);
+        assert_eq!(ui.outbox.len(), 1);
+        assert_eq!(ui.outbox[0].method(), "pals.update");
+        let params = ui.outbox[0].params();
+        assert_eq!(params["pal_id"], "riri");
+        assert_eq!(params["expected_version"], 3);
+        assert_eq!(params["name"], "Riri");
+        assert_eq!(
+            params["user_context"],
+            "Works on Koko. In Japan for now; home base is Jakarta."
+        );
+        assert_eq!(params["capabilities"]["model"]["model"], "grok-4");
+        // Refusal keeps the dialog + fields, names it.
+        let action = ui.outbox.remove(0);
+        assert_eq!(ui.apply(&action, Err("version moved".into())), None);
+        let form = ui.onboarding.as_deref().expect("still open");
+        assert!(!form.busy);
+        assert_eq!(form.error, "version moved");
+        // Success closes, queues open, remembers the
+        // chat-apps landing for the open settle.
+        ui.submit_onboarding(On::Yes);
+        let action = ui.outbox.remove(0);
+        assert_eq!(ui.apply(&action, Ok(pal_answer("riri", "active"))), None);
+        assert!(ui.onboarding.is_none());
+        assert_eq!(ui.onboarding_apps.as_deref(), Some("riri"));
+        assert_eq!(
+            ui.outbox,
+            [PalAction::Open {
+                pal_id: "riri".into()
+            }]
+        );
+        let action = ui.outbox.remove(0);
+        let effect = ui.apply(
+            &action,
+            Ok(serde_json::json!({
+                "pal": pal_answer("riri", "active"),
+                "thread_id": "thread-riri"
+            })),
+        );
+        assert_eq!(
+            effect,
+            Some(Effect::OpenThreadChatApps {
+                pal_id: "riri".into(),
+                thread_id: "thread-riri".into()
+            })
+        );
+        assert!(ui.onboarding_apps.is_none());
+    }
+
+    #[test]
+    fn onboarding_preset_finish_creates_sets_portrait_opens() {
+        let mut ui = PalsUi::seeded();
+        ui.open_onboarding();
+        ui.pick_onboarding(crate::pals_onboarding::Choice::Preset("reviewer".into()));
+        // No explicit model: v1 error line, no call.
+        ui.submit_onboarding(On::No);
+        assert!(ui.outbox.is_empty());
+        assert_eq!(
+            ui.onboarding.as_deref().expect("open").error,
+            "Choose a model for Reviewer before finishing."
+        );
+        if let Some(form) = &mut ui.onboarding {
+            form.model = crate::pals_rpc::PalModel {
+                provider: Some(crate::pals_rpc::ProviderInstance {
+                    kind: "codex".into(),
+                    instance: "default".into(),
+                }),
+                model: Some("m".into()),
+                effort: None,
+            };
+            form.memory = false;
+        }
+        ui.submit_onboarding(On::No);
+        assert_eq!(ui.outbox[0].method(), "pals.create");
+        let params = ui.outbox[0].params();
+        assert_eq!(params["name"], "Reviewer");
+        assert_eq!(params["hue"], 210);
+        assert_eq!(params["capabilities"]["memory"], false);
+        assert_eq!(params["capabilities"]["tasks"], true);
+        let action = ui.outbox.remove(0);
+        assert_eq!(
+            ui.apply(&action, Ok(pal_answer("reviewer-pal", "active"))),
+            None
+        );
+        // Bundled portrait uploads before the open.
+        assert!(ui.onboarding.is_some());
+        assert_eq!(ui.outbox[0].method(), "pals.avatar.set");
+        assert_eq!(ui.outbox[0].params()["pal_id"], "reviewer-pal");
+        let action = ui.outbox.remove(0);
+        assert_eq!(
+            ui.apply(&action, Ok(pal_answer("reviewer-pal", "active"))),
+            None
+        );
+        assert!(ui.onboarding.is_none());
+        assert_eq!(
+            ui.outbox,
+            [PalAction::Open {
+                pal_id: "reviewer-pal".into()
+            }]
+        );
+    }
+
+    // Pals onboarding choice/pick rules (v1
+    // `Onboarding.tsx` choices/pickChoice).
+    use crate::pals_onboarding::{
+        Choice as OnboardingChoice, Form as OnboardingForm, choices as onboarding_choices,
+    };
+    use crate::pals_rpc::{PalAvatar, PalProfile, PalStatus};
+
+    fn onboarding_pal(id: &str, name: &str) -> crate::pals_rpc::crate::pals_rpc::Pal {
+        Pal {
+            id: id.to_owned(),
+            heartbeat: None,
+            profile: PalProfile {
+                name: name.to_owned(),
+                user_context: format!("about {name}"),
+                capabilities: crate::pals_rpc::PalCapabilities {
+                    memory: false,
+                    ..crate::pals_rpc::PalCapabilities::default()
+                },
+                ..PalProfile::default()
+            },
+            version: 2,
+            status: PalStatus::Active,
+            built_in: id == "riri",
+            hidden: false,
+            pinned: false,
+            canonical_thread_id: None,
+            thread_ids: Vec::new(),
+            review_thread_id: None,
+            home_dir: String::new(),
+            attention: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            last_activity_at: None,
+        }
+    }
+
+    fn onboarding_preset(id: &str, name: &str) -> crate::pals_rpc::crate::pals_rpc::PalPreset {
+        PalPreset {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            description: format!("{name} desc"),
+            avatar: PalAvatar::Preset { id: id.to_owned() },
+            hue: Some(160),
+            soul: "soul".to_owned(),
+        }
+    }
+
+    #[test]
+    fn choices_are_pals_first_then_non_duplicate_presets() {
+        let details = vec![onboarding_pal("riri", "Riri")];
+        let presets = vec![
+            onboarding_preset("riri", "Riri"),
+            onboarding_preset("reviewer", "Reviewer"),
+            onboarding_preset("researcher", "Researcher"),
+            onboarding_preset("writer", "Writing partner"),
+        ];
+        assert_eq!(
+            onboarding_choices(&details, &presets),
+            vec![
+                OnboardingChoice::Pal("riri".to_owned()),
+                OnboardingChoice::Preset("reviewer".to_owned()),
+                OnboardingChoice::Preset("researcher".to_owned()),
+            ]
+        );
+        // Three Pals fill the row; no presets offered.
+        let details = vec![
+            onboarding_pal("a", "A"),
+            onboarding_pal("b", "B"),
+            onboarding_pal("c", "C"),
+            onboarding_pal("d", "D"),
+        ];
+        assert_eq!(onboarding_choices(&details, &presets).len(), 3);
+        assert!(onboarding_choices(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn pick_seeds_like_v1_and_preset_keeps_about() {
+        let details = vec![onboarding_pal("riri", "Riri")];
+        let presets = vec![onboarding_preset("reviewer", "Reviewer")];
+        let mut form = OnboardingForm::open(&details, &presets);
+        assert_eq!(
+            form.selected,
+            Some(OnboardingChoice::Pal("riri".to_owned()))
+        );
+        assert_eq!(form.name.text, "Riri");
+        assert_eq!(form.about.text, "about Riri");
+        assert!(!form.memory);
+        form.pick(
+            &details,
+            &presets,
+            OnboardingChoice::Preset("reviewer".to_owned()),
+        );
+        assert_eq!(form.name.text, "Reviewer");
+        assert_eq!(form.about.text, "about Riri");
+        assert!(form.memory && form.tasks && form.automations && form.own_skills);
+        assert_eq!(form.display_name(&details, &presets), "Reviewer");
+        form.name = TextEdit::new("  ");
+        assert_eq!(form.display_name(&details, &presets), "Reviewer");
+        form.name = TextEdit::new(" Mine ");
+        assert_eq!(form.display_name(&details, &presets), "Mine");
     }
 
     #[test]

@@ -1728,6 +1728,7 @@ fn profile_page(
                     drawer.hue,
                     drawer.built_in.into(),
                     52.0,
+                    None,
                     t,
                 ))
                 .child(
@@ -4105,6 +4106,7 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
             drawer.hue,
             drawer.built_in.into(),
             36.0,
+            None,
             t,
         ))
         .child(
