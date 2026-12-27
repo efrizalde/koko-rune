@@ -22101,8 +22101,10 @@ mod tests {
         // $name token, Shift+Enter reads the body
         // in as editable text (front matter out),
         // and Send waits while the read runs.
-        let mut s = State::default();
-        s.new_chat = true;
+        let mut s = State {
+            new_chat: true,
+            ..State::default()
+        };
         let (commands_tx, _commands_rx) = std::sync::mpsc::channel();
         let (_events_tx, events_rx) = std::sync::mpsc::channel();
         s.client = Some(daemon::Handle {
