@@ -21475,6 +21475,11 @@ mod tests {
             s.projects[0].threads[0].interaction, 1,
             "wire mode rides row"
         );
+        // The m-studio row refuses named (remote open not
+        // wired); untagged, arriving names the chip.
+        s.select_thread(0);
+        assert_eq!(s.selected, 1, "remote refusal leaves selection");
+        s.projects[0].threads[0].machine_id = None;
         s.select_thread(0);
         assert_eq!(s.interaction, 1, "arriving thread names the chip");
         assert_eq!(s.last_seq, 41);

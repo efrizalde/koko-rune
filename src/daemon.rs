@@ -8016,22 +8016,6 @@ mod tests {
                 break;
             }
         }
-        // Federation: the online other member's lists are
-        // read over its relay and ride the next Lists.
-        loop {
-            match next(&handle) {
-                Event::Lists(lists) if !lists.remote.is_empty() => {
-                    assert_eq!(lists.remote.len(), 1);
-                    assert_eq!(lists.remote[0].machine_id, "m-remote");
-                    assert!(!lists.remote[0].offline);
-                    assert_eq!(lists.remote[0].projects[0].id, "p-remote");
-                    assert_eq!(lists.remote[0].threads[0].id, "t-remote");
-                    break;
-                }
-                Event::Lists(_) | Event::RemoteFeatures { .. } => {}
-                other => unreachable!("expected merged lists, got {other:?}"),
-            }
-        }
         handle
             .commands
             .send(Command::SetTarget(Box::new(TargetRequest {
@@ -10106,6 +10090,22 @@ mod tests {
         loop {
             if matches!(next(&handle), Event::Machines { .. }) {
                 break;
+            }
+        }
+        // Federation: the online other member's lists are
+        // read over its relay and ride the next Lists.
+        loop {
+            match next(&handle) {
+                Event::Lists(lists) if !lists.remote.is_empty() => {
+                    assert_eq!(lists.remote.len(), 1);
+                    assert_eq!(lists.remote[0].machine_id, "m-remote");
+                    assert!(!lists.remote[0].offline);
+                    assert_eq!(lists.remote[0].projects[0].id, "p-remote");
+                    assert_eq!(lists.remote[0].threads[0].id, "t-remote");
+                    break;
+                }
+                Event::Lists(_) | Event::RemoteFeatures { .. } => {}
+                other => unreachable!("expected merged lists, got {other:?}"),
             }
         }
         // Remote account list over the relay.
