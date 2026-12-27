@@ -3936,6 +3936,24 @@ impl Client<'_> {
                     let (patch, truncated) = parse_find_patch(&result);
                     DockData::CommentPatch { patch, truncated }
                 }),
+            DockFetch::DiffPatch {
+                thread_id,
+                source,
+                path,
+            } => self
+                .call_rpc(
+                    "threads.diff",
+                    json!({
+                        "thread_id": thread_id,
+                        "source": source.params(),
+                        "path": path,
+                        "include_patch": true,
+                    }),
+                )?
+                .map(|result| {
+                    let (patch, truncated) = parse_find_patch(&result);
+                    DockData::DiffPatch { patch, truncated }
+                }),
             DockFetch::History {
                 thread_id,
                 query,
