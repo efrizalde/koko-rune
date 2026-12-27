@@ -15783,7 +15783,7 @@ fn sidebar_menu_view(s: &State, t: Tokens) -> Option<El> {
         } else {
             t.text
         };
-        let mut item = row()
+        let mut item = rune::row()
             .key(row.key.to_owned())
             .role("menuitem")
             .label(row.label.clone())

@@ -1746,7 +1746,11 @@ fn parse_palette_result(call: &PaletteCall, value: &Value) -> Result<PaletteOutc
         | PaletteCall::Wake { .. }
         | PaletteCall::Archive { .. }
         | PaletteCall::Rename { .. }
-        | PaletteCall::Tags { .. } => Ok(PaletteOutcome::default()),
+        | PaletteCall::Tags { .. }
+        | PaletteCall::Pin { .. }
+        | PaletteCall::Reopen { .. }
+        | PaletteCall::RenameProject { .. }
+        | PaletteCall::RemoveProject { .. } => Ok(PaletteOutcome::default()),
         PaletteCall::CreateSpace { .. } | PaletteCall::UpdateSpace { .. } => {
             let space = parse_space(value)
                 .or_else(|| value.get("space").and_then(parse_space))
