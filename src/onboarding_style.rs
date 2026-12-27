@@ -277,7 +277,9 @@ pub(crate) fn style_scene(s: &State, t: Tokens) -> El {
                     t,
                     |s: &mut State, i: usize| {
                         s.settings.diff_layout_split = i.min(1) == 1;
-                        s.dock.set_diff_layout_default(s.settings.diff_layout_split);
+                        s.dock.set_diff_layout_default(crate::settings::On::from(
+                            s.settings.diff_layout_split,
+                        ));
                     },
                 )),
         );
@@ -897,8 +899,10 @@ mod tests {
 
     #[test]
     fn backdrop_picks_write_the_background_store() {
-        let mut s = State::default();
-        s.mode = crate::Mode::Dark;
+        let mut s = State {
+            mode: crate::Mode::Dark,
+            ..State::default()
+        };
         // Gradient: first dark preset at window scope.
         apply_backdrop(&mut s, 1);
         let bg = s.settings.backgrounds.get(Variant::Dark);

@@ -3687,12 +3687,12 @@ impl Dock {
     /// object first so sibling choices survive, then
     /// applies + persists through the same store the
     /// display menu writes.
-    pub(crate) fn set_diff_layout_default(&mut self, split: bool) {
+    pub(crate) fn set_diff_layout_default(&mut self, split: crate::settings::On) {
         if !self.seeded {
             self.load_diff_settings();
         }
         self.set_diff_settings(DiffSettings {
-            layout_split: split,
+            layout_split: split == crate::settings::On::Yes,
             ..self.diff_settings
         });
     }
@@ -12391,14 +12391,14 @@ mod tests {
         // real device prefs are never read or written.
         dock.seeded = true;
         dock.diff_settings_path = None;
-        dock.set_diff_layout_default(true);
+        dock.set_diff_layout_default(crate::settings::On::Yes);
         assert!(dock.diff_settings.layout_split);
         // Sibling choices survive the layout-only pick.
         dock.set_diff_settings(DiffSettings {
             word_diff: true,
             ..dock.diff_settings
         });
-        dock.set_diff_layout_default(false);
+        dock.set_diff_layout_default(crate::settings::On::No);
         assert!(!dock.diff_settings.layout_split);
         assert!(dock.diff_settings.word_diff);
     }
