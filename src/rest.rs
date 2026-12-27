@@ -15714,11 +15714,10 @@ fn move_project_at(s: &mut State, pi: usize, offset: i32) {
         let Some(at) = visible.iter().position(|kept| *kept == pi) else {
             return;
         };
-        let to = at as i32 + offset;
-        if to < 0 || to as usize >= visible.len() {
+        let Some(to) = stepped(at, offset, visible.len()) else {
             return;
-        }
-        let other = visible[to as usize];
+        };
+        let other = visible[to];
         let selected_id = s.thread_at(s.selected).map(|th| th.id.clone());
         s.projects.swap(pi, other);
         if let Some(tid) = selected_id.filter(|tid| !tid.is_empty())
@@ -15747,18 +15746,15 @@ fn move_project_at(s: &mut State, pi: usize, offset: i32) {
         .iter()
         .filter(|p| in_space.contains(&p.id) && !saved.contains(&p.id))
         .collect();
-    rest.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    rest.sort_by_key(|p| p.name.to_lowercase());
     order.extend(rest.iter().map(|p| p.id.clone()));
     let Some(from) = order.iter().position(|kept| kept == &id) else {
         return;
     };
-    let to = from as i32 + offset;
-    if to < 0 || to as usize >= order.len() {
+    let Some(to) = stepped(from, offset, order.len()) else {
         return;
-    }
-    order.remove(from);
-    order.insert(to as usize, id);
-    s.projects_ui.project_order = order;
+    };
+    s.projects_ui.project_order = crate::projects::move_project_order(&order, &order, &id, to);
     resort_projects(s);
 }
 
@@ -15788,13 +15784,12 @@ fn move_space_at(s: &mut State, space_id: &str, offset: i32) {
     let Some(from) = ids.iter().position(|id| id == space_id) else {
         return;
     };
-    let to = from as i32 + offset;
-    if to < 0 || to as usize >= ids.len() {
+    let Some(to) = stepped(from, offset, ids.len()) else {
         return;
-    }
+    };
     let mut next = ids.clone();
-    next.swap(from, to as usize);
-    s.rest.spaces.swap(from, to as usize);
+    next.swap(from, to);
+    s.rest.spaces.swap(from, to);
     if s.client.is_some() {
         // Coalesce a queued reorder: the latest
         // order wins, rollback stays the original.
