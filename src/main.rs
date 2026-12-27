@@ -578,6 +578,7 @@ glyphs! {
     PANEL = r#"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M9 3v18" stroke="currentColor" stroke-width="2"/>"#;
     CHEV_D = r#"<path d="m5.5 9.5 6.5 6.5 6.5-6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SEARCH = r##"<circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m20 20-4.3-4.3" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
+    EYE = r#"<path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7-9.5-7-9.5-7Z" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2.1"/>"#;
     TARGET = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="12" cy="12" r="4.5" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/>"#;
     MAIL = r#"<rect x="3" y="5.5" width="18" height="13" rx="2" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1"/><path d="m4 7 8 6 8-6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     // Lucide at-sign (v1 mentionJump).
@@ -12820,6 +12821,79 @@ fn account_terminal_el(s: &State, t: Tokens) -> El {
 /// someone-else + error + summary. Footer Cancel (and
 /// Skip on a queue) left of the primary; close X
 /// cancels a running sign-in (features).
+/// Problem-detail disclosure (v1 `useDetails`): ghost
+/// Show/Hide details toggle; open paints the technical
+/// text in a mono box with a copy button. Detail is
+/// daemon words, never a secret value.
+fn account_problem_details(detail: &str, open: settings::On, key: &str, t: Tokens) -> El {
+    let open = open == settings::On::Yes;
+    let mut col = col().gap(6.0).items_start().w_full().child(
+        row()
+            .key(format!("{key}-details"))
+            .role("button")
+            .label(if open { "Hide details" } else { "Show details" })
+            .a11y_selected(open)
+            .h(26.0)
+            .items_center()
+            .px(8.0)
+            .radius(7.0)
+            .hover(t.wash(0.05))
+            .on_press(|s: &mut State| {
+                if let Some(sheet) = &mut s.features.account_sheet {
+                    sheet.details_open = !sheet.details_open;
+                }
+            })
+            .child(label(
+                if open { "Hide details" } else { "Show details" },
+                12.5,
+                500.0,
+                t.dim(0.75),
+            )),
+    );
+    if open {
+        let copy = detail.to_owned();
+        col = col.child(
+            row()
+                .key(format!("{key}-detail"))
+                .gap(8.0)
+                .items_start()
+                .w_full()
+                .padding(8.0)
+                .radius(9.0)
+                .fill(t.wash(if t.dark { 0.05 } else { 0.03 }))
+                .border(1.0, t.wash(0.10))
+                .child(
+                    label(detail, 12.0, 400.0, t.dim(0.8))
+                        .font(font(12.0, 400.0).mono().lh(18.0))
+                        .wrap()
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(
+                    row()
+                        .key(format!("{key}-copy"))
+                        .role("button")
+                        .label("Copy details")
+                        .h(24.0)
+                        .items_center()
+                        .px(8.0)
+                        .radius(6.0)
+                        .hover(t.wash(0.06))
+                        .on_press(move |_s: &mut State, tx: &mut Tx| {
+                            tx.copy_then(copy.clone(), |s: &mut State, result, _| {
+                                s.rest.notice = Some(match result {
+                                    Ok(()) => "Copied".to_owned(),
+                                    Err(err) => format!("Copy failed: {err}"),
+                                });
+                            });
+                        })
+                        .child(label("Copy", 12.0, 500.0, t.dim(0.75))),
+                ),
+        );
+    }
+    col
+}
+
 fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
     let sheet = s.features.account_sheet.as_ref()?;
     let kind = sheet.kind.clone().unwrap_or_default();
@@ -13179,6 +13253,14 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
             )
             .child(title(&head, true))
             .child(desc(&message, true).key("account-error"));
+        if let Some(detail) = login.and_then(|login| login.problem_detail.clone()) {
+            body = body.child(account_problem_details(
+                &detail,
+                sheet.details_open.into(),
+                "account-error",
+                t,
+            ));
+        }
         if sheet.lost.is_none()
             && !sheet.legacy
             && login.is_some_and(|login| login.mode != "terminal")
@@ -13562,15 +13644,63 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
                         500.0,
                         t.dim(0.8),
                     ))
-                    .child(usage_text_field(
-                        "account-folder",
-                        "Folder",
-                        &s.features.account_folder,
-                        placeholder,
-                        None,
-                        t,
-                        |s: &mut State| &mut s.features.account_folder,
-                    ))
+                    .child({
+                        // v1 PickStep: Choose… beside the
+                        // field, local machine only (a
+                        // native panel cannot pick a folder
+                        // on another machine).
+                        let field = usage_text_field(
+                            "account-folder",
+                            "Folder",
+                            &s.features.account_folder,
+                            placeholder,
+                            None,
+                            t,
+                            |s: &mut State| &mut s.features.account_folder,
+                        );
+                        if sheet.several() {
+                            field
+                        } else {
+                            row()
+                                .gap(8.0)
+                                .items_end()
+                                .child(field.grow(1.0).shrink())
+                                .child(
+                                    row()
+                                        .key("account-choose-folder")
+                                        .role("button")
+                                        .label("Choose\u{2026}")
+                                        .h(30.0)
+                                        .items_center()
+                                        .px(12.0)
+                                        .radius(8.0)
+                                        .fill(t.wash(0.05))
+                                        .hover(t.wash(0.09))
+                                        .on_press(|_s: &mut State, tx: &mut Tx| {
+                                            let options = rune::FileDialogOptions {
+                                                title: "Choose a folder".into(),
+                                                ..Default::default()
+                                            };
+                                            tx.open_folder(options, |s: &mut State, result, _| {
+                                                match result {
+                                                    Ok(Some(path)) => {
+                                                        s.features.account_folder = TextEdit::new(
+                                                            path.to_string_lossy().into_owned(),
+                                                        );
+                                                    }
+                                                    Ok(None) => {}
+                                                    Err(err) => {
+                                                        s.rest.notice = Some(format!(
+                                                            "Folder picker failed: {err}"
+                                                        ));
+                                                    }
+                                                }
+                                            });
+                                        })
+                                        .child(label("Choose\u{2026}", 13.0, 500.0, t.text)),
+                                )
+                        }
+                    })
                     .child(desc(
                         "Koko uses the sign-in already saved in this folder and never deletes it.",
                         false,
@@ -13810,15 +13940,62 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
                     ),
             );
         }
-        body = body.child(usage_text_field(
-            "account-code",
-            "Code from the page",
-            &s.features.account_code,
-            "Paste code",
-            None,
-            t,
-            |s: &mut State| &mut s.features.account_code,
-        ));
+        {
+            // v1 PasteStep: secure field, eye toggle
+            // (account-code-toggle) shows the code.
+            let shown = sheet.code_shown;
+            let mut input = text_input(&s.features.account_code, font(13.5, 400.0).mono())
+                .single_line()
+                .key("account-code")
+                .label("Code")
+                .color(t.text)
+                .placeholder("Paste code".to_owned(), t.dim(0.36))
+                .on_edit(|s: &mut State| &mut s.features.account_code)
+                .on_submit(|s: &mut State, _: &mut Tx| {
+                    s.features.account_sheet_submit_code();
+                })
+                .padding(9.0)
+                .radius(9.0)
+                .fill(t.wash(if t.dark { 0.05 } else { 0.03 }))
+                .border(1.0, t.wash(0.10))
+                .grow(1.0)
+                .shrink();
+            if !shown {
+                input = input.secure();
+            }
+            body = body.child(
+                col()
+                    .gap(4.0)
+                    .child(label("Code from the page", 11.0, 400.0, t.dim(0.62)))
+                    .child(
+                        row().gap(8.0).items_center().child(input).child(
+                            el().key("account-code-toggle")
+                                .role("button")
+                                .label(if shown { "Hide code" } else { "Show code" })
+                                .a11y_selected(shown)
+                                .size(30.0, 30.0)
+                                .radius(8.0)
+                                .center()
+                                .fill(if shown {
+                                    t.wash(0.08)
+                                } else {
+                                    Color::TRANSPARENT
+                                })
+                                .hover(t.wash(0.05))
+                                .on_press(|s: &mut State| {
+                                    if let Some(sheet) = &mut s.features.account_sheet {
+                                        sheet.code_shown = !sheet.code_shown;
+                                    }
+                                })
+                                .child(icon(&EYE, 16.0).color(if shown {
+                                    t.text
+                                } else {
+                                    t.dim(0.62)
+                                })),
+                        ),
+                    ),
+            );
+        }
         if sheet.code_state == "wrong" {
             body = body.child(
                 label(
@@ -13830,6 +14007,14 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
                 .font(font(13.0, 400.0).lh(19.0))
                 .wrap(),
             );
+            if let Some(detail) = login.problem_detail.clone() {
+                body = body.child(account_problem_details(
+                    &detail,
+                    sheet.details_open.into(),
+                    "account-code-problem",
+                    t,
+                ));
+            }
         }
         if sheet.code_state == "unsent" {
             body = body.child(label(
