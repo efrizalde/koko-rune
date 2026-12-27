@@ -2454,32 +2454,32 @@ mod dialog_tests {
             count,
             shown,
         };
-        fn spoken(
-            loaded: bool,
-            failed: bool,
-            scope: &str,
-            sections: &[NotesPaneSection<'_>],
-        ) -> String {
-            notes_pane_spoken(NotesPane {
-                loaded,
-                failed,
-                scope,
-                sections,
-            })
+        macro_rules! spoken {
+            ($loaded:expr, $failed:expr, $scope:expr, $sections:expr $(,)?) => {
+                notes_pane_spoken(NotesPane {
+                    loaded: $loaded,
+                    failed: $failed,
+                    scope: $scope,
+                    sections: $sections,
+                })
+            };
         }
-        assert_eq!(spoken(false, false, "Koko", &[]), "");
-        assert_eq!(spoken(false, false, "Koko", &[section("Recent", 2, 2)]), "");
-        assert_eq!(spoken(true, true, "Koko", &[section("Pinned", 0, 0)]), "");
+        assert_eq!(spoken!(false, false, "Koko", &[]), "");
         assert_eq!(
-            spoken(true, false, "Global", &[]),
+            spoken!(false, false, "Koko", &[section("Recent", 2, 2)]),
+            ""
+        );
+        assert_eq!(spoken!(true, true, "Koko", &[section("Pinned", 0, 0)]), "");
+        assert_eq!(
+            spoken!(true, false, "Global", &[]),
             "No other notes for Global."
         );
         assert_eq!(
-            spoken(true, false, "Koko", &[section("Recent", 1, 1)]),
+            spoken!(true, false, "Koko", &[section("Recent", 1, 1)]),
             "1 other note for Koko. Recent 1."
         );
         assert_eq!(
-            spoken(
+            spoken!(
                 true,
                 false,
                 "Koko",
@@ -2492,7 +2492,7 @@ mod dialog_tests {
             "5 other notes for Koko. Pinned 2, Decisions 3."
         );
         assert_eq!(
-            spoken(
+            spoken!(
                 true,
                 false,
                 "Koko",
@@ -2501,7 +2501,7 @@ mod dialog_tests {
             "62 other notes for Koko. Showing 50 of 62. Pinned 10, Recent 52."
         );
         assert_eq!(
-            spoken(true, true, "Koko", &[section("Recent", 2, 2)]),
+            spoken!(true, true, "Koko", &[section("Recent", 2, 2)]),
             "2 other notes for Koko. Recent 2."
         );
         // A category entirely past the cap still names its
@@ -2524,7 +2524,7 @@ mod dialog_tests {
             ]
         );
         assert_eq!(
-            spoken(true, false, "Koko", &sections),
+            spoken!(true, false, "Koko", &sections),
             "60 other notes for Koko. Showing 50 of 60. Decisions 5, Other 55."
         );
         // Uncategorized alone keeps Recent; pinned whole
@@ -2532,7 +2532,7 @@ mod dialog_tests {
         let sections =
             notes_pane_spoken_sections((10, 8), &[group("other", "Other", 52)], &[("other", 42)]);
         assert_eq!(
-            spoken(true, false, "Koko", &sections),
+            spoken!(true, false, "Koko", &sections),
             "62 other notes for Koko. Showing 50 of 62. Pinned 10, Recent 52."
         );
         // Identical thread ids on different machines refill.
@@ -2573,7 +2573,7 @@ mod dialog_tests {
                 error: None,
                 blocked: true
             }),
-            sending.unwrap()
+            "Sending the build failure to a new conversation."
         );
         assert_eq!(
             fix_popover_spoken(FixPopover {
@@ -2707,5 +2707,15 @@ mod dialog_tests {
         assert_eq!(sends.claim(other, "second").as_deref(), Some("thread-4"));
         sends.unmount(id, "first");
         sends.unmount(other, "second");
+
+        // Clearing a settled failure drops line and speaker.
+        let id = "project:run:job-clear";
+        sends.mount(id, "first");
+        assert!(sends.begin(id, "first", "Sending.", "new"));
+        sends.fail(id, "Could not send the failure.");
+        sends.clear_error(id);
+        assert_eq!(sends.get(id).error, None);
+        assert_eq!(sends.get(id).error_speaker, None);
+        sends.unmount(id, "first");
     }
 }
