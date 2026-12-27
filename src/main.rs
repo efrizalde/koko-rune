@@ -58,6 +58,7 @@ mod file_preview;
 mod front_matter;
 mod gargantua;
 mod gargantua_paint;
+mod image_viewer;
 mod keybindings;
 mod machines_rpc;
 mod markdown_preview;
@@ -1853,6 +1854,48 @@ fn current_thread_id(s: &State) -> String {
         selected_thread_id(s)
     } else {
         s.open_thread.clone()
+    }
+}
+
+/// Send one viewer fetch to the daemon client; a
+/// missing client settles the viewer as a transport
+/// failure at once (v1 status 0), never a spinner
+/// that never ends.
+pub(crate) fn send_image_fetch(s: &mut State, fetch: image_viewer::Fetch) {
+    let sent = s.client.as_ref().is_some_and(|client| {
+        client
+            .commands
+            .send(daemon::Command::ImageFetch(Box::new(fetch.clone())))
+            .is_ok()
+    });
+    if !sent
+        && let Some(viewer) = &mut s.image_viewer
+        && viewer.wants(&fetch)
+    {
+        drop(viewer.settle(Err(0)));
+    }
+}
+
+/// Open the read-image viewer for one member row
+/// (v1 file-chip press): the open thread's machine
+/// serves it; seeded rows carry no daemon thread,
+/// so they never open.
+pub(crate) fn open_image_read(s: &mut State, read: transcript::ImageRead) {
+    let thread_id = current_thread_id(s);
+    if thread_id.is_empty() {
+        return;
+    }
+    let machine = s
+        .projects
+        .iter()
+        .flat_map(|p| p.threads.iter())
+        .chain(s.recents.iter())
+        .find(|th| th.id == thread_id)
+        .and_then(|th| th.machine_id.clone());
+    let (viewer, fetch) = image_viewer::Viewer::open(&read, thread_id, machine);
+    s.image_viewer = Some(viewer);
+    if let Some(fetch) = fetch {
+        send_image_fetch(s, fetch);
     }
 }
 
@@ -4187,6 +4230,9 @@ struct State {
     /// Silence-notice Stop sent, awaiting its settle
     /// (v1 "Stopping…"); cleared on settle/error.
     stopping: bool,
+    /// Open read-image viewer (v1 `ImageViewer`);
+    /// `None` = closed. Seeded scenes never open it.
+    image_viewer: Option<image_viewer::Viewer>,
     /// Epoch ms stamped by poll while a turn is live, so
     /// "Working for {elapsed}" ticks once a second.
     live_epoch_ms: i64,
@@ -4432,6 +4478,7 @@ impl Default for State {
             hover_turn: None,
             checklist_open: false,
             stopping: false,
+            image_viewer: None,
             live_epoch_ms: 0,
             orbit_ms: 0.0,
             steered_ids: Vec::new(),
@@ -5571,6 +5618,18 @@ impl State {
                     .apply_export_fetch(&thread_id, &export_id, result)
                 {
                     self.rest.notice = Some(notice);
+                }
+            }
+            daemon::Event::ImageFetched { fetch, result } => {
+                // Only the viewer still waiting on this
+                // exact fetch takes the answer; a closed
+                // or reopened viewer drops it.
+                let fallback = match &mut self.image_viewer {
+                    Some(viewer) if viewer.wants(&fetch) => viewer.settle(result),
+                    _ => None,
+                };
+                if let Some(fallback) = fallback {
+                    send_image_fetch(self, fallback);
                 }
             }
             daemon::Event::UploadSettled { key, result } => {
@@ -16727,6 +16786,13 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .h_full()
         .fill(t.frame)
         .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
+            // Image viewer: Escape closes it first
+            // (v1 ImageViewer keyboard close), never
+            // stopping the turn behind it.
+            if ev.key == Key::Escape && s.image_viewer.is_some() {
+                s.image_viewer = None;
+                return true;
+            }
             // New Pal dialog: Escape closes it (v1 Dialog).
             if ev.key == Key::Escape && s.features.report.is_some() {
                 s.features.close_report();
@@ -16942,6 +17008,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         root = root.child(overlay);
     }
     if let Some(overlay) = whats_new::overlay(s, t) {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = image_viewer::overlay(s, t) {
         root = root.child(overlay);
     }
     if let Some(notice) = notice_pill(s, t) {

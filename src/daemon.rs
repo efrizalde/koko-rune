@@ -743,6 +743,15 @@ pub enum Event {
         /// ZIP bytes, or the failure line.
         result: Result<Vec<u8>, String>,
     },
+    /// A viewer image fetch settled (`GET
+    /// /threads/{id}/image` or `/assets/{id}`):
+    /// bytes, or the HTTP status (0 = transport).
+    ImageFetched {
+        /// The fetch that settled (stale-drop key).
+        fetch: Box<crate::image_viewer::Fetch>,
+        /// Image bytes, or the failure status.
+        result: Result<Vec<u8>, u16>,
+    },
     /// A thread's resolved target: `threads.target.get` on
     /// open (`from_set` false) or the `threads.target.set`
     /// settle (`from_set` true), or the failure line.
@@ -999,6 +1008,9 @@ pub enum Command {
     /// Fetch one built thread export (`GET
     /// /exports/{id}`; v1 ExportThread Save).
     ExportFetch(Box<crate::export_thread::Fetch>),
+    /// Fetch one viewer image (`GET
+    /// /threads/{id}/image` / `/assets/{id}`).
+    ImageFetch(Box<crate::image_viewer::Fetch>),
     /// Switch model/effort inside an existing thread
     /// (`threads.target.set`).
     SetTarget(Box<TargetRequest>),
@@ -3867,6 +3879,44 @@ impl Client<'_> {
                     }),
                 }
             }
+            Command::ImageFetch(fetch) => {
+                // Same relay-grant + own-thread shape
+                // as the export fetch: a slow image
+                // must not stall the WS event loop.
+                let grant = match &fetch.machine {
+                    None => Ok(None),
+                    Some(machine) => match self.call_rpc(
+                        "network.client_grant",
+                        json!({ "machine_id": machine, "device_id": "koko-rune-desktop" }),
+                    )? {
+                        Ok(value) => value
+                            .get("token")
+                            .and_then(Value::as_str)
+                            .filter(|token| !token.is_empty())
+                            .map(|token| Some(token.to_owned()))
+                            .ok_or_else(|| {
+                                "the local daemon minted no grant for that machine".to_owned()
+                            }),
+                        Err(reason) => Err(reason),
+                    },
+                };
+                match grant {
+                    Ok(grant) => {
+                        let endpoint = self.endpoint.clone();
+                        let events = self.events.clone();
+                        let waker = self.waker.clone();
+                        std::thread::spawn(move || {
+                            let result = fetch_image(&endpoint, &fetch, grant.as_deref());
+                            let _ = emit(&events, &waker, Event::ImageFetched { fetch, result });
+                        });
+                        Ok(())
+                    }
+                    Err(_) => self.post(Event::ImageFetched {
+                        fetch,
+                        result: Err(0),
+                    }),
+                }
+            }
             Command::SetTarget(req) => {
                 self.in_flight = Some(InFlight::Target(req.thread_id.clone()));
                 let answered = self.call_rpc("threads.target.set", target_params(&req))?;
@@ -4948,6 +4998,106 @@ fn fetch_export(
     head.push_str("Connection: close\r\n\r\n");
     let raw = http_exchange(&target, "export", head.as_bytes())?;
     parse_export_response(&raw)
+}
+
+/// `GET /threads/{id}/image?path=…` (the original,
+/// no `preview` flag: the viewer shows it whole)
+/// or `GET /assets/{id}` for a stored result, on
+/// the thread's machine (v1 `threadImageUrl` /
+/// asset source; relay shape as the export fetch).
+/// Failure is the HTTP status alone (0 = transport)
+/// so the viewer paints v1 `imageFailure` words.
+fn fetch_image(
+    endpoint: &Endpoint,
+    fetch: &crate::image_viewer::Fetch,
+    grant: Option<&str>,
+) -> Result<Vec<u8>, u16> {
+    let route = if fetch.asset.is_empty() {
+        // v1 reference(): <…> destinations unwrapped.
+        let path = fetch
+            .path
+            .strip_prefix('<')
+            .and_then(|rest| rest.strip_suffix('>'))
+            .unwrap_or(&fetch.path);
+        format!(
+            "/threads/{}/image?path={}",
+            percent_encode(&fetch.thread_id),
+            percent_encode(path)
+        )
+    } else {
+        format!("/assets/{}", percent_encode(&fetch.asset))
+    };
+    let suffix = match (&fetch.machine, grant) {
+        (Some(machine), Some(_)) => {
+            format!("/relay/{}/http{route}", percent_encode(machine))
+        }
+        (Some(_), None) => return Err(0),
+        (None, _) => route,
+    };
+    let target = http_target(&endpoint.ws_url, &suffix).map_err(|_| 0u16)?;
+    let mut head = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n",
+        target.path,
+        target.host_header,
+        grant.unwrap_or(&endpoint.token),
+    );
+    if grant.is_some() {
+        head.push_str(&format!("x-koko-relay-auth: Bearer {}\r\n", endpoint.token));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    let raw = http_exchange(&target, "image", head.as_bytes()).map_err(|_| 0u16)?;
+    parse_image_response(&raw)
+}
+
+/// Parses the image response: 2xx with an `image/*`
+/// body is the picture (chunked decoded, short
+/// body refused); anything else is its status,
+/// a non-image 2xx is v1's 415.
+fn parse_image_response(raw: &[u8]) -> Result<Vec<u8>, u16> {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or(0u16)?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or(0u16)?;
+    if !(200..300).contains(&status) {
+        return Err(status);
+    }
+    let media = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-type")
+            .then(|| value.trim().split(';').next().unwrap_or_default().trim())
+    });
+    if !media.is_some_and(|media| media.to_ascii_lowercase().starts_with("image/")) {
+        return Err(415);
+    }
+    let mut body = &raw[split + 4..];
+    let chunked = head.lines().any(|line| {
+        line.to_ascii_lowercase().starts_with("transfer-encoding:") && line.contains("chunked")
+    });
+    let decoded;
+    if chunked {
+        decoded = decode_chunked(body).ok_or(0u16)?;
+        body = &decoded;
+    }
+    let declared = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())?
+    });
+    if let Some(declared) = declared {
+        if body.len() < declared {
+            return Err(0);
+        }
+        body = &body[..declared];
+    }
+    if body.is_empty() {
+        return Err(415);
+    }
+    Ok(body.to_vec())
 }
 
 /// One HTTP/1.1 request/response on the daemon origin.
@@ -6517,6 +6667,78 @@ mod tests {
             )
             .unwrap(),
             b"PK"
+        );
+    }
+
+    #[test]
+    fn image_fetch_route_and_status_parse() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                drop(stream.set_read_timeout(Some(Duration::from_secs(5))));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                if let Ok(n) = stream.read(&mut buf) {
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                seen.push(String::from_utf8_lossy(&raw).into_owned());
+                drop(stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 3\r\nConnection: close\r\n\r\nPNG",
+                ));
+            }
+            seen
+        });
+        let endpoint = Endpoint {
+            ws_url: format!("ws://{addr}/ws"),
+            token: "tok".into(),
+        };
+        let file = crate::image_viewer::Fetch {
+            thread_id: "t 1".into(),
+            machine: None,
+            path: "/w/my shot.png".into(),
+            asset: String::new(),
+        };
+        assert_eq!(fetch_image(&endpoint, &file, None).unwrap(), b"PNG");
+        let asset = crate::image_viewer::Fetch {
+            path: "/w/my shot.png".into(),
+            asset: "abc123".into(),
+            ..file
+        };
+        assert_eq!(fetch_image(&endpoint, &asset, None).unwrap(), b"PNG");
+        let seen = server.join().unwrap();
+        assert!(
+            seen[0].starts_with("GET /threads/t%201/image?path=%2Fw%2Fmy%20shot.png HTTP/1.1"),
+            "{}",
+            seen[0]
+        );
+        assert!(
+            seen[1].starts_with("GET /assets/abc123 HTTP/1.1"),
+            "{}",
+            seen[1]
+        );
+        // Status passthrough for v1 failure words;
+        // non-image and truncated bodies refused.
+        assert_eq!(parse_image_response(b"HTTP/1.1 404 No\r\n\r\n"), Err(404));
+        assert_eq!(
+            parse_image_response(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\nx"),
+            Err(415)
+        );
+        assert_eq!(
+            parse_image_response(
+                b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 9\r\n\r\nPNG"
+            ),
+            Err(0)
+        );
+        assert_eq!(
+            parse_image_response(
+                b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg; charset=binary\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nJPG\r\n0\r\n\r\n"
+            )
+            .unwrap(),
+            b"JPG"
         );
     }
 
