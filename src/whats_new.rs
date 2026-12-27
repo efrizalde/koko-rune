@@ -1,8 +1,10 @@
-//! What's new banner/dialog (v1 `9f61367` v0.5.1,
+//! What's new banner/dialog (v1 `a29d4c6` v0.5.2,
 //! `platform/WhatsNew.tsx` + `platform/whatsNew.ts` +
 //! `platform/releaseHistory.ts`): the one-time dialog
-//! after an update — for 0.5.1, Pals taking a message
-//! at any time (0.5.0 was "Koko Pals arrive")
+//! after an update — for 0.5.2, clone into a project,
+//! Storage worktrees, sidebar worktree groups and
+//! spoken dialog/card/action results (0.5.1 was Pals
+//! taking a message at any time)
 //! announcement — over the Gargantua banner artwork
 //! (`platform/UpdateSurface.tsx` `ReleaseArtwork` /
 //! `ArtworkClose`), plus Settings > About release
@@ -31,8 +33,8 @@
 //!
 //! Owed, named: the update surface proper (rail badge,
 //! announcement card, details dialog —
-//! `platform/update.ts` state has no rune seam yet),
-//! NetworkIntro, and the artwork scrim/logo radial
+//! `platform/update.ts` state has no rune seam yet)
+//! and the artwork scrim/logo radial
 //! (banner + logo paint; the radial scrim SVG does
 //! not). Settings > About's Koko row paints
 //! `APP_VERSION` (r42), not the crate version.
@@ -64,7 +66,7 @@ static CHEVRON: Icon = glyph(
 pub(crate) const SEEN_KEY: &str = "koko.whatsNew.seenVersion";
 /// The running release (v1 `desktopVersion`): rune
 /// tracks the v1 release it ports; bump with the pin.
-pub(crate) const APP_VERSION: &str = "0.5.1";
+pub(crate) const APP_VERSION: &str = "0.5.2";
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ReleaseLink {
@@ -818,22 +820,28 @@ mod tests {
     }
 
     #[test]
-    fn bundled_history_is_pals_release_first() {
+    fn bundled_history_is_clone_release_first() {
         let h = history();
         assert_eq!(h.first().map(|e| e.version.as_str()), Some(APP_VERSION));
         let first = &h[0];
         assert!(
             first
                 .summary
-                .starts_with("Pals can take a message at any time")
+                .starts_with("Clone a repository straight into a new project")
         );
         assert_eq!(
             eyebrow(first),
-            "What\u{2019}s new \u{b7} v0.5.1 \u{b7} Dec 27, 2026"
+            "What\u{2019}s new \u{b7} v0.5.2 \u{b7} Dec 27, 2026"
         );
-        // 0.5.0 stays in history, second.
-        assert_eq!(h.get(1).map(|e| e.version.as_str()), Some("0.5.0"));
-        assert!(h[1].summary.starts_with("Koko Pals arrive"));
+        // 0.5.1 stays in history, second; an upgrade
+        // from it shows the 0.5.2 notes exactly once.
+        assert_eq!(h.get(1).map(|e| e.version.as_str()), Some("0.5.1"));
+        assert!(h[1].summary.starts_with("Pals can take a message"));
+        let prefs = serde_json::json!({ SEEN_KEY: "0.5.1" });
+        assert!(matches!(
+            decide(APP_VERSION, Some(&prefs), h),
+            Decision::Show(entry) if entry.version == "0.5.2"
+        ));
         assert_eq!(format_release_date("2026-01-05"), "Jan 5, 2026");
         assert_eq!(format_release_date("junk"), "junk");
     }

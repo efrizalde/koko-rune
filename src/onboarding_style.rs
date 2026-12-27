@@ -1,12 +1,14 @@
 //! Style + connect scenes (v1 StyleScene.tsx +
 //! ConnectScene.tsx; paint at 04b022b, pick stores at
-//! 7d6028d: every style pick writes the real v1 store
-//! live — background config, `koko.iconSet`,
-//! `motion.iconAnimation`, `composer.shape`,
-//! `transcript.density`, `diff.settings.layout`).
+//! 7d6028d, sidebar-view pick + real composer-shape
+//! preview at a29d4c6: every style pick writes the
+//! real v1 store live — background config,
+//! `koko.iconSet`, `motion.iconAnimation`,
+//! `composer.shape`, `transcript.density`,
+//! `diff.settings.layout`, nav `sidebarView`).
 use crate::orbital::agent_ready;
 
-use rune::{El, col, el, icon, row};
+use rune::{El, Icon, col, el, icon, row};
 
 use crate::onboarding::{
     HOME_G, Selected, brand, card_bg, finish, go, scene_header, step_bar, step_footer,
@@ -14,7 +16,7 @@ use crate::onboarding::{
 };
 use crate::rest::segmented;
 use crate::settings::{On, switch};
-use crate::{AGENTS, MARK, State, Tokens, hue, label};
+use crate::{AGENTS, MARK, State, Tokens, glyph, hue, label};
 
 // ── Style ────────────────────────────────────────────
 
@@ -28,6 +30,27 @@ const CURATED: [&str; 8] = [
     "dracula",
     "linear",
 ];
+
+static PLUS_P: Icon = glyph(
+    "onboarding-preview-plus",
+    r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#,
+);
+static SEND_P: Icon = glyph(
+    "onboarding-preview-send",
+    r#"<path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static LOCK_P: Icon = glyph(
+    "onboarding-preview-lock",
+    r#"<rect x="4.5" y="10.5" width="15" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
+);
+static CHAT_P: Icon = glyph(
+    "onboarding-preview-chat",
+    r#"<path d="M4 4h16a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H9l-5 4V5a1 1 0 0 1 1-1Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"#,
+);
+static STASH_P: Icon = glyph(
+    "onboarding-preview-stash",
+    r#"<path d="M4 8h16v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M3 4h18v4H3Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M10 12h4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
+);
 
 fn chip(
     key: String,
@@ -219,6 +242,29 @@ pub(crate) fn style_scene(s: &State, t: Tokens) -> El {
         .radius(12.0)
         .fill(card_bg(t))
         .border(1.0, t.wash(0.08))
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(label("Sidebar view", 12.5, 500.0, t.text).grow(1.0))
+                .child(segmented(
+                    "onboarding-sidebar-view",
+                    &["Projects".to_owned(), "Activity".to_owned()],
+                    usize::from(s.projects_ui.view == crate::projects::View::Activity),
+                    t,
+                    |s: &mut State, i: usize| {
+                        // v1 nav `sidebarView` (session nav
+                        // state, not a device pref): the
+                        // pick is the sidebar's own view.
+                        s.projects_ui.view = if i.min(1) == 1 {
+                            crate::projects::View::Activity
+                        } else {
+                            crate::projects::View::Projects
+                        };
+                    },
+                )),
+        )
+        .child(el().h(1.0).fill(t.border_light()))
         .child(
             row()
                 .items_center()
@@ -472,9 +518,11 @@ pub(crate) fn apply_backdrop_image(s: &mut State, source: &std::path::Path) {
 }
 
 /// Miniature workbench preview (v1 LiveWorkbenchPreview,
-/// simplified paint, same copy).
+/// simplified paint, same copy; sidebar labels follow
+/// the sidebar-view pick and the composer draws the
+/// real shape at miniature scale, a29d4c6).
 fn live_preview(s: &State, t: Tokens) -> El {
-    let _ = s;
+    let activity = s.projects_ui.view == crate::projects::View::Activity;
     row()
         .key("onboarding-live-workbench")
         .w(640.0)
@@ -488,11 +536,26 @@ fn live_preview(s: &State, t: Tokens) -> El {
                 .gap(6.0)
                 .padding(14.0)
                 .fill(t.wash(0.03))
-                .child(label("PROJECTS", 9.5, 700.0, t.dim(0.45)))
-                .child(label("koko", 11.5, 600.0, t.text))
+                .child(label(
+                    if activity { "ACTIVITY" } else { "PROJECTS" },
+                    9.5,
+                    700.0,
+                    t.dim(0.45),
+                ))
+                .child(label(
+                    if activity { "Working" } else { "koko" },
+                    11.5,
+                    600.0,
+                    t.text,
+                ))
                 .child(label("Onboarding overhaul", 11.0, 500.0, t.text).pl(14.0))
                 .child(label("Gargantua ASCII LUT", 11.0, 400.0, t.dim(0.62)).pl(14.0))
-                .child(label("toco-app-v2", 11.5, 500.0, t.dim(0.62)))
+                .child(label(
+                    if activity { "Settled" } else { "toco-app-v2" },
+                    11.5,
+                    500.0,
+                    t.dim(0.62),
+                ))
                 .child(label("Checkout promo copy", 11.0, 400.0, t.dim(0.45)).pl(14.0)),
         )
         .child(
@@ -511,17 +574,134 @@ fn live_preview(s: &State, t: Tokens) -> El {
                     .wrap(),
                 )
                 .child(el().grow(1.0))
-                .child(
-                    row()
-                        .h(44.0)
-                        .items_center()
-                        .px(14.0)
-                        .radius(12.0)
-                        .border(1.0, t.wash(0.12))
-                        .child(label("Ask anything…", 12.0, 400.0, t.dim(0.45)).grow(1.0))
-                        .child(icon(&MARK, 14.0).color(crate::CLAUDE)),
-                ),
+                .child(composer_preview(s.settings.composer_style.min(2), t)),
         )
+}
+
+/// The real composer at miniature scale (v1
+/// `ComposerPreview`, a29d4c6): same surfaces and
+/// control order per shape — attached editor pill with
+/// the hanging tab square at its top-left, flat pill
+/// fully rounded over a plain footer, legacy one card
+/// with add/stash/Ask/send in its footer. Joints paint
+/// as the square corner + tab fill (no joint SVG).
+fn composer_preview(shape: usize, t: Tokens) -> El {
+    let attached = shape == 0;
+    let legacy = shape == 2;
+    let radius = 11.0;
+    let fill = t.composer;
+    let tool = |glyph_: &'static Icon| {
+        el().size(22.0, 22.0)
+            .center()
+            .child(icon(glyph_, 13.0).color(t.dim(0.62)))
+    };
+    let send = el()
+        .size(24.0, 24.0)
+        .radius(12.0)
+        .center()
+        .fill(t.accent())
+        .child(icon(&SEND_P, 13.0).color(t.on_accent()));
+    let permission = row()
+        .h(22.0)
+        .items_center()
+        .gap(4.0)
+        .px(5.0)
+        .child(icon(&LOCK_P, 13.0).color(t.dim(0.62)))
+        .child(label("Ask", 10.5, 500.0, t.text));
+    let placeholder = if legacy {
+        "Ask anything, @ to mention, $ skills, or / commands"
+    } else {
+        "Type / for commands"
+    };
+    let mut editor = row()
+        .key(format!(
+            "onboarding-composer-preview-{}",
+            ["attached", "flat", "legacy"][shape]
+        ))
+        .items_center()
+        .gap(5.0)
+        .padding(6.0)
+        .corners([radius, radius, if attached { 0.0 } else { radius }, radius]);
+    editor = if legacy {
+        editor.h(50.0).pt(11.0).px(13.0)
+    } else {
+        editor.fill(fill)
+    };
+    if shape == 1 {
+        editor = editor.border(1.0, t.wash(0.12));
+    }
+    if !legacy {
+        editor = editor.child(tool(&PLUS_P));
+    }
+    editor = editor.child(
+        label(placeholder, 11.5, 400.0, t.dim(0.62))
+            .grow(1.0)
+            .truncate(),
+    );
+    if !legacy {
+        editor = editor.child(send);
+    }
+    let mut footer_left = row().items_center().grow(1.0).pl(5.0);
+    if legacy {
+        footer_left = footer_left
+            .child(tool(&PLUS_P))
+            .child(tool(&STASH_P))
+            .child(permission);
+    }
+    footer_left = footer_left.child(tool(&CHAT_P));
+    let mut footer_right = row()
+        .items_center()
+        .gap(2.0)
+        .h(29.0)
+        .pl(if attached { 8.0 } else { 3.0 })
+        .pr(5.0)
+        .corners([0.0, 0.0, radius, radius]);
+    if attached {
+        footer_right = footer_right.fill(fill);
+    }
+    footer_right = footer_right.child(el().size(12.0, 12.0).radius(6.0).border(2.0, t.wash(0.25)));
+    if !legacy {
+        // Permission chip rides the tab for
+        // attached/flat, the footer-left for legacy.
+        footer_right = footer_right.child(
+            row()
+                .h(22.0)
+                .items_center()
+                .gap(4.0)
+                .px(5.0)
+                .child(icon(&LOCK_P, 13.0).color(t.dim(0.62)))
+                .child(label("Ask", 10.5, 500.0, t.text)),
+        );
+    }
+    footer_right = footer_right.child(
+        row()
+            .h(22.0)
+            .items_center()
+            .gap(5.0)
+            .px(5.0)
+            .child(icon(&MARK, 12.0).color(crate::CLAUDE))
+            .child(label("Claude", 11.0, 400.0, t.text))
+            .child(label("High", 10.0, 500.0, t.dim(0.62))),
+    );
+    if legacy {
+        footer_right = footer_right.child(
+            el().size(24.0, 24.0)
+                .radius(12.0)
+                .center()
+                .fill(t.accent())
+                .child(icon(&SEND_P, 13.0).color(t.on_accent())),
+        );
+    }
+    let footer = row()
+        .items_center()
+        .gap(if attached { radius } else { 3.0 })
+        .child(footer_left)
+        .child(footer_right);
+    let mut card = col().w_full();
+    if legacy {
+        card = card.radius(15.0).border(1.0, t.wash(0.12)).fill(fill);
+    }
+    card.child(editor).child(footer)
 }
 
 // ── Connect ──────────────────────────────────────────
