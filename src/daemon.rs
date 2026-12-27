@@ -623,6 +623,17 @@ pub enum Event {
         /// Steered text (matches the bubble before ids fold).
         text: String,
     },
+    /// The daemon itself changed a thread's interaction
+    /// mode (`interaction_mode_changed`, #111); only the
+    /// daemon issues it (reason `plan_approved` today).
+    InteractionModeChanged {
+        /// Thread whose mode flipped.
+        thread_id: String,
+        /// New mode wire word.
+        mode: String,
+        /// Why the daemon flipped it.
+        reason: String,
+    },
     /// An upload settled, naming its chip key.
     UploadSettled {
         /// Chip key from the request.
@@ -2475,6 +2486,15 @@ impl Client<'_> {
                         thread_id: thread_id.to_owned(),
                         message_id: str_field(event, "message_id").to_owned(),
                         text,
+                    })?;
+                }
+                if kind == "interaction_mode_changed"
+                    && let Some(thread_id) = event.get("thread_id").and_then(Value::as_str)
+                {
+                    self.post(Event::InteractionModeChanged {
+                        thread_id: thread_id.to_owned(),
+                        mode: str_field(event, "mode").to_owned(),
+                        reason: str_field(event, "reason").to_owned(),
                     })?;
                 }
                 if kind == "message_pin_updated"
