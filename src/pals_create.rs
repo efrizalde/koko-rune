@@ -114,6 +114,10 @@ pub struct PickedImage {
     /// Decoded preview pixels; `None` when the bytes
     /// do not decode (the hue initial paints).
     pub preview: Option<rune::Pixels>,
+    /// Picked file name for the spoken ready line
+    /// (v1 `path.split(/[\\/]/).pop() || 'image'`);
+    /// empty for a bundled preset portrait.
+    pub name: String,
 }
 
 /// The create form (v1 `CreatePalForm` state).
@@ -157,6 +161,9 @@ pub struct CreateForm {
     pub attempted: bool,
     /// `pals.create` (or avatar set) in flight.
     pub busy: bool,
+    /// Name pinned at the Create press for the spoken
+    /// line (v1 `creatingName`); `Some` while busy.
+    pub creating_name: Option<String>,
     /// Create failure line (fields kept, v1).
     pub error: String,
     /// Touched fields.
@@ -338,6 +345,7 @@ pub fn take_create_upload(form: &mut CreateForm) -> Option<PickedImage> {
             mime,
             data_base64,
             preview: None,
+            name: String::new(),
         }
     })
 }
@@ -403,6 +411,12 @@ pub fn read_avatar_image(path: &std::path::Path) -> Result<PickedImage, String> 
         mime: mime.to_owned(),
         preview: crate::pals_portraits::decode_pixels(&bytes),
         data_base64: crate::terminal::base64_encode(&bytes),
+        name: path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("image")
+            .to_owned(),
     })
 }
 
@@ -732,9 +746,23 @@ fn describe_card(active: On, t: Tokens) -> El {
 fn describe_panel(form: &CreateForm, t: Tokens) -> El {
     let over = char_count(&form.describe.text) > PAL_DRAFT_DESCRIPTION_MAX_CHARS;
     let can_write = !form.describe.text.trim().is_empty() && !over && !form.describe_busy;
+    let applied = form.draft_preview.as_ref().is_some_and(|draft| {
+        form.generated
+            .as_ref()
+            .is_some_and(|generated| generated.draft_id == draft.draft_id)
+    });
     let mut panel = col()
         .key("describe-pal")
         .gap(10.0)
+        .child(crate::spoken::announcer(
+            "describe-pal-announcer",
+            crate::spoken::describe_pal_spoken(crate::spoken::DescribePal {
+                busy: form.describe_busy,
+                draft_name: form.draft_preview.as_ref().map(|draft| draft.name.as_str()),
+                error: &form.describe_error,
+                applied,
+            }),
+        ))
         .padding(14.0)
         .radius(12.0)
         .fill(t.settings_card)
@@ -1278,6 +1306,7 @@ pub(crate) fn avatar_picker(
     current_emoji: Option<&str>,
     custom: &TextEdit,
     error: &str,
+    picked_name: Option<&str>,
     busy: On,
     has_image: On,
     t: Tokens,
@@ -1303,7 +1332,14 @@ pub(crate) fn avatar_picker(
                     Color::TRANSPARENT
                 })
                 .hover(t.wash(0.08))
-                .on_press(move |s: &mut State| on_emoji(s, emoji))
+                .opacity(if busy { 0.5 } else { 1.0 })
+                .on_press(move |s: &mut State| {
+                    // v1 `pickEmoji`: locked while a read
+                    // is in flight, the pick drops.
+                    if !busy {
+                        on_emoji(s, emoji);
+                    }
+                })
                 .child(label(emoji, 17.0, 400.0, t.text)),
         );
     }
@@ -1356,42 +1392,53 @@ pub(crate) fn avatar_picker(
                 open_avatar_files(tx, on_image, on_error);
             });
     }
-    row().gap(14.0).child(disc).child(
-        col()
-            .gap(8.0)
-            .grow(1.0)
-            .min_w(0.0)
-            .child(grid)
-            .child(
-                row()
-                    .items_center()
-                    .gap(8.0)
-                    .child(
-                        text_field(
-                            &format!("{prefix}-custom"),
-                            "Another emoji",
-                            custom,
-                            "Another emoji",
-                            On::No,
-                            t,
-                            on_custom,
-                        )
-                        .w(150.0),
-                    )
-                    .child(upload),
-            )
-            .child(if error.is_empty() {
-                label(
-                    "PNG, JPEG or WebP, under 5 MB. Images are cropped to a square.",
-                    12.0,
-                    400.0,
-                    t.dim(0.62),
-                )
-                .wrap()
-            } else {
-                label(error, 12.0, 400.0, t.red).wrap()
+    row()
+        .gap(14.0)
+        .child(crate::spoken::announcer(
+            &format!("{prefix}-announcer"),
+            crate::spoken::avatar_picker_spoken(crate::spoken::AvatarPicker {
+                busy,
+                error,
+                picked_name,
             }),
-    )
+        ))
+        .child(disc)
+        .child(
+            col()
+                .gap(8.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(grid)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            text_field(
+                                &format!("{prefix}-custom"),
+                                "Another emoji",
+                                custom,
+                                "Another emoji",
+                                On::No,
+                                t,
+                                on_custom,
+                            )
+                            .w(150.0),
+                        )
+                        .child(upload),
+                )
+                .child(if error.is_empty() {
+                    label(
+                        "PNG, JPEG or WebP, under 5 MB. Images are cropped to a square.",
+                        12.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .wrap()
+                } else {
+                    label(error, 12.0, 400.0, t.red).wrap()
+                }),
+        )
 }
 
 /// The native picker half of v1 `choose`: one file,
@@ -1501,6 +1548,7 @@ fn avatar_field(form: &CreateForm, t: Tokens) -> El {
             current,
             &form.custom_emoji,
             &form.image_error,
+            form.image.as_ref().map(|image| image.name.as_str()),
             On::No,
             form.image.is_some().into(),
             t,
@@ -1640,9 +1688,26 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
                 ).wrap()),
         );
 
+    let [name_p, desc_p, soul_p] = problems(form);
     let dialog = col()
         .key("create-pal")
         .w(680.0)
+        .child(crate::spoken::announcer(
+            "create-pal-announcer",
+            crate::spoken::create_pal_spoken(crate::spoken::CreatePalSpoken {
+                creating_name: form
+                    .busy
+                    .then(|| form.creating_name.as_deref().unwrap_or("")),
+                attempted: form.attempted,
+                model_missing: !has_explicit_model(&form.model),
+                problems: crate::spoken::CreatePalProblems {
+                    name: name_p.as_deref(),
+                    description: desc_p.as_deref(),
+                    soul: soul_p.as_deref(),
+                },
+                error: &form.error,
+            }),
+        ))
         .max_h(760.0)
         .radius(14.0)
         .fill(t.content)
@@ -1859,6 +1924,7 @@ mod tests {
             mime: "image/png".into(),
             data_base64: "AAAA".into(),
             preview: None,
+            name: "momo.png".into(),
         });
         form.touched.avatar = true;
         let upload = take_create_upload(&mut form).expect("picked");
