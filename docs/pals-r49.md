@@ -68,12 +68,22 @@ lane takes it.
 
 ## Gates
 
-fmt clean local. Unit test mirrors v1
-`palOrder.test.ts` move/grid cases plus the full
-gesture (threshold click, drop commit + press
-eaten, cancel keeps order, offscreen tail); frame
-test drags Scout onto Milo's slot through the real
-pointer path (ghost paints, order commits, release
-press eaten, plain click still opens). Local
-check/test and ohmyrust numbers are in the lane
-report; CI is the gate of record under the swarm.
+fmt clean local; ohmyrust audit 0 errors / 101
+warnings. Unit test mirrors v1 `palOrder.test.ts`
+move/grid cases plus the full gesture (threshold
+click, drop commit + press eaten, cancel keeps
+order, offscreen tail); frame test drags Scout
+onto Milo's slot through the real pointer path
+(ghost paints, order commits, release press eaten,
+plain click still opens — it caught stale press
+suppression when the release lands on the target
+card, fixed by clearing on the next press, v1's
+250ms window). Local test memory-starved under
+the swarm, CI is the gate stated plainly: linux
+success at `5ae694c` (run 52073221412,
+fmt/clippy `-D warnings`/test/snaps) after three
+recorded fix rounds (clippy casts, a sed-clobbered
+hue expectation restored, the two test failures
+above). Seeded drag snaps eye-checked light+dark
+(ghost lifted, source dimmed, target wash clean).
+Windows job in progress at report.
