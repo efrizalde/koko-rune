@@ -1901,6 +1901,11 @@ pub struct Rest {
     /// every keystroke; tick has no Tx, so the poll
     /// drains this like `find_reveal`).
     term_find_reveal: Option<usize>,
+    /// Paint-window anchor over a long scrollback (v1
+    /// virtual-list `windowStart`): session id + first
+    /// mounted row, from the scroll offset. `None` (or a
+    /// stale session) mounts head + tail.
+    pub term_paint_anchor: Option<(String, usize)>,
     pub tasks: Vec<Task>,
     /// Scene rows (`seed_scene`): mutate locally, never dial.
     pub tasks_seeded: bool,
@@ -2220,6 +2225,7 @@ impl Default for Rest {
             term_find_query: TextEdit::default(),
             seen_term_find_query: String::new(),
             term_find_reveal: None,
+            term_paint_anchor: None,
             tasks: Vec::new(),
             tasks_seeded: false,
             task_loaded: false,
@@ -2590,6 +2596,11 @@ impl Rest {
         };
         if !self.term_find_open {
             return false;
+        }
+        if let Some(session) = self.term.active_session() {
+            let id = session.info.id.clone();
+            self.term_paint_anchor =
+                Some((id, index.saturating_sub(crate::terminal::PAINT_WINDOW / 4)));
         }
         tx.scroll_into_view_in("terminal-scroll", format!("terminal-line-{index}"));
         true
@@ -10857,7 +10868,19 @@ fn step_term_find(s: &mut State, dir: crate::terminal::FindDir, tx: &mut rune::T
         session.find_in_scrollback(&query, dir, from)
     });
     if let Some(index) = found {
+        anchor_term_window(s, index);
         tx.scroll_into_view_in("terminal-scroll", format!("terminal-line-{index}"));
+    }
+}
+
+/// Mount the paint window over `row` (find jump / latest):
+/// past one window of scrollback the target row must be
+/// mounted before `scroll_into_view_in` can land on it.
+fn anchor_term_window(s: &mut State, row: usize) {
+    if let Some(session) = s.rest.term.active_session() {
+        let id = session.info.id.clone();
+        s.rest.term_paint_anchor =
+            Some((id, row.saturating_sub(crate::terminal::PAINT_WINDOW / 4)));
     }
 }
 
@@ -10879,8 +10902,9 @@ fn copy_term_selection(s: &mut State, tx: &mut rune::Tx) {
 /// Scroll to the latest output (v1 `latest`: follow).
 fn term_latest(s: &mut State, tx: &mut rune::Tx) {
     if let Some(session) = s.rest.term.active_session() {
-        let rows = session.paint_rows().len();
+        let rows = session.paint_row_count();
         if rows > 0 {
+            anchor_term_window(s, rows - 1);
             tx.scroll_into_view_in("terminal-scroll", format!("terminal-line-{}", rows - 1));
         }
     }
@@ -10915,7 +10939,7 @@ fn term_row_drag(s: &mut State, row: usize, drag: &mut rune::Drag, tx: &mut rune
     let (cols, rows_len, tracking, offset) = match s.rest.term.active_session() {
         Some(session) => (
             session.cols(),
-            session.paint_rows().len(),
+            session.paint_row_count(),
             session.mouse_tracking(),
             session.paint_screen_offset(),
         ),
@@ -11439,7 +11463,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             let (cols, rows_len, offset) = match s.rest.term.active_session() {
                 Some(session) => (
                     session.cols(),
-                    session.paint_rows().len(),
+                    session.paint_row_count(),
                     session.paint_screen_offset(),
                 ),
                 None => return false,
@@ -11514,7 +11538,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             }
             let (cols, rows_len, offset) = (
                 session.cols(),
-                session.paint_rows().len(),
+                session.paint_row_count(),
                 session.paint_screen_offset(),
             );
             if cols == 0 || rows_len == 0 {
@@ -11581,275 +11605,305 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             // paint as rich spans over the mono base ink;
             // seeded scenes are plain runs, unchanged.
             let cursor = session.cursor_paint(s.rest.term_focused);
-            for (i, paint_row) in session.paint_rows().iter().enumerate() {
-                let mut text = String::new();
-                let mut spans: Vec<Span> = Vec::new();
-                let mut strikes: Vec<(usize, usize)> = Vec::new();
-                // Drawn underlines (v1 underline.ts): styled
-                // or coloured underlines paint as rects at
-                // (column, columns, style, colour).
-                let mut underlines: Vec<(usize, usize, Option<u8>, Color)> = Vec::new();
-                // Custom glyphs (v1 glyphs.ts): box/block
-                // cells hold a space in the text and paint
-                // as cell-filling rects (x, y, w, h, ink).
-                let mut glyphs: Vec<(f32, f32, f32, f32, Color)> = Vec::new();
-                let mut column = 0_usize;
-                for run in &paint_row.runs {
-                    let run_column = column;
-                    column += run.columns;
-                    let pen = &run.pen;
-                    let (plain, run_glyphs) =
-                        crate::terminal::plain_and_glyphs(&run.text, pen, 21.0);
-                    let start = text.len();
-                    text.push_str(&plain);
-                    let end = text.len();
-                    let rgb = |color: crate::terminal::TermColor| t.term_color(session, color);
-                    // drawBoldTextInBrightColors (v1
-                    // resolveRun): bold ANSI 0-7 fg uses 8-15.
-                    let bright = |color: crate::terminal::TermColor| match color {
-                        crate::terminal::TermColor::Indexed(i) if pen.bold && i < 8 => {
-                            rgb(crate::terminal::TermColor::Indexed(i + 8))
-                        }
-                        other => rgb(other),
-                    };
-                    let default_fg = if t.dark {
-                        Color::srgb(0x00ED_F1F7)
-                    } else {
-                        Color::srgb(0x001C_2129)
-                    };
-                    let fg = if pen.hidden {
-                        Some(Color::TRANSPARENT)
-                    } else if pen.inverse {
-                        Some(pen.bg.map_or(t.content, rgb))
-                    } else {
-                        pen.fg.map(bright)
-                    };
-                    if !run_glyphs.is_empty() {
-                        // Rect ink follows the span ink:
-                        // resolved fg, dim at half alpha,
-                        // default fg at the pane ink alpha
-                        // below; shade blocks multiply.
-                        let (color, alpha) = match fg {
-                            Some(color) if pen.dim => (color, 0.5),
-                            Some(color) => (color, 1.0),
-                            None if pen.dim => (default_fg, 0.5),
-                            None => (default_fg, if t.dark { 0.97 } else { 0.90 }),
+            // Paint window over a long scrollback (v1
+            // virtual-list): mount one window of rows,
+            // spacers keep the scroll height exact; short
+            // scrollback (seeded scenes included) mounts
+            // whole, byte-identical paint.
+            let total = session.paint_row_count();
+            let anchor = match &s.rest.term_paint_anchor {
+                Some((id, start)) if *id == session.info.id => Some(*start),
+                _ => None,
+            };
+            let ranges = crate::terminal::paint_window_ranges(total, anchor);
+            let mut mounted_from = 0_usize;
+            for range in ranges {
+                if range.start > mounted_from {
+                    #[expect(clippy::cast_precision_loss, reason = "spacer rows <= scrollback cap")]
+                    let gap = (range.start - mounted_from) as f32 * crate::terminal::ROW_PX;
+                    screen =
+                        screen.child(el().key(format!("terminal-spacer-{}", range.start)).h(gap));
+                }
+                for (offset, paint_row) in session.paint_window(range.clone()).iter().enumerate() {
+                    let i = range.start + offset;
+                    let mut text = String::new();
+                    let mut spans: Vec<Span> = Vec::new();
+                    let mut strikes: Vec<(usize, usize)> = Vec::new();
+                    // Drawn underlines (v1 underline.ts): styled
+                    // or coloured underlines paint as rects at
+                    // (column, columns, style, colour).
+                    let mut underlines: Vec<(usize, usize, Option<u8>, Color)> = Vec::new();
+                    // Custom glyphs (v1 glyphs.ts): box/block
+                    // cells hold a space in the text and paint
+                    // as cell-filling rects (x, y, w, h, ink).
+                    let mut glyphs: Vec<(f32, f32, f32, f32, Color)> = Vec::new();
+                    let mut column = 0_usize;
+                    for run in &paint_row.runs {
+                        let run_column = column;
+                        column += run.columns;
+                        let pen = &run.pen;
+                        let (plain, run_glyphs) =
+                            crate::terminal::plain_and_glyphs(&run.text, pen, 21.0);
+                        let start = text.len();
+                        text.push_str(&plain);
+                        let end = text.len();
+                        let rgb = |color: crate::terminal::TermColor| t.term_color(session, color);
+                        // drawBoldTextInBrightColors (v1
+                        // resolveRun): bold ANSI 0-7 fg uses 8-15.
+                        let bright = |color: crate::terminal::TermColor| match color {
+                            crate::terminal::TermColor::Indexed(i) if pen.bold && i < 8 => {
+                                rgb(crate::terminal::TermColor::Indexed(i + 8))
+                            }
+                            other => rgb(other),
                         };
-                        for (col, rect) in run_glyphs {
-                            #[expect(clippy::cast_precision_loss, reason = "column <= 512")]
-                            let x = (run_column + col) as f32 * 7.0 + rect.x;
-                            glyphs.push((
-                                x,
-                                rect.y,
-                                rect.w,
-                                rect.h,
-                                color.alpha(alpha * rect.alpha),
-                            ));
-                        }
-                    }
-                    if *pen == crate::terminal::Pen::default() {
-                        continue;
-                    }
-                    let mut span = Span::new(start, end);
-                    if let Some(color) = fg {
-                        // Dim blends halfway to the bg (v1
-                        // blend 0.5); alpha over the row bg
-                        // is the same composite.
-                        span = span.color(if pen.dim { color.alpha(0.5) } else { color });
-                    } else if pen.dim {
-                        span = span.color(default_fg.alpha(0.5));
-                    }
-                    let bg = if pen.inverse {
-                        Some(pen.fg.map_or(t.text, bright))
-                    } else {
-                        pen.bg.map(rgb)
-                    };
-                    if let Some(color) = bg {
-                        span = span.bg(color, 0.0);
-                    }
-                    if pen.bold {
-                        span = span.weight(500.0);
-                    }
-                    if pen.italic {
-                        span = span.italic();
-                    }
-                    if (pen.underline || pen.link.is_some()) && !pen.hidden {
-                        if pen.underline_color.is_some() || pen.underline_style.is_some() {
-                            underlines.push((
-                                run_column,
-                                run.columns,
-                                pen.underline_style,
-                                pen.underline_color
-                                    .map(rgb)
-                                    .unwrap_or_else(|| fg.unwrap_or(default_fg)),
-                            ));
+                        let default_fg = if t.dark {
+                            Color::srgb(0x00ED_F1F7)
                         } else {
-                            span = span.underline(fg.unwrap_or(default_fg));
+                            Color::srgb(0x001C_2129)
+                        };
+                        let fg = if pen.hidden {
+                            Some(Color::TRANSPARENT)
+                        } else if pen.inverse {
+                            Some(pen.bg.map_or(t.content, rgb))
+                        } else {
+                            pen.fg.map(bright)
+                        };
+                        if !run_glyphs.is_empty() {
+                            // Rect ink follows the span ink:
+                            // resolved fg, dim at half alpha,
+                            // default fg at the pane ink alpha
+                            // below; shade blocks multiply.
+                            let (color, alpha) = match fg {
+                                Some(color) if pen.dim => (color, 0.5),
+                                Some(color) => (color, 1.0),
+                                None if pen.dim => (default_fg, 0.5),
+                                None => (default_fg, if t.dark { 0.97 } else { 0.90 }),
+                            };
+                            for (col, rect) in run_glyphs {
+                                #[expect(clippy::cast_precision_loss, reason = "column <= 512")]
+                                let x = (run_column + col) as f32 * 7.0 + rect.x;
+                                glyphs.push((
+                                    x,
+                                    rect.y,
+                                    rect.w,
+                                    rect.h,
+                                    color.alpha(alpha * rect.alpha),
+                                ));
+                            }
                         }
-                    }
-                    if pen.strike {
-                        strikes.push((start, end));
-                    }
-                    spans.push(span);
-                }
-                // Ink at v1 full opacity: the old
-                // 0.90/0.97 alphas compensated Geist
-                // Mono Regular's heavier stems; with
-                // JetBrains Mono Light the ink-scale
-                // sim on the 7d6028d refs optima at
-                // k~1.06, past the alpha ceiling.
-                // JetBrains Mono's ascent sits the
-                // baseline 1px higher in the 21px row
-                // than Geist Mono's did (first-row ink
-                // y112 vs ref y113 on the 7d6028d
-                // terminal refs; shift sim saves
-                // ~1.0-1.6k bad px/theme).
-                let mut line_el = rich(text, spans)
-                    .mt(1.0)
-                    .font(mono)
-                    .color(if t.dark {
-                        Color::srgb(0x00ED_F1F7)
-                    } else {
-                        Color::srgb(0x001C_2129)
-                    })
-                    .grow(1.0)
-                    .shrink()
-                    .truncate();
-                for (start, end) in strikes {
-                    line_el = line_el.strike(start, end, None);
-                }
-                let mut row_el = row()
-                    .key(format!("terminal-line-{i}"))
-                    .h(21.0)
-                    // Selection drag + mouse reporting (v1
-                    // TerminalLine handlers): secondary and
-                    // middle buttons report too; a plain
-                    // right-click still opens no menu here
-                    // (context menu owed, doc'd).
-                    .pointer_buttons([rune::PointerButton::Secondary, rune::PointerButton::Middle])
-                    .on_drag(
-                        move |s: &mut State, drag: &mut rune::Drag, tx: &mut rune::Tx| {
-                            term_row_drag(s, i, drag, tx);
-                        },
-                    )
-                    .child(line_el);
-                for (n, (x, y, w, h, color)) in glyphs.into_iter().enumerate() {
-                    row_el = row_el.child(
-                        el().key(format!("terminal-glyph-{i}-{n}"))
-                            .absolute(x, y)
-                            .size(w, h)
-                            .fill(color),
-                    );
-                }
-                if session.find_match == Some(i) {
-                    // Find match row (v1 scrolls to it; the
-                    // wash is ours so the hit is visible in
-                    // a pane that paints all scrollback).
-                    row_el = row_el.child(
-                        el().key(format!("terminal-find-match-{i}"))
-                            .absolute(0.0, 0.0)
-                            .size(501.0, 21.0)
-                            .fill(t.accent().alpha(if t.dark { 0.10 } else { 0.14 })),
-                    );
-                }
-                if let Some((from, to)) = session.selection_columns(i)
-                    && to > from
-                {
-                    // Selection overlay (v1 palette.selection:
-                    // light rgba(37,63,99,0.2), dark
-                    // rgba(180,203,255,0.25)).
-                    #[expect(clippy::cast_precision_loss, reason = "column <= 512")]
-                    let (x, w) = (from as f32 * 7.0, (to - from) as f32 * 7.0);
-                    row_el = row_el.child(
-                        el().key(format!("terminal-selection-{i}"))
-                            .absolute(x, 0.0)
-                            .size(w, 21.0)
-                            .fill(if t.dark {
-                                Color::srgb(0x00B4_CBFF).alpha(0.25)
+                        if *pen == crate::terminal::Pen::default() {
+                            continue;
+                        }
+                        let mut span = Span::new(start, end);
+                        if let Some(color) = fg {
+                            // Dim blends halfway to the bg (v1
+                            // blend 0.5); alpha over the row bg
+                            // is the same composite.
+                            span = span.color(if pen.dim { color.alpha(0.5) } else { color });
+                        } else if pen.dim {
+                            span = span.color(default_fg.alpha(0.5));
+                        }
+                        let bg = if pen.inverse {
+                            Some(pen.fg.map_or(t.text, bright))
+                        } else {
+                            pen.bg.map(rgb)
+                        };
+                        if let Some(color) = bg {
+                            span = span.bg(color, 0.0);
+                        }
+                        if pen.bold {
+                            span = span.weight(500.0);
+                        }
+                        if pen.italic {
+                            span = span.italic();
+                        }
+                        if (pen.underline || pen.link.is_some()) && !pen.hidden {
+                            if pen.underline_color.is_some() || pen.underline_style.is_some() {
+                                underlines.push((
+                                    run_column,
+                                    run.columns,
+                                    pen.underline_style,
+                                    pen.underline_color
+                                        .map(rgb)
+                                        .unwrap_or_else(|| fg.unwrap_or(default_fg)),
+                                ));
                             } else {
-                                Color::srgb(0x0025_3F63).alpha(0.20)
-                            }),
-                    );
-                }
-                for (at, (col, columns, style, color)) in underlines.iter().enumerate() {
-                    // v1 underlineRects at CELL 7 / row 21:
-                    // baseline 4 above the row foot.
-                    #[expect(clippy::cast_precision_loss, reason = "column <= 512")]
-                    let (x0, width) = (*col as f32 * 7.0, *columns as f32 * 7.0);
-                    let y = 17.0;
-                    let rects: Vec<(f32, f32, f32)> = match style {
-                        Some(2) => vec![(x0, y - 2.0, width), (x0, y, width)],
-                        Some(3) => (0..(*columns * 4))
-                            .map(|step| {
-                                #[expect(
-                                    clippy::cast_precision_loss,
-                                    reason = "curly underline step within grid columns"
-                                )]
-                                let dx = step as f32 * 1.75;
-                                (x0 + dx, y - 1.0 + [1.0, 0.0, 0.0, 1.0][step % 4], 1.75)
-                            })
-                            .collect(),
-                        Some(4) => (0..(*columns * 2))
-                            .map(|step| {
-                                #[expect(
-                                    clippy::cast_precision_loss,
-                                    reason = "dotted underline step within grid columns"
-                                )]
-                                let dx = step as f32 * 3.5;
-                                (x0 + dx, y, 1.5)
-                            })
-                            .collect(),
-                        Some(5) => (0..*columns)
-                            .map(|step| {
-                                #[expect(
-                                    clippy::cast_precision_loss,
-                                    reason = "dashed underline step within grid columns"
-                                )]
-                                let dx = step as f32 * 7.0;
-                                (x0 + dx, y, 3.5)
-                            })
-                            .collect(),
-                        _ => vec![(x0, y, width)],
-                    };
-                    for (n, (x, ry, w)) in rects.into_iter().enumerate() {
+                                span = span.underline(fg.unwrap_or(default_fg));
+                            }
+                        }
+                        if pen.strike {
+                            strikes.push((start, end));
+                        }
+                        spans.push(span);
+                    }
+                    // Ink at v1 full opacity: the old
+                    // 0.90/0.97 alphas compensated Geist
+                    // Mono Regular's heavier stems; with
+                    // JetBrains Mono Light the ink-scale
+                    // sim on the 7d6028d refs optima at
+                    // k~1.06, past the alpha ceiling.
+                    // JetBrains Mono's ascent sits the
+                    // baseline 1px higher in the 21px row
+                    // than Geist Mono's did (first-row ink
+                    // y112 vs ref y113 on the 7d6028d
+                    // terminal refs; shift sim saves
+                    // ~1.0-1.6k bad px/theme).
+                    let mut line_el = rich(text, spans)
+                        .mt(1.0)
+                        .font(mono)
+                        .color(if t.dark {
+                            Color::srgb(0x00ED_F1F7)
+                        } else {
+                            Color::srgb(0x001C_2129)
+                        })
+                        .grow(1.0)
+                        .shrink()
+                        .truncate();
+                    for (start, end) in strikes {
+                        line_el = line_el.strike(start, end, None);
+                    }
+                    let mut row_el = row()
+                        .key(format!("terminal-line-{i}"))
+                        .h(21.0)
+                        // Selection drag + mouse reporting (v1
+                        // TerminalLine handlers): secondary and
+                        // middle buttons report too; a plain
+                        // right-click still opens no menu here
+                        // (context menu owed, doc'd).
+                        .pointer_buttons([
+                            rune::PointerButton::Secondary,
+                            rune::PointerButton::Middle,
+                        ])
+                        .on_drag(
+                            move |s: &mut State, drag: &mut rune::Drag, tx: &mut rune::Tx| {
+                                term_row_drag(s, i, drag, tx);
+                            },
+                        )
+                        .child(line_el);
+                    for (n, (x, y, w, h, color)) in glyphs.into_iter().enumerate() {
                         row_el = row_el.child(
-                            el().key(format!("terminal-underline-{i}-{at}-{n}"))
-                                .absolute(x, ry)
-                                .size(w, 1.0)
-                                .fill(*color),
+                            el().key(format!("terminal-glyph-{i}-{n}"))
+                                .absolute(x, y)
+                                .size(w, h)
+                                .fill(color),
                         );
                     }
+                    if session.find_match == Some(i) {
+                        // Find match row (v1 scrolls to it; the
+                        // wash is ours so the hit is visible in
+                        // a pane that paints all scrollback).
+                        row_el = row_el.child(
+                            el().key(format!("terminal-find-match-{i}"))
+                                .absolute(0.0, 0.0)
+                                .size(501.0, 21.0)
+                                .fill(t.accent().alpha(if t.dark { 0.10 } else { 0.14 })),
+                        );
+                    }
+                    if let Some((from, to)) = session.selection_columns(i)
+                        && to > from
+                    {
+                        // Selection overlay (v1 palette.selection:
+                        // light rgba(37,63,99,0.2), dark
+                        // rgba(180,203,255,0.25)).
+                        #[expect(clippy::cast_precision_loss, reason = "column <= 512")]
+                        let (x, w) = (from as f32 * 7.0, (to - from) as f32 * 7.0);
+                        row_el = row_el.child(
+                            el().key(format!("terminal-selection-{i}"))
+                                .absolute(x, 0.0)
+                                .size(w, 21.0)
+                                .fill(if t.dark {
+                                    Color::srgb(0x00B4_CBFF).alpha(0.25)
+                                } else {
+                                    Color::srgb(0x0025_3F63).alpha(0.20)
+                                }),
+                        );
+                    }
+                    for (at, (col, columns, style, color)) in underlines.iter().enumerate() {
+                        // v1 underlineRects at CELL 7 / row 21:
+                        // baseline 4 above the row foot.
+                        #[expect(clippy::cast_precision_loss, reason = "column <= 512")]
+                        let (x0, width) = (*col as f32 * 7.0, *columns as f32 * 7.0);
+                        let y = 17.0;
+                        let rects: Vec<(f32, f32, f32)> = match style {
+                            Some(2) => vec![(x0, y - 2.0, width), (x0, y, width)],
+                            Some(3) => (0..(*columns * 4))
+                                .map(|step| {
+                                    #[expect(
+                                        clippy::cast_precision_loss,
+                                        reason = "curly underline step within grid columns"
+                                    )]
+                                    let dx = step as f32 * 1.75;
+                                    (x0 + dx, y - 1.0 + [1.0, 0.0, 0.0, 1.0][step % 4], 1.75)
+                                })
+                                .collect(),
+                            Some(4) => (0..(*columns * 2))
+                                .map(|step| {
+                                    #[expect(
+                                        clippy::cast_precision_loss,
+                                        reason = "dotted underline step within grid columns"
+                                    )]
+                                    let dx = step as f32 * 3.5;
+                                    (x0 + dx, y, 1.5)
+                                })
+                                .collect(),
+                            Some(5) => (0..*columns)
+                                .map(|step| {
+                                    #[expect(
+                                        clippy::cast_precision_loss,
+                                        reason = "dashed underline step within grid columns"
+                                    )]
+                                    let dx = step as f32 * 7.0;
+                                    (x0 + dx, y, 3.5)
+                                })
+                                .collect(),
+                            _ => vec![(x0, y, width)],
+                        };
+                        for (n, (x, ry, w)) in rects.into_iter().enumerate() {
+                            row_el = row_el.child(
+                                el().key(format!("terminal-underline-{i}-{at}-{n}"))
+                                    .absolute(x, ry)
+                                    .size(w, 1.0)
+                                    .fill(*color),
+                            );
+                        }
+                    }
+                    if let Some(code) = paint_row.exit_code {
+                        row_el = row_el.child(
+                            el().key(format!("terminal-exit-mark-{i}"))
+                                .role("img")
+                                .label(format!("Exit code {code}"))
+                                .size(14.0, 21.0)
+                                .center()
+                                .absolute(-18.0, 0.0)
+                                .child(label(
+                                    if code == 0 { "\u{2713}" } else { "\u{2715}" },
+                                    11.0,
+                                    400.0,
+                                    if code == 0 { t.green } else { t.red },
+                                )),
+                        );
+                    }
+                    if let Some((cursor_row, cursor_col, shape)) = cursor
+                        && cursor_row == i
+                        && session.info.alive
+                    {
+                        row_el = row_el.child(terminal_cursor_el(
+                            session,
+                            cursor_col,
+                            shape,
+                            t,
+                            mono,
+                            "terminal-cursor",
+                        ));
+                    }
+                    screen = screen.child(row_el);
                 }
-                if let Some(code) = paint_row.exit_code {
-                    row_el = row_el.child(
-                        el().key(format!("terminal-exit-mark-{i}"))
-                            .role("img")
-                            .label(format!("Exit code {code}"))
-                            .size(14.0, 21.0)
-                            .center()
-                            .absolute(-18.0, 0.0)
-                            .child(label(
-                                if code == 0 { "\u{2713}" } else { "\u{2715}" },
-                                11.0,
-                                400.0,
-                                if code == 0 { t.green } else { t.red },
-                            )),
-                    );
-                }
-                if let Some((cursor_row, cursor_col, shape)) = cursor
-                    && cursor_row == i
-                    && session.info.alive
-                {
-                    row_el = row_el.child(terminal_cursor_el(
-                        session,
-                        cursor_col,
-                        shape,
-                        t,
-                        mono,
-                        "terminal-cursor",
-                    ));
-                }
-                screen = screen.child(row_el);
+                mounted_from = range.end;
+            }
+            if mounted_from < total {
+                #[expect(clippy::cast_precision_loss, reason = "spacer rows <= scrollback cap")]
+                let gap = (total - mounted_from) as f32 * crate::terminal::ROW_PX;
+                screen = screen.child(el().key("terminal-spacer-tail").h(gap));
             }
             // v1 has no input bar — typing lands in the
             // terminal (raw keys preview on the screen,
@@ -12236,13 +12290,40 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             )
             .child(el().h(1.0).fill(t.wash(0.08)));
     }
-    pane.child(
-        screen
-            .scroll(ScrollSpec::default())
-            .key("terminal-scroll")
-            .shrink()
-            .min_h(0.0),
-    )
+    let mut scrolled = screen
+        .scroll(ScrollSpec::default())
+        .key("terminal-scroll")
+        .shrink()
+        .min_h(0.0);
+    // Past one paint window the scroll offset drives the
+    // mounted window (v1 `onVisibleRange`); short
+    // scrollback stays handler-free, seeded paint exact.
+    // Chat transcript scroll is a different element and
+    // untouched (items_start + stick_bottom stand).
+    if term
+        .active_session()
+        .is_some_and(|session| session.paint_row_count() > crate::terminal::PAINT_WINDOW)
+    {
+        scrolled = scrolled.on_scroll_offset_state(
+            |s: &mut State, pos: rune::ScrollPos, _tx: &mut rune::Tx| {
+                let Some(session) = s.rest.term.active_session() else {
+                    return;
+                };
+                let id = session.info.id.clone();
+                let anchor = crate::terminal::paint_anchor(pos.offset[1]);
+                let stale = match &s.rest.term_paint_anchor {
+                    Some((held, start)) => {
+                        *held != id || start.abs_diff(anchor) >= crate::terminal::PAINT_WINDOW / 4
+                    }
+                    None => true,
+                };
+                if stale {
+                    s.rest.term_paint_anchor = Some((id, anchor));
+                }
+            },
+        );
+    }
+    pane.child(scrolled)
 }
 
 /// Status glyph (v1 `tasks/Glyphs.tsx` shapes, mono tints).

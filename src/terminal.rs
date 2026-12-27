@@ -91,8 +91,60 @@ use serde_json::{Value, json};
 pub const COLS: u16 = 69;
 /// PTY rows (v1/v2 create height).
 pub const ROWS: u16 = 24;
-/// Scrollback cap per session (lines kept).
-const MAX_LINES: usize = 1000;
+/// Scrollback caps per session (v1 `vt.ts` `maxHistory` /
+/// `maxCells`): 24,000 history rows / 6M cells, batch-trimmed
+/// past a 128-row slack (`remember`), covering the daemon's
+/// 5,000-line replay whole. The pane mounts a paint window
+/// over the rows (see `paint_window_ranges`), so the cap no
+/// longer taxes every frame.
+const MAX_HISTORY: usize = 24_000;
+const MAX_HISTORY_CELLS: usize = 6_000_000;
+/// Rows the pane mounts at once over a long scrollback
+/// (v1 virtual-list window + overdraw, widened for Rune's
+/// spacer scroll): ~10 viewports of 24 rows.
+pub const PAINT_WINDOW: usize = 240;
+/// Terminal row pitch in px (v1 `ROW`).
+pub const ROW_PX: f32 = 21.0;
+
+/// Which paint rows the pane mounts over `total` rows
+/// (v1 virtual-list `windowStart` + overdraw, spacer
+/// form): everything while it fits one window; past that,
+/// the window around `anchor` (first row the scroll
+/// offset named), or head + tail while no offset has
+/// landed yet, so the pane is never blank at either end.
+/// Spacers between/around the ranges keep the scroll
+/// height exact.
+#[must_use]
+pub fn paint_window_ranges(total: usize, anchor: Option<usize>) -> Vec<std::ops::Range<usize>> {
+    if total <= PAINT_WINDOW {
+        return vec![0..total];
+    }
+    match anchor {
+        Some(start) => {
+            let start = start.min(total - PAINT_WINDOW);
+            vec![start..start + PAINT_WINDOW]
+        }
+        None => {
+            let half = PAINT_WINDOW / 2;
+            vec![0..half, total - half..total]
+        }
+    }
+}
+
+/// First mounted row for a scroll offset (px): the offset
+/// row less a quarter-window of overdraw above it, so a
+/// scroll settles inside mounted rows before the window
+/// has to move again.
+#[must_use]
+pub fn paint_anchor(offset_y: f32) -> usize {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "offset clamped non-negative; rows fit usize"
+    )]
+    let row = (offset_y.max(0.0) / ROW_PX) as usize;
+    row.saturating_sub(PAINT_WINDOW / 4)
+}
 /// History page size (v1 pane ask).
 const HISTORY_LIMIT: u32 = 100;
 /// Most bytes one input write carries (v1 `MAX_INPUT_FRAME`);
@@ -736,6 +788,9 @@ struct Grid {
     cols: usize,
     rows: usize,
     history: Vec<GridRow>,
+    /// Cells held in `history` (v1 `historyCells`), the
+    /// second scrollback cap's running total.
+    history_cells: usize,
     normal: Buffer,
     alt: Buffer,
     alternate: bool,
@@ -1628,7 +1683,13 @@ impl Session {
         // that ends with the hold on keeps painting
         // the frame from before it; the chunk that
         // ends it paints whole.
-        let before = self.held_frame.is_none().then(|| HeldFrame {
+        // Capturing the held frame materializes every paint
+        // row; only a chunk that can open the hold (DECSET
+        // 2026, possibly split across the chunk boundary
+        // into `pending_escape`) needs the frame from
+        // before it. Other chunks paint straight through.
+        let may_hold = text.contains("?2026") || self.pending_escape.contains("?2026");
+        let before = (self.held_frame.is_none() && may_hold).then(|| HeldFrame {
             rows: self.paint_rows(),
             cursor: self.cursor_paint(self.focused),
             since: std::time::Instant::now(),
@@ -1644,18 +1705,13 @@ impl Session {
     }
 
     /// Syncs the legacy lines/partial view from the grid:
-    /// history + screen above cursor are completed lines,
-    /// cursor row is the partial (alternate screen hides
-    /// history, as v1 paints only its screen).
+    /// screen above cursor are completed lines, cursor row
+    /// is the partial. History is not copied in: the view
+    /// only seeds paint/selection before any output lands
+    /// (seeded scenes), and rebuilding 24k history strings
+    /// per output chunk was the scrollback cap's real tax.
     fn sync_lines(&mut self) {
         let mut lines: Vec<Line> = Vec::new();
-        if !self.grid.alternate {
-            lines.extend(self.grid.history.iter().map(|row| Line {
-                text: row.text(),
-                exit_code: row.exit_code,
-                wrapped: row.wrapped,
-            }));
-        }
         let screen = &self.grid.buf().screen;
         lines.extend(screen[..self.grid.y].iter().map(|row| Line {
             text: row.text(),
@@ -1676,10 +1732,7 @@ impl Session {
         if let Some(held) = &self.held_frame {
             return held.rows.clone();
         }
-        let seeded = self.grid.history.is_empty()
-            && self.grid.buf().screen.iter().all(GridRow::is_blank)
-            && !self.lines.is_empty();
-        if seeded {
+        if self.seeded() {
             let mut rows: Vec<PaintRow> = self
                 .lines
                 .iter()
@@ -1705,6 +1758,44 @@ impl Session {
             return rows;
         }
         self.grid.paint_rows()
+    }
+
+    /// Paint-row count without materializing rows (wheel /
+    /// find / latest callers only need the length; at 24k
+    /// history rows `paint_rows().len()` rebuilt the lot).
+    pub fn paint_row_count(&self) -> usize {
+        if let Some(held) = &self.held_frame {
+            return held.rows.len();
+        }
+        if self.seeded() {
+            return self.lines.len() + usize::from(!self.partial.is_empty());
+        }
+        self.grid.paint_row_count()
+    }
+
+    /// Paint rows in `range` only (the pane's window over a
+    /// long scrollback); out-of-range ends clamp.
+    pub fn paint_window(&self, range: std::ops::Range<usize>) -> Vec<PaintRow> {
+        if let Some(held) = &self.held_frame {
+            let start = range.start.min(held.rows.len());
+            let end = range.end.clamp(start, held.rows.len());
+            return held.rows[start..end].to_vec();
+        }
+        if self.seeded() {
+            let mut rows = self.paint_rows();
+            let start = range.start.min(rows.len());
+            let end = range.end.clamp(start, rows.len());
+            return rows.drain(start..end).collect();
+        }
+        self.grid.paint_rows_range(range)
+    }
+
+    /// Seeded scene (no output ever landed): paint reads
+    /// the seeded lines, not the blank grid.
+    fn seeded(&self) -> bool {
+        self.grid.history.is_empty()
+            && self.grid.buf().screen.iter().all(GridRow::is_blank)
+            && !self.lines.is_empty()
     }
 
     /// Whether the cursor blinks now (v1 `blink`):
@@ -2248,6 +2339,7 @@ impl Grid {
             cols,
             rows,
             history: Vec::new(),
+            history_cells: 0,
             normal: Buffer {
                 screen: Vec::new(),
                 top: 0,
@@ -2378,6 +2470,36 @@ impl Grid {
         clippy::fn_params_excessive_bools,
         reason = "v1-shaped flag parameter; an enum would only rename it"
     )]
+    /// Push a scrolled-off row into history (v1
+    /// `remember`): batch-trim to the caps only past the
+    /// 128-row slack, so a fast producer drains in chunks,
+    /// not per row.
+    fn remember(&mut self, row: GridRow) {
+        self.history_cells += row.cells.len();
+        self.history.push(row);
+        if self.history.len() > MAX_HISTORY + 128 || self.history_cells > MAX_HISTORY_CELLS {
+            self.trim_history();
+        }
+    }
+
+    /// Drain oldest history down to both caps (v1
+    /// `remember`'s trim + the resize cap).
+    fn trim_history(&mut self) {
+        let mut count = self.history.len().saturating_sub(MAX_HISTORY);
+        let mut cells: usize = self.history[..count]
+            .iter()
+            .map(|row| row.cells.len())
+            .sum();
+        while self.history_cells - cells > MAX_HISTORY_CELLS && count < self.history.len() {
+            cells += self.history[count].cells.len();
+            count += 1;
+        }
+        if count > 0 {
+            self.history.drain(..count);
+            self.history_cells -= cells;
+        }
+    }
+
     fn scroll_region(&mut self, wrapped: bool) {
         let (top, bottom) = (self.top(), self.bottom());
         let blank = self.blank_row(wrapped);
@@ -2385,11 +2507,7 @@ impl Grid {
             let removed = self.buf_mut().screen.remove(0);
             self.buf_mut().screen.insert(bottom, blank);
             if !self.alternate {
-                self.history.push(removed);
-                if self.history.len() > MAX_LINES {
-                    let drop = self.history.len() - MAX_LINES;
-                    self.history.drain(..drop);
-                }
+                self.remember(removed);
             }
         } else {
             self.buf_mut().screen.remove(top);
@@ -2684,6 +2802,7 @@ impl Grid {
             }
             3 if !self.alternate => {
                 self.history.clear();
+                self.history_cells = 0;
             }
             _ => {}
         }
@@ -2933,10 +3052,8 @@ impl Grid {
             0
         };
         self.history = total.drain(..history_len).collect();
-        if self.history.len() > MAX_LINES {
-            let drop = self.history.len() - MAX_LINES;
-            self.history.drain(..drop);
-        }
+        self.history_cells = self.history.iter().map(|row| row.cells.len()).sum();
+        self.trim_history();
         total.truncate(rows);
         while total.len() < rows {
             total.push(self.blank_row(false));
@@ -3306,11 +3423,9 @@ impl Grid {
         }
     }
 
-    fn paint_rows(&self) -> Vec<PaintRow> {
-        let mut rows: Vec<&GridRow> = Vec::new();
-        if !self.alternate {
-            rows.extend(self.history.iter());
-        }
+    /// Screen rows paint keeps: trailing blanks trimmed,
+    /// the cursor row always kept.
+    fn paint_screen_len(&self) -> usize {
         let screen = &self.buf().screen;
         let mut last = screen.len();
         while last > 0 {
@@ -3320,7 +3435,41 @@ impl Grid {
             }
             last -= 1;
         }
-        rows.extend(screen[..last].iter());
+        last
+    }
+
+    fn paint_row_count(&self) -> usize {
+        let history = if self.alternate {
+            0
+        } else {
+            self.history.len()
+        };
+        history + self.paint_screen_len()
+    }
+
+    fn paint_rows(&self) -> Vec<PaintRow> {
+        self.paint_rows_range(0..usize::MAX)
+    }
+
+    /// Paint rows in `range` (history + trimmed screen);
+    /// only those rows materialize runs.
+    fn paint_rows_range(&self, range: std::ops::Range<usize>) -> Vec<PaintRow> {
+        let history_len = if self.alternate {
+            0
+        } else {
+            self.history.len()
+        };
+        let total = history_len + self.paint_screen_len();
+        let start = range.start.min(total);
+        let end = range.end.clamp(start, total);
+        let mut rows: Vec<&GridRow> = Vec::with_capacity(end - start);
+        for at in start..end {
+            rows.push(if at < history_len {
+                &self.history[at]
+            } else {
+                &self.buf().screen[at - history_len]
+            });
+        }
         rows.iter()
             .map(|row| {
                 let mut runs: Vec<PaintRun> = Vec::new();
@@ -7459,5 +7608,69 @@ mod tests {
         seeded.resize_pane(538.0, 800.0);
         assert_eq!(seeded.pane_size(), (COLS, ROWS));
         assert!(seeded.outbox.is_empty());
+    }
+
+    #[test]
+    fn scrollback_cap_and_paint_window() {
+        // Daemon replay scale (5,000 lines) survives whole:
+        // the old 1,000-row cap truncated it.
+        let mut session = Session::new(info("term-1"));
+        let mut replay = String::new();
+        for n in 0..5_000 {
+            replay.push_str(&format!("line {n}\r\n"));
+        }
+        session.push_bytes(replay.as_bytes());
+        let total = session.paint_row_count();
+        assert!(total >= 5_000, "replay kept: {total}");
+        assert_eq!(total, session.paint_rows().len());
+        // Window ranges: head+tail before an offset lands,
+        // one window around the anchor after, whole when short.
+        assert_eq!(
+            paint_window_ranges(total, None),
+            vec![0..PAINT_WINDOW / 2, total - PAINT_WINDOW / 2..total]
+        );
+        assert_eq!(
+            paint_window_ranges(total, Some(2_000)),
+            vec![2_000..2_000 + PAINT_WINDOW]
+        );
+        assert_eq!(paint_window_ranges(10, None), vec![0..10]);
+        assert_eq!(paint_anchor(0.0), 0);
+        assert_eq!(paint_anchor(ROW_PX * 1_000.0), 1_000 - PAINT_WINDOW / 4);
+        // A window materializes only its rows, in order.
+        let window = session.paint_window(100..103);
+        let texts: Vec<String> = window
+            .iter()
+            .map(|row| row.runs.iter().map(|run| run.text.as_str()).collect())
+            .collect();
+        assert!(texts[0].starts_with("line 100"), "{texts:?}");
+        assert!(texts[2].starts_with("line 102"), "{texts:?}");
+        // Row cap: batch trim past the 128 slack lands on
+        // v1's 24,000, oldest drained first.
+        let mut grid = Grid::new(COLS, ROWS);
+        for id in 0..(MAX_HISTORY + 200) {
+            grid.remember(GridRow {
+                id: id as u64,
+                cells: vec![Cell::blank(Pen::default())],
+                wrapped: false,
+                exit_code: None,
+            });
+        }
+        assert!(grid.history.len() <= MAX_HISTORY + 128);
+        assert_eq!(grid.history_cells, grid.history.len());
+        grid.trim_history();
+        assert_eq!(grid.history.len(), MAX_HISTORY);
+        assert_eq!(grid.history[0].id, 200);
+        // Cell cap: wide rows drain to 6M cells.
+        let mut grid = Grid::new(COLS, ROWS);
+        for id in 0..21_u64 {
+            grid.remember(GridRow {
+                id,
+                cells: vec![Cell::blank(Pen::default()); 300_000],
+                wrapped: false,
+                exit_code: None,
+            });
+        }
+        assert!(grid.history_cells <= MAX_HISTORY_CELLS);
+        assert_eq!(grid.history[0].id, 1);
     }
 }
