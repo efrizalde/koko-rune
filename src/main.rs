@@ -16564,6 +16564,275 @@ fn usage_chart(s: &State, t: Tokens, summary: &features::UsageSummary) -> El {
         .child(right)
 }
 
+/// Active hours (v1 usage/ActiveHours): Mon-Sun x 24h
+/// local-time heatmap under the breakdown, week nav
+/// expanding the cached `day_hour` window in four-week
+/// chunks. Hover detail paints as a line under the
+/// header (v1's floating HourTip popover is the named
+/// deviation; figures are v1's). Entry motion owed.
+fn usage_hours_view(s: &State, t: Tokens) -> El {
+    let f = &s.features;
+    let now = if f.usage_now > 0 {
+        f.usage_now
+    } else {
+        daemon::now_unix()
+    };
+    let offset_at = |secs: i64| rune::LocalTime::at(secs.saturating_mul(1000)).offset;
+    let monday = features::local_week_start(now, f.usage_hours_back, offset_at);
+    let day_label = |day: &str| {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let month: usize = day[5..7].parse().unwrap_or(1);
+        format!(
+            "{} {}",
+            MONTHS[(month - 1).min(11)],
+            day[8..10].trim_start_matches('0')
+        )
+    };
+    // Grid only when the snapshot covers this week
+    // (v1: snapshot.since <= week start).
+    let week_since = features::usage_hours_since(now, f.usage_hours_back, offset_at);
+    let grid = f.usage_hours.as_ref().and_then(|(since, rows)| {
+        if since.as_str() > week_since.as_str() {
+            return None;
+        }
+        let first = features::since_rfc3339(monday * 86_400, 0)[..10].to_owned();
+        let after = format!(
+            "{}T24",
+            &features::since_rfc3339((monday + 6) * 86_400, 0)[..10]
+        );
+        let kept: Vec<features::UsageRow> = rows
+            .iter()
+            .filter(|r| r.key == "unknown" || (r.key >= first && r.key < after))
+            .cloned()
+            .collect();
+        let combined = features::combine_usage(&kept, &f.usage_provider, 0);
+        Some(features::hour_grid(&combined, monday))
+    });
+    let busiest = grid.as_ref().and_then(|g| g.busiest_hour);
+    let start_day = features::since_rfc3339(monday * 86_400, 0)[..10].to_owned();
+    let end_day = features::since_rfc3339((monday + 6) * 86_400, 0)[..10].to_owned();
+    let range = if start_day[..7] == end_day[..7] {
+        format!(
+            "{} – {}, {}",
+            day_label(&start_day),
+            end_day[8..10].trim_start_matches('0'),
+            &end_day[..4]
+        )
+    } else {
+        format!(
+            "{}, {} – {}, {}",
+            day_label(&start_day),
+            &start_day[..4],
+            day_label(&end_day),
+            &end_day[..4]
+        )
+    };
+    let nav = |key: &'static str,
+               glyph: &'static Icon,
+               name: &'static str,
+               enabled: bool,
+               direction: i64| {
+        let mut button = icon_button(key, glyph, t, t.dim(if enabled { 0.72 } else { 0.3 }))
+            .role("button")
+            .label(name.to_owned());
+        if enabled {
+            button = button.on_press(move |s: &mut State| {
+                s.features.move_usage_hours(direction);
+            });
+        }
+        button
+    };
+    let mut section = col().key("usage-hours").gap(10.0).child(
+        row()
+            .items_center()
+            .gap(8.0)
+            .child(label("Active hours", 14.0, 600.0, t.text))
+            .child(
+                label(
+                    &busiest.map_or_else(
+                        || "Local time".to_owned(),
+                        |h| format!("Busiest around {h:02}:00 · Local time"),
+                    ),
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                )
+                .grow(1.0),
+            )
+            .child(nav("usage-week-prev", &ARROW_L, "Previous week", true, -1))
+            .child(label(&range, 12.0, 500.0, t.text).w(178.0))
+            .child(nav(
+                "usage-week-next",
+                &ARROW_R,
+                "Next week",
+                f.usage_hours_back > 0,
+                1,
+            )),
+    );
+    // Hover detail line (v1 HourTip figures).
+    if let (Some(grid), Some(hover)) = (&grid, &f.usage_hours_hover)
+        && let Some((day, cell)) = grid
+            .days
+            .iter()
+            .find_map(|d| d.cells.iter().find(|c| &c.key == hover).map(|c| (d, c)))
+    {
+        let detail = match &cell.row {
+            Some(r) if cell.turns > 0 => format!(
+                "{} · {:02}:00–{:02}:00 — {} turns · {} tokens · in/out {}/{} · cached {} · cost {}{}",
+                day_label(&day.day),
+                cell.hour,
+                (cell.hour + 1) % 24,
+                cell.turns,
+                if features::usage_missing(r, 1) {
+                    "Unknown".to_owned()
+                } else {
+                    cell.tokens.to_string()
+                },
+                features::format_tokens(r.input),
+                features::format_tokens(r.output),
+                features::format_tokens(r.cached),
+                if features::usage_missing(r, 0) {
+                    "Unknown".to_owned()
+                } else {
+                    format!(
+                        "{}{}{}",
+                        if r.estimated { "≈" } else { "" },
+                        features::format_usd(r.cost_usd),
+                        if r.unpriced { "+" } else { "" }
+                    )
+                },
+                if cell.unmeasured > 0 {
+                    format!(" · {} without usage", cell.unmeasured)
+                } else {
+                    String::new()
+                },
+            ),
+            _ => format!(
+                "{} · {:02}:00–{:02}:00 — No turns",
+                day_label(&day.day),
+                cell.hour,
+                (cell.hour + 1) % 24
+            ),
+        };
+        section = section.child(
+            label(&detail, 12.0, 400.0, t.dim(0.72))
+                .key("usage-hour-tip")
+                .truncate(),
+        );
+    }
+    let greens: [u32; 5] = if t.dark {
+        [
+            0x0020_252C,
+            0x000E_4429,
+            0x0000_6D32,
+            0x0026_A641,
+            0x0039_D353,
+        ]
+    } else {
+        [
+            0x00EB_EDF0,
+            0x009B_E9A8,
+            0x0040_C463,
+            0x0030_A14E,
+            0x0021_6E39,
+        ]
+    };
+    match &grid {
+        Some(grid) => {
+            let mut rows = col().gap(2.0).pt(6.0);
+            for day in &grid.days {
+                let mut line = row()
+                    .gap(2.0)
+                    .h(16.0)
+                    .items_center()
+                    .child(label(&day_label(&day.day), 10.0, 400.0, t.dim(0.62)).w(52.0));
+                for cell in &day.cells {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "level is 0..=4"
+                    )]
+                    let level =
+                        (features::hour_cell_level(cell, grid.max_tokens) * 4.0).ceil() as usize;
+                    let shown = f.usage_hours_hover.as_deref() == Some(cell.key.as_str());
+                    let mut box_el = el()
+                        .key(format!("usage-hour-{}", cell.key))
+                        .label(features::hour_cell_summary(cell, &day_label(&day.day)))
+                        .grow(1.0)
+                        .h(16.0)
+                        .radius(2.0)
+                        .fill(hue(greens[level.min(4)]));
+                    if shown {
+                        box_el = box_el.border(1.0, t.text);
+                    } else if cell.unmeasured > 0 && level == 0 {
+                        box_el = box_el.border(1.0, t.dim(0.62));
+                    }
+                    let key = cell.key.clone();
+                    line = line.child(box_el.on_hover_change(
+                        move |s: &mut State, hovered: bool, _tx: &mut Tx| {
+                            if hovered {
+                                s.features.usage_hours_hover = Some(key.clone());
+                            } else if s.features.usage_hours_hover.as_deref() == Some(key.as_str())
+                            {
+                                s.features.usage_hours_hover = None;
+                            }
+                        },
+                    ));
+                }
+                rows = rows.child(line);
+            }
+            let mut axis = row().gap(2.0).child(el().w(52.0));
+            for hour in 0..24usize {
+                axis = axis.child(el().grow(1.0).child(if [0, 6, 12, 18].contains(&hour) {
+                    label(&format!("{hour:02}"), 10.0, 400.0, t.dim(0.62))
+                } else {
+                    label("", 10.0, 400.0, t.dim(0.62))
+                }));
+            }
+            section = section.child(rows).child(axis);
+            let mut legend = row()
+                .items_center()
+                .gap(5.0)
+                .child(el().grow(1.0))
+                .child(label("Fewer tokens", 11.0, 400.0, t.dim(0.62)));
+            for color in greens {
+                legend = legend.child(el().size(11.0, 11.0).radius(2.0).fill(hue(color)));
+            }
+            section = section.child(legend.child(label("More", 11.0, 400.0, t.dim(0.62))));
+            if grid.unknown_turns > 0 {
+                section = section.child(label(
+                    "Some older turns have no recorded hour and cannot be placed on the grid.",
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                ));
+            }
+            if f.usage_hours_failed {
+                section = section.child(label(
+                    "Showing the last loaded hours. Refresh to try again.",
+                    12.0,
+                    400.0,
+                    hue(0x00B7_791F),
+                ));
+            }
+        }
+        None if f.usage_hours_failed => {
+            section = section.child(row().h(124.0).center().child(label(
+                "Could not load hourly usage. Refresh to try again.",
+                12.0,
+                400.0,
+                t.dim(0.62),
+            )));
+        }
+        None => {
+            section = section.child(el().h(124.0).radius(8.0).fill(t.wash(0.04)));
+        }
+    }
+    section
+}
+
 /// Usage page (v1 usage/UsagePage): Usage tab period +
 /// group pickers over live `usage.summary`; Limits tab
 /// pooled account cards over live `usage.limits`
@@ -16639,7 +16908,10 @@ fn usage_view(s: &State, t: Tokens) -> El {
             DialogButton::Secondary,
             (!f.usage_loading).into(),
             t,
-            |s: &mut State| s.features.usage_requested = false,
+            |s: &mut State| {
+                s.features.usage_requested = false;
+                s.features.usage_hours_requested = None;
+            },
         ));
     let mut groups = row().key("usage-group").items_center().gap(4.0);
     for (i, (_, name)) in features::USAGE_GROUPS.iter().enumerate() {
@@ -16839,6 +17111,7 @@ fn usage_view(s: &State, t: Tokens) -> El {
                     }
                 }
                 body = body.child(table.scroll(ScrollSpec::default()).shrink().min_h(0.0));
+                body = body.child(usage_hours_view(s, t));
             }
         }
     }
@@ -18495,6 +18768,30 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     group: s.features.usage_group,
                     since,
                     timeline: true,
+                });
+            }
+        }
+        // Active hours (v1): mounts with breakdown rows;
+        // the cached window re-asks only when its since
+        // moves (week nav past the cache, Refresh).
+        if s.rest.page == rest::Page::Usage
+            && !s.features.limits_tab
+            && s.features
+                .usage
+                .as_ref()
+                .is_some_and(|summary| !summary.rows.is_empty())
+        {
+            let now = daemon::now_unix();
+            let since = features::usage_hours_since(now, s.features.usage_hours_oldest, |secs| {
+                rune::LocalTime::at(secs.saturating_mul(1000)).offset
+            });
+            if s.features.usage_hours_requested.as_deref() != Some(since.as_str()) {
+                s.features.usage_hours_requested = Some(since.clone());
+                let offset_minutes =
+                    i64::from(rune::LocalTime::at(now.saturating_mul(1000)).offset) / 60;
+                s.features.outbox.push(features::Call::UsageHours {
+                    since,
+                    offset_minutes,
                 });
             }
         }
