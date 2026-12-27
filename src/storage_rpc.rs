@@ -187,6 +187,289 @@ pub fn fraction(part: u64, whole: u64) -> f32 {
     value
 }
 
+/// Daemons listing this answer `storage.worktrees` and
+/// `storage.worktrees.free` (v1 a29d4c6
+/// `STORAGE_WORKTREES_FEATURE`); the Worktrees section
+/// paints only then.
+pub const WORKTREES_FEATURE: &str = "storage.worktrees.v1";
+
+/// Whether bulk free-up may remove a worktree, and if
+/// not, why (v1 `WorktreeHealth`). Unknown words read
+/// `Blocked`: kept, never freed on a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeHealth {
+    Safe,
+    InUse,
+    Dirty,
+    Unmerged,
+    IgnoredFiles,
+    New,
+    Missing,
+    Blocked,
+}
+
+impl WorktreeHealth {
+    pub fn parse(word: &str) -> Self {
+        match word {
+            "safe" => Self::Safe,
+            "in_use" => Self::InUse,
+            "dirty" => Self::Dirty,
+            "unmerged" => Self::Unmerged,
+            "ignored_files" => Self::IgnoredFiles,
+            "new" => Self::New,
+            "missing" => Self::Missing,
+            _ => Self::Blocked,
+        }
+    }
+
+    /// Short status word (v1 `HEALTH_LABEL`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Safe => "Can be freed",
+            Self::InUse => "In use",
+            Self::Dirty => "Uncommitted changes",
+            Self::Unmerged => "Not merged",
+            Self::IgnoredFiles => "Other ignored files",
+            Self::New => "New",
+            Self::Missing => "Folder gone",
+            Self::Blocked => "Kept",
+        }
+    }
+}
+
+/// One `storage.worktrees` row (v1 `StorageWorktree`
+/// subset the section paints; `created_at` unpainted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worktree {
+    pub path: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub branch: String,
+    pub health: WorktreeHealth,
+    /// What keeps it from being safe; empty when safe.
+    pub reasons: Vec<String>,
+    /// Conversations that used it: (title, archived).
+    pub threads: Vec<(String, bool)>,
+    /// From the last measurement, when there is one;
+    /// filled by `cleanup.worktree.usage` while absent.
+    pub estimated_bytes: Option<u64>,
+    pub build_output_bytes: Option<u64>,
+}
+
+impl Worktree {
+    pub fn parse_list(v: &Value) -> Vec<Self> {
+        let text = |row: &Value, key: &str| {
+            row.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        v.get("worktrees")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| Self {
+                        path: text(row, "path"),
+                        project_id: text(row, "project_id"),
+                        project_name: text(row, "project_name"),
+                        branch: text(row, "branch"),
+                        health: WorktreeHealth::parse(&text(row, "health")),
+                        reasons: row
+                            .get("reasons")
+                            .and_then(Value::as_array)
+                            .map(|reasons| {
+                                reasons
+                                    .iter()
+                                    .filter_map(|r| r.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        threads: row
+                            .get("threads")
+                            .and_then(Value::as_array)
+                            .map(|threads| {
+                                threads
+                                    .iter()
+                                    .map(|thread| {
+                                        (
+                                            text(thread, "title"),
+                                            thread
+                                                .get("archived")
+                                                .and_then(Value::as_bool)
+                                                .unwrap_or(false),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        estimated_bytes: row.get("estimated_bytes").and_then(Value::as_u64),
+                        build_output_bytes: row.get("build_output_bytes").and_then(Value::as_u64),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The row's second line (v1 `worktreeDetail`):
+    /// status and why, then who used it.
+    pub fn detail(&self) -> String {
+        let why = if self.reasons.is_empty() {
+            self.health.label().to_owned()
+        } else {
+            format!("{}: {}", self.health.label(), self.reasons.join(" "))
+        };
+        let used = self
+            .threads
+            .iter()
+            .map(|(title, archived)| {
+                if *archived {
+                    format!("{title} (archived)")
+                } else {
+                    title.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        if used.is_empty() {
+            why
+        } else if why.ends_with(['.', '!', '?', ':']) {
+            format!("{why} Used by {used}.")
+        } else {
+            format!("{why}. Used by {used}.")
+        }
+    }
+}
+
+/// Rows grouped by project, in the daemon's order
+/// (v1 `groupWorktrees`): (project id, name, row
+/// indices, measured bytes, unmeasured count).
+pub fn group_worktrees(rows: &[Worktree]) -> Vec<(String, String, Vec<usize>, u64, usize)> {
+    let mut groups: Vec<(String, String, Vec<usize>, u64, usize)> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let at = groups
+            .iter()
+            .position(|(id, ..)| *id == row.project_id)
+            .unwrap_or_else(|| {
+                groups.push((
+                    row.project_id.clone(),
+                    row.project_name.clone(),
+                    Vec::new(),
+                    0,
+                    0,
+                ));
+                groups.len() - 1
+            });
+        let group = &mut groups[at];
+        group.2.push(i);
+        match row.estimated_bytes {
+            Some(bytes) => group.3 += bytes,
+            None => group.4 += 1,
+        }
+    }
+    groups
+}
+
+/// "3 worktrees · about 4.2 GB", with a note while some
+/// are still being measured (v1 `totalLine`).
+pub fn worktrees_total_line(rows: &[&Worktree]) -> String {
+    let count = if rows.len() == 1 {
+        "1 worktree".to_owned()
+    } else {
+        format!("{} worktrees", rows.len())
+    };
+    let measured: Vec<u64> = rows.iter().filter_map(|row| row.estimated_bytes).collect();
+    if measured.is_empty() {
+        return if rows.is_empty() {
+            "No worktrees".to_owned()
+        } else {
+            format!("{count} · measuring")
+        };
+    }
+    let bytes: u64 = measured.iter().sum();
+    let tail = if measured.len() < rows.len() {
+        ", still measuring"
+    } else {
+        ""
+    };
+    format!("{count} · about {}{tail}", format_bytes(bytes))
+}
+
+/// The free-up button (v1 `freeUpLabel`).
+pub fn free_up_label(count: usize) -> String {
+    if count == 1 {
+        "Free up 1 worktree".to_owned()
+    } else {
+        format!("Free up {count} worktrees")
+    }
+}
+
+/// Confirmation body (v1 `freeUpBody`). Names the one
+/// thing removal loses that Koko doesn't keep: ignored
+/// build output.
+pub fn free_up_body(rows: &[&Worktree], scope: &str) -> String {
+    let bytes: u64 = rows.iter().filter_map(|row| row.estimated_bytes).sum();
+    let size = if bytes > 0 {
+        format!(", about {}", format_bytes(bytes))
+    } else {
+        String::new()
+    };
+    let checkouts = if rows.len() == 1 {
+        "1 checkout".to_owned()
+    } else {
+        format!("{} checkouts", rows.len())
+    };
+    format!(
+        "Removes {checkouts} in {scope}{size}. Build output inside them, like node_modules or target, goes with them. Branches and conversations stay, and each worktree is checked again just before removal."
+    )
+}
+
+/// After free-up (v1 `freeUpOutcome` over
+/// `StorageWorktreesFreeResult`).
+pub fn free_up_outcome(v: &Value) -> String {
+    let removed = v
+        .get("removed")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let bytes: u64 = removed
+        .iter()
+        .filter_map(|row| row.get("estimated_bytes").and_then(Value::as_u64))
+        .sum();
+    let kept = v
+        .get("kept")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut parts = Vec::new();
+    if !removed.is_empty() {
+        let noun = if removed.len() == 1 {
+            "1 worktree".to_owned()
+        } else {
+            format!("{} worktrees", removed.len())
+        };
+        let size = if bytes > 0 {
+            format!(", about {}", format_bytes(bytes))
+        } else {
+            String::new()
+        };
+        parts.push(format!("Freed {noun}{size}."));
+    }
+    if kept.len() == 1 {
+        let reason = kept[0]
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        parts.push(format!("Kept 1 that changed since the list: {reason}"));
+    } else if kept.len() > 1 {
+        parts.push(format!("Kept {} that changed since the list.", kept.len()));
+    }
+    if parts.is_empty() {
+        "Nothing to free.".to_owned()
+    } else {
+        parts.join(" ")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,5 +583,104 @@ mod tests {
         assert_eq!(parsed.terminal_scrollback_bytes, 0);
         assert!(parsed.media_done);
         assert_eq!(parsed.reclaim, Reclaim::Idle);
+    }
+
+    fn worktree(extra: Value) -> Worktree {
+        let mut base = json!({
+            "path": "/w/a", "project_id": "p1", "project_name": "Alpha",
+            "branch": "koko/a", "health": "safe",
+            "threads": [{"thread_id": "t1", "title": "Fix login"}],
+            "created_at": "2026-12-01T00:00:00Z",
+        });
+        base.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        Worktree::parse_list(&json!({ "worktrees": [base] }))
+            .into_iter()
+            .next()
+            .unwrap()
+    }
+
+    #[test]
+    fn worktree_groups_totals_and_wording_match_v1() {
+        let rows = vec![
+            worktree(json!({ "estimated_bytes": 2_000_000_000u64 })),
+            worktree(json!({
+                "path": "/w/b", "health": "dirty",
+                "estimated_bytes": 1_000_000_000u64,
+            })),
+            worktree(json!({ "path": "/w/c" })),
+            worktree(json!({
+                "path": "/w/d", "project_id": "p2", "project_name": "Beta",
+                "estimated_bytes": 500_000_000u64,
+            })),
+        ];
+        let groups = group_worktrees(&rows);
+        assert_eq!(
+            groups
+                .iter()
+                .map(|g| (g.1.as_str(), g.2.len(), g.3, g.4))
+                .collect::<Vec<_>>(),
+            vec![("Alpha", 3, 3_000_000_000, 1), ("Beta", 1, 500_000_000, 0)]
+        );
+        let refs: Vec<&Worktree> = rows.iter().collect();
+        assert_eq!(
+            worktrees_total_line(&refs[..1]),
+            "1 worktree · about 2.0 GB"
+        );
+        assert_eq!(
+            worktrees_total_line(&refs[..3]),
+            "3 worktrees · about 3.0 GB, still measuring"
+        );
+        assert_eq!(worktrees_total_line(&refs[2..3]), "1 worktree · measuring");
+        assert_eq!(worktrees_total_line(&[]), "No worktrees");
+        assert_eq!(free_up_label(1), "Free up 1 worktree");
+        assert_eq!(free_up_label(3), "Free up 3 worktrees");
+        let body = free_up_body(&refs[..1], "Alpha");
+        assert!(body.starts_with("Removes 1 checkout in Alpha, about 2.0 GB."));
+        assert!(body.contains("Build output inside them"));
+        assert!(body.contains("Branches and conversations stay"));
+        assert_eq!(rows[0].detail(), "Can be freed. Used by Fix login.");
+        let dirty = worktree(json!({
+            "health": "dirty",
+            "reasons": ["It has uncommitted changes."],
+            "threads": [{"thread_id": "t", "title": "Old", "archived": true}],
+        }));
+        assert_eq!(
+            dirty.detail(),
+            "Uncommitted changes: It has uncommitted changes. Used by Old (archived)."
+        );
+        // Unknown health is kept, never safe.
+        assert_eq!(
+            worktree(json!({ "health": "surprise" })).health,
+            WorktreeHealth::Blocked
+        );
+    }
+
+    #[test]
+    fn free_up_outcome_matches_v1() {
+        assert_eq!(
+            free_up_outcome(&json!({
+                "removed": [
+                    {"path": "/a", "estimated_bytes": 1_000_000_000u64},
+                    {"path": "/b"},
+                ],
+            })),
+            "Freed 2 worktrees, about 1.0 GB."
+        );
+        assert_eq!(
+            free_up_outcome(&json!({
+                "removed": [],
+                "kept": [{
+                    "path": "/a", "health": "dirty",
+                    "reason": "It has uncommitted changes.",
+                }],
+            })),
+            "Kept 1 that changed since the list: It has uncommitted changes."
+        );
+        assert_eq!(
+            free_up_outcome(&json!({ "removed": [] })),
+            "Nothing to free."
+        );
     }
 }
