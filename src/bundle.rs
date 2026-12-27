@@ -241,9 +241,8 @@ fn published_endpoint(data: &Path) -> Option<(u16, String)> {
     Some((port, token))
 }
 
-/// Real health probe: WS upgrade with the data-dir token,
-/// `daemon.info` RPC, protocol version must match ours.
-fn probe(port: u16, token: &str, wait: Duration) -> Result<String, String> {
+/// One WS RPC against our own daemon (data-dir token).
+fn rpc_call(port: u16, token: &str, method: &str, wait: Duration) -> Result<Value, String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let tcp = TcpStream::connect_timeout(&addr, wait)
         .map_err(|e| format!("kokod unreachable at 127.0.0.1:{port}: {e}"))?;
@@ -268,7 +267,7 @@ fn probe(port: u16, token: &str, wait: Duration) -> Result<String, String> {
     let frame = json!({
         "jsonrpc": "2.0",
         "id": 1,
-        "method": "daemon.info",
+        "method": method,
         "params": {},
     })
     .to_string();
@@ -290,23 +289,9 @@ fn probe(port: u16, token: &str, wait: Duration) -> Result<String, String> {
                     continue;
                 }
                 if let Some(error) = value.get("error") {
-                    return Err(format!("daemon.info rejected: {error}"));
+                    return Err(format!("{method} rejected: {error}"));
                 }
-                let result = value.get("result").cloned().unwrap_or(Value::Null);
-                let version = result
-                    .get("protocol_version")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                if version != PROTOCOL_VERSION {
-                    return Err(format!(
-                        "kokod protocol version {version}, expected {PROTOCOL_VERSION}"
-                    ));
-                }
-                return Ok(result
-                    .get("hostname")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned());
+                return Ok(value.get("result").cloned().unwrap_or(Value::Null));
             }
             Ok(_) => {}
             Err(tungstenite::Error::Io(err))
@@ -314,6 +299,25 @@ fn probe(port: u16, token: &str, wait: Duration) -> Result<String, String> {
             Err(err) => return Err(format!("kokod probe read failed: {err}")),
         }
     }
+}
+
+/// Real health probe: `daemon.info`, protocol must match.
+fn probe(port: u16, token: &str, wait: Duration) -> Result<String, String> {
+    let result = rpc_call(port, token, "daemon.info", wait)?;
+    let version = result
+        .get("protocol_version")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if version != PROTOCOL_VERSION {
+        return Err(format!(
+            "kokod protocol version {version}, expected {PROTOCOL_VERSION}"
+        ));
+    }
+    Ok(result
+        .get("hostname")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned())
 }
 
 fn spawn(root: &Path, data: &Path, kokod: &Path) -> Result<Child, String> {
@@ -346,6 +350,7 @@ fn spawn(root: &Path, data: &Path, kokod: &Path) -> Result<Child, String> {
         .env_remove("KOKO_BIND")
         .env_remove("KOKO_DATA_DIR")
         .env_remove("KOKO_ADVERTISE_URL")
+        .env_remove(RESET_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
@@ -533,6 +538,405 @@ fn register_protocol_inner() -> Result<PathBuf, String> {
     Ok(exe)
 }
 
+/// Factory reset (v1 `shell/factoryReset.ts` +
+/// `factoryResetRun.ts`, Settings > Storage > Reset Koko):
+/// the asking window stops our daemon, starts a fresh copy
+/// of this exe with a one-use marker, and quits; the fresh
+/// copy erases our app root before opening anything, so no
+/// held file locks the erase on Windows, then starts at
+/// onboarding (empty data dir). Nothing is erased until
+/// this process is gone, so every failure before the
+/// restart leaves the user's data as it was. Rune's root
+/// holds daemon data, device prefs, appearance, extracted
+/// kokod and logs in one tree, so that one folder is the
+/// whole erase set (v1 spreads over several).
+pub const RESET_ENV: &str = "KOKO_FACTORY_RESET";
+/// How long a marker stays good (v1 `MARKER_TTL_MS`).
+const MARKER_TTL_MS: i64 = 2 * 60_000;
+
+/// Only the Koko on this computer can be reset from here:
+/// not a daemon reached through `KOKO_URL` (v1
+/// `canFactoryReset`; the Storage section hides then).
+pub fn can_factory_reset() -> bool {
+    std::env::var("KOKO_URL").map_or(true, |url| url.trim().is_empty())
+}
+
+/// Reset run phase for the dialog's busy button (v1
+/// `ResetPhase` labels verbatim). Single-instance means no
+/// other window can hold data, so `Windows` is named only
+/// until the daemon stop begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetPhase {
+    Windows,
+    Daemon,
+    Restarting,
+}
+
+impl ResetPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Windows => "Closing other windows…",
+            Self::Daemon => "Stopping Koko…",
+            Self::Restarting => "Restarting…",
+        }
+    }
+}
+
+/// Live reset status the settings dialog polls: current
+/// phase, or the failure that kept the dialog open.
+static RESET_PHASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static RESET_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn reset_status() -> (Option<ResetPhase>, Option<String>) {
+    use std::sync::atomic::Ordering;
+    let phase = match RESET_PHASE.load(Ordering::SeqCst) {
+        1 => Some(ResetPhase::Windows),
+        2 => Some(ResetPhase::Daemon),
+        3 => Some(ResetPhase::Restarting),
+        _ => None,
+    };
+    let error = RESET_ERROR.lock().ok().and_then(|mut held| held.take());
+    (phase, error)
+}
+
+fn set_phase(phase: Option<ResetPhase>) {
+    use std::sync::atomic::Ordering;
+    RESET_PHASE.store(
+        match phase {
+            None => 0,
+            Some(ResetPhase::Windows) => 1,
+            Some(ResetPhase::Daemon) => 2,
+            Some(ResetPhase::Restarting) => 3,
+        },
+        Ordering::SeqCst,
+    );
+}
+
+/// Claim the reset run (v1 running guard): false while
+/// one already runs. The caller threads
+/// [`factory_reset`] and exits on success.
+pub fn claim_reset() -> bool {
+    use std::sync::atomic::Ordering;
+    if RESET_PHASE.load(Ordering::SeqCst) != 0 {
+        return false;
+    }
+    set_phase(Some(ResetPhase::Windows));
+    true
+}
+
+/// Settle a failed run into the dialog (v1 catch).
+pub fn fail_reset(reason: String) {
+    set_phase(None);
+    if let Ok(mut held) = RESET_ERROR.lock() {
+        *held = Some(reason);
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Marker file name: v1 `koko-factory-reset-<uuid>.json`
+/// shape (36 hex/dash chars), minted from pid + clock.
+fn marker_name() -> String {
+    let mut hasher = DefaultHasher::new();
+    (std::process::id(), now_ms()).hash(&mut hasher);
+    let a = hasher.finish();
+    a.hash(&mut hasher);
+    let b = hasher.finish();
+    format!(
+        "koko-factory-reset-{:08x}-{:04x}-{:04x}-{:04x}-{:012x}.json",
+        a >> 32,
+        (a >> 16) & 0xffff,
+        a & 0xffff,
+        (b >> 48) & 0xffff,
+        b & 0xffff_ffff_ffff
+    )
+}
+
+fn marker_name_ok(name: &str) -> bool {
+    let Some(mid) = name
+        .strip_prefix("koko-factory-reset-")
+        .and_then(|rest| rest.strip_suffix(".json"))
+    else {
+        return false;
+    };
+    mid.len() == 36 && mid.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+/// Write the request for the next copy (v1
+/// `writeResetMarker`): temp folder, create-new.
+fn write_reset_marker(dir: &Path, parent: u32, at: i64) -> Result<PathBuf, String> {
+    let file = dir.join(marker_name());
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut handle = options
+        .open(&file)
+        .map_err(|e| format!("cannot write reset marker: {e}"))?;
+    use std::io::Write;
+    handle
+        .write_all(json!({ "parent": parent, "at": at }).to_string().as_bytes())
+        .map_err(|e| format!("cannot write reset marker: {e}"))?;
+    Ok(file)
+}
+
+/// The request `value` names, used up (v1
+/// `takeResetMarker`): only a fresh marker in the temp
+/// folder counts; anything else erases nothing.
+fn take_reset_marker(value: &str, now: i64, dir: &Path) -> Option<(u32, i64)> {
+    let path = Path::new(value);
+    if path.parent() != Some(dir) {
+        return None;
+    }
+    if !path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(marker_name_ok)
+    {
+        return None;
+    }
+    let marker: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    drop(std::fs::remove_file(path));
+    let parent = u32::try_from(marker.get("parent")?.as_u64()?).ok()?;
+    let at = marker.get("at")?.as_i64()?;
+    if parent == 0 || at > now || now - at > MARKER_TTL_MS {
+        return None;
+    }
+    Some((parent, at))
+}
+
+/// Whether `folder` may be erased (v1 `safeToErase`): an
+/// absolute folder that is not a root and holds neither
+/// the home folder nor the running app. A misset
+/// `KOKO_RUNE_HOME` (`~`, `/`, the install folder) is
+/// refused, never emptied.
+fn safe_to_erase(folder: &Path, home: &Path, exe: &Path) -> bool {
+    if !folder.is_absolute() || folder.parent().is_none() {
+        return false;
+    }
+    let fold = |path: &Path| {
+        let text = path
+            .to_string_lossy()
+            .trim_end_matches(['/', '\\'])
+            .to_owned();
+        if cfg!(any(windows, target_os = "macos")) {
+            text.to_lowercase()
+        } else {
+            text
+        }
+    };
+    let target = fold(folder);
+    let inside = |child: &str, parent: &str| {
+        child == parent
+            || child
+                .strip_prefix(parent)
+                .is_some_and(|rest| rest.starts_with(['/', '\\']))
+    };
+    !inside(&fold(home), &target) && !inside(&fold(exe), &target)
+}
+
+/// Remove `folder`, retrying while a just-exited process
+/// still holds a file (v1 `eraseFolder`, 12 x 250ms).
+fn erase_folder(folder: &Path) -> Option<String> {
+    for attempt in 1..=12 {
+        match std::fs::remove_dir_all(folder) {
+            Ok(()) => return None,
+            Err(err) if err.kind() == ErrorKind::NotFound => return None,
+            Err(err) => {
+                if attempt == 12 {
+                    return Some(err.to_string());
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    None
+}
+
+/// Whether a pid is still running, std-only: `kill -0`
+/// on unix, `tasklist` on Windows. A probe failure reads
+/// as gone only where the tool itself is missing.
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let out = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output();
+        match out {
+            Ok(out) => String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .any(|word| word == pid.to_string()),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+}
+
+fn kill_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        drop(
+            Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status(),
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        drop(
+            Command::new("kill")
+                .arg(pid.to_string())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status(),
+        );
+    }
+}
+
+/// Ask our daemon to shut down and wait for it to end
+/// (v1 `stopDaemon`): agents and terminals stop with it.
+/// A daemon nothing answered for is never acted on; one
+/// that answered and still runs after 30s is ended, and
+/// if it still will not stop the reset refuses.
+fn stop_daemon(data: &Path) -> Result<(), String> {
+    let Some((port, token)) = published_endpoint(data) else {
+        return Ok(());
+    };
+    if rpc_call(port, &token, "daemon.info", Duration::from_secs(3)).is_err() {
+        return Ok(());
+    }
+    let pid = read_trimmed(&data.join("daemon.pid"))
+        .and_then(|text| text.parse::<u32>().ok())
+        .filter(|pid| *pid > 0);
+    drop(rpc_call(
+        port,
+        &token,
+        "daemon.shutdown",
+        Duration::from_secs(3),
+    ));
+    let stopped = |wait: Duration| {
+        let deadline = Instant::now() + wait;
+        loop {
+            let gone = match pid {
+                Some(pid) => !pid_alive(pid),
+                None => !data.join("daemon.port").exists(),
+            };
+            if gone {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    if stopped(Duration::from_secs(30)) {
+        return Ok(());
+    }
+    if let Some(pid) = pid {
+        kill_pid(pid);
+    }
+    if stopped(Duration::from_secs(5)) {
+        Ok(())
+    } else {
+        Err("Koko’s background service didn’t stop. Quit Koko, then try again.".to_owned())
+    }
+}
+
+/// Reset Koko on this computer (v1 `factoryReset`): stop
+/// the daemon, hand the erase to a fresh copy via the
+/// marker; the caller then quits. Failure erases
+/// nothing. Saved machine tokens live inside our root, so
+/// the erase itself forgets them (v1 keychain leg has no
+/// rune counterpart yet).
+pub fn factory_reset() -> Result<(), String> {
+    if !can_factory_reset() {
+        return Err("Only the Koko on this computer can be reset from here.".to_owned());
+    }
+    set_phase(Some(ResetPhase::Daemon));
+    stop_daemon(&data_dir())?;
+    set_phase(Some(ResetPhase::Restarting));
+    let marker = write_reset_marker(&std::env::temp_dir(), std::process::id(), now_ms())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let spawned = Command::new(&exe)
+        .env(RESET_ENV, &marker)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    match spawned {
+        // Caller quits this process; the fresh copy waits
+        // for it, then erases.
+        Ok(_child) => Ok(()),
+        Err(err) => {
+            drop(std::fs::remove_file(&marker));
+            Err(format!(
+                "Koko couldn’t restart itself ({err}). Nothing was erased."
+            ))
+        }
+    }
+}
+
+/// Run a pending reset before anything opens our root
+/// (v1 `runPendingReset`, called first in `main`): wait
+/// for the asking window to quit, erase the root, start
+/// as a first launch. The marker is one-use and expires,
+/// so an inherited `KOKO_FACTORY_RESET` erases nothing;
+/// children are spawned without it regardless.
+pub fn run_pending_reset() {
+    let Some(value) = std::env::var_os(RESET_ENV) else {
+        return;
+    };
+    let value = value.to_string_lossy().into_owned();
+    let Some((parent, _at)) = take_reset_marker(&value, now_ms(), &std::env::temp_dir()) else {
+        eprintln!("[reset] ignored an expired or unknown reset request");
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while parent != std::process::id() && pid_alive(parent) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let root = app_root();
+    if !root.exists() {
+        return;
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map_or_else(|| PathBuf::from("/"), PathBuf::from);
+    let exe = std::env::current_exe().unwrap_or_default();
+    if !safe_to_erase(&root, &home, &exe) {
+        eprintln!(
+            "[reset] kept {}: it holds your home folder or the app",
+            root.display()
+        );
+        return;
+    }
+    match erase_folder(&root) {
+        Some(failure) => eprintln!(
+            "[reset] could not erase all of {}: {failure}",
+            root.display()
+        ),
+        None => eprintln!("[reset] erased {}", root.display()),
+    }
+}
+
 /// `--check-bundle` headless smoke: ensure + health, drop
 /// (kills a spawned daemon), ensure again (restart or reuse),
 /// print machine-readable proof lines. Exit code for `main`.
@@ -711,5 +1115,74 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    #[test]
+    fn reset_marker_is_one_use_and_expires() {
+        let scratch = ScratchDir::new("marker");
+        let file = write_reset_marker(&scratch.0, 4242, 1_000_000).unwrap();
+        assert!(marker_name_ok(file.file_name().unwrap().to_str().unwrap()));
+        // Fresh marker taken once; the file is used up.
+        assert_eq!(
+            take_reset_marker(file.to_str().unwrap(), 1_060_000, &scratch.0),
+            Some((4242, 1_000_000))
+        );
+        assert!(!file.exists());
+        assert_eq!(
+            take_reset_marker(file.to_str().unwrap(), 1_060_000, &scratch.0),
+            None
+        );
+        // Expired, future, and outside-the-temp-folder markers
+        // erase nothing.
+        let old = write_reset_marker(&scratch.0, 4242, 1_000_000).unwrap();
+        assert_eq!(
+            take_reset_marker(
+                old.to_str().unwrap(),
+                1_000_000 + MARKER_TTL_MS + 1,
+                &scratch.0
+            ),
+            None
+        );
+        let future = write_reset_marker(&scratch.0, 4242, 2_000_000).unwrap();
+        assert_eq!(
+            take_reset_marker(future.to_str().unwrap(), 1_000_000, &scratch.0),
+            None
+        );
+        let stray = write_reset_marker(&scratch.0, 4242, 1_000_000).unwrap();
+        assert_eq!(
+            take_reset_marker(stray.to_str().unwrap(), 1_000_000, Path::new("/elsewhere")),
+            None
+        );
+        assert!(!marker_name_ok("koko-factory-reset-nope.json"));
+        assert!(!marker_name_ok("other.json"));
+    }
+
+    #[test]
+    fn safe_to_erase_refuses_home_root_and_app() {
+        let home = Path::new("/home/g");
+        let exe = Path::new("/opt/koko/koko-rune");
+        assert!(safe_to_erase(
+            Path::new("/home/g/.local/share/KokoRune"),
+            home,
+            exe
+        ));
+        assert!(!safe_to_erase(home, home, exe));
+        assert!(!safe_to_erase(Path::new("/home"), home, exe));
+        assert!(!safe_to_erase(Path::new("/"), home, exe));
+        assert!(!safe_to_erase(Path::new("relative/KokoRune"), home, exe));
+        assert!(!safe_to_erase(Path::new("/opt/koko"), home, exe));
+        // A sibling sharing a prefix is not inside.
+        assert!(safe_to_erase(Path::new("/opt/koko-rune-data"), home, exe));
+    }
+
+    #[test]
+    fn erase_folder_removes_tree_and_tolerates_absent() {
+        let scratch = ScratchDir::new("erase");
+        let root = scratch.0.join("KokoRune");
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("data/db"), b"x").unwrap();
+        assert_eq!(erase_folder(&root), None);
+        assert!(!root.exists());
+        assert_eq!(erase_folder(&root), None);
     }
 }

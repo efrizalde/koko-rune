@@ -15702,6 +15702,18 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 settings::Out::ScheduleEnabled { id, enabled } => {
                     Some(daemon::Command::SetScheduleEnabled { id, enabled })
                 }
+                settings::Out::FactoryReset => {
+                    // Stop daemon, respawn with the reset
+                    // marker, quit (bundle thread; failure
+                    // settles back into the dialog).
+                    if bundle::claim_reset() {
+                        std::thread::spawn(|| match bundle::factory_reset() {
+                            Ok(()) => std::process::exit(0),
+                            Err(reason) => bundle::fail_reset(reason),
+                        });
+                    }
+                    None
+                }
                 settings::Out::Call(call) => {
                     if s.conn != daemon::Conn::Connected {
                         // Offline: mutations settle named,
@@ -16773,6 +16785,11 @@ fn seed_queued_tray(s: &mut State, mode: Mode) {
 }
 
 fn main() {
+    // Factory reset erase runs before anything opens our
+    // root or claims single-instance (v1 factoryReset.ts
+    // imports first): the asking window is quitting, this
+    // copy erases and starts at onboarding.
+    bundle::run_pending_reset();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--check-bundle") {
         std::process::exit(bundle::check_bundle());
