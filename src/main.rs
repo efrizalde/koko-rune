@@ -801,6 +801,10 @@ struct Thread {
     /// git worktree (wire `worktree.branch`); paints the
     /// fork marker (fc51519).
     worktree_branch: Option<String>,
+    /// Worktree folder (wire `worktree.path`), `Some`
+    /// whenever a worktree is recorded; the sidebar's
+    /// group-by-worktree cluster key (a29d4c6 #267).
+    worktree_path: Option<String>,
     /// Last update (wire `updated_at`, ISO); the Activity
     /// row's relative timestamp. Empty for seed rows.
     updated_at: String,
@@ -912,6 +916,7 @@ impl From<&SeedThread> for Thread {
             machine_offline: false,
             draft: String::new(),
             worktree_branch: None,
+            worktree_path: None,
             // Fakedaemon seed stamp (xtask seed.rs): old
             // enough that the failed row's attention claim
             // has expired, like the v1 refs' bare bell in
@@ -6154,6 +6159,7 @@ impl State {
                     }
                 },
                 worktree_branch: t.worktree_branch.clone(),
+                worktree_path: t.worktree_path.clone(),
                 updated_at: t.updated_at.clone(),
                 provider_kind: t.provider_kind.clone(),
                 interaction: interaction_index(&t.interaction_mode),
@@ -7802,13 +7808,111 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
             .iter()
             .enumerate()
             .any(|(i, th)| th.settled && first_idx + i == s.selected);
-    for (i, th) in p.threads.iter().enumerate() {
-        if !visible(th) || th.settled {
-            continue;
-        }
+    // Group by worktree (a29d4c6 #267): main-checkout
+    // threads keep the plain list; each worktree follows
+    // as a labeled cluster, before Settled/Archived like
+    // v1's snoozed/older order. Filters and the bell list
+    // every match flat, so grouping is plain-list only.
+    // Settled threads stay in Settled either way (v1's
+    // Older group is likewise outside the clusters).
+    let listed: Vec<usize> = p
+        .threads
+        .iter()
+        .enumerate()
+        .filter(|(_, th)| visible(th) && !th.settled)
+        .map(|(i, _)| i)
+        .collect();
+    let grouped = (s.projects_ui.group_by_worktree && !s.projects_ui.filtering()).then(|| {
+        let places: Vec<_> = listed
+            .iter()
+            .map(|&i| {
+                let th = &p.threads[i];
+                projects::worktree_place(
+                    th.worktree_branch.as_deref(),
+                    th.worktree_path.as_deref(),
+                    &th.cwd,
+                )
+            })
+            .collect();
+        projects::worktree_clusters(&places, &vec![0; listed.len()])
+    });
+    let grouped = grouped.flatten();
+    let main_rows: &[usize] = match &grouped {
+        Some((main, _)) => main,
+        None => &[],
+    };
+    let plain: Vec<usize> = (0..listed.len()).collect();
+    for &row in if grouped.is_some() { main_rows } else { &plain } {
+        let i = listed[row];
         block = block
-            .child(thread_row(first_idx + i, th, 1.0, s, t))
+            .child(thread_row(first_idx + i, &p.threads[i], 1.0, s, t))
             .child(el().h(2.0));
+    }
+    if let Some((_, clusters)) = &grouped {
+        for cluster in clusters {
+            let holds_selected = !s.new_chat
+                && cluster
+                    .rows
+                    .iter()
+                    .any(|&row| first_idx + listed[row] == s.selected);
+            let open = holds_selected || s.projects_ui.worktree_open(&p.id, &cluster.key);
+            let chats = if cluster.count == 1 {
+                "1 chat".to_owned()
+            } else {
+                format!("{} chats", cluster.count)
+            };
+            let project_id = p.id.clone();
+            let cluster_key = cluster.key.clone();
+            // v1 `WorktreeRow`: chevron slot, git-fork
+            // glyph, branch label, count only while shut.
+            let mut head =
+                row()
+                    .key(format!("worktree-{pi}-{}", cluster.label))
+                    .role("button")
+                    .label(format!(
+                        "Worktree {}, {chats}, {}",
+                        cluster.label,
+                        if open { "expanded" } else { "collapsed" }
+                    ))
+                    .a11y_selected(open)
+                    .h(28.0)
+                    .items_center()
+                    .gap(4.0)
+                    .pl(16.0)
+                    .pr(8.0)
+                    .radius(8.0)
+                    .hover(t.wash(0.037))
+                    .on_press(move |s: &mut State| {
+                        s.projects_ui
+                            .toggle_worktree_fold(&project_id, &cluster_key);
+                    })
+                    .child(el().size(16.0, 16.0).center().child(
+                        icon(if open { &CHEV_D } else { &CHEV_R }, 12.0).color(t.muted(0.65)),
+                    ))
+                    .child(icon(&WORKTREE_FORK, 13.0).color(t.muted(0.58)))
+                    .child(
+                        label(&cluster.label, 14.0, 400.0, t.muted(0.72))
+                            .shrink()
+                            .truncate(),
+                    );
+            if !open {
+                head = head.child(label(
+                    &format!("{}", cluster.count),
+                    12.0,
+                    400.0,
+                    t.muted(0.5),
+                ));
+            }
+            block = block.child(head).child(el().h(2.0));
+            if open {
+                for &row in &cluster.rows {
+                    let i = listed[row];
+                    block = block
+                        .child(thread_row(first_idx + i, &p.threads[i], 1.0, s, t))
+                        .child(el().h(2.0));
+                }
+            }
+        }
     }
     if settled_count > 0 && !s.projects_ui.filtering() {
         block = block.child(
@@ -19803,6 +19907,7 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             machine_offline: false,
             draft: String::new(),
             worktree_branch: None,
+            worktree_path: None,
             updated_at: SEED_UPDATED.to_owned(),
             provider_kind: String::new(),
             interaction: 0,
@@ -23063,6 +23168,7 @@ mod tests {
                     last_seen_at: None,
                     origin: None,
                     worktree_branch: Some("koko/t1".to_owned()),
+                    worktree_path: Some("/wt/t1".to_owned()),
                     updated_at: "2026-11-02T09:00:00Z".to_owned(),
                     provider_kind: "claude-code".to_owned(),
                     interaction_mode: "plan".to_owned(),
@@ -23100,6 +23206,7 @@ mod tests {
                     last_seen_at: None,
                     origin: None,
                     worktree_branch: None,
+                    worktree_path: None,
                     updated_at: String::new(),
                     provider_kind: String::new(),
                     interaction_mode: String::new(),
@@ -23137,6 +23244,7 @@ mod tests {
                     last_seen_at: None,
                     origin: None,
                     worktree_branch: None,
+                    worktree_path: None,
                     updated_at: String::new(),
                     provider_kind: String::new(),
                     interaction_mode: String::new(),
@@ -23292,6 +23400,7 @@ mod tests {
             last_seen_at: None,
             origin: None,
             worktree_branch: None,
+            worktree_path: None,
             updated_at: String::new(),
             provider_kind: String::new(),
             interaction_mode: String::new(),
@@ -23369,6 +23478,7 @@ mod tests {
             last_seen_at: None,
             origin: None,
             worktree_branch: None,
+            worktree_path: None,
             updated_at: "2026-12-27T00:00:00Z".to_owned(),
             provider_kind: String::new(),
             interaction_mode: String::new(),
@@ -23463,6 +23573,7 @@ mod tests {
             last_seen_at: None,
             origin: None,
             worktree_branch: None,
+            worktree_path: None,
             updated_at: String::new(),
             provider_kind: "claude-code".to_owned(),
             interaction_mode: String::new(),

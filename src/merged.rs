@@ -637,6 +637,7 @@ mod tests {
             last_seen_at: None,
             origin: None,
             worktree_branch: None,
+            worktree_path: None,
             updated_at: updated_at.to_owned(),
             provider_kind: String::new(),
             interaction_mode: String::new(),
