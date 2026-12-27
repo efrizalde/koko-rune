@@ -1220,6 +1220,23 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
         }
         idx += 1;
     }
+    // v1 `compareSnoozed`: soonest wake first,
+    // indefinite last, then most recent.
+    snoozed.sort_by(|a, b| {
+        let wake = |th: &crate::Thread| {
+            if th.snoozed_indefinitely {
+                i64::MAX
+            } else {
+                th.snoozed_until
+                    .as_deref()
+                    .and_then(crate::rest::rfc3339_secs)
+                    .unwrap_or(i64::MAX)
+            }
+        };
+        wake(a.1)
+            .cmp(&wake(b.1))
+            .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
+    });
     for (key, name, rows) in [
         ("activity-pinned", "Pinned", pinned),
         ("activity-active", "Active", active),

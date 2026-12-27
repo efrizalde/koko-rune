@@ -748,6 +748,19 @@ struct Thread {
     /// Snoozed (daemon `snoozed_until`/`snoozed_indefinitely`,
     /// or the palette snooze before its RPC settles, #1490).
     snoozed: bool,
+    /// Wake deadline (wire `snoozed_until`, or the
+    /// optimistic menu/dialog pick); wake label +
+    /// Snoozed order (v1 `wakeLabel`/`compareSnoozed`).
+    snoozed_until: Option<String>,
+    /// Snoozed with no deadline (wire
+    /// `snoozed_indefinitely`).
+    snoozed_indefinitely: bool,
+    /// Folder the thread works in (wire `cwd`); Copy
+    /// reference names it.
+    cwd: String,
+    /// Model the thread runs (wire `model`); Copy
+    /// reference's agent line.
+    model: String,
     /// Owning machine (sidebar machine filter); `None` =
     /// local. Client-side federation tag from
     /// `daemon::ThreadRow`, never a wire field (v1 Thread
@@ -873,6 +886,10 @@ impl From<&SeedThread> for Thread {
             unread: false,
             settled: false,
             snoozed: false,
+            snoozed_until: None,
+            snoozed_indefinitely: false,
+            cwd: String::new(),
+            model: String::new(),
             machine_id: None,
             own_project_id: None,
             own_project_name: None,
@@ -5589,6 +5606,10 @@ impl State {
                 unread: kept.is_some_and(|(_, unread, _, _)| *unread),
                 settled: t.settled || kept.is_some_and(|(_, _, settled, _)| *settled),
                 snoozed: t.snoozed,
+                snoozed_until: t.snoozed_until.clone(),
+                snoozed_indefinitely: t.snoozed_indefinitely,
+                cwd: t.cwd.clone(),
+                model: t.model.clone(),
                 machine_id: t.machine_id.clone(),
                 own_project_id: t.own_project_id.clone(),
                 own_project_name: t.own_project_name.clone(),
@@ -18319,6 +18340,10 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             unread: false,
             settled: false,
             snoozed: false,
+            snoozed_until: None,
+            snoozed_indefinitely: false,
+            cwd: String::new(),
+            model: String::new(),
             machine_id: None,
             own_project_id: None,
             own_project_name: None,
@@ -21311,6 +21336,10 @@ mod tests {
                     running: false,
                     settled: false,
                     snoozed: false,
+                    snoozed_until: None,
+                    snoozed_indefinitely: false,
+                    cwd: String::new(),
+                    model: String::new(),
                     archived: false,
                     child: false,
                     parent_thread_id: None,
@@ -21344,6 +21373,10 @@ mod tests {
                     running: false,
                     settled: false,
                     snoozed: false,
+                    snoozed_until: None,
+                    snoozed_indefinitely: false,
+                    cwd: String::new(),
+                    model: String::new(),
                     archived: false,
                     child: false,
                     parent_thread_id: None,
@@ -21377,6 +21410,10 @@ mod tests {
                     running: false,
                     settled: false,
                     snoozed: false,
+                    snoozed_until: None,
+                    snoozed_indefinitely: false,
+                    cwd: String::new(),
+                    model: String::new(),
                     archived: false,
                     child: true,
                     parent_thread_id: None,
@@ -21520,6 +21557,10 @@ mod tests {
             running: false,
             settled: false,
             snoozed: false,
+            snoozed_until: None,
+            snoozed_indefinitely: false,
+            cwd: String::new(),
+            model: String::new(),
             archived: false,
             child: false,
             parent_thread_id: None,
@@ -21573,6 +21614,10 @@ mod tests {
             running,
             settled: false,
             snoozed: false,
+            snoozed_until: None,
+            snoozed_indefinitely: false,
+            cwd: String::new(),
+            model: String::new(),
             archived: false,
             child: false,
             parent_thread_id: None,
