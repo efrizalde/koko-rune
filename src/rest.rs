@@ -138,7 +138,7 @@ use crate::search_rpc::{
 use crate::{
     ARCHIVE, CALENDAR, CHAT_PLUS, CHECK, CHEV_D, CHEV_R, FEATHER, FOLDER, GEAR, HISTORY, LAPTOP,
     MARK, PANEL_R, PLUS, SEARCH, State, Status, TASKS, Tokens, X, font, glyph, hue, label,
-    reconnect,
+    reconnect, term_font,
 };
 
 static TERM: Icon = glyph(
@@ -9556,7 +9556,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
     // the dock edge (PAD_X), first line cap y113 on the
     // 8b581ff refs, pitch 21. Foreground is the palette
     // colour at full opacity, not an alpha wash.
-    let mono = font(12.0 * 7.0 / 7.2, 300.0).mono().lh(21.0);
+    let mono = term_font();
     // v1 screen is the keyboard host (`tabIndex={0}`,
     // role textbox): click focuses it, keys preview here
     // before the line field edits, raw bytes go to the
@@ -9843,17 +9843,25 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                     }
                     spans.push(span);
                 }
-                // Ink strength vs 04b022b screen: light
-                // 0.90 (ink distance median 273 vs our
-                // solid 310, LCD fringe cores sit
-                // lighter), dark 0.97 (simulated optimum
-                // on the captured frame).
+                // Ink at v1 full opacity: the old
+                // 0.90/0.97 alphas compensated Geist
+                // Mono Regular's heavier stems; with
+                // JetBrains Mono Light the ink-scale
+                // sim on the 7d6028d refs optima at
+                // k~1.06, past the alpha ceiling.
+                // JetBrains Mono's ascent sits the
+                // baseline 1px higher in the 21px row
+                // than Geist Mono's did (first-row ink
+                // y112 vs ref y113 on the 7d6028d
+                // terminal refs; shift sim saves
+                // ~1.0-1.6k bad px/theme).
                 let mut line_el = rich(text, spans)
+                    .mt(1.0)
                     .font(mono)
                     .color(if t.dark {
-                        Color::srgb(0x00ED_F1F7).alpha(0.97)
+                        Color::srgb(0x00ED_F1F7)
                     } else {
-                        Color::srgb(0x001C_2129).alpha(0.90)
+                        Color::srgb(0x001C_2129)
                     })
                     .grow(1.0)
                     .shrink()

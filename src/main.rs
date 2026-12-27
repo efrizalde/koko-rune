@@ -105,8 +105,9 @@ mod whats_new;
 mod wt_merge;
 
 use rune::{
-    App, AppSpec, ClipboardContent, Color, Cx, El, FontSmoothing, Icon, Key, KeyEvent, ScrollSpec,
-    Span, TextEdit, TextStyle, Tx, auto_grow, col, el, icon, rich, row, text, text_input,
+    App, AppSpec, ClipboardContent, Color, Cx, El, Family, FontSmoothing, Icon, Key, KeyEvent,
+    ScrollSpec, Span, TextEdit, TextStyle, Tx, auto_grow, col, el, icon, rich, row, text,
+    text_input,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -500,6 +501,17 @@ static LOGO: Icon = Icon {
 
 pub(crate) fn font(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight)
+}
+
+/// v1 terminal face (`terminal/Terminal.tsx` at
+/// 7d6028d): JetBrains Mono, not the Geist Mono code
+/// face — weight 300 (bold runs 500), sized
+/// 12 * 7 / 7.2 so a glyph advances one 7px cell
+/// (advance 600/1000em, same as Geist Mono).
+pub(crate) fn term_font() -> TextStyle {
+    font(12.0 * 7.0 / 7.2, 300.0)
+        .family(Family::Named("JetBrains Mono"))
+        .lh(21.0)
 }
 
 pub(crate) const fn glyph(name: &'static str, body: &'static str) -> Icon {
@@ -10951,7 +10963,7 @@ fn quota_edit(at: usize) -> fn(&mut State) -> &mut TextEdit {
 fn account_terminal_el(s: &State, t: Tokens) -> El {
     // Same v1 terminal metrics as the pane: 11.667px
     // weight 300, one glyph per 7px cell.
-    let mono = font(12.0 * 7.0 / 7.2, 300.0).mono().lh(21.0);
+    let mono = term_font();
     let mut screen = col()
         .key("account-terminal")
         .role("textbox")
@@ -11086,7 +11098,10 @@ fn account_terminal_el(s: &State, t: Tokens) -> El {
             }
             spans.push(span);
         }
+        // Baseline 1px down, as the pane screen
+        // (JetBrains Mono ascent, rest.rs).
         let mut line_el = rich(text, spans)
+            .mt(1.0)
             .font(mono)
             .color(if t.dark {
                 Color::srgb(0x00ED_F1F7)
@@ -17980,6 +17995,16 @@ fn main() {
             include_bytes!("../assets/fonts/Geist-SemiBold.ttf"),
             include_bytes!("../assets/fonts/Geist-Bold.ttf"),
             include_bytes!("../assets/fonts/GeistMono-Regular.ttf"),
+            // v1 terminal faces (main.tsx FONTS at
+            // 7d6028d): JetBrains Mono Light/Medium
+            // for the 300/500 terminal weights, the
+            // italics as their own family, Regular
+            // for 400 JetBrains uses.
+            include_bytes!("../assets/fonts/JetBrainsMono-Light.ttf"),
+            include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf"),
+            include_bytes!("../assets/fonts/JetBrainsMono-LightItalic.ttf"),
+            include_bytes!("../assets/fonts/JetBrainsMono-MediumItalic.ttf"),
+            include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
         ],
         families: ("Geist", "Geist Mono"),
         ..AppSpec::new("Koko Rune", (1280.0, 820.0), State::default, view)
