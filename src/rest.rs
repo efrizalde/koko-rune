@@ -15668,6 +15668,17 @@ pub(crate) fn resort_projects(s: &mut State) {
     }
 }
 
+/// Index one step from `at` in `len` items
+/// (menu Move up/down offsets are -1/+1).
+fn stepped(at: usize, offset: i32, len: usize) -> Option<usize> {
+    let to = match offset {
+        -1 => at.checked_sub(1)?,
+        1 => at.checked_add(1)?,
+        _ => return None,
+    };
+    (to < len).then_some(to)
+}
+
 /// Visible project indices in paint order (v1
 /// `visibleProjects`): in the active space, on
 /// the machine filter, and not filtered out.
