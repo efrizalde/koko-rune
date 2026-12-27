@@ -975,6 +975,16 @@ pub enum PaletteCall {
         /// Title before the edit, restored on refusal.
         previous: String,
     },
+    /// `threads.update {thread_id, tags}` (v1
+    /// updateThread tags, #307).
+    Tags {
+        /// Thread being tagged.
+        thread_id: String,
+        /// New normalized tags, already painted.
+        tags: Vec<String>,
+        /// Tags before the edit, restored on refusal.
+        previous: Vec<String>,
+    },
     /// `spaces.create {name}`.
     CreateSpace {
         /// Trimmed space name.
@@ -1504,6 +1514,12 @@ pub struct Rest {
     /// index is the identity, as archive's empty id).
     pub rename_id: Option<String>,
     pub rename_input: TextEdit,
+    /// Flat thread index being tag-edited inline (v1
+    /// `Tags…` row edit, #307); same identity capture
+    /// as rename.
+    pub tag_thread: Option<usize>,
+    pub tag_id: Option<String>,
+    pub tag_input: TextEdit,
     /// Daemon-shaped intents recorded, in order. No daemon
     /// write is claimed for any of these.
     pub intents: Vec<String>,
@@ -1715,6 +1731,9 @@ impl Default for Rest {
             rename_thread: None,
             rename_id: None,
             rename_input: TextEdit::default(),
+            tag_thread: None,
+            tag_id: None,
+            tag_input: TextEdit::default(),
             intents: Vec::new(),
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
@@ -3936,6 +3955,7 @@ enum PaletteAction {
     OpenTerminal,
     FindInThread,
     RenameThread,
+    TagThread,
     ArchiveThread,
     SnoozeThread,
     WakeThread,
@@ -4186,7 +4206,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
         &'static Icon,
         u32,
         PaletteAction,
-    ); 22] = [
+    ); 23] = [
         (
             "Resume session",
             &[],
@@ -4296,6 +4316,13 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             &PENCIL,
             0x0070_B8F3,
             PaletteAction::RenameThread,
+        ),
+        (
+            "Tags\u{2026}",
+            &[],
+            &crate::projects::TAG,
+            0x0070_B8F3,
+            PaletteAction::TagThread,
         ),
         (
             "Archive thread\u{2026}",
@@ -4853,6 +4880,12 @@ impl Rest {
             (PaletteCall::Rename { .. }, Ok(_)) => {}
             (PaletteCall::Rename { .. }, Err(reason)) => {
                 self.notice = Some(format!("Rename failed: {reason}"));
+            }
+            // Same silent-success shape as rename (v1
+            // `toastProblem` only on refusal).
+            (PaletteCall::Tags { .. }, Ok(_)) => {}
+            (PaletteCall::Tags { .. }, Err(reason)) => {
+                self.notice = Some(format!("Tags failed: {reason}"));
             }
             (PaletteCall::CreateSpace { name, move_project }, Ok(outcome)) => {
                 self.space_busy = false;
@@ -6022,6 +6055,8 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             s.rest.open_find(&thread_id);
         }
         PaletteAction::RenameThread => {
+            s.rest.tag_thread = None;
+            s.rest.tag_id = None;
             // Beginning a rename already open keeps the
             // in-progress text (v1 `InlineRename`); a fresh
             // one seeds the title, selected whole.
@@ -6036,6 +6071,27 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             }
             s.rest.rename_input.anchor = 0;
             s.rest.rename_input.focus = s.rest.rename_input.text.len();
+        }
+        PaletteAction::TagThread => {
+            s.rest.rename_thread = None;
+            s.rest.rename_id = None;
+            // v1 `startTagging`: seed the comma field
+            // from the thread's tags, selected whole;
+            // reopening keeps the in-progress text.
+            if s.rest.tag_thread != Some(s.selected) {
+                let tags = s
+                    .thread_at(s.selected)
+                    .map(|th| th.tags.join(", "))
+                    .unwrap_or_default();
+                s.rest.tag_thread = Some(s.selected);
+                s.rest.tag_id = s
+                    .thread_at(s.selected)
+                    .map(|th| th.id.clone())
+                    .filter(|id| !id.is_empty());
+                s.rest.tag_input = TextEdit::new(&tags);
+            }
+            s.rest.tag_input.anchor = 0;
+            s.rest.tag_input.focus = s.rest.tag_input.text.len();
         }
         PaletteAction::ArchiveThread => {
             let title = crate::selected_title(s).to_owned();
@@ -6176,6 +6232,7 @@ fn run_palette_tx(s: &mut State, action: PaletteAction, tx: &mut rune::Tx) {
     let focus_find = matches!(action, PaletteAction::FindInThread)
         || matches!(&action, PaletteAction::ArchivedThread(_, Some(_)));
     let focus_rename = matches!(action, PaletteAction::RenameThread);
+    let focus_tags = matches!(action, PaletteAction::TagThread);
     if let Some(text) = run_palette(s, action) {
         let shown = text.clone();
         tx.copy_then(text, move |s: &mut State, result, _| {
@@ -6193,6 +6250,9 @@ fn run_palette_tx(s: &mut State, action: PaletteAction, tx: &mut rune::Tx) {
     }
     if focus_rename && s.rest.rename_thread.is_some() {
         tx.focus("thread-rename-input", false);
+    }
+    if focus_tags && s.rest.tag_thread.is_some() {
+        tx.focus("thread-tags-input", false);
     }
 }
 
@@ -6870,6 +6930,11 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         // Inline rename: Escape cancels (v1 InlineRename).
         s.rest.rename_thread = None;
         s.rest.rename_id = None;
+        true
+    } else if s.rest.tag_thread.is_some() && ev.key == Key::Escape {
+        // Inline tag edit: Escape cancels (v1 rows.tsx).
+        s.rest.tag_thread = None;
+        s.rest.tag_id = None;
         true
     } else {
         false
@@ -14688,6 +14753,70 @@ pub fn commit_rename(s: &mut State) {
     }
 }
 
+/// Commit the inline tag edit (v1 `commitTags`):
+/// parse the comma field through the daemon's bounds
+/// (`normalize_tags`), paint optimistically, queue
+/// `threads.update {tags}` live (refusal rolls back,
+/// named); seeded rows tag locally only. Unchanged
+/// sends nothing; identity resolves by captured id
+/// like rename, and a queued edit coalesces.
+pub fn commit_tags(s: &mut State) {
+    let Some(idx) = s.rest.tag_thread.take() else {
+        return;
+    };
+    let tag_id = s.rest.tag_id.take();
+    let next = crate::daemon::normalize_tags(s.rest.tag_input.text.split(',').collect());
+    let idx = match &tag_id {
+        Some(id) => match flat_thread_index(s, id) {
+            Some(at) => at,
+            None => {
+                s.rest.notice = Some("Tags failed: this thread is no longer listed.".to_owned());
+                return;
+            }
+        },
+        None => idx,
+    };
+    let Some(th) = s.thread_at(idx) else {
+        return;
+    };
+    let (thread_id, previous) = (th.id.clone(), th.tags.clone());
+    if next == previous {
+        return;
+    }
+    if s.client.is_some() && thread_id.is_empty() {
+        s.rest.notice = Some("Tags failed: this thread is not on the daemon.".to_owned());
+        return;
+    }
+    if let Some(th) = s.thread_at_mut(idx) {
+        th.tags.clone_from(&next);
+    }
+    // A filter on a tag this edit removed would hide
+    // the row just edited; v1 keeps the filter (the
+    // row leaves), so keep it here too.
+    if s.client.is_some() {
+        let queued = s
+            .rest
+            .palette_outbox
+            .iter_mut()
+            .find_map(|call| match call {
+                PaletteCall::Tags {
+                    thread_id: queued,
+                    tags,
+                    ..
+                } if *queued == thread_id => Some(tags),
+                _ => None,
+            });
+        match queued {
+            Some(tags) => *tags = next,
+            None => s.rest.palette_outbox.push(PaletteCall::Tags {
+                thread_id,
+                tags: next,
+                previous,
+            }),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -17817,6 +17946,74 @@ mod tests {
         assert_eq!(seeded.thread_count(), seeded_count - 1);
         assert_eq!(seeded.rest.notice.as_deref(), Some("Thread archived."));
         assert!(!remove_thread_row(&mut seeded, 999, ""));
+    }
+
+    #[test]
+    fn tag_edit_parses_queues_live_and_rolls_back() {
+        let mut s = State::default();
+        // Palette entry seeds the comma field from the
+        // selected thread's tags (v1 startTagging).
+        s.projects[0].threads[2].tags = vec!["urgent".to_owned(), "waiting".to_owned()];
+        s.select_thread(2);
+        run_palette(&mut s, PaletteAction::TagThread);
+        assert_eq!(s.rest.tag_thread, Some(2));
+        assert_eq!(s.rest.tag_input.text, "urgent, waiting");
+        // Seeded commit: normalized parse (trim, collapse,
+        // case-insensitive dedupe), local only.
+        s.rest.tag_input = TextEdit::new(" Urgent  now , urgent now, beta ");
+        commit_tags(&mut s);
+        assert_eq!(
+            s.thread_at(2).unwrap().tags,
+            vec!["Urgent now".to_owned(), "beta".to_owned()]
+        );
+        assert!(s.rest.palette_outbox.is_empty());
+        // Live commit queues threads.update {tags};
+        // unchanged sends nothing; refusal rolls back.
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let (_ev_tx, ev_rx) = std::sync::mpsc::channel();
+        s.client = Some(crate::daemon::Handle {
+            events: ev_rx,
+            commands: cmd_tx,
+        });
+        s.projects[0].threads[2].id = "t-live".to_owned();
+        s.rest.tag_thread = Some(2);
+        s.rest.tag_id = Some("t-live".to_owned());
+        s.rest.tag_input = TextEdit::new("Urgent now, beta");
+        commit_tags(&mut s);
+        assert!(s.rest.palette_outbox.is_empty(), "unchanged is a no-op");
+        s.rest.tag_thread = Some(2);
+        s.rest.tag_id = Some("t-live".to_owned());
+        s.rest.tag_input = TextEdit::new("ship it");
+        commit_tags(&mut s);
+        assert_eq!(s.thread_at(2).unwrap().tags, vec!["ship it".to_owned()]);
+        assert_eq!(
+            s.rest.palette_outbox,
+            vec![PaletteCall::Tags {
+                thread_id: "t-live".to_owned(),
+                tags: vec!["ship it".to_owned()],
+                previous: vec!["Urgent now".to_owned(), "beta".to_owned()],
+            }]
+        );
+        s.rest.palette_outbox.clear();
+        s.apply(crate::daemon::Event::Palette {
+            call: Box::new(PaletteCall::Tags {
+                thread_id: "t-live".to_owned(),
+                tags: vec!["ship it".to_owned()],
+                previous: vec!["Urgent now".to_owned(), "beta".to_owned()],
+            }),
+            result: Err("refused".to_owned()),
+        });
+        assert_eq!(
+            s.thread_at(2).unwrap().tags,
+            vec!["Urgent now".to_owned(), "beta".to_owned()],
+            "rolled back"
+        );
+        assert!(
+            s.rest
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Tags failed"))
+        );
     }
 
     #[test]

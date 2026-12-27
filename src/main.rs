@@ -4956,6 +4956,17 @@ impl State {
                 {
                     th.title = previous.clone();
                 }
+                if result.is_err()
+                    && let rest::PaletteCall::Tags {
+                        thread_id,
+                        previous,
+                        ..
+                    } = &*call
+                    && let Some(idx) = rest::flat_thread_index(self, thread_id)
+                    && let Some(th) = self.thread_at_mut(idx)
+                {
+                    th.tags = previous.clone();
+                }
                 // A refused settle rolls the optimistic
                 // settled flag back; the notice names it.
                 if result.is_err() {
@@ -6400,6 +6411,73 @@ pub(crate) fn live_draft(s: &State, idx: usize) -> Option<&str> {
 /// Custom thread row (kit defaults don't match v1): 28 tall, radius 8,
 /// 16 mark slot + 4 gap, 14px truncated title, status glyph trailing.
 fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
+    // Inline tag edit (v1 `Tags…`, #307): comma field
+    // replaces the title; Enter commits, Escape
+    // cancels at the root key handler.
+    if s.rest.tag_thread == Some(idx) {
+        return row()
+            .key(format!("thread-tags-{idx}"))
+            .h(28.0)
+            .w_full()
+            .mx(6.0)
+            .items_center()
+            .gap(4.0)
+            .pl(4.0 + depth * 6.0)
+            .pr(10.0)
+            .radius(8.0)
+            .fill(t.wash(0.037))
+            .child(
+                el().size(16.0, 16.0).center().child(
+                    pals_ui::thread_avatar(&s.pals_ui, &th.id, 14.0, t)
+                        .unwrap_or_else(|| icon(&MARK, 14.0).color(CLAUDE)),
+                ),
+            )
+            .child(
+                text_input(&s.rest.tag_input, font(13.0, 400.0))
+                    .single_line()
+                    .key("thread-tags-input")
+                    .label(format!(
+                        "Tags for {}, comma separated",
+                        if th.title.is_empty() {
+                            "Untitled"
+                        } else {
+                            &th.title
+                        }
+                    ))
+                    .color(t.text)
+                    .placeholder("urgent, waiting", t.dim(0.4))
+                    .on_edit(|s: &mut State| &mut s.rest.tag_input)
+                    .on_submit(|s: &mut State, _: &mut Tx| rest::commit_tags(s))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(
+                el().key("thread-tags-commit")
+                    .role("button")
+                    .label("Save tags")
+                    .size(24.0, 24.0)
+                    .radius(6.0)
+                    .center()
+                    .hover(t.wash(0.05))
+                    .on_press(rest::commit_tags)
+                    .child(icon(&CHECK, 14.0).color(t.green)),
+            )
+            .child(
+                el().key("thread-tags-cancel")
+                    .role("button")
+                    .label("Cancel tags")
+                    .size(24.0, 24.0)
+                    .radius(6.0)
+                    .center()
+                    .hover(t.wash(0.05))
+                    .on_press(|s: &mut State| {
+                        s.rest.tag_thread = None;
+                        s.rest.tag_id = None;
+                    })
+                    .child(icon(&X, 13.0).color(t.dim(0.65))),
+            );
+    }
     // Inline rename (v1 F2 row edit, sidebar/renameThread.ts).
     if s.rest.rename_thread == Some(idx) {
         return row()
@@ -6577,6 +6655,10 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
     // fork before the trailing status glyph.
     if th.has_draft(live_draft(s, idx)) {
         row_ = row_.child(draft_marker(MarkerSide::Top, t));
+    }
+    // v1 TagChips after the draft marker (#307).
+    if let Some(chips) = projects::tag_chips(idx, th, s, t) {
+        row_ = row_.child(chips);
     }
     if let Some(branch) = &th.worktree_branch {
         row_ = row_.child(worktree_marker(branch, MarkerSide::Top, t));
@@ -17092,6 +17174,16 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     {
                         th.title = previous.clone();
                     }
+                    if let rest::PaletteCall::Tags {
+                        thread_id,
+                        previous,
+                        ..
+                    } = &call
+                        && let Some(idx) = rest::flat_thread_index(s, thread_id)
+                        && let Some(th) = s.thread_at_mut(idx)
+                    {
+                        th.tags = previous.clone();
+                    }
                     if let rest::PaletteCall::Settle { thread_id } = &call {
                         for th in s
                             .projects
@@ -21071,6 +21163,35 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("pals-header").is_some(), "Pals section paints");
         assert!(rt.find("project-block-0").is_some());
+    }
+
+    #[test]
+    fn tag_chip_filters_without_opening_and_toggles_off() {
+        // v1 TagChips (#307): chip + "+N" paint on the
+        // row; pressing the chip filters to that tag
+        // without opening the thread, again clears.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State::default();
+        state.projects[0].threads[0].tags = vec!["urgent".to_owned(), "waiting".to_owned()];
+        let selected = state.selected;
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("tag-chip-0").is_some(), "chip paints");
+        assert!(rt.find("tag-more-0").is_some(), "+N paints");
+        let (x, y) = rt.find("tag-chip-0").expect("chip target");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+        assert_eq!(rt.state.projects_ui.tag.as_deref(), Some("urgent"));
+        assert_eq!(rt.state.selected, selected, "row did not open");
+        let (x, y) = rt.find("tag-chip-0").expect("chip still paints");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        assert!(rt.state.projects_ui.tag.is_none(), "toggle clears");
     }
 
     #[test]

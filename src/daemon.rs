@@ -1512,6 +1512,12 @@ fn palette_call_rpc(call: &PaletteCall) -> (&'static str, Value) {
             "threads.update",
             json!({ "thread_id": thread_id, "title": title }),
         ),
+        PaletteCall::Tags {
+            thread_id, tags, ..
+        } => (
+            "threads.update",
+            json!({ "thread_id": thread_id, "tags": tags }),
+        ),
         PaletteCall::CreateSpace { name, .. } => ("spaces.create", json!({ "name": name })),
         PaletteCall::ListSpaces => ("spaces.list", json!({})),
         PaletteCall::UpdateSpace {
@@ -1655,7 +1661,8 @@ fn parse_palette_result(call: &PaletteCall, value: &Value) -> Result<PaletteOutc
         | PaletteCall::Snooze { .. }
         | PaletteCall::Wake { .. }
         | PaletteCall::Archive { .. }
-        | PaletteCall::Rename { .. } => Ok(PaletteOutcome::default()),
+        | PaletteCall::Rename { .. }
+        | PaletteCall::Tags { .. } => Ok(PaletteOutcome::default()),
         PaletteCall::CreateSpace { .. } | PaletteCall::UpdateSpace { .. } => {
             let space = parse_space(value)
                 .or_else(|| value.get("space").and_then(parse_space))
@@ -3613,6 +3620,7 @@ impl Client<'_> {
                     | PaletteCall::Wake { .. }
                     | PaletteCall::Archive { .. }
                     | PaletteCall::Rename { .. }
+                    | PaletteCall::Tags { .. }
                     | PaletteCall::DeleteSpace { .. }
                     | PaletteCall::PlaceProject { .. }
             )

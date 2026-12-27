@@ -23,8 +23,8 @@
 
 mod overlay;
 
-pub(crate) use overlay::FOLDER_PLUS;
 pub use overlay::overlay;
+pub(crate) use overlay::{FOLDER_PLUS, TAG};
 
 use rune::{Color, El, TextEdit, col, el, icon, row};
 
@@ -855,6 +855,50 @@ pub fn settle_add(s: &mut State, request: &AddRequest, result: Result<Outcome, S
     }
 }
 
+/// v1 `TagChips` (#307): one quiet chip, then "+N" for
+/// the rest, so a tagged row never breaks its line and
+/// the title truncates instead. Pressing the chip
+/// filters the sidebar to that tag; pressing it again
+/// clears the filter (v1 mouse-down toggle; Rune's
+/// nested press keeps the row from also opening).
+pub fn tag_chips(idx: usize, th: &crate::Thread, s: &State, t: Tokens) -> Option<El> {
+    let (first, rest) = th.tags.split_first()?;
+    let active = s.projects_ui.tag.as_deref() == Some(first.as_str());
+    let tag = first.clone();
+    let chip = |text: &str, key: String| {
+        row()
+            .key(key)
+            .h(16.0)
+            .px(6.0)
+            .max_w(80.0)
+            .items_center()
+            .radius(999.0)
+            .child(label(text, 11.0, 500.0, t.dim(0.72)).truncate())
+    };
+    let mut chips = row().items_center().gap(4.0).child(
+        chip(first, format!("tag-chip-{idx}"))
+            .role("button")
+            .label(format!("Filter by tag {first}"))
+            .fill(t.wash(if active { 0.16 } else { 0.07 }))
+            .hover(t.wash(0.14))
+            .on_press(move |s: &mut State| {
+                s.projects_ui.tag = if s.projects_ui.tag.as_deref() == Some(tag.as_str()) {
+                    None
+                } else {
+                    Some(tag.clone())
+                };
+            }),
+    );
+    if !rest.is_empty() {
+        chips = chips.child(
+            chip(&format!("+{}", rest.len()), format!("tag-more-{idx}"))
+                .label(format!("{} more tags: {}", rest.len(), rest.join(", ")))
+                .fill(t.wash(0.07)),
+        );
+    }
+    Some(chips)
+}
+
 /// Activity row: 46px two-line form (fc51519): title +
 /// relative timestamp on the top line, project name on
 /// the bottom line with the unsent-draft pencil and
@@ -896,6 +940,9 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
     if let Some(compare) = &th.compare_label {
         top =
             top.child(label(compare, 11.0, 400.0, t.dim(0.52)).key(format!("compare-label-{idx}")));
+    }
+    if let Some(chips) = tag_chips(idx, th, s, t) {
+        top = top.child(chips);
     }
     if !when.is_empty() {
         top = top.child(label(&when, 12.0, 400.0, t.dim(0.52)));
