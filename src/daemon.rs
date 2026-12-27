@@ -19,7 +19,7 @@
 //! `poll` drains them into app state. Commands flow back over a
 //! second channel the loop checks between ticks.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::ops::ControlFlow;
@@ -412,6 +412,13 @@ pub struct Lists {
     /// as true: those lists were authoritative, and delete
     /// propagation must keep working against them.
     pub complete: bool,
+    /// Other machines' lists (v1 hub merged view):
+    /// fetched over each machine's relay connection,
+    /// last cached copy marked offline while it is
+    /// unreachable. Empty single-machine, so seeded
+    /// scenes never see it. `apply_lists` folds these
+    /// through `crate::merged::merge_lists`.
+    pub remote: Vec<crate::merged::MachineLists>,
 }
 
 /// One model row from `providers.list` (`ProviderModel` subset).
@@ -2138,7 +2145,39 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
             .get("complete")
             .and_then(Value::as_bool)
             .unwrap_or(true),
+        remote: Vec::new(),
     }
+}
+
+/// Other machines whose lists the merged view wants,
+/// member order, with whether each is readable now
+/// (online, unpaused, paired). The local machine's
+/// lists are the primary's, never re-read (v1 hub:
+/// the set never reads lists the app already has).
+/// Network off wants nobody, so caches drop.
+fn wanted_machines(status: &NetworkStatus) -> Vec<(String, bool)> {
+    if !status.enabled {
+        return Vec::new();
+    }
+    status
+        .machines
+        .iter()
+        .filter(|member| !member.local)
+        .map(|member| {
+            (
+                member.id.clone(),
+                member.online && !member.paused && member.status != "Unpaired",
+            )
+        })
+        .collect()
+}
+
+/// Wall clock ms, for a cached copy's last-seen stamp.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 /// Event kinds that change the sidebar lists; events naming
@@ -2579,6 +2618,27 @@ struct Client<'a> {
     /// machine id. Grant tokens live only inside these
     /// sockets' upgrades: never logged or persisted.
     remotes: HashMap<String, Remote>,
+    /// Last `network.status` this session read (connect,
+    /// mutation answers, `network.changed` pushes): who
+    /// the other machines are and whether each is online.
+    network: Option<NetworkStatus>,
+    /// Other machines' cached lists, member order (v1
+    /// `MachineCache` narrowed to memory: a restart
+    /// re-reads, nothing persists). An unreachable
+    /// machine keeps its last copy marked offline; a
+    /// machine never read contributes nothing — no
+    /// invented rows.
+    remote_lists: Vec<crate::merged::MachineLists>,
+    /// Membership/online state moved: re-sync remote
+    /// lists in the session loop (never inside a
+    /// notification fold, which a relay call can re-enter).
+    remote_sync: bool,
+    /// `network.machine.changed` carried no status:
+    /// re-read `network.status`, then sync.
+    network_reread: bool,
+    /// Machines whose own event stream said their lists
+    /// moved; refetch just those.
+    remote_dirty: HashSet<String>,
 }
 
 /// One relay connection to another machine's daemon
@@ -2588,6 +2648,11 @@ struct Client<'a> {
 struct Remote {
     ws: Socket,
     next_id: i64,
+    /// `events.subscribe` issued on this socket, so its
+    /// list-moving events refetch its lists (v1 set
+    /// follows each machine's stream). Reset with the
+    /// socket: a redial re-subscribes after its lists.
+    subscribed: bool,
 }
 
 /// Relay URL for a machine through the local daemon:
@@ -2776,11 +2841,19 @@ impl Client<'_> {
                 self.post(Event::PalChannelsChanged)?;
             }
             "network.changed" => {
-                self.post(Event::NetworkChanged(
-                    parse_network_changed(params).map(Box::new),
-                ))?;
+                let status = parse_network_changed(params);
+                if let Some(status) = &status {
+                    self.network = Some(status.clone());
+                    self.remote_sync = true;
+                }
+                self.post(Event::NetworkChanged(status.map(Box::new)))?;
             }
             "network.machine.changed" => {
+                // No status rides this push; federation
+                // re-reads it even while the pane is
+                // hidden (the UI fold still only re-reads
+                // for the pane, v1 useNetwork).
+                self.network_reread = true;
                 self.post(Event::NetworkChanged(None))?;
             }
             "outbox.changed" => {
@@ -2983,6 +3056,20 @@ impl Client<'_> {
                 }
                 self.post(Event::Terminal(crate::terminal::In::Lagged { terminal_id }))
             }
+            "event" => {
+                let kind = params
+                    .get("event")
+                    .map(|event| str_field(event, "kind"))
+                    .unwrap_or_default();
+                if refreshes_lists(kind) {
+                    self.remote_dirty.insert(machine.to_owned());
+                }
+                Ok(())
+            }
+            "threads.changed" | "projects.changed" => {
+                self.remote_dirty.insert(machine.to_owned());
+                Ok(())
+            }
             "pals.changed" => self.post(Event::RemotePalsChanged {
                 machine_id: machine.to_owned(),
             }),
@@ -3060,8 +3147,14 @@ impl Client<'_> {
         };
         drop(tcp.set_read_timeout(Some(Duration::from_millis(25))));
         drop(tcp.set_nodelay(true));
-        self.remotes
-            .insert(machine.to_owned(), Remote { ws, next_id: 1 });
+        self.remotes.insert(
+            machine.to_owned(),
+            Remote {
+                ws,
+                next_id: 1,
+                subscribed: false,
+            },
+        );
         // Identity: the far daemon must name this machine
         // before any account call rides the socket. (v1
         // also proves a signed well-known identity on
@@ -3326,7 +3419,128 @@ impl Client<'_> {
     fn fetch_lists(&mut self) -> Result<Lists, End> {
         let projects = self.call_or_end("projects.list", json!({}))?;
         let threads = self.call_or_end("threads.list", json!({}))?;
-        Ok(parse_lists(&projects, &threads))
+        let mut lists = parse_lists(&projects, &threads);
+        lists.remote = self.remote_lists.clone();
+        Ok(lists)
+    }
+
+    /// Sync other machines' lists with the last known
+    /// network status (v1 hub `connectOthers` + set
+    /// refresh, narrowed to the relay route this client
+    /// already dials): every online, unpaused other
+    /// member is read over its relay (`projects.list` +
+    /// `threads.list`) and subscribed for list-moving
+    /// events; an offline/paused/unpaired member keeps
+    /// its last cached copy marked offline; a removed
+    /// member (or the network off) drops its cache. A
+    /// failed read never ends the local session and
+    /// never invents rows: cache-or-nothing, named by
+    /// the offline mark. Posts fresh merged-input lists
+    /// when anything changed.
+    fn sync_remote_lists(&mut self, only: Option<&HashSet<String>>) -> Result<(), End> {
+        let Some(status) = self.network.clone() else {
+            return Ok(());
+        };
+        let wanted = wanted_machines(&status);
+        let before = self.remote_lists.clone();
+        // Drop caches of machines no longer wanted;
+        // mark kept-but-unreadable copies offline.
+        self.remote_lists
+            .retain(|cached| wanted.iter().any(|(id, _)| id == &cached.machine_id));
+        for (machine, readable) in &wanted {
+            if only.is_some_and(|set| !set.contains(machine)) {
+                continue;
+            }
+            if !readable {
+                if let Some(cached) = self
+                    .remote_lists
+                    .iter_mut()
+                    .find(|cached| &cached.machine_id == machine)
+                {
+                    cached.offline = true;
+                }
+                continue;
+            }
+            let fetched = self.fetch_remote_lists(machine)?;
+            match fetched {
+                Some(lists) => {
+                    let entry = crate::merged::MachineLists {
+                        machine_id: machine.clone(),
+                        projects: lists.projects,
+                        threads: lists.threads,
+                        offline: false,
+                        last_seen_at: Some(now_ms()),
+                    };
+                    match self
+                        .remote_lists
+                        .iter_mut()
+                        .find(|cached| &cached.machine_id == machine)
+                    {
+                        Some(cached) => *cached = entry,
+                        None => self.remote_lists.push(entry),
+                    }
+                }
+                None => {
+                    if let Some(cached) = self
+                        .remote_lists
+                        .iter_mut()
+                        .find(|cached| &cached.machine_id == machine)
+                    {
+                        cached.offline = true;
+                    }
+                }
+            }
+        }
+        // Member order, whatever order fetches landed.
+        self.remote_lists.sort_by_key(|cached| {
+            wanted
+                .iter()
+                .position(|(id, _)| id == &cached.machine_id)
+                .unwrap_or(usize::MAX)
+        });
+        if self.remote_lists != before {
+            let lists = self.fetch_lists()?;
+            self.last_seq = self.last_seq.max(lists.head_seq);
+            self.post(Event::Lists(Box::new(lists)))?;
+        }
+        Ok(())
+    }
+
+    /// One machine's lists over its relay, then its
+    /// event subscription from the lists' head (once per
+    /// socket). `None` = unreachable/refused, settled
+    /// by the caller's cache rule.
+    fn fetch_remote_lists(&mut self, machine: &str) -> Result<Option<Lists>, End> {
+        let projects = match self.remote_call(machine, "projects.list", json!({}))? {
+            Ok(value) => value,
+            Err(_) => return Ok(None),
+        };
+        let threads = match self.remote_call(machine, "threads.list", json!({}))? {
+            Ok(value) => value,
+            Err(_) => return Ok(None),
+        };
+        let lists = parse_lists(&projects, &threads);
+        let subscribed = self
+            .remotes
+            .get(machine)
+            .is_some_and(|remote| remote.subscribed);
+        if !subscribed {
+            // A refused subscription only loses live
+            // refetch; the lists just read still stand,
+            // and the next sync retries.
+            if self
+                .remote_call(
+                    machine,
+                    "events.subscribe",
+                    json!({ "after_seq": lists.head_seq }),
+                )?
+                .is_ok()
+                && let Some(remote) = self.remotes.get_mut(machine)
+            {
+                remote.subscribed = true;
+            }
+        }
+        Ok(Some(lists))
     }
 
     /// Bootstrap/liveness call: an RPC error ends the session
@@ -3491,6 +3705,10 @@ impl Client<'_> {
         let answered = self.call_rpc(action.method(), action.params());
         self.machines_in_flight = None;
         let result = answered?.and_then(|value| parse_outcome(&action, &value));
+        if let Ok(MachineOutcome::Status(status)) = &result {
+            self.network = Some((**status).clone());
+            self.remote_sync = true;
+        }
         self.post(Event::Machines {
             action: Box::new(action),
             result,
@@ -5325,6 +5543,11 @@ fn session(
         transcript_dirty: open_thread.is_some(),
         r4_dirty: false,
         remotes: HashMap::new(),
+        network: None,
+        remote_lists: Vec::new(),
+        remote_sync: false,
+        network_reread: false,
+        remote_dirty: HashSet::new(),
     };
     let end = serve_session(&mut client, ever_connected);
     // The busy-waited RPC never answered: it may or may not
@@ -5573,6 +5796,22 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
             client.r4_dirty = false;
             client.last_refresh = Instant::now();
             client.fetch_r4()?;
+            continue;
+        }
+        if client.network_reread {
+            client.network_reread = false;
+            client.fetch_machines()?;
+            continue;
+        }
+        if client.remote_sync || !client.remote_dirty.is_empty() {
+            let only = if client.remote_sync {
+                None
+            } else {
+                Some(std::mem::take(&mut client.remote_dirty))
+            };
+            client.remote_sync = false;
+            client.remote_dirty.clear();
+            client.sync_remote_lists(only.as_ref())?;
             continue;
         }
         if client.spaces_dirty {
@@ -7777,6 +8016,22 @@ mod tests {
                 break;
             }
         }
+        // Federation: the online other member's lists are
+        // read over its relay and ride the next Lists.
+        loop {
+            match next(&handle) {
+                Event::Lists(lists) if !lists.remote.is_empty() => {
+                    assert_eq!(lists.remote.len(), 1);
+                    assert_eq!(lists.remote[0].machine_id, "m-remote");
+                    assert!(!lists.remote[0].offline);
+                    assert_eq!(lists.remote[0].projects[0].id, "p-remote");
+                    assert_eq!(lists.remote[0].threads[0].id, "t-remote");
+                    break;
+                }
+                Event::Lists(_) | Event::RemoteFeatures { .. } => {}
+                other => unreachable!("expected merged lists, got {other:?}"),
+            }
+        }
         handle
             .commands
             .send(Command::SetTarget(Box::new(TargetRequest {
@@ -9636,6 +9891,51 @@ mod tests {
     }
 
     #[test]
+    fn wanted_machines_reads_online_others_only() {
+        let member = |id: &str, local: bool, online: bool, paused: bool, status: &str| {
+            crate::machines_rpc::MachineRow {
+                id: id.to_owned(),
+                name: id.to_owned(),
+                detail: String::new(),
+                status: status.to_owned(),
+                online,
+                local,
+                paused,
+                version: None,
+                ts_name: None,
+            }
+        };
+        let status = NetworkStatus {
+            enabled: true,
+            machines: vec![
+                member("m-self", true, true, false, "Online"),
+                member("m-on", false, true, false, "Online"),
+                member("m-off", false, false, false, "Offline"),
+                member("m-paused", false, false, true, "Paused"),
+                member("m-unpaired", false, false, false, "Unpaired"),
+            ],
+            found: Vec::new(),
+            tailscale_note: None,
+            tailscale_missing: false,
+            follow_updates: None,
+        };
+        assert_eq!(
+            wanted_machines(&status),
+            vec![
+                ("m-on".to_owned(), true),
+                ("m-off".to_owned(), false),
+                ("m-paused".to_owned(), false),
+                ("m-unpaired".to_owned(), false),
+            ]
+        );
+        let off = NetworkStatus {
+            enabled: false,
+            ..status
+        };
+        assert!(wanted_machines(&off).is_empty());
+    }
+
+    #[test]
     fn relay_url_encodes_machine() {
         assert_eq!(
             relay_url("ws://127.0.0.1:9999/ws", "m-remote"),
@@ -9746,6 +10046,19 @@ mod tests {
                     "daemon.info" => json!({"protocol_version": 1,
                         "machine_id": "m-remote", "hostname": "there",
                         "features": ["accounts.write.v1"]}),
+                    "projects.list" => json!({"projects": [
+                        {"id": "p-remote", "name": "There Repo",
+                         "path": "/there/repo",
+                         "repo": {"root_commit": "root-1"}}]}),
+                    "threads.list" => json!({"threads": [
+                        {"id": "t-remote", "project_id": "p-remote",
+                         "title": "Remote thread",
+                         "updated_at": "2026-12-27T00:00:00Z"}],
+                        "head_seq": 9}),
+                    "events.subscribe" => {
+                        assert_eq!(req["params"]["after_seq"], 9);
+                        json!({"subscription_id": "sr", "head_seq": 9})
+                    }
                     "providers.accounts.list" => json!({"accounts": [
                         {"key": "codex:a@example.com",
                          "provider": {"kind": "codex", "instance": "work"},
