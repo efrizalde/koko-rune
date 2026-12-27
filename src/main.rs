@@ -85,6 +85,7 @@ mod pals_ui;
 mod projects;
 mod pull_follow;
 mod quote;
+mod recall;
 mod rest;
 mod search_rpc;
 mod secret;
@@ -1310,6 +1311,7 @@ pub(crate) fn edit_queued(s: &mut State, id: &str, message: &str) {
     if !composer_empty(s) && !stash_current(s) {
         return;
     }
+    s.recall = recall::Recall::default();
     s.draft = TextEdit::new(&draft.text);
     s.attachments = draft
         .attachments
@@ -1625,6 +1627,63 @@ pub(crate) fn escape_stops_turn(s: &State) -> bool {
         && s.features.queued_editing.is_none()
         && !(s.settings.requests_open && !s.settings.requests.is_empty())
         && composer_running(s)
+}
+
+/// ↑/↓ prompt recall in the composer (v1
+/// `recallStep`): plain arrows only, never while
+/// a secret is held or a queued follow-up is
+/// being edited (v1 gates both), and only in a
+/// real thread — the new-chat composer has no
+/// history to walk. True = key consumed; false
+/// leaves the caret move to the field. History
+/// freezes at the first ↑ from the open
+/// transcript's sent prompts; a send still in
+/// flight joins only once the transcript refolds
+/// it (v1 appends pending sends — named delta,
+/// src/recall.rs).
+fn recall_step(s: &mut State, dir: recall::Dir) -> bool {
+    let thread_id = current_thread_id(s);
+    // Nearer arrow claims win (palette/sessions/
+    // settings select own ↑/↓ at the root; menus
+    // and dialogs sit over the composer): recall
+    // only on the plain home composer surface.
+    if thread_id.is_empty()
+        || !s.secret_queue.is_empty()
+        || s.features.queued_editing.is_some()
+        || s.rest.page != rest::Page::Home
+        || s.rest.dialog.is_some()
+        || s.rest.palette_open
+        || s.rest.find_open
+        || s.sessions.open
+        || s.settings.open
+        || s.picker_open
+        || s.perm_open
+        || s.interaction_open
+        || s.add_menu_open
+    {
+        return false;
+    }
+    let current = s.draft.text.clone();
+    let step = if dir == recall::Dir::Up {
+        let transcript = &s.transcript;
+        s.recall.up(&thread_id, &current, || {
+            recall::history(
+                transcript
+                    .iter()
+                    .map(|turn| (turn.id.clone(), turn.prompt.clone())),
+            )
+        })
+    } else {
+        s.recall.down(&thread_id, &current)
+    };
+    match step {
+        recall::Step::Show(text) | recall::Step::Restore(text) => {
+            s.draft = TextEdit::new(&text);
+            true
+        }
+        recall::Step::Stay => true,
+        recall::Step::None => false,
+    }
 }
 
 /// Selected thread id, when the selection is a live row.
@@ -4189,6 +4248,10 @@ struct State {
     draft_project: Option<String>,
     /// Sends the daemon settled ok (draft text, in order).
     sent: Vec<String>,
+    /// ↑/↓ prompt-recall walk (v1 `recall` state,
+    /// src/recall.rs): frozen history + saved
+    /// draft for the open thread's composer.
+    recall: recall::Recall,
     /// R3 right dock (src/dock.rs). The six surface
     /// states are boxed: inline they made State so
     /// large that constructing/moving it overflowed
@@ -4331,6 +4394,7 @@ impl Default for State {
             new_chat: false,
             draft_project: None,
             sent: Vec::new(),
+            recall: recall::Recall::default(),
             dock: Box::default(),
             projects_ui: Box::default(),
             settings: Box::default(),
@@ -9156,6 +9220,22 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                 },
             )
             .on_edit(|s: &mut State| &mut s.draft)
+            // ↑/↓ prompt recall (v1 composer keys):
+            // plain arrows claim before the field's
+            // caret move only when recall takes
+            // them; modified arrows (Alt+↑ queued
+            // move lives on the tray rows, Shift+↑
+            // selection) pass through untouched.
+            .on_key_preview(|s: &mut State, ev: &KeyEvent, _tx: &mut Tx| {
+                if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
+                    return false;
+                }
+                match ev.key {
+                    Key::Up => recall_step(s, recall::Dir::Up),
+                    Key::Down => recall_step(s, recall::Dir::Down),
+                    _ => false,
+                }
+            })
             .on_input_paste(|s: &mut State, content, _| paste_into_composer(s, content))
             .on_submit(|s: &mut State, _: &mut Tx| send(s)),
         if legacy { 2 } else { 1 },
@@ -19906,6 +19986,78 @@ mod tests {
         s.stopping = false;
         s.recents[0].status = Status::Idle;
         assert!(!escape_stops_turn(&s));
+    }
+
+    #[test]
+    fn prompt_recall_walks_sent_prompts_and_restores_draft() {
+        // v1 ↑/↓ recall: empty composer recalls
+        // the newest sent prompt, ↑ walks older
+        // (consumed at the oldest), ↓ walks back
+        // and past the newest restores the draft
+        // browsing started from. A typed draft,
+        // the new-chat surface, and a held secret
+        // never start the walk.
+        let mut s = State::default();
+        s.projects.clear();
+        s.recents.truncate(1);
+        s.recents[0].id = "t-recall".to_owned();
+        s.selected = 0;
+        s.open_thread = "t-recall".to_owned();
+        s.new_chat = false;
+        s.transcript = ["first prompt", "second @src/app.ts"]
+            .iter()
+            .enumerate()
+            .map(|(index, prompt)| transcript::Turn {
+                id: format!("m{}", index + 1),
+                user: (*prompt).to_owned(),
+                prompt: (*prompt).to_owned(),
+                ..transcript::Turn::default()
+            })
+            .collect();
+        s.draft = TextEdit::default();
+        assert!(recall_step(&mut s, recall::Dir::Up));
+        assert_eq!(s.draft.text, "second @src/app.ts");
+        assert!(recall_step(&mut s, recall::Dir::Up));
+        assert_eq!(s.draft.text, "first prompt");
+        assert!(
+            recall_step(&mut s, recall::Dir::Up),
+            "oldest ↑ consumed, caret stays"
+        );
+        assert_eq!(s.draft.text, "first prompt");
+        assert!(recall_step(&mut s, recall::Dir::Down));
+        assert_eq!(s.draft.text, "second @src/app.ts");
+        assert!(recall_step(&mut s, recall::Dir::Down));
+        assert_eq!(s.draft.text, "", "starting draft restored");
+        assert!(
+            !recall_step(&mut s, recall::Dir::Down),
+            "not browsing: caret key"
+        );
+        // Typed draft: ↑ moves the caret, no walk.
+        s.draft = TextEdit::new("typing");
+        assert!(!recall_step(&mut s, recall::Dir::Up));
+        assert_eq!(s.draft.text, "typing");
+        // Editing a recalled prompt ends the walk.
+        s.draft = TextEdit::default();
+        assert!(recall_step(&mut s, recall::Dir::Up));
+        s.draft = TextEdit::new("second @src/app.ts!");
+        assert!(!recall_step(&mut s, recall::Dir::Down));
+        // New-chat surface has no history.
+        s.new_chat = true;
+        s.draft = TextEdit::default();
+        assert!(!recall_step(&mut s, recall::Dir::Up));
+        s.new_chat = false;
+        // A held secret claims the composer keys.
+        s.secret_queue.push(HeldSecret {
+            secret_match: secret::SecretMatch {
+                start: 0,
+                end: 0,
+                value: "sk-test".to_owned(),
+                provider: "a key",
+                name: "TEST_KEY".to_owned(),
+            },
+            naming: false,
+        });
+        assert!(!recall_step(&mut s, recall::Dir::Up));
     }
 
     #[test]
