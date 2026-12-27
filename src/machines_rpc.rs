@@ -39,6 +39,12 @@ pub struct MachineRow {
     pub local: bool,
     /// Paused members run no agents until resumed.
     pub paused: bool,
+    /// Reported version (v1 `MachineCard.version`), for
+    /// the Updates rows / behind check.
+    pub version: Option<String>,
+    /// Tailscale name (v1 `ts_name`): friendly-name source
+    /// + card tooltip.
+    pub ts_name: Option<String>,
 }
 
 /// One machine found on the tailnet, not yet a member
@@ -142,6 +148,10 @@ pub enum MachineAction {
     /// newer version updates itself when idle (v1 Machines
     /// > Updates); answers the fresh status.
     SetFollowUpdates(bool),
+    /// `network.update_all {}`: "Update all machines"
+    /// (v1 `updateAllMachines`); answers
+    /// `NetworkUpdateAllResult`, not a status.
+    UpdateAll,
     /// `network.doctor {machine_id: null}`: "Check the
     /// network" / Run check (v1 Machines > Your network);
     /// answers a `DoctorReport`, not a status.
@@ -219,6 +229,7 @@ impl MachineAction {
             Self::ShowCode => "network.code.create",
             Self::SetKeepReachable(_) => "network.keep_reachable.set",
             Self::SetFollowUpdates(_) => "network.follow_updates.set",
+            Self::UpdateAll => "network.update_all",
             Self::Doctor => "network.doctor",
             Self::OutboxList => "outbox.list",
             Self::OutboxRetry { .. } => "outbox.retry",
@@ -260,7 +271,7 @@ impl MachineAction {
                 json!({ "enabled": enabled })
             }
             Self::Doctor => json!({ "machine_id": null }),
-            Self::OutboxList | Self::ClipboardStatus => json!({}),
+            Self::OutboxList | Self::ClipboardStatus | Self::UpdateAll => json!({}),
             Self::OutboxRetry { id } | Self::OutboxCancel { id } => json!({ "id": id }),
             Self::SetClipboardAuto {
                 machine_id,
@@ -337,6 +348,40 @@ pub struct OutboxItem {
     pub edit_text: Option<String>,
 }
 
+/// Parsed `network.update_all` answer (v1
+/// `NetworkUpdateAllResult`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdateAllResult {
+    /// Machines the daemon started updating, daemon order.
+    pub started: Vec<String>,
+    /// Machines it skipped, with its reason, daemon order.
+    pub skipped: Vec<UpdateSkipped>,
+}
+
+/// One skipped machine in an update-all answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateSkipped {
+    /// Machine id (canonical).
+    pub machine_id: String,
+    /// The daemon's reason, verbatim.
+    pub reason: String,
+}
+
+/// One painted Updates row (v1 `updateResultRows` /
+/// pre-run fallback rows in Machines.tsx `Updates`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateRow {
+    /// Machine id.
+    pub machine_id: String,
+    /// Display name ("A machine" when unknown, v1).
+    pub name: String,
+    /// "Update started", the skip reason, or the pre-run
+    /// Offline / Ready to update / Check for updates.
+    pub text: String,
+    /// Current version, when reported.
+    pub version: Option<String>,
+}
+
 /// What a settled machines call carries back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MachineOutcome {
@@ -375,6 +420,9 @@ pub enum MachineOutcome {
     /// `clipboard.get` answered: the source's text
     /// (empty = nothing to paste, v1).
     ClipboardText(String),
+    /// `network.update_all` answered; rows stay on the
+    /// Updates section until the next run (v1 `updated`).
+    UpdateAll(Box<UpdateAllResult>),
 }
 
 /// A host name as people say it (v1 `shortMachineName`,
@@ -456,6 +504,155 @@ pub fn looks_generated_name(name: &str) -> bool {
     false
 }
 
+/// The name to show (v1 `friendlyMachineName`): its own
+/// short name, except a generated-looking one yields to a
+/// different, human Tailscale name.
+pub fn friendly_machine_name(name: &str, ts_name: Option<&str>) -> String {
+    let own = short_machine_name(name);
+    let ts = short_machine_name(ts_name.unwrap_or_default());
+    let ts = ts.split('.').next().unwrap_or_default();
+    if !own.is_empty()
+        && !ts.is_empty()
+        && looks_generated_name(&own)
+        && !looks_generated_name(ts)
+        && !ts.eq_ignore_ascii_case(&own)
+    {
+        return ts.to_owned();
+    }
+    own
+}
+
+/// Whether `version` is older than `latest` (v1
+/// `isBehind`, machinesModel): numeric parts only; a
+/// missing/odd version is never behind.
+pub fn is_behind(version: Option<&str>, latest: Option<&str>) -> bool {
+    let parse = |v: Option<&str>| -> Option<Vec<i64>> {
+        let v = v?;
+        let head = v.split('-').next().unwrap_or_default();
+        // v1 parseInt per part: leading digits, NaN odd.
+        head.split('.')
+            .map(|part| {
+                let digits: String = part
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '-')
+                    .collect();
+                digits.parse::<i64>().ok()
+            })
+            .collect()
+    };
+    let (Some(a), Some(b)) = (parse(version), parse(latest)) else {
+        return false;
+    };
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (
+            a.get(i).copied().unwrap_or(0),
+            b.get(i).copied().unwrap_or(0),
+        );
+        if x != y {
+            return x < y;
+        }
+    }
+    false
+}
+
+/// The line above the update rows (v1 `updateSummary`).
+pub fn update_summary(result: &UpdateAllResult) -> String {
+    let started = result.started.len();
+    if started == 0 {
+        return if result.skipped.is_empty() {
+            "No other machines to update.".to_owned()
+        } else {
+            "Nothing was updated.".to_owned()
+        };
+    }
+    let head = if started == 1 {
+        "Started 1 update".to_owned()
+    } else {
+        format!("Started {started} updates")
+    };
+    if result.skipped.is_empty() {
+        format!("{head}.")
+    } else {
+        format!("{head}, {} skipped.", result.skipped.len())
+    }
+}
+
+/// Result rows: started first, then skipped with reasons
+/// (v1 `updateResultRows`); names resolve against the
+/// current member list, unknown reads "A machine".
+pub fn update_result_rows(
+    result: &UpdateAllResult,
+    machines: &[(&str, &str, Option<&str>)],
+) -> Vec<UpdateRow> {
+    let lookup = |id: &str| {
+        machines
+            .iter()
+            .find(|(machine_id, _, _)| *machine_id == id)
+            .map(|(_, name, version)| ((*name).to_owned(), version.map(str::to_owned)))
+            .unwrap_or_else(|| ("A machine".to_owned(), None))
+    };
+    result
+        .started
+        .iter()
+        .map(|id| {
+            let (name, version) = lookup(id);
+            UpdateRow {
+                machine_id: id.clone(),
+                name,
+                text: "Update started".to_owned(),
+                version,
+            }
+        })
+        .chain(result.skipped.iter().map(|item| {
+            let (name, version) = lookup(&item.machine_id);
+            UpdateRow {
+                machine_id: item.machine_id.clone(),
+                name,
+                text: item.reason.clone(),
+                version,
+            }
+        }))
+        .collect()
+}
+
+/// Parses a `network.update_all` answer. No started/
+/// skipped lists is unreadable, not "nothing updated".
+pub fn parse_update_all(result: &Value) -> Result<MachineOutcome, String> {
+    let (Some(started), Some(skipped)) = (
+        result.get("started").and_then(Value::as_array),
+        result.get("skipped").and_then(Value::as_array),
+    ) else {
+        return Err("The daemon returned no update result.".to_owned());
+    };
+    let mut seen = HashSet::new();
+    let started = started
+        .iter()
+        .filter_map(|id| id.as_str().and_then(canonical_id))
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
+    let skipped = skipped
+        .iter()
+        .filter_map(|item| {
+            let machine_id = canonical_id(str_field(item, "machine_id"))?;
+            if !seen.insert(machine_id.clone()) {
+                return None;
+            }
+            Some(UpdateSkipped {
+                machine_id,
+                reason: str_field(item, "reason").to_owned(),
+            })
+        })
+        .collect();
+    Ok(MachineOutcome::UpdateAll(Box::new(UpdateAllResult {
+        started,
+        skipped,
+    })))
+}
+
 fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
@@ -534,10 +731,23 @@ pub fn parse_status(result: &Value) -> Result<NetworkStatus, String> {
                 status_word(str_field(member, "status"))
             };
             let name = str_field(member, "name").trim();
-            // v1 card name: `shortMachineName(row.name) ||
-            // row.name` (machinesModel buildCards).
-            let short = short_machine_name(name);
-            let name = if short.is_empty() { name } else { &short };
+            let ts_name = {
+                let ts = str_field(member, "ts_name").trim();
+                (!ts.is_empty()).then(|| ts.to_owned())
+            };
+            // v1 row name: `friendlyMachineName(name,
+            // tsName) || name` (machines.ts), then card
+            // `shortMachineName(row.name) || row.name`.
+            let friendly = friendly_machine_name(name, ts_name.as_deref());
+            let name = if friendly.is_empty() {
+                name.to_owned()
+            } else {
+                friendly
+            };
+            let version = {
+                let v = str_field(member, "version").trim();
+                (!v.is_empty()).then(|| v.to_owned())
+            };
             let spec = spec_line(member, "Running Koko");
             Some(MachineRow {
                 name: if name.is_empty() && local {
@@ -545,7 +755,7 @@ pub fn parse_status(result: &Value) -> Result<NetworkStatus, String> {
                 } else if name.is_empty() {
                     id.clone()
                 } else {
-                    name.to_owned()
+                    name
                 },
                 detail: if local {
                     format!("This computer · {spec}")
@@ -556,6 +766,8 @@ pub fn parse_status(result: &Value) -> Result<NetworkStatus, String> {
                 online: online && !paused,
                 local,
                 paused,
+                version,
+                ts_name,
                 id,
             })
         })
@@ -572,13 +784,29 @@ pub fn parse_status(result: &Value) -> Result<NetworkStatus, String> {
                         return None;
                     }
                     let name = str_field(entry, "name").trim();
+                    // v1 desc: [os, ts_name, Version v].
+                    let mut parts: Vec<String> = Vec::new();
+                    for key in ["os", "ts_name"] {
+                        let part = str_field(entry, key).trim();
+                        if !part.is_empty() {
+                            parts.push(part.to_owned());
+                        }
+                    }
+                    let version = str_field(entry, "version").trim();
+                    if !version.is_empty() {
+                        parts.push(format!("Version {version}"));
+                    }
                     Some(FoundRow {
                         name: if name.is_empty() {
                             id.clone()
                         } else {
                             name.to_owned()
                         },
-                        detail: spec_line(entry, "Running Koko"),
+                        detail: if parts.is_empty() {
+                            "Running Koko".to_owned()
+                        } else {
+                            parts.join(" · ")
+                        },
                         mergeable: bool_field(entry, "mergeable"),
                         id,
                     })
@@ -1013,6 +1241,7 @@ pub fn parse_outcome(action: &MachineAction, result: &Value) -> Result<MachineOu
     match action {
         MachineAction::ShowCode => parse_code(result),
         MachineAction::Doctor => parse_doctor(result),
+        MachineAction::UpdateAll => parse_update_all(result),
         MachineAction::OutboxList => parse_outbox(result),
         MachineAction::OutboxRetry { .. } | MachineAction::OutboxCancel { .. } => {
             parse_outbox_settled(result)
@@ -1290,6 +1519,96 @@ mod tests {
 
     /// Ported from v1 `sidebar/machineFilter.test.ts`
     /// (b482d8f): same projects/threads/machinesOf fixture.
+    #[test]
+    fn update_all_wire_parse_rows_summary_and_friendly_names() {
+        assert_eq!(MachineAction::UpdateAll.method(), "network.update_all");
+        assert_eq!(MachineAction::UpdateAll.params(), json!({}));
+        assert!(MachineAction::UpdateAll.is_mutation());
+        // v1 friendlyMachineName: generated own name yields
+        // to a human ts name; a chosen name never does.
+        assert_eq!(
+            friendly_machine_name("srv1544252", Some("studio.tail1234.ts.net")),
+            "studio"
+        );
+        assert_eq!(
+            friendly_machine_name("Studio PC", Some("other.tail1234.ts.net")),
+            "Studio PC"
+        );
+        assert_eq!(
+            friendly_machine_name("srv1544252", Some("vm-12345")),
+            "srv1544252"
+        );
+        assert_eq!(friendly_machine_name("Desk.local", None), "Desk");
+        // Parse folds friendly name + version + ts_name;
+        // found detail carries ts_name (v1 TailnetSection).
+        let status = parse_status(&json!({
+            "enabled": true,
+            "members": [
+                {"machine_id": "m-self", "name": "Desk", "is_self": true,
+                 "version": "0.5.0", "status": "online"},
+                {"machine_id": "m-vps", "name": "srv1544252",
+                 "ts_name": "studio.tail1234.ts.net",
+                 "version": "0.4.6", "status": "online"},
+            ],
+            "found": [
+                {"found_id": "f1", "name": "Laptop", "os": "Linux",
+                 "ts_name": "laptop.tail1234.ts.net", "version": "0.5.0"},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(status.machines[1].name, "studio");
+        assert_eq!(status.machines[1].version.as_deref(), Some("0.4.6"));
+        assert_eq!(
+            status.machines[1].ts_name.as_deref(),
+            Some("studio.tail1234.ts.net")
+        );
+        assert_eq!(
+            status.found[0].detail,
+            "Linux · laptop.tail1234.ts.net · Version 0.5.0"
+        );
+        // v1 isBehind: numeric parts, odd/missing never.
+        assert!(is_behind(Some("0.4.6"), Some("0.5.0")));
+        assert!(!is_behind(Some("0.5.0"), Some("0.5.0")));
+        assert!(!is_behind(Some("0.5"), Some("0.5.0")));
+        assert!(!is_behind(None, Some("0.5.0")));
+        assert!(!is_behind(Some("dev"), Some("0.5.0")));
+        // Result parse: dupes/twins drop, reasons verbatim;
+        // no lists is unreadable, not nothing-updated.
+        let outcome = parse_outcome(
+            &MachineAction::UpdateAll,
+            &json!({
+                "started": ["m-vps", "m-vps", " m-x "],
+                "skipped": [
+                    {"machine_id": "m-off", "reason": "Offline"},
+                    {"machine_id": "m-vps", "reason": "dupe"},
+                ],
+            }),
+        )
+        .unwrap();
+        let MachineOutcome::UpdateAll(result) = outcome else {
+            unreachable!("update outcome");
+        };
+        assert_eq!(result.started, ["m-vps"]);
+        assert_eq!(result.skipped.len(), 1);
+        assert_eq!(update_summary(&result), "Started 1 update, 1 skipped.");
+        let names: Vec<(&str, &str, Option<&str>)> = status
+            .machines
+            .iter()
+            .map(|m| (m.id.as_str(), m.name.as_str(), m.version.as_deref()))
+            .collect();
+        let rows = update_result_rows(&result, &names);
+        assert_eq!(rows[0].name, "studio");
+        assert_eq!(rows[0].text, "Update started");
+        assert_eq!(rows[0].version.as_deref(), Some("0.4.6"));
+        assert_eq!(rows[1].name, "A machine");
+        assert_eq!(rows[1].text, "Offline");
+        assert_eq!(
+            update_summary(&UpdateAllResult::default()),
+            "No other machines to update."
+        );
+        assert!(parse_outcome(&MachineAction::UpdateAll, &json!({})).is_err());
+    }
+
     #[test]
     fn filter_matches_v1_machine_filter_cases() {
         // projects: both=[mac,vps], only-vps=[vps],
