@@ -77,5 +77,10 @@ conversion, move offer/always-on, delete session
 choice, title-bar actions. Not release-ready: unsigned,
 no device test.
 
-Gate: see lane report (targeted tests + fmt/clippy as
-run; full gate may ride CI under lane contention).
+Gate: local cargo test OOM-killed twice under 12-lane
+contention (shared VM memory, not a code failure);
+fmt clean locally. CI 52093832686 linux success
+(fmt + clippy --all-targets -D warnings + test +
+gates) at 96340f5; windows still building bundled
+kokod at report. First CI 52093277153 failed one
+clippy needless-borrow, fixed in 96340f5.
