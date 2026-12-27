@@ -835,6 +835,24 @@ pub fn parse_status(result: &Value) -> Result<NetworkStatus, String> {
     })
 }
 
+/// A `network.changed` push (v1 `applyNetworkChanged` +
+/// `isNetworkStatus`): the whole status rides the
+/// notification and is shown as-is, no `network.status`
+/// re-read (which would tick daemon discovery as if
+/// Machines were open). `None` for a payload that is no
+/// status (an older daemon sends `{}`): the caller
+/// re-reads then. The gate is v1's exactly: `enabled`
+/// boolean, `members` array, `self_machine.machine_id`
+/// string.
+pub fn parse_network_changed(params: &Value) -> Option<NetworkStatus> {
+    let is_status = params.get("enabled").is_some_and(Value::is_boolean)
+        && params.get("members").is_some_and(Value::is_array)
+        && params
+            .pointer("/self_machine/machine_id")
+            .is_some_and(Value::is_string);
+    is_status.then(|| parse_status(params).ok()).flatten()
+}
+
 /// Parses a `network.code.create` answer. A blank code names
 /// no invitation and must not wipe the code already shown.
 pub fn parse_code(result: &Value) -> Result<MachineOutcome, String> {
@@ -1734,6 +1752,36 @@ mod tests {
             }],
         };
         assert_eq!(doctor_summary(&all_pass), "All 1 check passed");
+    }
+
+    #[test]
+    fn network_changed_push_gate_matches_v1() {
+        // Whole status: parsed as-is (v1 isNetworkStatus).
+        let push = json!({"enabled": true, "follow_updates": false,
+            "self_machine": {"machine_id": "m-self"},
+            "members": [{"machine_id": "m-self", "name": "Desk",
+                         "is_self": true, "status": "online"}]});
+        let status = parse_network_changed(&push).expect("whole status");
+        assert!(status.enabled);
+        assert_eq!(status.follow_updates, Some(false));
+        assert_eq!(status.machines.len(), 1);
+        assert_eq!(status.machines[0].name, "Desk");
+        // Older daemon `{}` and near-misses: no status, the
+        // caller re-reads (v1 applyNetworkChanged false).
+        for bad in [
+            json!({}),
+            json!({"enabled": true, "members": []}),
+            json!({"members": [], "self_machine": {"machine_id": "m"}}),
+            json!({"enabled": "yes", "members": [],
+                   "self_machine": {"machine_id": "m"}}),
+            json!({"enabled": true, "members": {},
+                   "self_machine": {"machine_id": "m"}}),
+            json!({"enabled": true, "members": [],
+                   "self_machine": {"machine_id": 7}}),
+            json!(null),
+        ] {
+            assert_eq!(parse_network_changed(&bad), None, "{bad}");
+        }
     }
 
     #[test]

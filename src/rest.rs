@@ -128,8 +128,11 @@ use rune::{
 };
 
 use crate::dock::{Link, Load};
+use std::collections::VecDeque;
+
 use crate::machines_rpc::{
-    DoctorReport, FoundRow, MachineAction, MachineOutcome, OutboxItem, UpdateAllResult,
+    DoctorReport, FoundRow, MachineAction, MachineOutcome, NetworkStatus, OutboxItem,
+    UpdateAllResult,
 };
 use crate::search_rpc::{
     ArchivedRow, FIND_DEBOUNCE, FIND_LIMIT, FIND_RENDER_PAGE, FindHit, FindPage, FindStep,
@@ -1322,6 +1325,15 @@ pub struct Rest {
     /// Machines calls queued for the daemon client (poll
     /// drains; offline mutations settle named, v1/v2).
     pub machines_outbox: Vec<MachineAction>,
+    /// Statuses `network.changed` delivered (v1 `pushes`):
+    /// a `network.status` read queued before one is older
+    /// than what it delivered and must not overwrite it.
+    pub machines_pushes: u64,
+    /// Push count at each queued `Refresh`, FIFO with its
+    /// settle (v1 `seen = pushes` per read). The connect
+    /// bootstrap read queues daemon-side, no stamp: it
+    /// always applies.
+    pub machines_refresh_stamps: VecDeque<u64>,
     /// Last `network.doctor` report; stays on the pane
     /// until the next Run check (v1).
     pub doctor_report: Option<DoctorReport>,
@@ -1654,6 +1666,8 @@ impl Default for Rest {
             machines_busy: false,
             join_busy: false,
             machines_outbox: Vec::new(),
+            machines_pushes: 0,
+            machines_refresh_stamps: VecDeque::new(),
             doctor_report: None,
             doctor_busy: false,
             update_result: None,
@@ -1795,6 +1809,17 @@ struct FindJump {
 /// surface yet).
 const JUMP_FAILED: &str = "Couldn't jump to the matched message \u{2014} the thread is open, \
     but that message could not be found. It may have been removed.";
+
+/// Whether the Machines pane is on screen (v1
+/// `useNetwork` surface scope): push re-reads only
+/// while showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachinesPane {
+    /// Settings open on the Machines tab.
+    Showing,
+    /// Anywhere else: no discovery-ticking re-reads.
+    Hidden,
+}
 
 impl Rest {
     pub(crate) fn intent(&mut self, call: String) {
@@ -2747,9 +2772,93 @@ impl Rest {
                 _ => None,
             };
         }
+        if matches!(action, MachineAction::Refresh) {
+            self.machines_refresh_stamps.push_back(self.machines_pushes);
+        }
         self.intent(action.method().to_owned());
         self.machines_outbox.push(action);
         true
+    }
+
+    /// Queue a push-driven re-read, coalesced with one
+    /// already waiting to drain (v1 200ms debounce +
+    /// fold-into-rerun, approximated at queue grain: a
+    /// burst of pushes is one read, sent after them all).
+    fn queue_machine_read(&mut self, action: MachineAction) {
+        if !self.machines_outbox.contains(&action) {
+            self.queue_machine(action);
+        }
+    }
+
+    /// `network.changed` / `network.machine.changed` push
+    /// (v1 `useNetwork`): a whole status applies as-is —
+    /// no re-read, shown code/doctor/outbox/update rows
+    /// stand (v1 emits only status + cleared error) —
+    /// and counts as a push so an older queued read
+    /// cannot overwrite it. No status (older daemon,
+    /// machine-changed): re-read, but only while the
+    /// Machines surface shows, so a closed pane never
+    /// ticks daemon discovery (v1 surface-scoped effect).
+    pub fn network_changed(&mut self, status: Option<NetworkStatus>, pane: MachinesPane) {
+        match status {
+            Some(status) => {
+                self.machines_pushes += 1;
+                self.fold_network_status(status);
+            }
+            None if pane == MachinesPane::Showing => {
+                self.queue_machine_read(MachineAction::Refresh)
+            }
+            None => {}
+        }
+    }
+
+    /// `outbox.changed` push (v1 `useNetwork`): while the
+    /// Machines surface shows, re-read status + outbox
+    /// (v1 `soon()` + `outboxSoon()`); closed, nothing —
+    /// pane entry re-reads both. The composer
+    /// pending-send consumer (v1 `watchOutbox`) is owed
+    /// with the merged-list model.
+    pub fn outbox_changed(&mut self, pane: MachinesPane) {
+        if pane == MachinesPane::Showing {
+            self.queue_machine_read(MachineAction::Refresh);
+            self.queue_machine_read(MachineAction::OutboxList);
+        }
+    }
+
+    /// Fold one whole network status into the pane cache
+    /// (status answer or `network.changed` push).
+    fn fold_network_status(&mut self, status: NetworkStatus) {
+        self.machines = status
+            .machines
+            .into_iter()
+            .map(|row| Machine {
+                id: row.id,
+                name: row.name,
+                detail: row.detail,
+                status: row.status,
+                online: row.online,
+                local: row.local,
+                paused: row.paused,
+                version: row.version,
+            })
+            .collect();
+        self.found_machines = status.found;
+        self.tailscale_note = status.tailscale_note;
+        self.tailscale_missing = status.tailscale_missing;
+        self.network_enabled = status.enabled;
+        self.machines_loaded = true;
+        self.machines_live = true;
+        self.machines_problem = None;
+    }
+
+    /// A queued machines call dropped unsent (offline /
+    /// client stopped): keep refresh stamps FIFO-aligned
+    /// with the settles that will arrive. Silent, like
+    /// the dropped refresh itself.
+    pub fn drop_machine_call(&mut self, action: &MachineAction) {
+        if matches!(action, MachineAction::Refresh) {
+            self.machines_refresh_stamps.pop_front();
+        }
     }
 
     /// Members worth renaming (v1 `unnamedMachines`):
@@ -2920,29 +3029,18 @@ impl Rest {
         ) {
             self.outbox_busy = None;
         }
+        // v1 refreshNetwork: a read queued before a push
+        // answers older than the push; its status drops
+        // (its error still names, below). Mutation answers
+        // always apply: they are the newest act's result.
+        let stale_read = matches!(action, MachineAction::Refresh)
+            && self
+                .machines_refresh_stamps
+                .pop_front()
+                .is_some_and(|seen| seen != self.machines_pushes);
         match result {
-            Ok(MachineOutcome::Status(status)) => {
-                self.machines = status
-                    .machines
-                    .into_iter()
-                    .map(|row| Machine {
-                        id: row.id,
-                        name: row.name,
-                        detail: row.detail,
-                        status: row.status,
-                        online: row.online,
-                        local: row.local,
-                        paused: row.paused,
-                        version: row.version,
-                    })
-                    .collect();
-                self.found_machines = status.found;
-                self.tailscale_note = status.tailscale_note;
-                self.tailscale_missing = status.tailscale_missing;
-                self.network_enabled = status.enabled;
-                self.machines_loaded = true;
-                self.machines_live = true;
-                self.machines_problem = None;
+            Ok(MachineOutcome::Status(status)) if !stale_read => {
+                self.fold_network_status(*status);
                 self.machine_code = None;
                 self.machine_code_endpoints.clear();
                 if matches!(action, MachineAction::Join { .. }) {
@@ -2957,6 +3055,10 @@ impl Rest {
                     self.dialog = None;
                     self.dialog_error = None;
                 }
+            }
+            Ok(MachineOutcome::Status(_)) => {
+                // Stale read dropped whole: the push it
+                // predates stands, code included.
             }
             Ok(MachineOutcome::Code { code, endpoints }) => {
                 self.machine_code = Some(code);
@@ -16514,6 +16616,91 @@ mod tests {
         assert!(terminal_key(&mut s, &ev(Key::End, shifted), &mut tx));
         assert!(s.rest.term.outbox.is_empty());
     }
+    #[test]
+    fn network_and_outbox_pushes_follow_v1() {
+        use crate::machines_rpc::{MachineRow, NetworkStatus};
+        let status = |name: &str| NetworkStatus {
+            enabled: true,
+            machines: vec![MachineRow {
+                id: "m-self".into(),
+                name: name.into(),
+                detail: "This computer".into(),
+                status: "Online".into(),
+                online: true,
+                local: true,
+                paused: false,
+                version: None,
+                ts_name: None,
+            }],
+            found: Vec::new(),
+            tailscale_note: None,
+            tailscale_missing: false,
+            follow_updates: Some(true),
+        };
+        let mut rest = Rest {
+            machine_code: Some("KOKO-9876".into()),
+            machines_problem: Some("old problem".into()),
+            ..Rest::default()
+        };
+        // Whole-status push applies as-is even pane-closed
+        // (no RPC), clears the problem, keeps the code.
+        rest.network_changed(Some(status("Pushed")), MachinesPane::Hidden);
+        assert_eq!(rest.machines[0].name, "Pushed");
+        assert!(rest.machines_live && rest.machines_problem.is_none());
+        assert_eq!(rest.machine_code.as_deref(), Some("KOKO-9876"));
+        assert!(rest.machines_outbox.is_empty(), "push never re-reads");
+        // A read queued before a push answers stale: its
+        // status drops whole, the push stands (v1 pushes).
+        assert!(rest.queue_machine(MachineAction::Refresh));
+        rest.network_changed(Some(status("Newer")), MachinesPane::Showing);
+        rest.apply_machines(
+            &MachineAction::Refresh,
+            Ok(MachineOutcome::Status(Box::new(status("Stale")))),
+        );
+        assert_eq!(rest.machines[0].name, "Newer");
+        assert_eq!(rest.machine_code.as_deref(), Some("KOKO-9876"));
+        // A read queued after the push applies normally.
+        rest.machines_outbox.clear();
+        assert!(rest.queue_machine(MachineAction::Refresh));
+        rest.apply_machines(
+            &MachineAction::Refresh,
+            Ok(MachineOutcome::Status(Box::new(status("Fresh")))),
+        );
+        assert_eq!(rest.machines[0].name, "Fresh");
+        // Status-less push: re-read only while showing,
+        // coalesced with a waiting read.
+        rest.machines_outbox.clear();
+        rest.network_changed(None, MachinesPane::Hidden);
+        assert!(rest.machines_outbox.is_empty(), "closed pane: no tick");
+        rest.network_changed(None, MachinesPane::Showing);
+        rest.network_changed(None, MachinesPane::Showing);
+        assert_eq!(rest.machines_outbox, vec![MachineAction::Refresh]);
+        // Outbox push: status + outbox re-reads while
+        // showing (Refresh coalesces), nothing closed.
+        rest.outbox_changed(MachinesPane::Showing);
+        assert_eq!(
+            rest.machines_outbox,
+            vec![MachineAction::Refresh, MachineAction::OutboxList]
+        );
+        // Drain drops the waiting read unsent (offline):
+        // stamp leaves with it.
+        rest.drop_machine_call(&MachineAction::Refresh);
+        rest.machines_outbox.clear();
+        rest.outbox_changed(MachinesPane::Hidden);
+        assert!(rest.machines_outbox.is_empty());
+        // Dropped-unsent refresh keeps stamps aligned: the
+        // next read is not judged against the dropped one.
+        assert!(rest.queue_machine(MachineAction::Refresh));
+        rest.drop_machine_call(&MachineAction::Refresh);
+        rest.network_changed(Some(status("Pushed2")), MachinesPane::Hidden);
+        assert!(rest.queue_machine(MachineAction::Refresh));
+        rest.apply_machines(
+            &MachineAction::Refresh,
+            Ok(MachineOutcome::Status(Box::new(status("Fresh2")))),
+        );
+        assert_eq!(rest.machines[0].name, "Fresh2");
+    }
+
     #[test]
     fn machines_live_fold_and_single_flight() {
         use crate::machines_rpc::{MachineRow, NetworkStatus};
