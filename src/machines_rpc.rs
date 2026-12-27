@@ -197,6 +197,10 @@ pub enum MachineAction {
         machine_id: String,
         /// Source display name.
         name: String,
+        /// Terminal session the text pastes into (v1
+        /// terminal Paste from…); `None` inserts at the
+        /// composer draft selection instead.
+        terminal_id: Option<String>,
     },
 }
 
@@ -1397,6 +1401,7 @@ mod tests {
         let paste = MachineAction::ClipboardPaste {
             machine_id: "studio".into(),
             name: "Studio".into(),
+            terminal_id: None,
         };
         assert_eq!(paste.method(), "clipboard.get");
         assert_eq!(paste.params(), json!({"machine": "studio"}));

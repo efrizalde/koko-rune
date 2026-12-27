@@ -4710,6 +4710,33 @@ impl Terminals {
         true
     }
 
+    /// Raw bytes for one named alive session (Paste
+    /// from… settles after the pick, so the tab active
+    /// then may not be the one the menu opened on).
+    /// False when that session is gone or exited.
+    pub fn send_raw_to(&mut self, terminal_id: &str, bytes: &[u8]) -> bool {
+        if bytes.is_empty() || self.seeded || terminal_id.is_empty() {
+            return false;
+        }
+        let alive = self
+            .sessions
+            .iter()
+            .any(|s| s.info.id == terminal_id && s.info.alive);
+        if !alive {
+            return false;
+        }
+        self.queue_input(terminal_id, bytes, None);
+        true
+    }
+
+    /// Bracketed-paste mode of one named session.
+    pub fn bracketed_paste_of(&self, terminal_id: &str) -> bool {
+        self.sessions
+            .iter()
+            .find(|s| s.info.id == terminal_id)
+            .is_some_and(|s| s.bracketed_paste)
+    }
+
     /// One pointer event against the active session,
     /// encoded when the program enabled mouse tracking
     /// (v1 `terminalMouse`); the pane's drag/hover/wheel

@@ -9155,6 +9155,7 @@ fn add_menu(s: &State, t: Tokens) -> El {
                             .queue_machine(machines_rpc::MachineAction::ClipboardPaste {
                                 machine_id: picked.id.clone(),
                                 name: picked.name.clone(),
+                                terminal_id: None,
                             })
                         {
                             s.rest.notice = Some(

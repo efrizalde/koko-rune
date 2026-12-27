@@ -1332,6 +1332,12 @@ pub struct Rest {
     /// Highlighted context-menu row (v1 overlay
     /// `active`): none until pointer or key moves.
     pub term_menu_active: Option<usize>,
+    /// Paste from… submenu open beside the context
+    /// menu (v1 `MenuSub`, only with clipboard
+    /// sources).
+    pub term_paste_from_open: bool,
+    /// Highlighted Paste from… source row.
+    pub term_paste_active: Option<usize>,
     /// New-terminal menu open (v1 tabs-add menu:
     /// New terminal + Agent CLIs).
     pub term_cli_menu: bool,
@@ -1571,6 +1577,8 @@ impl Default for Rest {
             term_history_query_at: 0.0,
             term_menu: None,
             term_menu_active: None,
+            term_paste_from_open: false,
+            term_paste_active: None,
             term_cli_menu: false,
             term_cli_active: None,
             term_secret_hold: None,
@@ -2666,6 +2674,21 @@ impl Rest {
                             "{name} has nothing to paste · Its clipboard has no text."
                         ));
                     }
+                } else if let MachineAction::ClipboardPaste {
+                    terminal_id: Some(terminal_id),
+                    ..
+                } = action
+                {
+                    // Terminal Paste from… (v1 pasteFrom):
+                    // same paste bytes as local Paste,
+                    // into the session the menu opened on.
+                    let mode = if self.term.bracketed_paste_of(terminal_id) {
+                        crate::terminal::Paste::Bracketed
+                    } else {
+                        crate::terminal::Paste::Plain
+                    };
+                    let bytes = crate::terminal::paste_bytes(&text, mode);
+                    self.term.send_raw_to(terminal_id, &bytes);
                 } else {
                     self.clipboard_paste_pending = Some(text);
                 }
@@ -6197,7 +6220,13 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         return true;
     }
     if ev.key == Key::Escape && (s.rest.term_cli_menu || s.rest.term_menu.is_some()) {
-        // v1 menus close on Escape.
+        // v1 menus close on Escape; an open submenu
+        // closes first, the root keeps the keys.
+        if s.rest.term_paste_from_open {
+            s.rest.term_paste_from_open = false;
+            s.rest.term_paste_active = None;
+            return true;
+        }
         s.rest.term_cli_menu = false;
         s.rest.term_cli_active = None;
         s.rest.term_menu = None;
@@ -8783,6 +8812,8 @@ fn term_row_drag(s: &mut State, row: usize, drag: &mut rune::Drag, tx: &mut rune
                 // instead, shift overrides to the menu.
                 s.rest.term_menu = Some((drag.window[0], drag.window[1]));
                 s.rest.term_menu_active = None;
+                s.rest.term_paste_from_open = false;
+                s.rest.term_paste_active = None;
             } else if button == 0
                 && let Some(session) = s.rest.term.active_session_mut()
             {
@@ -9255,6 +9286,8 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             if !tracking || tx.mods().shift {
                 s.rest.term_menu = Some((e.window_x, e.window_y));
                 s.rest.term_menu_active = None;
+                s.rest.term_paste_from_open = false;
+                s.rest.term_paste_active = None;
             }
         })
         .on_pointer_move_local(|s: &mut State, e: rune::PointerEvent, tx: &mut rune::Tx| {
@@ -12992,11 +13025,33 @@ fn menu_move(active: Option<usize>, enabled: &[bool], step: i32) -> Option<usize
     Some(rows[next])
 }
 
+/// Machines terminal Paste from… can read (v1
+/// `clipboardSources(useMachines())`): online other
+/// machines, live list only — seeded scenes paint
+/// no row, like the composer + menu.
+fn term_clipboard_sources(s: &State) -> Vec<crate::machines_rpc::ClipboardTarget> {
+    if !s.rest.machines_live {
+        return Vec::new();
+    }
+    let targets = crate::machines_rpc::clipboard_targets(s.rest.machines.iter().map(|m| {
+        (
+            m.id.as_str(),
+            m.name.as_str(),
+            m.online,
+            m.local,
+            m.paused,
+            m.status.as_str(),
+        )
+    }));
+    crate::machines_rpc::clipboard_sources(&targets)
+}
+
 /// Context-menu row enablement in paint order (v1
 /// Terminal.tsx `ContextMenu`): Find, Command
 /// history, Copy, Explain this, Fix this command,
-/// Paste, Scroll to latest.
-fn term_menu_enabled(s: &State) -> [bool; 7] {
+/// Paste, Paste from… (only with clipboard
+/// sources), Scroll to latest.
+fn term_menu_enabled(s: &State) -> Vec<bool> {
     let explain =
         s.rest.term.scope_thread().is_some() && !s.rest.term.selected_text().trim().is_empty();
     let exited = s
@@ -13004,18 +13059,35 @@ fn term_menu_enabled(s: &State) -> [bool; 7] {
         .term
         .active_session()
         .is_some_and(|session| !session.info.alive);
-    [true, true, true, explain, explain, !exited, true]
+    let mut enabled = vec![true, true, true, explain, explain, !exited];
+    if !term_clipboard_sources(s).is_empty() {
+        enabled.push(!exited);
+    }
+    enabled.push(true);
+    enabled
 }
+
+/// Row index of Paste from… when it paints.
+const TERM_PASTE_FROM_ROW: usize = 6;
 
 /// Pick a context-menu row by index (pointer and
 /// keyboard share it; v1 overlay `pick` closes
-/// first, then runs the row).
+/// first, then runs the row). Paste from… opens
+/// its submenu instead of closing (v1 `MenuSub`).
 fn pick_term_menu(s: &mut State, tx: &mut rune::Tx, at: usize) {
     if !term_menu_enabled(s).get(at).copied().unwrap_or(false) {
         return;
     }
+    if at == TERM_PASTE_FROM_ROW && !term_clipboard_sources(s).is_empty() {
+        s.rest.term_paste_from_open = true;
+        s.rest.term_paste_active = None;
+        s.rest.term_menu_active = Some(at);
+        return;
+    }
     s.rest.term_menu = None;
     s.rest.term_menu_active = None;
+    s.rest.term_paste_from_open = false;
+    s.rest.term_paste_active = None;
     match at {
         0 => open_term_find(s, tx),
         1 => open_term_history(s, tx),
@@ -13025,6 +13097,38 @@ fn pick_term_menu(s: &mut State, tx: &mut rune::Tx, at: usize) {
         5 => paste_term(s, tx),
         _ => term_latest(s, tx),
     }
+}
+
+/// Pick a Paste from… source (v1 `pasteFrom`):
+/// menu closes, `clipboard.get` queues through the
+/// machines leg, the settle pastes into the
+/// session this menu opened on.
+fn pick_term_paste_from(s: &mut State, tx: &mut rune::Tx, at: usize) {
+    let Some(source) = term_clipboard_sources(s).into_iter().nth(at) else {
+        return;
+    };
+    // Always the terminal leg, even with no session
+    // (empty id pastes nowhere at settle, never the
+    // composer draft).
+    let terminal_id = Some(
+        s.rest
+            .term
+            .active_session()
+            .map(|session| session.info.id.clone())
+            .unwrap_or_default(),
+    );
+    s.rest.term_menu = None;
+    s.rest.term_menu_active = None;
+    s.rest.term_paste_from_open = false;
+    s.rest.term_paste_active = None;
+    if !s.rest.queue_machine(MachineAction::ClipboardPaste {
+        machine_id: source.id,
+        name: source.name,
+        terminal_id,
+    }) {
+        s.rest.notice = Some("Another machine change is in flight — try again in a moment.".into());
+    }
+    tx.focus("terminal-screen", false);
 }
 
 /// Pick a new-terminal row by index: 0 is the
@@ -13076,10 +13180,25 @@ fn term_menu_key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         if s.rest.term_cli_menu {
             let enabled = vec![true; 1 + agent_clis(&s.catalog).len()];
             s.rest.term_cli_active = menu_move(s.rest.term_cli_active, &enabled, step);
+        } else if s.rest.term_paste_from_open {
+            let enabled = vec![true; term_clipboard_sources(s).len()];
+            s.rest.term_paste_active = menu_move(s.rest.term_paste_active, &enabled, step);
         } else {
             s.rest.term_menu_active =
                 menu_move(s.rest.term_menu_active, &term_menu_enabled(s), step);
         }
+        return true;
+    }
+    // Submenu arrows (v1 overlay): Right on Paste
+    // from… opens it, Left inside closes it and
+    // hands the keys back to the root row.
+    if bare && ev.key == Key::Right && s.rest.term_menu_active == Some(TERM_PASTE_FROM_ROW) {
+        pick_term_menu(s, tx, TERM_PASTE_FROM_ROW);
+        return true;
+    }
+    if bare && ev.key == Key::Left && s.rest.term_paste_from_open {
+        s.rest.term_paste_from_open = false;
+        s.rest.term_paste_active = None;
         return true;
     }
     let pick = bare && (ev.key == Key::Enter || matches!(&ev.key, Key::Text(text) if text == " "));
@@ -13087,6 +13206,10 @@ fn term_menu_key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         if s.rest.term_cli_menu {
             if let Some(at) = s.rest.term_cli_active {
                 pick_term_cli(s, tx, at);
+            }
+        } else if s.rest.term_paste_from_open {
+            if let Some(at) = s.rest.term_paste_active {
+                pick_term_paste_from(s, tx, at);
             }
         } else if let Some(at) = s.rest.term_menu_active {
             pick_term_menu(s, tx, at);
@@ -13197,20 +13320,20 @@ fn term_cli_menu(s: &State, t: Tokens) -> Option<El> {
 /// Right-click context menu (v1 ContextMenu +
 /// MenuItem at the pointer, 192 wide): Find,
 /// Command history, Copy, Explain this, Fix this
-/// command, Paste, Scroll to latest, with v1
-/// shortcut labels and enablement. Paste-from…
-/// waits on a machines clipboard model (v1 shows
-/// it only when clipboard sources exist).
+/// command, Paste, Paste from… (216 submenu, only
+/// with online clipboard sources), Scroll to
+/// latest, with v1 shortcut labels and enablement.
 fn term_menu(s: &State, t: Tokens) -> Option<El> {
     let (x, y) = s.rest.term_menu?;
     let mac = cfg!(target_os = "macos");
     let enabled = term_menu_enabled(s);
+    let sources = term_clipboard_sources(s);
     let active = s.rest.term_menu_active;
     fn item(
         key: &str,
         name: &str,
         shortcut: &str,
-        enabled: &[bool; 7],
+        enabled: &[bool],
         t: Tokens,
         at: usize,
         active: Option<usize>,
@@ -13244,7 +13367,17 @@ fn term_menu(s: &State, t: Tokens) -> Option<El> {
                 .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
                     if hovered {
                         s.rest.term_menu_active = Some(at);
-                    } else if s.rest.term_menu_active == Some(at) {
+                        // Hover opens Paste from… and
+                        // closes it from any other row
+                        // (v1 MenuSub hover intent, no
+                        // corridor timer here).
+                        let open =
+                            at == TERM_PASTE_FROM_ROW && !term_clipboard_sources(s).is_empty();
+                        if s.rest.term_paste_from_open != open {
+                            s.rest.term_paste_from_open = open;
+                            s.rest.term_paste_active = None;
+                        }
+                    } else if s.rest.term_menu_active == Some(at) && !s.rest.term_paste_from_open {
                         s.rest.term_menu_active = None;
                     }
                 })
@@ -13258,7 +13391,7 @@ fn term_menu(s: &State, t: Tokens) -> Option<El> {
     // v1 SHORTCUT spells the explain/fix chords with
     // the command glyph on every platform, though
     // the chord off macOS is Ctrl+Shift (keys.ts).
-    let rows = [
+    let mut rows = vec![
         ("terminal-find", "Find", if mac { "⌘F" } else { "⌃⇧F" }),
         (
             "terminal-history-menu",
@@ -13269,12 +13402,15 @@ fn term_menu(s: &State, t: Tokens) -> Option<El> {
         ("terminal-explain", "Explain this", "⌘⇧I"),
         ("terminal-fix", "Fix this command", "⌘⇧X"),
         ("terminal-paste", "Paste", if mac { "⌘V" } else { "⌃⇧V" }),
-        (
-            "terminal-bottom",
-            "Scroll to latest",
-            if mac { "⌘End" } else { "⌃⇧End" },
-        ),
     ];
+    if !sources.is_empty() {
+        rows.push(("terminal-paste-from", "Paste from…", "›"));
+    }
+    rows.push((
+        "terminal-bottom",
+        "Scroll to latest",
+        if mac { "⌘End" } else { "⌃⇧End" },
+    ));
     let mut panel = col()
         .key("terminal-menu")
         .w(192.0)
@@ -13288,19 +13424,83 @@ fn term_menu(s: &State, t: Tokens) -> Option<El> {
     }
     // Opens down-right from the pointer, kept inside
     // the seeded window size like the field menu.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "menu row count is a handful of rows; f32 paint precision is enough"
+    )]
+    let rows_h = rows.len() as f32 * 28.0;
     let x = x.clamp(0.0, 1280.0 - 192.0 - 8.0);
-    let y = y.clamp(0.0, 820.0 - 7.0 * 28.0 - 20.0);
-    Some(
-        el().key("terminal-menu-scrim")
-            .w_full()
-            .h_full()
-            .on_press(|s: &mut State| {
-                s.rest.term_menu = None;
-                s.rest.term_menu_active = None;
-            })
-            .child(panel.absolute(x, y))
-            .absolute(0.0, 0.0),
-    )
+    let y = y.clamp(0.0, 820.0 - rows_h - 20.0);
+    let mut scrim = el()
+        .key("terminal-menu-scrim")
+        .w_full()
+        .h_full()
+        .on_press(|s: &mut State| {
+            s.rest.term_menu = None;
+            s.rest.term_menu_active = None;
+            s.rest.term_paste_from_open = false;
+            s.rest.term_paste_active = None;
+        })
+        .child(panel.absolute(x, y));
+    if s.rest.term_paste_from_open && !sources.is_empty() {
+        // Submenu beside its row (v1 MenuSub width
+        // 216), flipping left at the window edge.
+        let sub_x = if x + 192.0 + 4.0 + 216.0 <= 1280.0 - 8.0 {
+            x + 192.0 + 4.0
+        } else {
+            (x - 216.0 - 4.0).max(8.0)
+        };
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "source count is a handful of machines; f32 paint precision is enough"
+        )]
+        let sub_h = sources.len() as f32 * 28.0 + 8.0;
+        let sub_y = (y + 4.0 + 6.0 * 28.0).clamp(8.0, (820.0 - sub_h - 8.0).max(8.0));
+        let mut sub = col()
+            .key("terminal-paste-from-menu")
+            .w(216.0)
+            .padding(4.0)
+            .radius(12.0)
+            .fill(t.popover)
+            .border(1.0, t.wash(0.10))
+            .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+        for (at, source) in sources.iter().enumerate() {
+            let mut row_ = row()
+                .key(format!("terminal-paste-from-{}", source.id))
+                .role("menuitem")
+                .label(format!("Paste from {}", source.name))
+                .min_h(26.0)
+                .items_center()
+                .gap(8.0)
+                .px(8.0)
+                .py(1.0)
+                .radius(8.0)
+                .hover(t.wash(0.05))
+                .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
+                    if hovered {
+                        s.rest.term_paste_active = Some(at);
+                    } else if s.rest.term_paste_active == Some(at) {
+                        s.rest.term_paste_active = None;
+                    }
+                })
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    pick_term_paste_from(s, tx, at);
+                })
+                .child(icon(&SERVER, 16.0).color(t.dim(0.65)))
+                .child(
+                    label(&source.name, 13.5, 400.0, t.text)
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                );
+            if s.rest.term_paste_active == Some(at) {
+                row_ = row_.fill(t.wash(0.05));
+            }
+            sub = sub.child(row_);
+        }
+        scrim = scrim.child(sub.absolute(sub_x, sub_y));
+    }
+    Some(scrim.absolute(0.0, 0.0))
 }
 
 /// Quick capture (v1 `QuickNote`, notes/Overlays.tsx):
@@ -15268,6 +15468,7 @@ mod tests {
         let paste = MachineAction::ClipboardPaste {
             machine_id: "studio".into(),
             name: "Studio".into(),
+            terminal_id: None,
         };
         rest.apply_machines(&paste, Ok(MachineOutcome::ClipboardText("hi".into())));
         assert_eq!(rest.clipboard_paste_pending.as_deref(), Some("hi"));
@@ -17037,6 +17238,104 @@ mod tests {
         assert!(press(&mut s, &mut tx, Key::Text(" ".to_owned())));
         assert!(!s.rest.term_cli_menu);
         assert_eq!(s.rest.term_cli_active, None);
+    }
+
+    #[test]
+    fn terminal_paste_from_submenu_sources_pick_and_settle() {
+        // v1 Terminal.tsx: Paste from… paints only
+        // with online clipboard sources, between Paste
+        // and Scroll to latest; the settle pastes into
+        // the session the menu opened on.
+        let machine = |id: &str, name: &str, online: bool, local: bool| Machine {
+            id: id.into(),
+            name: name.into(),
+            detail: String::new(),
+            status: if online { "Online" } else { "Offline" }.into(),
+            online,
+            local,
+            paused: false,
+        };
+        let mut s = State::default();
+        let mut tx = rune::Tx::default();
+        s.rest.machines = vec![
+            machine("m-self", "Desk", true, true),
+            machine("m-studio", "Studio", true, false),
+            machine("m-vps", "VPS", false, false),
+        ];
+        // Seeded/offline list: no row (7 rows).
+        assert_eq!(term_menu_enabled(&s).len(), 7);
+        s.rest.machines_live = true;
+        assert_eq!(term_menu_enabled(&s).len(), 8);
+        let sources = term_clipboard_sources(&s);
+        assert_eq!(sources.len(), 1, "online others only");
+        assert_eq!(sources[0].name, "Studio");
+        // A live session for the menu to open on.
+        s.rest
+            .term
+            .sessions
+            .push(crate::terminal::Session::embedded(crate::terminal::Info {
+                id: "term-1".into(),
+                thread_id: None,
+                cwd: "/work".into(),
+                cols: 80,
+                rows: 24,
+                title: String::new(),
+                alive: true,
+                exit_code: None,
+            }));
+        s.rest.term.active = Some("term-1".into());
+        // Picking the row opens the submenu, menu stays.
+        s.rest.term_menu = Some((900.0, 300.0));
+        pick_term_menu(&mut s, &mut tx, TERM_PASTE_FROM_ROW);
+        assert!(s.rest.term_menu.is_some() && s.rest.term_paste_from_open);
+        assert!(term_menu(&s, Tokens::of(crate::Mode::Light)).is_some());
+        // Keyboard: down highlights the source, Enter
+        // queues clipboard.get for this session.
+        let press = |s: &mut State, tx: &mut rune::Tx, k: Key| {
+            key(
+                s,
+                &KeyEvent {
+                    key: k,
+                    mods: rune::Mods::default(),
+                },
+                tx,
+            )
+        };
+        assert!(press(&mut s, &mut tx, Key::Down));
+        assert_eq!(s.rest.term_paste_active, Some(0));
+        assert!(press(&mut s, &mut tx, Key::Enter));
+        assert!(s.rest.term_menu.is_none() && !s.rest.term_paste_from_open);
+        let action = s.rest.machines_outbox.last().unwrap().clone();
+        assert_eq!(
+            action,
+            MachineAction::ClipboardPaste {
+                machine_id: "m-studio".into(),
+                name: "Studio".into(),
+                terminal_id: Some("term-1".into()),
+            }
+        );
+        // Settle: text pastes (newlines to CR), never
+        // the composer pending slot.
+        s.rest.apply_machines(
+            &action,
+            Ok(MachineOutcome::ClipboardText("echo a\necho b".into())),
+        );
+        assert!(s.rest.clipboard_paste_pending.is_none());
+        assert_eq!(
+            s.rest.term.outbox,
+            [crate::terminal::Out::Input {
+                terminal_id: "term-1".into(),
+                bytes: b"echo a\recho b".to_vec(),
+                restore: None,
+            }]
+        );
+        // Escape closes the submenu before the root.
+        s.rest.term_menu = Some((900.0, 300.0));
+        s.rest.term_paste_from_open = true;
+        assert!(press(&mut s, &mut tx, Key::Escape));
+        assert!(s.rest.term_menu.is_some() && !s.rest.term_paste_from_open);
+        assert!(press(&mut s, &mut tx, Key::Escape));
+        assert!(s.rest.term_menu.is_none());
     }
 
     #[test]

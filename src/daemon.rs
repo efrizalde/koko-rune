@@ -7975,6 +7975,7 @@ mod tests {
                 MachineAction::ClipboardPaste {
                     machine_id: "m-studio".into(),
                     name: "Studio Mac".into(),
+                    terminal_id: None,
                 },
             )
             .unwrap(),
