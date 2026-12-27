@@ -61,10 +61,18 @@ the unseeded diff body, against v1 source:
 
 Seeded scenes never open the diff tab and never
 search, so seeded paint is unchanged by
-construction; no Δ8 movement claimed — dock
-95.1383 / editor-dark 94.2760 stands until the
-lane CI snaps re-measure it. Split/find paint has
-no v1 judge frame; visual check owed on device.
+construction, and the lane CI snaps (52165554300,
+linux green: fmt + clippy `-D warnings` + test +
+snaps) measure it: Δ8 delta 0px on all 14 dock
+frames, dock mean 95.1383, editor-dark 94.2760
+(60079 fails) — flat, no regression, no gain
+claimed. Eye-checked lane editor-dark vs ref:
+identical layout/ink, residual text AA. Local
+clippy/test quota-blocked on this VM (disk quota
+exceeded, swarm live); fmt clean and ohmyrust
+audit 0 errors locally, CI is the gate record.
+Split/find paint has no v1 judge frame; visual
+check owed on device.
 
 Owed still (behaviors-r49 §5): rich-markdown/
 binary diff previews, commit-history picker,
