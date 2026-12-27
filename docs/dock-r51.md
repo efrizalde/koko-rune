@@ -70,7 +70,11 @@ stageable gate; dock test queues the exact
 `GitHunk` fetch with the cut fragment, proves the
 busy second press queues nothing, settle notice +
 busy clear, and verb direction by source
-(uncommitted/staged/branch). Gate record below.
+(uncommitted/staged/branch). Gate: ohmyrust audit 0 errors, fmt clean locally
+(local cargo test starved under the swarm); CI
+52092391959 linux green at `c6c18c3` (fmt/clippy
+`-D warnings`/test/gates/snaps), windows in
+progress at record.
 
 Seeded scenes never open the diff tab and staging
 is live-only (`staging()` excludes seeded), so
