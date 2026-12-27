@@ -445,10 +445,10 @@ impl TaskRun {
 pub enum TaskCall {
     /// `tasks.items.list {}` (retry / refresh).
     List,
-    /// `tasks.items.create` from quick-add. Scope follows
-    /// the filter: a project filter creates in that project,
-    /// anything else is global (v1 `quickAdd` subset; the
-    /// scope chip menu is owed).
+    /// `tasks.items.create` from quick-add. Scope is the
+    /// chip pick (`task_quick_project`, v1 QuickAdd):
+    /// seeded from the filter/selected thread at open,
+    /// changeable in the chip menu before submit.
     Create {
         title: String,
         project_id: Option<String>,
@@ -1416,6 +1416,14 @@ pub struct Rest {
     pub task_typing: bool,
     pub task_quick_open: bool,
     pub task_quick: TextEdit,
+    /// Quick-add scope pick (v1 QuickAdd `project` state):
+    /// `None` = Global, else the project id the create
+    /// lands in. Seeded at open by `open_quick_add`
+    /// (v1 `quickAdd` home rule), then the chip's menu
+    /// owns it until submit/cancel.
+    pub task_quick_project: Option<String>,
+    /// Scope chip menu open (v1 `task-quick-project` Menu).
+    pub task_quick_scope_open: bool,
     pub task_display_open: bool,
     pub task_show_done: bool,
     /// v1 `prefs.showHints` (default true): the hints bar
@@ -1626,6 +1634,8 @@ impl Default for Rest {
             task_typing: false,
             task_quick_open: false,
             task_quick: TextEdit::default(),
+            task_quick_project: None,
+            task_quick_scope_open: false,
             task_display_open: false,
             task_show_done: true,
             task_show_hints: true,
@@ -3213,6 +3223,7 @@ impl Rest {
                 }
                 self.task_quick = TextEdit::default();
                 self.task_quick_open = false;
+                self.task_quick_scope_open = false;
                 self.task_problem = None;
             }
             TaskCall::SetStatus { .. }
@@ -5751,7 +5762,7 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
         PaletteAction::NewTask => {
             s.record_nav();
             s.rest.page = Page::Tasks;
-            s.rest.task_quick_open = true;
+            open_quick_add(s);
         }
         PaletteAction::ToggleDock => s.dock.toggle(),
         PaletteAction::OpenTerminal => {
@@ -6667,7 +6678,11 @@ fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
     let cmd = (ev.mods.cmd || ev.mods.ctrl) && !ev.mods.alt;
     if cmd && ev.is_command('n') && !ev.mods.shift {
         s.rest.task_open = None;
-        s.rest.task_quick_open = true;
+        open_quick_add(s);
+        return true;
+    }
+    if s.rest.task_quick_scope_open && ev.key == Key::Escape {
+        s.rest.task_quick_scope_open = false;
         return true;
     }
     if s.rest.task_menu.is_some() {
@@ -6779,7 +6794,7 @@ fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
     match text.as_str() {
         "c" => {
             s.rest.task_open = None;
-            s.rest.task_quick_open = true;
+            open_quick_add(s);
             true
         }
         "s" | "p" => {
@@ -10555,7 +10570,7 @@ fn tasks_sidebar(s: &State, t: Tokens) -> El {
                     t.dim(0.75),
                     None,
                     |s: &mut State, _: &mut rune::Tx| {
-                        s.rest.task_quick_open = true;
+                        open_quick_add(s);
                         s.rest.task_open = None;
                     },
                 )),
@@ -10848,6 +10863,54 @@ fn selected_project_id(s: &State) -> Option<String> {
     None
 }
 
+/// Open quick-add (v1 `quickAdd`): the scope chip starts
+/// at the filter's home — Global filter is global, else
+/// the selected thread's project (v1 also honours a
+/// `project:` filter and the draft project; this client's
+/// filter has no project arm and its draft home is the
+/// selected thread, so those two legs collapse here).
+/// Reopening re-seeds, as v1's fresh request does.
+fn open_quick_add(s: &mut State) {
+    s.rest.task_quick_project = if s.rest.task_filter == TaskFilter::Global {
+        None
+    } else {
+        selected_project_id(s)
+    };
+    s.rest.task_quick_scope_open = false;
+    s.rest.task_quick_open = true;
+}
+
+/// Chip label (v1 QuickAdd `name`): Global, the picked
+/// project's name, or "Project" when the pick no longer
+/// resolves (the id still submits, as v1 sends it).
+fn quick_scope_name(s: &State) -> String {
+    match &s.rest.task_quick_project {
+        None => "Global".to_owned(),
+        Some(id) => s
+            .projects
+            .iter()
+            .find(|p| &p.id == id)
+            .map_or_else(|| "Project".to_owned(), |p| p.name.clone()),
+    }
+}
+
+/// Scope menu rows (v1 QuickAdd menu): Global first, then
+/// the active space's projects (`useSpaceProjects`;
+/// free-chat is the global home, never a second row).
+fn quick_scope_rows(s: &State) -> Vec<(Option<String>, String)> {
+    let mut rows = vec![(None, "Global".to_owned())];
+    for project in &s.projects {
+        if project.id.is_empty()
+            || project.id == crate::daemon::FREE_CHAT_PROJECT_ID
+            || !s.project_in_space(project)
+        {
+            continue;
+        }
+        rows.push((Some(project.id.clone()), project.name.clone()));
+    }
+    rows
+}
+
 /// Quick-add submit. Seeded scenes append locally (snap
 /// behaviour unchanged); live queues `tasks.items.create`
 /// and keeps the draft until the settle (v1 busy + restore
@@ -10865,8 +10928,8 @@ fn submit_quick(s: &mut State) {
             title,
             status: TaskStatus::Inbox,
             priority: 0,
-            project_id: String::new(),
-            project: "Global".to_owned(),
+            project_id: s.rest.task_quick_project.clone().unwrap_or_default(),
+            project: quick_scope_name(s),
             when: "now".to_owned(),
             body: String::new(),
             criteria: Vec::new(),
@@ -10881,13 +10944,10 @@ fn submit_quick(s: &mut State) {
         });
         s.rest.task_quick = TextEdit::default();
         s.rest.task_quick_open = false;
+        s.rest.task_quick_scope_open = false;
         return;
     }
-    let project_id = if s.rest.task_filter == TaskFilter::Global {
-        None
-    } else {
-        selected_project_id(s)
-    };
+    let project_id = s.rest.task_quick_project.clone();
     s.rest.task_creating = true;
     s.rest.task_problem = None;
     s.rest
@@ -11703,6 +11763,55 @@ fn task_menu_view(s: &State, t: Tokens) -> Option<El> {
     Some(panel.absolute(x, y))
 }
 
+/// Scope chip menu (v1 QuickAdd Menu, align end): Global
+/// + the space's projects, checked on the current pick;
+/// picking sets the scope and closes (v1 `setProject`).
+fn task_quick_scope_view(s: &State, t: Tokens) -> Option<El> {
+    if !s.rest.task_quick_scope_open || !s.rest.task_quick_open || s.rest.page != Page::Tasks {
+        return None;
+    }
+    let rows = quick_scope_rows(s);
+    let mut panel = col()
+        .key("task-quick-scope-menu")
+        .w(220.0)
+        .padding(4.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    for (id, name) in rows {
+        let checked = s.rest.task_quick_project == id;
+        let key = format!("task-quick-project-{}", id.as_deref().unwrap_or("global"));
+        panel = panel.child(
+            row()
+                .key(key)
+                .role("menuitem")
+                .label(name.clone())
+                .a11y_selected(checked)
+                .h(30.0)
+                .items_center()
+                .gap(8.0)
+                .px(8.0)
+                .radius(8.0)
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| {
+                    s.rest.task_quick_project = id.clone();
+                    s.rest.task_quick_scope_open = false;
+                })
+                .child(label(&name, 13.5, 400.0, t.text).grow(1.0).truncate())
+                .child(el().size(14.0, 14.0).center().child(if checked {
+                    icon(&CHECK, 13.0).color(t.text)
+                } else {
+                    el().size(0.0, 0.0)
+                })),
+        );
+    }
+    // Under the quick-add row, right-aligned to the chip
+    // (v1 align="end" sideOffset 6); the row sits at the
+    // content top under the page header.
+    Some(panel.absolute(560.0, 150.0))
+}
+
 fn tasks_content(s: &State, t: Tokens) -> El {
     if let Some(i) = s.rest.task_open.filter(|i| *i < s.rest.tasks.len()) {
         return task_detail(s, i, t);
@@ -11771,6 +11880,34 @@ fn tasks_content(s: &State, t: Tokens) -> El {
                         .grow(1.0)
                         .shrink(),
                 )
+                .child(
+                    // Scope chip (v1 PickerChip quiet sm,
+                    // maxWidth 160): dot + name + chevron,
+                    // menu below via the overlay layer.
+                    row()
+                        .key("task-quick-project")
+                        .role("button")
+                        .label(quick_scope_name(s))
+                        .h(26.0)
+                        .max_w(160.0)
+                        .items_center()
+                        .gap(6.0)
+                        .px(8.0)
+                        .radius(8.0)
+                        .hover(t.wash(0.06))
+                        .on_press(|s: &mut State| {
+                            s.rest.task_quick_scope_open = !s.rest.task_quick_scope_open;
+                        })
+                        .child(el().size(8.0, 8.0).radius(4.0).fill(
+                            if s.rest.task_quick_project.is_none() {
+                                t.dim(0.35)
+                            } else {
+                                t.accent()
+                            },
+                        ))
+                        .child(label(&quick_scope_name(s), 13.0, 400.0, t.text).truncate())
+                        .child(icon(&CHEV_D, 11.0).color(t.dim(0.5))),
+                )
                 .child(primary(
                     "task-quick-create",
                     if s.rest.task_creating {
@@ -11783,6 +11920,7 @@ fn tasks_content(s: &State, t: Tokens) -> El {
                 ))
                 .child(ghost("task-quick-cancel", "Cancel", t, |s: &mut State| {
                     s.rest.task_quick_open = false;
+                    s.rest.task_quick_scope_open = false;
                 })),
         );
     }
@@ -11871,7 +12009,7 @@ fn tasks_content(s: &State, t: Tokens) -> El {
                     t.dim(0.5),
                 ))
                 .child(primary("task-empty-new", "New task", t, |s: &mut State| {
-                    s.rest.task_quick_open = true;
+                    open_quick_add(s);
                 })),
         );
     } else if s.rest.task_view == TaskView::Board {
@@ -14119,6 +14257,9 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
     if let Some(menu) = task_menu_view(s, t) {
         return Some(menu);
     }
+    if let Some(menu) = task_quick_scope_view(s, t) {
+        return Some(menu);
+    }
     if s.rest.machine_menu_open {
         return Some(machine_menu(s, t));
     }
@@ -14349,6 +14490,61 @@ mod tests {
         // Exact key, key prefix, title prefix, title
         // substring, body substring; non-match drops out.
         assert_eq!(visible_tasks(&s), [4, 2, 3, 1, 0]);
+    }
+
+    #[test]
+    fn quick_add_scope_chip_seeds_picks_and_submits() {
+        let mut s = State::default();
+        s.projects[0].id = "p-alpha".to_owned();
+        s.projects[0].space_id = Some("sp-work".to_owned());
+        s.projects[1].id = "p-beta".to_owned();
+        s.projects[1].space_id = Some("sp-play".to_owned());
+        s.projects[2].id = crate::daemon::FREE_CHAT_PROJECT_ID.to_owned();
+        s.rest.active_space = Some("sp-work".to_owned());
+        // v1 quickAdd home: selected thread's project,
+        // Global filter forces global.
+        open_quick_add(&mut s);
+        assert_eq!(s.rest.task_quick_project.as_deref(), Some("p-alpha"));
+        assert_eq!(quick_scope_name(&s), s.projects[0].name);
+        s.rest.task_filter = TaskFilter::Global;
+        open_quick_add(&mut s);
+        assert_eq!(s.rest.task_quick_project, None);
+        assert_eq!(quick_scope_name(&s), "Global");
+        // Menu rows: Global + active space's projects only,
+        // free chat never a second global row.
+        let rows = quick_scope_rows(&s);
+        assert_eq!(
+            rows,
+            vec![
+                (None, "Global".to_owned()),
+                (Some("p-alpha".to_owned()), s.projects[0].name.clone()),
+            ]
+        );
+        // A pick that no longer resolves reads "Project"
+        // and still submits its id (v1 QuickAdd).
+        s.rest.task_quick_project = Some("p-gone".to_owned());
+        assert_eq!(quick_scope_name(&s), "Project");
+        // Chip pick wins over the filter at submit (live).
+        s.rest.task_quick_project = Some("p-beta".to_owned());
+        s.rest.task_quick = TextEdit::new("  Ship it  ");
+        s.rest.task_quick_scope_open = true;
+        submit_quick(&mut s);
+        assert_eq!(
+            s.rest.task_outbox,
+            vec![TaskCall::Create {
+                title: "Ship it".to_owned(),
+                project_id: Some("p-beta".to_owned()),
+            }]
+        );
+        // Seeded submit carries the pick's id + name and
+        // closes row and menu.
+        s.rest.tasks_seeded = true;
+        s.rest.task_quick = TextEdit::new("Local");
+        submit_quick(&mut s);
+        let task = s.rest.tasks.last().expect("seeded create");
+        assert_eq!(task.project_id, "p-beta");
+        assert_eq!(task.project, s.projects[1].name);
+        assert!(!s.rest.task_quick_open && !s.rest.task_quick_scope_open);
     }
 
     fn live_task(id: &str, revision: i64, updated_at: &str) -> Task {
