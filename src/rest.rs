@@ -14090,8 +14090,38 @@ fn task_batch_composer(s: &State, t: Tokens) -> El {
 
 /// Alert dialog shell (v1 `kit/AlertDialog.tsx`): 512 card,
 /// radius 22, scrim 0.6, header 16/16/8, footer right.
+/// A backdrop press does NOT close an alert dialog.
 fn dialog_shell(title: &str, desc: &str, body: El, footer: El, t: Tokens) -> El {
-    let panel = col()
+    dialog_shell_kind(title, desc, body, footer, t, ShellKind::Alert)
+}
+
+/// Nav dialog shell (v1 `nav/overlay.tsx` `Dialog`):
+/// same card, but a press outside it closes, through
+/// the same busy guards as Cancel/Escape
+/// (`close_dialog`); a press on the card itself never
+/// reaches the scrim.
+fn dialog_shell_nav(title: &str, desc: &str, body: El, footer: El, t: Tokens) -> El {
+    dialog_shell_kind(title, desc, body, footer, t, ShellKind::Nav)
+}
+
+/// Which v1 host a dialog card sits in: kit
+/// AlertDialog (backdrop inert) or nav Dialog
+/// (outside press closes).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellKind {
+    Alert,
+    Nav,
+}
+
+fn dialog_shell_kind(
+    title: &str,
+    desc: &str,
+    body: El,
+    footer: El,
+    t: Tokens,
+    kind: ShellKind,
+) -> El {
+    let mut panel = col()
         .key("alert-dialog")
         .w(512.0)
         .radius(22.0)
@@ -14118,14 +14148,21 @@ fn dialog_shell(title: &str, desc: &str, body: El, footer: El, t: Tokens) -> El 
                 .py(12.0)
                 .child(footer),
         );
-    col()
+    let mut scrim = col()
         .key("dialog-scrim")
         .w_full()
         .h_full()
         .center()
-        .fill(Color::BLACK.alpha(0.6))
-        .child(panel)
-        .absolute(0.0, 0.0)
+        .fill(Color::BLACK.alpha(0.6));
+    if kind == ShellKind::Nav {
+        // The card swallows its own presses (innermost
+        // handler wins); only the scrim around it closes.
+        panel = panel.on_background_press(|_: &mut State| {});
+        scrim = scrim.on_background_press(|s: &mut State| {
+            close_dialog(s);
+        });
+    }
+    scrim.child(panel).absolute(0.0, 0.0)
 }
 
 /// Large footer button (v1 AlertDialogClose, size lg).
@@ -14426,7 +14463,7 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                         .wrap(),
                 );
             }
-            dialog_shell(
+            dialog_shell_nav(
                 "Add a machine",
                 "On the other machine, choose Show a code for this machine (or run koko machines code), then enter the code and its address here.",
                 body,
@@ -14597,7 +14634,7 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                         .wrap(),
                 );
             }
-            dialog_shell(
+            dialog_shell_nav(
                 "Add a machine",
                 "It joins your list of machines. Each keeps its own projects and threads, and you see them all together.",
                 body,
@@ -14648,7 +14685,7 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                         .child(label(name, 14.0, 400.0, t.text)),
                 );
             }
-            dialog_shell(
+            dialog_shell_nav(
                 "Snooze thread",
                 "It leaves the active list and wakes then, or sooner if it needs approval, asks a question, fails, or gets a message.",
                 options,
@@ -15245,16 +15282,19 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                 )
                 .clip_rounded(24.0)
                 .child(body.child(footer));
-            // Outside-press close is owed with the other
-            // dialogs (no scrim press precedent; a press
-            // inside must never bubble into a close).
+            // Nav Dialog: a press outside the card closes
+            // (busy save declines, value clears with the
+            // form); the card swallows its own presses.
             col()
                 .key("dialog-scrim")
                 .w_full()
                 .h_full()
                 .center()
                 .fill(Color::BLACK.alpha(0.6))
-                .child(panel)
+                .on_background_press(|s: &mut State| {
+                    close_dialog(s);
+                })
+                .child(panel.on_background_press(|_: &mut State| {}))
                 .absolute(0.0, 0.0)
         }
         None => el().size(0.0, 0.0),

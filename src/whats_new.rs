@@ -630,8 +630,8 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
             .center()
             .items_center()
             .fill(Color::BLACK.alpha(0.32))
-            .on_press(|s: &mut State| s.whats_new.dismiss())
-            .child(dialog)
+            .on_background_press(|s: &mut State| s.whats_new.dismiss())
+            .child(dialog.on_background_press(|_: &mut State| {}))
             .absolute(0.0, 0.0),
     )
 }
