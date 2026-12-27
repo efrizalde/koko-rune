@@ -263,6 +263,18 @@ pub(crate) static FLAG: Icon = glyph(
     "attention",
     r#"<path d="M8 6h13M8 12h13M8 18h13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>"#,
 );
+static ARROW_UP_MENU: Icon = glyph(
+    "move-up",
+    r#"<path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static ARROW_DOWN_MENU: Icon = glyph(
+    "move-down",
+    r#"<path d="M12 5v14M5.5 12.5 12 19l6.5-6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static TRASH_MENU: Icon = glyph(
+    "delete-space",
+    r#"<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
 static COPY: Icon = glyph(
     "copy-surface",
     r##"<rect x="9" y="9" width="11" height="11" rx="2" fill="#C8E6F8" fill-opacity="0.7" stroke="currentColor" stroke-width="2.1"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" transform="translate(2 2)" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##,
@@ -1433,6 +1445,16 @@ pub enum PaletteCall {
         space_id: String,
         /// Its name, for the deleted notice.
         name: String,
+    },
+    /// `spaces.reorder {space_ids}` (v1 `moveSpace`):
+    /// the rail order after a Move up/down; the
+    /// answer's whole list is adopted, a refusal
+    /// restores `previous` (the pre-move order).
+    ReorderSpaces {
+        /// Space ids in their new rail order.
+        space_ids: Vec<String>,
+        /// Space ids before the move, for rollback.
+        previous: Vec<String>,
     },
     /// Move a project to a space (v1 `moveProjectToSpace`):
     /// `spaces.place {project, space_id}` when the self
@@ -5796,6 +5818,23 @@ impl Rest {
                     "Unable to delete the space. Check the connection and try again. ({reason})"
                 ));
             }
+            (PaletteCall::ReorderSpaces { .. }, Ok(outcome)) => {
+                // v1 `moveSpace` adopts the answered list.
+                if !outcome.spaces.is_empty() {
+                    self.spaces = outcome.spaces;
+                }
+            }
+            (PaletteCall::ReorderSpaces { previous, .. }, Err(reason)) => {
+                // The optimistic swap rolls back to the
+                // pre-move order; the refusal names itself.
+                self.spaces.sort_by_key(|sp| {
+                    previous
+                        .iter()
+                        .position(|id| id == &sp.id)
+                        .unwrap_or(usize::MAX)
+                });
+                self.notice = Some(format!("Move space failed: {reason}"));
+            }
             (
                 PaletteCall::PlaceProject {
                     project_id,
@@ -6319,6 +6358,12 @@ pub(crate) fn move_project_to_space_undo(
         .map(|machine| machine.id.clone())
         .filter(|id| !id.is_empty());
     s.rest.dialog = None;
+    // v1 `moveToEndOfOrder`: the moved project
+    // lands after the target space's ordered
+    // projects, never mid-list by alphabet.
+    s.projects_ui.project_order.retain(|id| id != project_id);
+    s.projects_ui.project_order.push(project_id.to_owned());
+    resort_projects(s);
     s.rest.palette_outbox.push(PaletteCall::PlaceProject {
         project_id: project_id.to_owned(),
         project_name,
@@ -15588,6 +15633,7 @@ pub(crate) fn flat_thread_index(s: &State, thread_id: &str) -> Option<usize> {
 pub enum SidebarMenuKind {
     Thread { idx: usize, id: String },
     Project { pi: usize, id: String },
+    Space { id: String },
 }
 
 /// Open sidebar context menu at a window point.
@@ -15598,6 +15644,165 @@ pub struct SidebarMenu {
     pub y: f32,
     /// Highlighted row; none until pointer/key moves.
     pub active: Option<usize>,
+}
+
+/// Re-sort the project cards into the reader's
+/// order (v1 `orderProjects`), keeping the
+/// selection and any open project rename on
+/// their rows across the shuffle.
+pub(crate) fn resort_projects(s: &mut State) {
+    let selected_id = s
+        .thread_at(s.selected)
+        .map(|th| th.id.clone())
+        .filter(|id| !id.is_empty());
+    let rename_id = s.rest.rename_project_id.clone();
+    let order = s.projects_ui.project_order.clone();
+    crate::projects::sort_projects(&mut s.projects, &order);
+    if let Some(id) = selected_id
+        && let Some(at) = flat_thread_index(s, &id)
+    {
+        s.selected = at;
+    }
+    if let Some(id) = rename_id {
+        s.rest.rename_project = s.projects.iter().position(|p| p.id == id);
+    }
+}
+
+/// Visible project indices in paint order (v1
+/// `visibleProjects`): in the active space, on
+/// the machine filter, and not filtered out.
+fn visible_project_indices(s: &State) -> Vec<usize> {
+    s.projects
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            p.id != crate::daemon::FREE_CHAT_PROJECT_ID
+                && s.project_in_space(p)
+                && s.project_on_machine(p)
+                && crate::projects::project_visible(p, &s.projects_ui)
+        })
+        .map(|(pi, _)| pi)
+        .collect()
+}
+
+/// Move a project one place among the projects
+/// in its space (v1 project-menu `move`): the
+/// order recomputes over every in-space project
+/// (saved order first, unmentioned alphabetical),
+/// swaps, and becomes the reader's order.
+/// Seeded/optimistic cards (no daemon id) swap
+/// in the vec only; nothing is persisted for
+/// them.
+fn move_project_at(s: &mut State, pi: usize, offset: i32) {
+    let Some(project) = s.projects.get(pi) else {
+        return;
+    };
+    let id = project.id.clone();
+    if id.is_empty() {
+        let visible = visible_project_indices(s);
+        let Some(at) = visible.iter().position(|kept| *kept == pi) else {
+            return;
+        };
+        let to = at as i32 + offset;
+        if to < 0 || to as usize >= visible.len() {
+            return;
+        }
+        let other = visible[to as usize];
+        let selected_id = s.thread_at(s.selected).map(|th| th.id.clone());
+        s.projects.swap(pi, other);
+        if let Some(tid) = selected_id.filter(|tid| !tid.is_empty())
+            && let Some(at) = flat_thread_index(s, &tid)
+        {
+            s.selected = at;
+        }
+        return;
+    }
+    let in_space: Vec<String> = s
+        .projects
+        .iter()
+        .filter(|p| {
+            p.id != crate::daemon::FREE_CHAT_PROJECT_ID && !p.id.is_empty() && s.project_in_space(p)
+        })
+        .map(|p| p.id.clone())
+        .collect();
+    let saved = &s.projects_ui.project_order;
+    let mut order: Vec<String> = saved
+        .iter()
+        .filter(|kept| in_space.contains(kept))
+        .cloned()
+        .collect();
+    let mut rest: Vec<&crate::Project> = s
+        .projects
+        .iter()
+        .filter(|p| in_space.contains(&p.id) && !saved.contains(&p.id))
+        .collect();
+    rest.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    order.extend(rest.iter().map(|p| p.id.clone()));
+    let Some(from) = order.iter().position(|kept| kept == &id) else {
+        return;
+    };
+    let to = from as i32 + offset;
+    if to < 0 || to as usize >= order.len() {
+        return;
+    }
+    order.remove(from);
+    order.insert(to as usize, id);
+    s.projects_ui.project_order = order;
+    resort_projects(s);
+}
+
+/// Raise the space context menu (v1 rail tile
+/// aux-click, `RailSpaces` menu).
+pub fn open_space_menu(s: &mut State, space_id: &str, x: f32, y: f32) {
+    if !s.rest.spaces.iter().any(|sp| sp.id == space_id) {
+        return;
+    }
+    s.rest.sidebar_menu = Some(SidebarMenu {
+        kind: SidebarMenuKind::Space {
+            id: space_id.to_owned(),
+        },
+        x,
+        y,
+        active: None,
+    });
+}
+
+/// Move a space one place up/down the rail (v1
+/// `moveSpace`): optimistic swap, live
+/// `spaces.reorder {space_ids}` queued, refusal
+/// rolls back in `apply_palette`. Seeded/no
+/// client swaps locally.
+fn move_space_at(s: &mut State, space_id: &str, offset: i32) {
+    let ids: Vec<String> = s.rest.spaces.iter().map(|sp| sp.id.clone()).collect();
+    let Some(from) = ids.iter().position(|id| id == space_id) else {
+        return;
+    };
+    let to = from as i32 + offset;
+    if to < 0 || to as usize >= ids.len() {
+        return;
+    }
+    let mut next = ids.clone();
+    next.swap(from, to as usize);
+    s.rest.spaces.swap(from, to as usize);
+    if s.client.is_some() {
+        // Coalesce a queued reorder: the latest
+        // order wins, rollback stays the original.
+        let queued = s
+            .rest
+            .palette_outbox
+            .iter_mut()
+            .find_map(|call| match call {
+                PaletteCall::ReorderSpaces { space_ids, .. } => Some(space_ids),
+                _ => None,
+            });
+        match queued {
+            Some(space_ids) => *space_ids = next,
+            None => s.rest.palette_outbox.push(PaletteCall::ReorderSpaces {
+                space_ids: next,
+                previous: ids,
+            }),
+        }
+    }
 }
 
 /// Raise the thread context menu (v1 aux-click on a
@@ -15636,6 +15841,9 @@ struct SidebarMenuRow {
     destructive: bool,
     separator_before: bool,
     shortcut: &'static str,
+    /// v1 `MenuLabel`: a quiet note row, no glyph,
+    /// never picks.
+    note: bool,
 }
 
 fn menu_row(key: &'static str, label: &str, glyph: &'static Icon) -> SidebarMenuRow {
@@ -15647,6 +15855,7 @@ fn menu_row(key: &'static str, label: &str, glyph: &'static Icon) -> SidebarMenu
         destructive: false,
         separator_before: false,
         shortcut: "",
+        note: false,
     }
 }
 
@@ -15719,6 +15928,23 @@ fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
                 menu_row("project-menu-new", "New thread", &CHAT_PLUS),
                 menu_row("project-menu-rename", "Rename project", &PENCIL),
             ];
+            // v1 Move up/down: painted when either
+            // direction is possible among the
+            // visible projects, disabled at its end.
+            let visible = visible_project_indices(s);
+            if let Some(at) = pi.and_then(|pi| visible.iter().position(|kept| *kept == pi))
+                && visible.len() >= 2
+            {
+                rows.push(SidebarMenuRow {
+                    enabled: at > 0,
+                    separator_before: true,
+                    ..menu_row("project-menu-up", "Move up", &ARROW_UP_MENU)
+                });
+                rows.push(SidebarMenuRow {
+                    enabled: at + 1 < visible.len(),
+                    ..menu_row("project-menu-down", "Move down", &ARROW_DOWN_MENU)
+                });
+            }
             if s.rest.spaces.len() >= 2
                 && !p.id.is_empty()
                 && p.id != crate::daemon::FREE_CHAT_PROJECT_ID
@@ -15730,6 +15956,42 @@ fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
                 separator_before: true,
                 ..menu_row("project-menu-remove", "Remove project", &ARCHIVE)
             });
+            rows
+        }
+        SidebarMenuKind::Space { id } => {
+            let Some(at) = s.rest.spaces.iter().position(|sp| &sp.id == id) else {
+                return Vec::new();
+            };
+            let space = &s.rest.spaces[at];
+            let mut rows = vec![
+                menu_row("space-menu-edit", "Edit space…", &PENCIL),
+                SidebarMenuRow {
+                    enabled: at > 0,
+                    separator_before: true,
+                    ..menu_row("space-menu-up", "Move up", &ARROW_UP_MENU)
+                },
+                SidebarMenuRow {
+                    enabled: at + 1 < s.rest.spaces.len(),
+                    ..menu_row("space-menu-down", "Move down", &ARROW_DOWN_MENU)
+                },
+                SidebarMenuRow {
+                    enabled: !space.is_default,
+                    destructive: !space.is_default,
+                    separator_before: true,
+                    ..menu_row("space-menu-delete", "Delete space…", &TRASH_MENU)
+                },
+            ];
+            if space.is_default {
+                rows.push(SidebarMenuRow {
+                    enabled: false,
+                    note: true,
+                    ..menu_row(
+                        "space-menu-default-note",
+                        "Your default space can't be deleted.",
+                        &PENCIL,
+                    )
+                });
+            }
             rows
         }
     }
@@ -16098,10 +16360,22 @@ fn pick_sidebar_menu(s: &mut State, tx: &mut rune::Tx, at: usize) {
                 "project-menu-move" => {
                     s.rest.dialog = Some(Dialog::MoveProject { project_id: id });
                 }
+                "project-menu-up" => move_project_at(s, pi, -1),
+                "project-menu-down" => move_project_at(s, pi, 1),
                 "project-menu-remove" => remove_project_at(s, pi),
                 _ => {}
             }
         }
+        SidebarMenuKind::Space { id } => match key {
+            "space-menu-edit" => open_edit_space(s, &id),
+            "space-menu-up" => move_space_at(s, &id, -1),
+            "space-menu-down" => move_space_at(s, &id, 1),
+            "space-menu-delete" => {
+                s.rest.dialog_error = None;
+                s.rest.dialog = Some(Dialog::DeleteSpace { space_id: id });
+            }
+            _ => {}
+        },
     }
 }
 
@@ -16150,6 +16424,7 @@ fn sidebar_menu_view(s: &State, t: Tokens) -> Option<El> {
         .key(match menu.kind {
             SidebarMenuKind::Thread { .. } => "thread-menu",
             SidebarMenuKind::Project { .. } => "project-menu",
+            SidebarMenuKind::Space { .. } => "space-menu",
         })
         .w(224.0)
         .padding(4.0)
@@ -16178,9 +16453,13 @@ fn sidebar_menu_view(s: &State, t: Tokens) -> Option<El> {
             .px(8.0)
             .py(1.0)
             .radius(8.0)
-            .child(icon(row.glyph, 16.0).color(if row.enabled { t.dim(0.65) } else { t.dim(0.4) }))
+            .child(if row.note {
+                el().size(0.0, 0.0)
+            } else {
+                icon(row.glyph, 16.0).color(if row.enabled { t.dim(0.65) } else { t.dim(0.4) })
+            })
             .child(
-                label(&row.label, 13.5, 400.0, ink)
+                label(&row.label, if row.note { 12.0 } else { 13.5 }, 400.0, ink)
                     .grow(1.0)
                     .shrink()
                     .truncate(),
@@ -19129,8 +19408,14 @@ mod tests {
             .collect();
         assert_eq!(
             labels,
-            ["New thread", "Rename project", "Remove project"],
-            "no Move row without spaces"
+            [
+                "New thread",
+                "Rename project",
+                "Move up",
+                "Move down",
+                "Remove project"
+            ],
+            "no Move-to-space row without spaces; move rows paint"
         );
         pick_sidebar_menu(&mut s, &mut tx, 0);
         assert!(s.new_chat);
@@ -19154,6 +19439,113 @@ mod tests {
         pick_sidebar_menu(&mut s, &mut tx, at);
         assert_eq!(s.projects.len(), before - 1);
         assert!(s.selected < s.thread_count());
+    }
+
+    #[test]
+    fn project_move_and_space_menu_reorder() {
+        let mut s = State::default();
+        let mut tx = rune::Tx::default();
+        for (p, id) in s.projects.iter_mut().zip(["p-a", "p-b", "p-c"]) {
+            p.id = id.to_owned();
+            for (i, th) in p.threads.iter_mut().enumerate() {
+                th.id = format!("{id}-t{i}");
+            }
+        }
+        // First card: Move up disabled, Move down live.
+        open_project_menu(&mut s, 0, 40.0, 40.0);
+        let rows = sidebar_menu_rows(&s);
+        let up = rows.iter().find(|r| r.label == "Move up").expect("up row");
+        let down = rows
+            .iter()
+            .find(|r| r.label == "Move down")
+            .expect("down row");
+        assert!(!up.enabled && down.enabled);
+        let selected_id = s.thread_at(s.selected).map(|th| th.id.clone());
+        let at = rows
+            .iter()
+            .position(|r| r.label == "Move down")
+            .expect("down at");
+        pick_sidebar_menu(&mut s, &mut tx, at);
+        assert_eq!(
+            s.projects.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["p-b", "p-a", "p-c"],
+            "swap paints at once"
+        );
+        assert_eq!(s.projects_ui.project_order, ["p-b", "p-a", "p-c"]);
+        assert_eq!(
+            s.thread_at(s.selected).map(|th| th.id.clone()),
+            selected_id,
+            "selection follows its thread"
+        );
+        // Space menu: edit/move/delete rows, default
+        // space cannot delete (v1 RailSpaces).
+        s.rest.spaces = vec![
+            Space {
+                id: "sp-1".into(),
+                name: "One".into(),
+                color: "blue".into(),
+                is_default: true,
+            },
+            Space {
+                id: "sp-2".into(),
+                name: "Two".into(),
+                color: "green".into(),
+                is_default: false,
+            },
+        ];
+        open_space_menu(&mut s, "sp-1", 40.0, 40.0);
+        let rows = sidebar_menu_rows(&s);
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Edit space\u{2026}",
+                "Move up",
+                "Move down",
+                "Delete space\u{2026}",
+                "Your default space can't be deleted."
+            ]
+        );
+        assert!(!rows[1].enabled && rows[2].enabled && !rows[3].enabled);
+        // Seeded move swaps locally, queues nothing.
+        pick_sidebar_menu(&mut s, &mut tx, 2);
+        assert_eq!(
+            s.rest
+                .spaces
+                .iter()
+                .map(|sp| sp.id.as_str())
+                .collect::<Vec<_>>(),
+            ["sp-2", "sp-1"]
+        );
+        assert!(s.rest.palette_outbox.is_empty());
+        // A refused live reorder rolls the rail back.
+        let call = PaletteCall::ReorderSpaces {
+            space_ids: vec!["sp-2".into(), "sp-1".into()],
+            previous: vec!["sp-1".into(), "sp-2".into()],
+        };
+        s.rest.apply_palette(&call, Err("nope".to_owned()));
+        assert_eq!(
+            s.rest
+                .spaces
+                .iter()
+                .map(|sp| sp.id.as_str())
+                .collect::<Vec<_>>(),
+            ["sp-1", "sp-2"]
+        );
+        assert_eq!(s.rest.notice.as_deref(), Some("Move space failed: nope"));
+        // Delete opens the confirm dialog.
+        open_space_menu(&mut s, "sp-2", 40.0, 40.0);
+        let at = sidebar_menu_rows(&s)
+            .iter()
+            .position(|r| r.label == "Delete space\u{2026}")
+            .expect("delete row");
+        pick_sidebar_menu(&mut s, &mut tx, at);
+        assert_eq!(
+            s.rest.dialog,
+            Some(Dialog::DeleteSpace {
+                space_id: "sp-2".to_owned()
+            })
+        );
     }
 
     #[test]

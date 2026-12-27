@@ -5412,11 +5412,19 @@ impl State {
         }
     }
 
-    /// Replace semantics: daemon order kept (sidebar ordering —
-    /// pinned/recency/org — is the view-model slice, not here).
-    /// Free chats land in Recents; child/archived threads hide.
+    /// Replace semantics: cards land in the
+    /// reader's order (v1 `orderProjects` over
+    /// nav `projectOrder`; unmentioned projects
+    /// follow alphabetically). Free chats land
+    /// in Recents; child/archived threads hide.
     fn apply_lists(&mut self, lists: &daemon::Lists) {
         self.last_seq = self.last_seq.max(lists.head_seq);
+        // Selection follows its thread across the
+        // reorder/refresh shuffle, by daemon id.
+        let selected_id = self
+            .thread_at(self.selected)
+            .map(|th| th.id.clone())
+            .filter(|id| !id.is_empty());
         // Local read/settle signals survive a list refresh
         // by thread id (unread is a client signal in v1;
         // settled also folds the daemon's `older_at`).
@@ -5602,6 +5610,7 @@ impl State {
             })
             .chain(optimistic)
             .collect();
+        projects::sort_projects(&mut self.projects, &self.projects_ui.project_order);
         self.recents = lists
             .threads
             .iter()
@@ -5634,6 +5643,11 @@ impl State {
             let mut task = self.rest.tasks[i].clone();
             self.name_task(&mut task);
             self.rest.tasks[i].project = task.project;
+        }
+        if let Some(id) = &selected_id
+            && let Some(at) = rest::flat_thread_index(self, id)
+        {
+            self.selected = at;
         }
         let count = self.thread_count();
         if count == 0 {
@@ -6418,8 +6432,8 @@ fn rail(s: &State, t: Tokens) -> El {
                     s.rest.set_active_space(Some(id.clone()));
                 })
                 .on_secondary_press_local(
-                    move |s: &mut State, _e: rune::PointerEvent, _tx: &mut rune::Tx| {
-                        rest::open_edit_space(s, &edit_id);
+                    move |s: &mut State, e: rune::PointerEvent, _tx: &mut rune::Tx| {
+                        rest::open_space_menu(s, &edit_id, e.window_x, e.window_y);
                     },
                 )
                 .child(
@@ -16120,6 +16134,10 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // live only; seeded scenes keep no active space. It
     // scopes already while spaces.list is in flight (v1).
     s.rest.load_active_space();
+    // Persisted project order + sidebar filter
+    // (sidebar-prefs.json) load live only; seeded
+    // scenes keep daemon/seed order, no filter.
+    s.projects_ui.load_prefs();
     // "Name your machines" dismissal (machine-names-hint.json)
     // loads live only; seeded scenes never paint the hint.
     s.rest.load_names_hint();
@@ -16446,6 +16464,11 @@ fn apply_clipboard_paste(s: &mut State) -> bool {
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     persist_quotes(s);
     persist_drafts(s);
+    if s.client.is_some()
+        && let Some(reason) = s.projects_ui.persist_prefs()
+    {
+        s.rest.notice = Some(reason);
+    }
     if apply_clipboard_paste(s) {
         return true;
     }

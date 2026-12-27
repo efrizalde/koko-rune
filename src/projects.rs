@@ -218,6 +218,16 @@ pub struct Ui {
     /// into view (v1 `focusRow`).
     pub pill_scroll: Option<String>,
     pub hide_empty: bool,
+    /// The reader's project order (v1 nav
+    /// `projectOrder`): ids in sidebar order;
+    /// projects it does not mention follow
+    /// alphabetically (v1 `orderProjects`).
+    pub project_order: Vec<String>,
+    /// Sidebar prefs loaded live; seeded/test
+    /// state neither reads nor writes the file.
+    pub prefs_loaded: bool,
+    /// Last prefs JSON written (poll dedupe).
+    pub prefs_saved: String,
     pub menu: Menu,
     pub search_open: bool,
     pub query: TextEdit,
@@ -299,13 +309,176 @@ impl Ui {
     }
 }
 
-/// v1 filter semantics over local statuses: Pinned keeps
-/// pinned threads; Working keeps running ones.
+/// v1 filter semantics over local statuses
+/// (`threadMatchesFilter`): Pinned keeps pinned
+/// threads; Working keeps running and
+/// awaiting-approval ones (activity
+/// working/monitoring has no local signal yet).
 pub fn thread_visible(status: Status, filter: Filter) -> bool {
     match filter {
         Filter::All => true,
         Filter::Pinned => status == Status::Pinned,
-        Filter::Working => status == Status::Running,
+        Filter::Working => matches!(status, Status::Running | Status::Pending),
+    }
+}
+
+/// v1 `orderProjects`: projects in the reader's
+/// order; ones the order does not mention yet
+/// (added since the last reorder) follow it
+/// alphabetically. Stable, so equal names keep
+/// daemon order.
+pub fn sort_projects(projects: &mut [crate::Project], order: &[String]) {
+    let rank = |id: &str| order.iter().position(|kept| kept == id);
+    projects.sort_by(|a, b| match (rank(&a.id), rank(&b.id)) {
+        (Some(ra), Some(rb)) => ra.cmp(&rb),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+    });
+}
+
+/// v1 `moveProject`: move `id` to `target` among
+/// the `visible` projects, returning the new full
+/// order. Hidden projects keep their places
+/// relative to one another.
+pub fn move_project_order(
+    order: &[String],
+    visible: &[String],
+    id: &str,
+    target: usize,
+) -> Vec<String> {
+    let others: Vec<&String> = visible.iter().filter(|kept| *kept != id).collect();
+    let index = target.min(others.len());
+    let mut next: Vec<String> = order.iter().filter(|kept| *kept != id).cloned().collect();
+    if let Some(before) = others.get(index) {
+        let at = next
+            .iter()
+            .position(|kept| kept == *before)
+            .unwrap_or(next.len());
+        next.insert(at, id.to_owned());
+    } else {
+        let at = others
+            .last()
+            .and_then(|after| next.iter().position(|kept| kept == *after))
+            .map_or(next.len(), |at| at + 1);
+        next.insert(at, id.to_owned());
+    }
+    next
+}
+
+/// Sidebar prefs file (`sidebar-prefs.json`
+/// beside `space-prefs.json`, own KokoRune root):
+/// v1 persists `projectOrder` + `filter` in its
+/// shell persist; the key spellings are ours,
+/// the behaviour v1's.
+fn prefs_path() -> Option<std::path::PathBuf> {
+    crate::bundle::data_dir()
+        .parent()
+        .map(|root| root.join("sidebar-prefs.json"))
+}
+
+/// The prefs document for the current order +
+/// filter (v1 nav `projectOrder`/`filter`).
+pub fn prefs_json(ui: &Ui) -> serde_json::Value {
+    serde_json::json!({
+        "project-order": ui.project_order,
+        "filter": {
+            "threads": match ui.filter {
+                Filter::All => "all",
+                Filter::Pinned => "pinned",
+                Filter::Working => "working",
+            },
+            "agent": ui.agent,
+            "tag": ui.tag,
+        },
+        "hide-empty": ui.hide_empty,
+    })
+}
+
+/// Adopt a prefs document: order ids are strings,
+/// deduped, blanks dropped; the filter reads
+/// back only when every field is valid (v1
+/// `readSidebarFilter`, a missing tag reads as
+/// no tag).
+pub fn prefs_parse(ui: &mut Ui, value: &serde_json::Value) {
+    if let Some(ids) = value
+        .get("project-order")
+        .and_then(serde_json::Value::as_array)
+    {
+        let mut order: Vec<String> = Vec::new();
+        for id in ids.iter().filter_map(serde_json::Value::as_str) {
+            let id = id.trim();
+            if !id.is_empty() && !order.iter().any(|kept| kept == id) {
+                order.push(id.to_owned());
+            }
+        }
+        ui.project_order = order;
+    }
+    if let Some(filter) = value.get("filter")
+        && let Some(threads) = filter.get("threads").and_then(serde_json::Value::as_str)
+        && let Some(parsed) = match threads {
+            "all" => Some(Filter::All),
+            "pinned" => Some(Filter::Pinned),
+            "working" => Some(Filter::Working),
+            _ => None,
+        }
+        && filter
+            .get("agent")
+            .is_some_and(|agent| agent.is_null() || agent.is_string())
+        && filter
+            .get("tag")
+            .is_none_or(|tag| tag.is_null() || tag.is_string())
+    {
+        ui.filter = parsed;
+        ui.agent = filter
+            .get("agent")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        ui.tag = filter
+            .get("tag")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+    }
+    if let Some(hide) = value.get("hide-empty").and_then(serde_json::Value::as_bool) {
+        ui.hide_empty = hide;
+    }
+}
+
+impl Ui {
+    /// Adopt persisted order/filter at live
+    /// startup; seeded scenes never load it.
+    pub fn load_prefs(&mut self) {
+        self.prefs_loaded = true;
+        if let Some(path) = prefs_path()
+            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+        {
+            prefs_parse(self, &value);
+        }
+        self.prefs_saved = prefs_json(self).to_string();
+    }
+
+    /// Persist order/filter when they changed
+    /// since the last write; a failed write is
+    /// named once per change, never faked stuck.
+    pub fn persist_prefs(&mut self) -> Option<String> {
+        if !self.prefs_loaded {
+            return None;
+        }
+        let json = prefs_json(self).to_string();
+        if json == self.prefs_saved {
+            return None;
+        }
+        self.prefs_saved = json.clone();
+        let path = prefs_path()?;
+        let saved = path
+            .parent()
+            .map(|root| std::fs::create_dir_all(root))
+            .transpose()
+            .and_then(|()| std::fs::write(&path, json));
+        saved
+            .err()
+            .map(|reason| format!("Sidebar order not saved: {reason}"))
     }
 }
 
@@ -548,6 +721,11 @@ pub fn submit_create(s: &mut State) {
     });
     s.projects_ui.view = View::Projects;
     s.projects_ui.hide_empty = false;
+    // Unmentioned in the reader's order: the new
+    // card paints alphabetically after the ordered
+    // ones at once (v1 `orderProjects`), not at
+    // the vec's end until the next list refresh.
+    crate::rest::resort_projects(s);
 }
 
 /// System panel answered for Repository: one folder adds
@@ -637,6 +815,11 @@ fn add_repository(s: &mut State, path: String, extra_folders: Vec<String>) {
     });
     s.projects_ui.view = View::Projects;
     s.projects_ui.hide_empty = false;
+    // Unmentioned in the reader's order: the new
+    // card paints alphabetically after the ordered
+    // ones at once (v1 `orderProjects`), not at
+    // the vec's end until the next list refresh.
+    crate::rest::resort_projects(s);
 }
 
 /// System panel answered for Group (or sheet Change…):
@@ -995,25 +1178,31 @@ fn now_secs() -> i64 {
         .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(0))
 }
 
-/// Activity grouping: Pinned / Active / Working / Settled,
-/// section headers with counts (v1 `activityRows`; Snoozed
-/// needs daemon snooze state, owed).
+/// Activity grouping: Pinned / Active / Working /
+/// Snoozed / Settled, section headers with counts
+/// (v1 `activityRows` precedence: a snoozed row
+/// leaves for Snoozed unless blocked on approval,
+/// then pinned, then blocked-active, then
+/// working, then settled).
 pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
     let mut list = col().key("activity-list").w_full().px(6.0);
     let mut idx = 0;
     let mut pinned: Vec<(usize, &crate::Thread, &str)> = Vec::new();
     let mut active: Vec<(usize, &crate::Thread, &str)> = Vec::new();
     let mut working: Vec<(usize, &crate::Thread, &str)> = Vec::new();
+    let mut snoozed: Vec<(usize, &crate::Thread, &str)> = Vec::new();
     let mut settled: Vec<(usize, &crate::Thread, &str)> = Vec::new();
-    // v1 activity sections: Pinned / Active / Working /
-    // Settled (Snoozed needs daemon snooze state, owed).
     let mut push = |idx: usize, th: &'a crate::Thread, project: &'a str| {
-        if th.settled {
-            settled.push((idx, th, project));
-        } else if th.status == Status::Running {
-            working.push((idx, th, project));
+        if th.snoozed && th.status != Status::Pending {
+            snoozed.push((idx, th, project));
         } else if is_pinned(th) {
             pinned.push((idx, th, project));
+        } else if th.status == Status::Pending {
+            active.push((idx, th, project));
+        } else if th.status == Status::Running {
+            working.push((idx, th, project));
+        } else if th.settled {
+            settled.push((idx, th, project));
         } else {
             active.push((idx, th, project));
         }
@@ -1036,6 +1225,7 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
         ("activity-pinned", "Pinned", pinned),
         ("activity-active", "Active", active),
         ("activity-working", "Working", working),
+        ("activity-snoozed", "Snoozed", snoozed),
         ("activity-settled", "Settled", settled),
     ] {
         if rows.is_empty() {
@@ -1198,6 +1388,113 @@ pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn order_and_move_match_v1_sidebar_organize() {
+        // v1 sidebarOrganize.test cases, verbatim.
+        let card = |id: &str, name: &str| crate::Project {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            path: String::new(),
+            threads: Vec::new(),
+            archived: false,
+            collapsed: false,
+            settled_open: false,
+            group: false,
+            checkout_machines: Some(Vec::new()),
+            space_id: None,
+        };
+        let mut projects = vec![
+            card("w", "website"),
+            card("k", "koko"),
+            card("m", "mobile"),
+            card("a", "api"),
+        ];
+        sort_projects(&mut projects, &[]);
+        assert_eq!(
+            projects.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["a", "k", "m", "w"]
+        );
+        sort_projects(&mut projects, &["m".into(), "w".into(), "removed".into()]);
+        assert_eq!(
+            projects.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["m", "w", "a", "k"]
+        );
+        let ids = |list: &[&str]| list.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let order = ids(&["a", "b", "c", "d"]);
+        assert_eq!(
+            move_project_order(&order, &order, "d", 0),
+            ids(&["d", "a", "b", "c"])
+        );
+        assert_eq!(
+            move_project_order(&order, &order, "a", 3),
+            ids(&["b", "c", "d", "a"])
+        );
+        assert_eq!(move_project_order(&order, &order, "b", 1), order);
+        let order = ids(&["a", "hidden1", "b", "hidden2", "c"]);
+        let visible = ids(&["a", "b", "c"]);
+        assert_eq!(
+            move_project_order(&order, &visible, "c", 0),
+            ids(&["c", "a", "hidden1", "b", "hidden2"])
+        );
+        assert_eq!(
+            move_project_order(&order, &visible, "a", 2),
+            ids(&["hidden1", "b", "hidden2", "c", "a"])
+        );
+        assert_eq!(
+            move_project_order(&order, &visible, "a", 1),
+            ids(&["hidden1", "b", "hidden2", "a", "c"])
+        );
+    }
+
+    #[test]
+    fn working_filter_and_prefs_match_v1() {
+        // v1 threadMatchesFilter: awaiting-approval
+        // is working; failed/idle are not.
+        assert!(thread_visible(Status::Running, Filter::Working));
+        assert!(thread_visible(Status::Pending, Filter::Working));
+        assert!(!thread_visible(Status::Failed, Filter::Working));
+        assert!(!thread_visible(Status::Idle, Filter::Working));
+        // Prefs round-trip; invalid filter fields
+        // read back as no filter (readSidebarFilter),
+        // a missing tag reads as no tag.
+        let mut ui = Ui {
+            filter: Filter::Pinned,
+            agent: Some("codex".to_owned()),
+            tag: Some("urgent".to_owned()),
+            hide_empty: true,
+            project_order: vec!["b".into(), "a".into()],
+            ..Ui::default()
+        };
+        let doc = prefs_json(&ui);
+        let mut back = Ui::default();
+        prefs_parse(&mut back, &doc);
+        assert_eq!(back.filter, Filter::Pinned);
+        assert_eq!(back.agent.as_deref(), Some("codex"));
+        assert_eq!(back.tag.as_deref(), Some("urgent"));
+        assert!(back.hide_empty);
+        assert_eq!(back.project_order, ["b", "a"]);
+        let mut bad = Ui::default();
+        prefs_parse(
+            &mut bad,
+            &serde_json::json!({
+                "project-order": ["x", "x", " ", 4],
+                "filter": { "threads": "all", "agent": null, "tag": 4 },
+            }),
+        );
+        assert_eq!(bad.project_order, ["x"]);
+        assert_eq!(bad.filter, Filter::All);
+        assert!(bad.tag.is_none());
+        let mut legacy = Ui::default();
+        prefs_parse(
+            &mut legacy,
+            &serde_json::json!({ "filter": { "threads": "pinned", "agent": "codex" } }),
+        );
+        assert_eq!(legacy.filter, Filter::Pinned);
+        assert!(legacy.tag.is_none());
+        ui.filter = Filter::All;
+        assert_eq!(prefs_json(&ui)["filter"]["threads"], "all");
+    }
 
     #[test]
     fn derive_name_takes_folder_basename() {
