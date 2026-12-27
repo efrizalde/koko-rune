@@ -138,7 +138,7 @@ use crate::search_rpc::{
 use crate::{
     ARCHIVE, CALENDAR, CHAT_PLUS, CHECK, CHEV_D, CHEV_R, FEATHER, FOLDER, GEAR, HISTORY, LAPTOP,
     MARK, PANEL_R, PLUS, SEARCH, State, Status, TASKS, Tokens, X, font, glyph, hue, label,
-    reconnect,
+    reconnect, term_font,
 };
 
 static TERM: Icon = glyph(
@@ -9556,7 +9556,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
     // the dock edge (PAD_X), first line cap y113 on the
     // 8b581ff refs, pitch 21. Foreground is the palette
     // colour at full opacity, not an alpha wash.
-    let mono = font(12.0 * 7.0 / 7.2, 300.0).mono().lh(21.0);
+    let mono = term_font();
     // v1 screen is the keyboard host (`tabIndex={0}`,
     // role textbox): click focuses it, keys preview here
     // before the line field edits, raw bytes go to the
