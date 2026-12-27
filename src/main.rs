@@ -8605,42 +8605,41 @@ fn stop_pal_turn(s: &mut State) {
     s.stopping = true;
 }
 
-/// Composer surface fill (v1 `composer/surface.ts`
-/// `useComposerSurface` at 7d6028d): solid unless the
-/// translucent pref is on and something can show through
-/// (window material translucent or a window backdrop;
-/// Rune has no backdrop-blur substrate, so the alpha tint
-/// paints over what is under it instead of blurring it).
-/// Whole-window glass takes the frostMenu recipe (dark
-/// rgb(46,46,46) 0.66, light white 0.72, scaled by the
-/// Surface opacity over its 55/70 default, cap 1); other
-/// translucent takes v1's tint (dark rgba(49,49,50,0.82),
-/// light rgba(255,255,255,0.86)). Seeded scenes (solid
+/// What can show through the composer (v1
+/// `composer/surface.ts` `useComposerSurface` at
+/// 7d6028d): solid unless the translucent pref is on and
+/// something is underneath (window material translucent
+/// or a window backdrop; Rune has no backdrop-blur
+/// substrate, so the alpha tint paints over what is
+/// under it instead of blurring it). Whole-window glass
+/// takes the frostMenu recipe (dark rgb(46,46,46) 0.66,
+/// light white 0.72, scaled by the Surface opacity over
+/// its 55/70 default, cap 1); other translucent takes
+/// v1's tint (dark rgba(49,49,50,0.82), light
+/// rgba(255,255,255,0.86)). Seeded scenes (solid
 /// material, no backdrop) keep the solid fill exactly.
-fn composer_fill(
-    translucent: bool,
-    material: Option<(bool, Option<u8>)>,
-    backdrop_active: bool,
-    dark: bool,
-    solid: Color,
-) -> Color {
-    if !translucent || (material.is_none() && !backdrop_active) {
-        return solid;
-    }
-    match material {
-        // Whole-window glass: frostMenu recipe.
-        Some((false, surface_opacity)) => {
-            let (base, default) = if dark { (0.66, 55.0) } else { (0.72, 70.0) };
+#[derive(Clone, Copy)]
+enum ComposerUnderlay {
+    Solid,
+    Tint,
+    Glass(Option<u8>),
+}
+
+fn composer_fill(underlay: ComposerUnderlay, t: Tokens) -> Color {
+    match underlay {
+        ComposerUnderlay::Solid => t.composer,
+        ComposerUnderlay::Glass(surface_opacity) => {
+            let (base, default) = if t.dark { (0.66, 55.0) } else { (0.72, 70.0) };
             let scale = surface_opacity.map_or(1.0, |v| f32::from(v) / default);
             let alpha = (base * scale).min(1.0);
-            if dark {
+            if t.dark {
                 hue(0x002E_2E2E).alpha(alpha)
             } else {
                 Color::WHITE.alpha(alpha)
             }
         }
-        _ if dark => hue(0x0031_3132).alpha(0.82),
-        _ => Color::WHITE.alpha(0.86),
+        ComposerUnderlay::Tint if t.dark => hue(0x0031_3132).alpha(0.82),
+        ComposerUnderlay::Tint => Color::WHITE.alpha(0.86),
     }
 }
 
@@ -8699,15 +8698,16 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     } else {
         theme::Variant::Light
     };
-    let fill = composer_fill(
-        s.settings.composer_translucent,
-        material
-            .translucent
-            .then_some((material.sidebar_only(), material.surface_opacity)),
-        s.settings.backgrounds.get(variant).active(),
-        t.dark,
-        t.composer,
-    );
+    let underlay = if !s.settings.composer_translucent
+        || (!material.translucent && !s.settings.backgrounds.get(variant).active())
+    {
+        ComposerUnderlay::Solid
+    } else if material.translucent && !material.sidebar_only() {
+        ComposerUnderlay::Glass(material.surface_opacity)
+    } else {
+        ComposerUnderlay::Tint
+    };
+    let fill = composer_fill(underlay, t);
     let placeholder = if pal_joins {
         format!(
             "Message {}\u{2026}",
@@ -19054,33 +19054,26 @@ mod tests {
 
     #[test]
     fn composer_fill_translucent_gates() {
-        let solid = Color::WHITE;
-        // Pref off, or nothing to show through: solid.
+        let light = Tokens::of(Mode::Light);
+        let dark = Tokens::of(Mode::Dark);
+        // Solid underlay: the solid token, both variants.
         assert_eq!(
-            composer_fill(false, Some((false, None)), true, false, solid),
-            solid
+            composer_fill(ComposerUnderlay::Solid, light),
+            light.composer
         );
-        assert_eq!(composer_fill(true, None, false, false, solid), solid);
-        // Backdrop only: v1 tint alphas.
-        assert_eq!(composer_fill(true, None, true, false, solid).a, 0.86);
-        assert_eq!(composer_fill(true, None, true, true, solid).a, 0.82);
-        // Sidebar-only material: tint, not frostMenu.
-        assert_eq!(
-            composer_fill(true, Some((true, None)), false, true, solid).a,
-            0.82
-        );
+        assert_eq!(composer_fill(ComposerUnderlay::Solid, dark), dark.composer);
+        // Backdrop/sidebar-only tint alphas.
+        assert_eq!(composer_fill(ComposerUnderlay::Tint, light).a, 0.86);
+        assert_eq!(composer_fill(ComposerUnderlay::Tint, dark).a, 0.82);
         // Whole-window glass: frostMenu recipe, surface
         // opacity scales over the 55/70 default, cap 1.
+        assert_eq!(composer_fill(ComposerUnderlay::Glass(None), dark).a, 0.66);
         assert_eq!(
-            composer_fill(true, Some((false, None)), false, true, solid).a,
-            0.66
-        );
-        assert_eq!(
-            composer_fill(true, Some((false, Some(35))), false, false, solid).a,
+            composer_fill(ComposerUnderlay::Glass(Some(35)), light).a,
             0.36
         );
         assert_eq!(
-            composer_fill(true, Some((false, Some(100))), false, true, solid).a,
+            composer_fill(ComposerUnderlay::Glass(Some(100)), dark).a,
             1.0
         );
     }
