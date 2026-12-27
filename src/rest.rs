@@ -6428,6 +6428,45 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         crate::settings::close_factory_reset(s);
         return true;
     }
+    if s.settings.open && s.settings.select_menu.is_some() {
+        // Select popover (v1 kit Select keyboard):
+        // Escape/Tab close, arrows/Home/End move the
+        // highlight clamped, Enter/Space pick. The
+        // innermost overlay wins over settings keys.
+        match ev.key {
+            Key::Escape | Key::Tab => {
+                s.settings.select_menu = None;
+                return true;
+            }
+            Key::Down => {
+                s.settings.move_select_active(1);
+                return true;
+            }
+            Key::Up => {
+                s.settings.move_select_active(-1);
+                return true;
+            }
+            Key::Home => {
+                s.settings.move_select_active(isize::MIN);
+                return true;
+            }
+            Key::End => {
+                s.settings.move_select_active(isize::MAX);
+                return true;
+            }
+            Key::Enter => {
+                let active = s.settings.select_active;
+                s.settings.pick_select(active);
+                return true;
+            }
+            Key::Text(ref text) if text == " " => {
+                let active = s.settings.select_active;
+                s.settings.pick_select(active);
+                return true;
+            }
+            _ => {}
+        }
+    }
     if ev.key == Key::Escape && s.settings.open && !s.settings.tools_query.text.is_empty() {
         // Tools search (v1 43caa04): Escape clears a typed
         // query; the field x is the other clear control.

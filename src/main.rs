@@ -18330,6 +18330,11 @@ fn main() {
             ("settings-general-dark", |s: &mut State| {
                 seed_settings_tab(s, Mode::Dark, 0);
             }),
+            ("settings-general-select", |s: &mut State| {
+                seed_settings_tab(s, Mode::Light, 0);
+                s.settings
+                    .toggle_select_menu(settings::SelectMenu::DefaultAgent);
+            }),
             ("settings-appearance", |s: &mut State| {
                 seed_settings_tab(s, Mode::Light, 1)
             }),
