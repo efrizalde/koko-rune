@@ -85,6 +85,10 @@ pub mod pals_rpc;
 mod pals_transfer;
 mod pals_ui;
 mod projects;
+// Protocol delta recognition (a29d4c6); pub keeps the
+// not-yet-surfaced shapes out of the dead-code gate
+// until their UI lanes consume them.
+pub mod protocol;
 mod pull_follow;
 mod quote;
 mod recall;
