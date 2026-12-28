@@ -8940,7 +8940,7 @@ fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
         return true;
     }
     if ev.key == Key::Escape && s.rest.task_drag.is_some() {
-        end_task_drag(s, true);
+        end_task_drag(s, crate::pals_ui::DragEnd::Cancel);
         return true;
     }
     if s.rest.task_quick_scope_open && ev.key == Key::Escape {
@@ -13127,7 +13127,14 @@ fn task_row(s: &State, i: usize, t: Tokens) -> El {
                         match drag.phase {
                             rune::Phase::Down => begin_task_drag(s, i, drag.y),
                             rune::Phase::Move => track_task_drag(s, drag.dx, drag.dy),
-                            rune::Phase::Up => end_task_drag(s, drag.cancelled()),
+                            rune::Phase::Up => end_task_drag(
+                                s,
+                                if drag.cancelled() {
+                                    crate::pals_ui::DragEnd::Cancel
+                                } else {
+                                    crate::pals_ui::DragEnd::Commit
+                                },
+                            ),
                         }
                     },
                 )
@@ -13498,7 +13505,7 @@ fn track_task_drag(s: &mut State, dx: f32, dy: f32) {
 /// lands nothing. An active drag eats its release press.
 /// Dropping back on the exact slot it left sends nothing
 /// (v1 re-sends the same rank write; named deviation).
-fn end_task_drag(s: &mut State, cancelled: bool) {
+fn end_task_drag(s: &mut State, end: crate::pals_ui::DragEnd) {
     let Some(drag) = s.rest.task_drag.take() else {
         return;
     };
@@ -13506,7 +13513,7 @@ fn end_task_drag(s: &mut State, cancelled: bool) {
         return;
     }
     s.rest.task_drag_suppress = Some(drag.ident.clone());
-    if cancelled {
+    if end == crate::pals_ui::DragEnd::Cancel {
         return;
     }
     let Some(target) = drag.target else {
@@ -19972,7 +19979,7 @@ mod tests {
         begin_task_drag(&mut s, 3, 20.0);
         track_task_drag(&mut s, 0.0, 3.0);
         assert!(!s.rest.task_drag.as_ref().unwrap().active);
-        end_task_drag(&mut s, false);
+        end_task_drag(&mut s, crate::pals_ui::DragEnd::Commit);
         assert!(s.rest.task_drag_suppress.is_none());
         // BET-6 up before BET-7: seeded reorder in place.
         begin_task_drag(&mut s, 3, 20.0);
@@ -19987,7 +19994,7 @@ mod tests {
                 action: TaskDropAction::Move,
             })
         );
-        end_task_drag(&mut s, false);
+        end_task_drag(&mut s, crate::pals_ui::DragEnd::Commit);
         assert_eq!(s.rest.tasks[2].key, "BET-6");
         assert_eq!(s.rest.tasks[3].key, "BET-7");
         assert!(s.rest.task_outbox.is_empty(), "seeded never dials");
@@ -20000,7 +20007,7 @@ mod tests {
         // GAM-3 (Inbox) onto Todo's tail: status + end slot.
         begin_task_drag(&mut s, 4, 20.0);
         track_task_drag(&mut s, 0.0, -80.0);
-        end_task_drag(&mut s, false);
+        end_task_drag(&mut s, crate::pals_ui::DragEnd::Commit);
         let gam = s.rest.tasks.iter().find(|t| t.key == "GAM-3").unwrap();
         assert_eq!(gam.status, TaskStatus::Todo);
         assert_eq!(s.rest.tasks[4].key, "GAM-3", "after the Todo rows");
@@ -20041,7 +20048,7 @@ mod tests {
                 .action,
             TaskDropAction::Send
         );
-        end_task_drag(&mut s, false);
+        end_task_drag(&mut s, crate::pals_ui::DragEnd::Commit);
         assert_eq!(s.rest.task_open, Some(2));
         assert!(s.rest.task_run_open.is_some());
         s.rest.task_open = None;
@@ -20060,7 +20067,7 @@ mod tests {
                 .action,
             TaskDropAction::None
         );
-        end_task_drag(&mut s, false);
+        end_task_drag(&mut s, crate::pals_ui::DragEnd::Commit);
         assert_eq!(s.rest.tasks[2].status, TaskStatus::Todo);
         assert!(s.rest.task_run_open.is_none());
         // Cmd-click toggles the pick, Shift-click ranges.
@@ -20094,11 +20101,11 @@ mod tests {
         live.rest.apply_task_list(rows, None);
         begin_task_drag(&mut live, 1, 20.0);
         track_task_drag(&mut live, 0.0, 10.0);
-        end_task_drag(&mut live, false);
+        end_task_drag(&mut live, crate::pals_ui::DragEnd::Commit);
         assert!(live.rest.task_outbox.is_empty(), "home slot is a no-op");
         begin_task_drag(&mut live, 1, 20.0);
         track_task_drag(&mut live, 0.0, -50.0);
-        end_task_drag(&mut live, false);
+        end_task_drag(&mut live, crate::pals_ui::DragEnd::Commit);
         assert_eq!(
             live.rest.task_outbox,
             vec![TaskCall::Move {
