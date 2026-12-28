@@ -56,6 +56,16 @@ construction, no Δ8 claimed.
   stale settle drops, kind pick closes, issue detail
   fetches nothing, Show-more offset/append/no-more.
 
+Gate: fmt clean locally (local cargo test starved
+under the 12-lane swarm, killed at 28 min in deps);
+CI `52238303327` linux fmt + clippy
+`--workspace --all-targets -D warnings` green, both
+new tests ok, 831 passed / 4 failed — the failures
+(task_search, memory_scope popover, queued image
+trailing, queued merge order) are pre-existing
+r56/r57 interaction debts on untouched surfaces.
+Windows job still running at write time.
+
 ## Owed still
 
 - Full v1 pulls surface: timeline/comments body, diff
