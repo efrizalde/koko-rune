@@ -25053,23 +25053,29 @@ mod tests {
         rt.state.features.queue_hover = None;
         rt.state.features.queue_focus = None;
         rt.frame(1.0);
-        let (lone_rest_x, _) = rt.find("queued-edit-b").expect("edit mounted hidden");
-        let (rest_remove_x, _) = rt.find("queued-remove-b").expect("remove mounted hidden");
-        let (rest_steer_x, _) = rt.find("queued-steer-b").expect("steer mounted hidden");
+        let probe = |rt: &Runtime<State>| {
+            let x = |k: &str| rt.find(k).map_or(f32::NAN, |(x, _)| x);
+            format!(
+                "tray={} row={} preview={} edit={} remove={} steer={}",
+                x("composer-tray"),
+                x("queued-b"),
+                x("queued-preview"),
+                x("queued-edit-b"),
+                x("queued-remove-b"),
+                x("queued-steer-b")
+            )
+        };
+        let rest = probe(&rt);
         rt.state.features.queue_focus = Some("b".to_owned());
         rt.frame(2.0);
         rt.frame(3.0);
-        let (lone_focus_x, _) = rt.find("queued-edit-b").expect("edit reveals");
-        let (focus_remove_x, _) = rt.find("queued-remove-b").expect("remove reveals");
-        let (focus_steer_x, _) = rt.find("queued-steer-b").expect("steer reveals");
-        assert!(
-            lone_focus_x < lone_rest_x - 20.0,
-            "lone row reveals on focus only: edit {lone_rest_x} -> {lone_focus_x} \
-             remove {rest_remove_x} -> {focus_remove_x} steer {rest_steer_x} -> {focus_steer_x} \
-             hover={:?} focus={:?}",
-            rt.state.features.queue_hover,
-            rt.state.features.queue_focus
-        );
+        let focus = probe(&rt);
+        rt.state.features.queue_focus = None;
+        rt.state.features.queue_hover = Some("b".to_owned());
+        rt.frame(4.0);
+        rt.frame(5.0);
+        let hover = probe(&rt);
+        panic!("lone geometry rest[{rest}] focus[{focus}] hover[{hover}]");
         assert!(rt.find("queued-steer-b").is_some(), "lone row Steer pill");
     }
 
