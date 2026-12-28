@@ -26061,6 +26061,17 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(4.0 / 60.0);
+        eprintln!(
+            "DIAG merge xy={x},{y} outbox={:?} confirm={:?} queued={:?}",
+            rt.state.features.outbox,
+            rt.state.features.queue_merge_confirm,
+            rt.state
+                .features
+                .queued
+                .iter()
+                .map(|q| q.id.clone())
+                .collect::<Vec<_>>()
+        );
         assert_eq!(rt.state.features.outbox.len(), calls, "confirm first");
         assert!(rt.find("queued-merge-confirm-b").is_some(), "dialog up");
         // Cancel closes without merging.
@@ -26142,6 +26153,12 @@ mod tests {
         let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
         rt.frame(0.0);
         assert!(rt.find("queued-image-count-a").is_some(), "trailing count");
+        eprintln!(
+            "DIAG thumb-a paperclip={:?} count={:?} thumbc={:?}",
+            rt.find("queued-paperclip-a"),
+            rt.find("queued-image-count-a"),
+            rt.find("queued-thumb-c")
+        );
         assert!(rt.find("queued-thumb-a").is_some(), "inline thumb trails");
         assert!(
             rt.find("queued-image-extra-a").is_none(),
@@ -26886,6 +26903,12 @@ mod tests {
         rt.pointer_down(8.0, 8.0);
         rt.pointer_up(8.0, 8.0);
         rt.frame(1.0 / 60.0);
+        eprintln!(
+            "DIAG scrim={:?} menu={:?} option={:?}",
+            rt.find("memory-scope-scrim"),
+            rt.find("memory-scope-menu"),
+            rt.find("memory-scope-option-pal:riri")
+        );
         assert!(!rt.state.settings.memory.scope_menu_open, "outside closes");
         assert_eq!(rt.state.settings.memory.chosen, "user", "no pick outside");
         // Reopen and pick Riri through the scrim.
