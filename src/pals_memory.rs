@@ -22,9 +22,10 @@
 //! the mounting surface (r50); the scope Select
 //! popover takes v1 kit-Select keyboard (r51:
 //! highlight clamped, Enter/Space pick, Escape/Tab
-//! close) and the memory-scope/memory-entries
-//! settings-search entries land here; toast paint
-//! is owed
+//! close, outside-press close, hover highlight and
+//! type-ahead r56) and the memory-scope/
+//! memory-entries settings-search entries land
+//! here; toast paint is owed
 //! (docs/pals-memory-r36.md).
 
 use rune::{Color, El, Icon, TextEdit, col, el, icon, row, text_input};
@@ -529,6 +530,10 @@ pub struct MemoryState {
     /// (v1 kit Select `active`); seeded scenes open
     /// the menu directly with the current scope (0).
     pub scope_active: usize,
+    /// Type-ahead prefix + last key time (v1 kit
+    /// Select `typed`: keys within 500ms extend it).
+    scope_typed: String,
+    scope_typed_at: i64,
 }
 
 impl Default for MemoryState {
@@ -547,6 +552,8 @@ impl Default for MemoryState {
             notice: None,
             scope_menu_open: false,
             scope_active: 0,
+            scope_typed: String::new(),
+            scope_typed_at: 0,
         }
     }
 }
@@ -647,7 +654,43 @@ impl MemoryState {
                     .position(|info| info.scope == current.scope)
             })
             .unwrap_or(0);
+        self.scope_typed.clear();
         self.scope_menu_open = true;
+    }
+
+    /// Type-ahead in the open scope popover (v1 kit
+    /// Select `typeahead`): keys within 500ms extend
+    /// the prefix, a lone key jumps to the next label
+    /// starting with it (wrapping past the highlight),
+    /// a longer prefix matches from the highlight on.
+    /// True when a row matched (highlight moved).
+    pub fn type_scope(&mut self, ch: char, now_ms: i64) -> bool {
+        if !self.scope_menu_open || self.scopes.is_empty() {
+            return false;
+        }
+        if now_ms - self.scope_typed_at < 500 {
+            self.scope_typed.push(ch);
+        } else {
+            self.scope_typed = ch.to_string();
+        }
+        self.scope_typed_at = now_ms;
+        let query = self.scope_typed.to_lowercase();
+        let start = self.scope_active.min(self.scopes.len() - 1);
+        let skip = usize::from(query.chars().count() == 1);
+        let order = (start + skip..self.scopes.len()).chain(0..start + skip);
+        for index in order {
+            let info = &self.scopes[index];
+            let title = if info.scope == Scope::User {
+                "About you"
+            } else {
+                &info.label
+            };
+            if title.to_lowercase().starts_with(&query) {
+                self.scope_active = index;
+                return true;
+            }
+        }
+        false
     }
 
     /// Highlight move (v1 Select `move`): clamps at
@@ -1270,6 +1313,13 @@ fn scope_menu(memory: &MemoryState, current: &ScopeInfo, t: Tokens) -> El {
                 } else {
                     Color::TRANSPARENT
                 })
+                .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
+                    // v1 Select onMouseMove: the hovered
+                    // row takes the highlight.
+                    if hovered {
+                        s.settings.memory.scope_active = index;
+                    }
+                })
                 .on_press(move |s: &mut State| {
                     s.settings.memory.scope_active = index;
                     let calls = s.settings.memory.choose_scope(&key);
@@ -1286,8 +1336,21 @@ fn scope_menu(memory: &MemoryState, current: &ScopeInfo, t: Tokens) -> El {
     }
     // Zero-height anchor at the card's bottom edge:
     // the menu floats over what follows instead of
-    // pushing the saved list down.
-    el().h(0.0).child(menu.absolute(680.0 - 260.0, -26.0))
+    // pushing the saved list down. The transparent
+    // scrim under it is v1 Select
+    // `onMouseDownOutside`: any press off the menu
+    // (trigger included, which toggles shut anyway)
+    // closes without picking; rows paint above it.
+    el().h(0.0)
+        .child(
+            el().key("memory-scope-scrim")
+                .size(4000.0, 4000.0)
+                .on_press(|s: &mut State| {
+                    s.settings.memory.scope_menu_open = false;
+                })
+                .absolute(-2000.0, -2000.0),
+        )
+        .child(menu.absolute(680.0 - 260.0, -26.0))
 }
 
 /// Pal settings drawer Memory page body (v1
@@ -2216,6 +2279,36 @@ mod tests {
         assert!(state.scope_menu_open && state.scope_active == 0);
         state.toggle_scope_menu();
         assert!(!state.scope_menu_open);
+    }
+
+    #[test]
+    fn scope_typeahead_jumps_wraps_and_extends() {
+        let mut state = MemoryState::default();
+        state.seed();
+        // Closed menu: inert.
+        assert!(!state.type_scope('r', 1_000));
+        state.toggle_scope_menu();
+        assert_eq!(state.scope_active, 0, "About you shown");
+        // Lone key jumps past the highlight to Riri.
+        assert!(state.type_scope('r', 1_000));
+        assert_eq!(state.scope_active, 1);
+        // Same key after the window wraps to... only
+        // Riri starts with r, so it lands back on her.
+        assert!(state.type_scope('r', 2_000));
+        assert_eq!(state.scope_active, 1);
+        // 'a' wraps around to About you.
+        assert!(state.type_scope('a', 3_000));
+        assert_eq!(state.scope_active, 0);
+        // Keys inside 500ms extend: "ab" still About
+        // you, matched from the highlight on.
+        assert!(state.type_scope('b', 3_200));
+        assert_eq!(state.scope_active, 0);
+        // No label starts with the extended prefix.
+        assert!(!state.type_scope('z', 3_300));
+        assert_eq!(state.scope_active, 0, "miss keeps highlight");
+        // Fresh prefix after the window jumps again.
+        assert!(state.type_scope('R', 5_000));
+        assert_eq!(state.scope_active, 1, "case-insensitive");
     }
 
     #[test]

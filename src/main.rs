@@ -25900,6 +25900,45 @@ mod tests {
     }
 
     #[test]
+    fn memory_scope_popover_outside_press_and_hover() {
+        // v1 kit Select: onMouseDownOutside closes
+        // without picking, onMouseMove takes the
+        // highlight, a row press still picks through
+        // the scrim.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State::default();
+        seed_settings_tab(&mut state, Mode::Light, settings::MEMORY_TAB);
+        state.settings.memory.seed();
+        state.settings.memory.scope_menu_open = true;
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("memory-scope-menu").is_some());
+        // Hover the Riri row: highlight follows.
+        let (x, y) = rt.find("memory-scope-option-pal:riri").expect("riri row");
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.settings.memory.scope_active, 1, "hover highlights");
+        // Outside press closes, scope unchanged.
+        rt.pointer_down(8.0, 8.0);
+        rt.pointer_up(8.0, 8.0);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.settings.memory.scope_menu_open, "outside closes");
+        assert_eq!(rt.state.settings.memory.chosen, "user", "no pick outside");
+        // Reopen and pick Riri through the scrim.
+        rt.state.settings.memory.toggle_scope_menu();
+        rt.frame(1.0 / 60.0);
+        let (x, y) = rt.find("memory-scope-option-pal:riri").expect("riri row");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.settings.memory.scope_menu_open);
+        assert_eq!(rt.state.settings.memory.chosen, "pal:riri", "row picks");
+    }
+
+    #[test]
     fn pal_card_drag_reorders_and_click_still_opens() {
         // v1 palReorder: drag Scout onto Milo's slot,
         // drop commits the order and the release press

@@ -8769,7 +8769,8 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         // settings/Memory.tsx Select): Escape/Tab close
         // without leaving Settings, arrows/Home/End
         // move the highlight clamped, Enter/Space pick
-        // the highlighted scope. Innermost wins.
+        // the highlighted scope, a typed letter
+        // type-ahead jumps. Innermost wins.
         match ev.key {
             Key::Escape | Key::Tab => {
                 s.settings.memory.scope_menu_open = false;
@@ -8800,6 +8801,17 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             Key::Text(ref text) if text == " " => {
                 for call in s.settings.memory.pick_scope_active() {
                     s.settings.queue_call(crate::settings::Call::Memory(call));
+                }
+                return true;
+            }
+            Key::Text(ref text) if text.chars().count() == 1 && !ev.mods.cmd && !ev.mods.ctrl => {
+                // Type-ahead (v1 kit Select printable):
+                // jump the highlight, never pick.
+                if let Some(ch) = text.chars().next() {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+                    s.settings.memory.type_scope(ch, now_ms);
                 }
                 return true;
             }

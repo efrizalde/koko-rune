@@ -164,6 +164,17 @@ jobs:
           cargo run -- --snap startup-failed.png --scene startup-failed --scale 1
           cargo run -- --snap startup-failed-dark.png --scene startup-failed-dark --scale 1
           cargo run -- --snap pal-export-dark.png --scene pal-export-dark --scale 1
+          cargo run -- --snap pals-collapsed.png --scene pals-collapsed --scale 1
+          cargo run -- --snap pals-collapsed-dark.png --scene pals-collapsed-dark --scale 1
+          cargo run -- --snap pals-create.png --scene pals-create --scale 1
+          cargo run -- --snap pals-create-dark.png --scene pals-create-dark --scale 1
+          cargo run -- --snap pal-chat.png --scene pal-chat --scale 1
+          cargo run -- --snap pal-chat-dark.png --scene pal-chat-dark --scale 1
+          cargo run -- --snap pal-chat-empty.png --scene pal-chat-empty --scale 1
+          cargo run -- --snap pal-chat-needs-model.png --scene pal-chat-needs-model --scale 1
+          cargo run -- --snap pal-settings-dark.png --scene pal-settings-dark --scale 1
+          cargo run -- --snap pal-settings-model.png --scene pal-settings-model --scale 1
+          cargo run -- --snap pal-settings-heartbeat.png --scene pal-settings-heartbeat --scale 1
           ls -la *.png
       - uses: actions/upload-artifact@v4
         with: { name: snaps, path: "*.png" }
