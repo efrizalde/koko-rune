@@ -25044,13 +25044,25 @@ mod tests {
         rt.state.features.queue_hover = None;
         rt.state.features.queue_focus = None;
         rt.frame(3.0 / 60.0);
+        // Focus fallback from the unmounted Steer pill
+        // can land on row b's hidden edit button and
+        // focus-reveal it; clear and settle at rest.
+        // Reveal motion also needs settle frames before
+        // positions read final (CI: rest = focus x one
+        // frame after the poke).
+        rt.state.features.queue_hover = None;
+        rt.state.features.queue_focus = None;
+        rt.frame(1.0);
         let (lone_rest_x, _) = rt.find("queued-edit-b").expect("edit mounted hidden");
         rt.state.features.queue_focus = Some("b".to_owned());
-        rt.frame(4.0 / 60.0);
+        rt.frame(2.0);
+        rt.frame(3.0);
         let (lone_focus_x, _) = rt.find("queued-edit-b").expect("edit reveals");
         assert!(
             lone_focus_x < lone_rest_x - 20.0,
-            "lone row reveals on focus only: {lone_rest_x} -> {lone_focus_x}"
+            "lone row reveals on focus only: {lone_rest_x} -> {lone_focus_x} hover={:?} focus={:?}",
+            rt.state.features.queue_hover,
+            rt.state.features.queue_focus
         );
         assert!(rt.find("queued-steer-b").is_some(), "lone row Steer pill");
     }
