@@ -30,10 +30,11 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::dock_rpc::{
-    ChangesData, DockData, DockFetch, EDITABLE_BYTES, GitAction, HISTORY_PAGE, LINKS_LIMIT,
-    LinksKind, git_notice, parse_artifacts, parse_branches, parse_diff, parse_file,
-    parse_file_saved, parse_find_patch, parse_git, parse_history, parse_issues, parse_note,
-    parse_notes, parse_pulls, parse_search, parse_tree, parse_turns, publish_prompt,
+    BlobOutcome, BlobSide, BlobWant, ChangesData, DockData, DockFetch, EDITABLE_BYTES, GitAction,
+    HISTORY_PAGE, LINKS_LIMIT, LinksKind, git_notice, parse_artifacts, parse_blob_meta,
+    parse_branches, parse_diff, parse_file, parse_file_saved, parse_find_patch, parse_git,
+    parse_history, parse_issues, parse_note, parse_notes, parse_pulls, parse_search, parse_tree,
+    parse_turns, publish_prompt,
 };
 use crate::machines_rpc::{
     MachineAction, MachineOutcome, NetworkStatus, parse_network_changed, parse_outcome,
@@ -4475,6 +4476,27 @@ impl Client<'_> {
     /// session stands); transport loss ends the session and
     /// `session` posts the connection-lost settle.
     fn run_dock(&mut self, fetch: DockFetch) -> Result<(), End> {
+        if matches!(fetch, DockFetch::DiffBlob { .. }) {
+            // HTTP blob on its own thread like an image
+            // fetch: a slow blob must not stall the WS
+            // event loop. It settles as a dock event
+            // either way (unavailable/error words inside).
+            let endpoint = self.endpoint.clone();
+            let events = self.events.clone();
+            let waker = self.waker.clone();
+            std::thread::spawn(move || {
+                let result = Ok(fetch_diff_blob(&endpoint, &fetch));
+                let _ = emit(
+                    &events,
+                    &waker,
+                    Event::Dock {
+                        fetch: Box::new(fetch),
+                        result,
+                    },
+                );
+            });
+            return Ok(());
+        }
         self.dock_in_flight = Some(fetch.clone());
         let result = self.dock_call(&fetch);
         self.dock_in_flight = None;
@@ -4532,17 +4554,19 @@ impl Client<'_> {
                     Ok(result) => parse_turns(&result),
                     Err(_) => Vec::new(),
                 };
-                let (files, base) = match files {
-                    Ok((files, base)) => (Ok(files), base),
-                    Err(reason) => (Err(reason), None),
+                let (files, base, range) = match files {
+                    Ok((files, base, range)) => (Ok(files), base, range),
+                    Err(reason) => (Err(reason), None, None),
                 };
                 Ok(DockData::Changes(Box::new(ChangesData {
                     git,
                     files,
                     base,
                     turns,
+                    range,
                 })))
             }
+            DockFetch::DiffBlob { .. } => Ok(fetch_diff_blob(&self.endpoint, fetch)),
             DockFetch::Branches { project_id } => self
                 .call_rpc(
                     "git.branches",
@@ -4568,7 +4592,7 @@ impl Client<'_> {
                 )?
                 .map(|result| {
                     let (patch, truncated) = parse_find_patch(&result);
-                    let (files, _) = parse_diff(&result);
+                    let (files, ..) = parse_diff(&result);
                     DockData::CopyPatch {
                         patch,
                         truncated,
@@ -5044,6 +5068,111 @@ fn upload_asset(endpoint: &Endpoint, req: &UploadRequest) -> Result<AssetRow, St
     request.extend_from_slice(&req.bytes);
     let raw = http_exchange(&target, "upload", &request)?;
     parse_asset_response(&raw)
+}
+
+/// `GET /threads/{id}/diff-blob?rev&path[&repo][&meta]`
+/// on the daemon origin (v1 `diffBlobUrl` through
+/// `threadClientOrNull`): Markdown legs read the document
+/// text, binary legs the meta JSON. Every failure settles
+/// in v1's own words — Markdown unavailable, binary side
+/// error — never a dock error line. The dock carries no
+/// machine id, so like its RPC legs this rides the local
+/// daemon origin; a remote thread's blob settles
+/// unavailable/error until the dock learns its machine.
+fn fetch_diff_blob(endpoint: &Endpoint, fetch: &DockFetch) -> DockData {
+    let DockFetch::DiffBlob {
+        thread_id,
+        want,
+        rev,
+        blob_path,
+        repo,
+        ..
+    } = fetch
+    else {
+        return DockData::DiffBlob {
+            want: BlobWant::Markdown,
+            outcome: BlobOutcome::Markdown(None),
+        };
+    };
+    let meta = *want != BlobWant::Markdown;
+    let mut route = format!(
+        "/threads/{}/diff-blob?rev={}&path={}",
+        percent_encode(thread_id),
+        percent_encode(rev),
+        percent_encode(blob_path)
+    );
+    if let Some(repo) = repo {
+        route.push_str(&format!("&repo={}", percent_encode(repo)));
+    }
+    if meta {
+        route.push_str("&meta=true");
+    }
+    let answer = http_target(&endpoint.ws_url, &route).and_then(|target| {
+        let head = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            target.path, target.host_header, endpoint.token,
+        );
+        let raw = http_exchange(&target, "diff-blob", head.as_bytes())?;
+        parse_blob_response(&raw)
+    });
+    let outcome = match (want, answer) {
+        (BlobWant::Markdown, Ok((status, body))) if (200..300).contains(&status) => {
+            BlobOutcome::Markdown(Some(String::from_utf8_lossy(&body).into_owned()))
+        }
+        (BlobWant::Markdown, _) => BlobOutcome::Markdown(None),
+        (_, Ok((status, body))) if (200..300).contains(&status) => {
+            match serde_json::from_slice::<Value>(&body) {
+                Ok(value) => BlobOutcome::Binary(parse_blob_meta(&value)),
+                Err(_) => BlobOutcome::Binary(BlobSide::Error(format!(
+                    "Unable to inspect binary ({status})"
+                ))),
+            }
+        }
+        (_, Ok((status, _))) => BlobOutcome::Binary(BlobSide::Error(format!(
+            "Unable to inspect binary ({status})"
+        ))),
+        (_, Err(_)) => BlobOutcome::Binary(BlobSide::Error("Not connected to daemon".to_owned())),
+    };
+    DockData::DiffBlob {
+        want: *want,
+        outcome,
+    }
+}
+
+/// Parses a diff-blob response into (status, body):
+/// chunked decoded, a short body against
+/// `Content-Length` refused as malformed.
+fn parse_blob_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "diff-blob: malformed daemon response".to_owned())?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| "diff-blob: malformed daemon response".to_owned())?;
+    let mut body = &raw[split + 4..];
+    let chunked = head.lines().any(|line| {
+        line.to_ascii_lowercase().starts_with("transfer-encoding:") && line.contains("chunked")
+    });
+    let decoded;
+    if chunked {
+        decoded = decode_chunked(body)
+            .ok_or_else(|| "diff-blob: malformed daemon response".to_owned())?;
+        body = &decoded;
+    }
+    let declared = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())?
+    });
+    if declared.is_some_and(|declared| body.len() < declared) {
+        return Err("diff-blob: malformed daemon response".to_owned());
+    }
+    Ok((status, body.to_vec()))
 }
 
 /// `GET /exports/{id}` on the thread's machine (v1

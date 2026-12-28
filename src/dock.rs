@@ -26,16 +26,18 @@ use rune::{
 
 use crate::diff_comments::{self, DiffComment, LineKind, Side};
 use crate::dock_rpc::{
-    ArtifactRow, BASE_PAGE_SIZE, BranchRow, ChangeRow, ChangesData, CommitRow, DiffSettings,
-    DiffSource, DockData, DockFetch, EntryRow, FIND_FILE_CAP, FileData, FileVerb, FindLineKind,
-    FindMatch, GitAction, GitFileStatus, GitRow, LinksData, LinksKind, NoteDetail, NoteRow,
-    PatchRow, ReasonTone, SelectionClick, Truncated, TurnRow, base_matches, batch_verb_label,
-    commit_date, diff_file_open, discard_batch_warning, discard_warning, find_count_text,
-    find_in_visible_patches, git_write_blocker, hide_whitespace_only, hunk_patch, hunk_stageable,
-    next_file_selection, parse_patch_rows, patch_copy_verdict, prune_file_selection, relative_time,
-    repo_label, save_conflicted, save_convert_encoding, selected_batch_paths,
-    selection_blocker_line, set_all_diff_files_open, staging_blocker, title_from_text,
-    toggle_diff_file_open, whitespace_hidden_label,
+    ArtifactRow, BASE_PAGE_SIZE, BlobOutcome, BlobSide, BlobWant, BranchRow, ChangeRow,
+    ChangesData, CommitRow, DiffSettings, DiffSource, DockData, DockFetch, EntryRow, FIND_FILE_CAP,
+    FileData, FileVerb, FindLineKind, FindMatch, GitAction, GitFileStatus, GitRow, LinksData,
+    LinksKind, NoteDetail, NoteRow, PatchRow, ReasonTone, SelectionClick, Truncated, TurnRow,
+    base_matches, batch_verb_label, binary_status_label, commit_date, diff_file_open,
+    diff_range_for, discard_batch_warning, discard_warning, find_count_text,
+    find_in_visible_patches, format_byte_delta, format_bytes, format_hex_rows, git_write_blocker,
+    hide_whitespace_only, hunk_patch, hunk_stageable, next_file_selection, parse_hex,
+    parse_patch_rows, patch_copy_verdict, prune_file_selection, relative_time, repo_label,
+    save_conflicted, save_convert_encoding, selected_batch_paths, selection_blocker_line,
+    set_all_diff_files_open, staging_blocker, title_from_text, toggle_diff_file_open,
+    whitespace_hidden_label,
 };
 use crate::file_preview::{
     CellSelection, HtmlBlock, PreviewKind, SortDir, TABLE_PAGE_ROWS, parse_html_preview,
@@ -757,6 +759,42 @@ struct DiffView {
     /// Files whose body the reader expanded past the
     /// 600-row cap (v1 WordUnifiedDiff show-all).
     show_all: Vec<String>,
+    /// Rich-Markdown/binary blob previews by card (v1
+    /// `MarkdownDiff`/`BinaryDiff` load state), keyed by
+    /// the range they were read at.
+    blobs: Vec<BlobEntry>,
+    /// Markdown cards switched to Source (v1 per-file
+    /// `markdownView`; Preview is the default).
+    markdown_source: Vec<String>,
+}
+
+/// One card's blob preview at one commit range.
+struct BlobEntry {
+    path: String,
+    from: String,
+    to: String,
+    card: BlobCard,
+}
+
+/// Blob preview state for one card.
+enum BlobCard {
+    /// Rich Markdown document (v1 `MarkdownDiff`).
+    Markdown(BlobLoad),
+    /// Binary sides (v1 `BinaryDiff` meta view; the
+    /// image side-by-side/overlay compare is owed, so
+    /// raster files paint meta too). `None` = loading.
+    Binary {
+        before: Option<BlobSide>,
+        after: Option<BlobSide>,
+        show_hex: bool,
+    },
+}
+
+/// Rich-Markdown load state.
+enum BlobLoad {
+    Loading,
+    Ready(String),
+    Unavailable,
 }
 
 pub struct Dock {
@@ -2885,6 +2923,41 @@ impl Dock {
                 }
             }
             (
+                DockFetch::DiffBlob {
+                    thread_id, path, ..
+                },
+                Ok(DockData::DiffBlob { want, outcome }),
+            ) if *thread_id == self.thread_id => {
+                for entry in &mut self.diff_view.blobs {
+                    if entry.path != *path {
+                        continue;
+                    }
+                    match (&mut entry.card, want, &outcome) {
+                        (
+                            BlobCard::Markdown(load),
+                            BlobWant::Markdown,
+                            BlobOutcome::Markdown(source),
+                        ) => {
+                            *load = match source {
+                                Some(source) => BlobLoad::Ready(source.clone()),
+                                None => BlobLoad::Unavailable,
+                            };
+                        }
+                        (
+                            BlobCard::Binary { before, .. },
+                            BlobWant::BinaryBefore,
+                            BlobOutcome::Binary(side),
+                        ) => *before = Some(side.clone()),
+                        (
+                            BlobCard::Binary { after, .. },
+                            BlobWant::BinaryAfter,
+                            BlobOutcome::Binary(side),
+                        ) => *after = Some(side.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            (
                 DockFetch::History {
                     thread_id,
                     query,
@@ -3471,6 +3544,8 @@ impl Dock {
             self.diff_view.key = Some(key);
             self.diff_view.patches.clear();
             self.diff_view.show_all.clear();
+            self.diff_view.blobs.clear();
+            self.diff_view.markdown_source.clear();
         }
         let wanted: Vec<String> = self
             .diff_tab_files()
@@ -3488,6 +3563,146 @@ impl Dock {
                 source: source.clone(),
                 path,
             });
+        }
+        self.queue_diff_blobs();
+    }
+
+    /// Load blob previews for open cards that lack one
+    /// at the current range (v1 `MarkdownDiff` /
+    /// `BinaryDiff` effects): a Markdown card in Preview
+    /// reads its document at the after revision (the
+    /// last version when deleted), a binary card reads
+    /// both sides' meta (the added/deleted side is
+    /// missing without a fetch). No range: Markdown
+    /// settles unavailable, binary keeps v1's plain
+    /// "Binary file changed" line.
+    fn queue_diff_blobs(&mut self) {
+        let range = self.changes.data().and_then(|data| data.range.clone());
+        let files: Vec<ChangeRow> = self
+            .diff_tab_files()
+            .into_iter()
+            .filter(|file| self.diff_card_open(file))
+            .cloned()
+            .collect();
+        for file in files {
+            let rich = !file.binary
+                && self.diff_settings.rich_markdown
+                && preview_kind(&file.path) == Some(PreviewKind::Markdown)
+                && !self.diff_view.markdown_source.contains(&file.path);
+            if !file.binary && !rich {
+                continue;
+            }
+            let Some((from, to)) = diff_range_for(range.as_ref(), file.repo.as_deref()) else {
+                if rich
+                    && !self
+                        .diff_view
+                        .blobs
+                        .iter()
+                        .any(|entry| entry.path == file.path)
+                {
+                    self.diff_view.blobs.push(BlobEntry {
+                        path: file.path,
+                        from: String::new(),
+                        to: String::new(),
+                        card: BlobCard::Markdown(BlobLoad::Unavailable),
+                    });
+                }
+                continue;
+            };
+            if self
+                .diff_view
+                .blobs
+                .iter()
+                .any(|entry| entry.path == file.path && entry.from == from && entry.to == to)
+            {
+                continue;
+            }
+            self.diff_view.blobs.retain(|entry| entry.path != file.path);
+            if rich {
+                let deleted = file.status == "deleted";
+                self.diff_view.blobs.push(BlobEntry {
+                    path: file.path.clone(),
+                    from: from.clone(),
+                    to: to.clone(),
+                    card: BlobCard::Markdown(BlobLoad::Loading),
+                });
+                self.queue(DockFetch::DiffBlob {
+                    thread_id: self.thread_id.clone(),
+                    path: file.path.clone(),
+                    want: BlobWant::Markdown,
+                    rev: if deleted { from } else { to },
+                    blob_path: if deleted {
+                        file.old_path.clone().unwrap_or_else(|| file.path.clone())
+                    } else {
+                        file.path.clone()
+                    },
+                    repo: file.repo,
+                });
+            } else {
+                let before = (file.status == "added").then_some(BlobSide::Missing);
+                let after = (file.status == "deleted").then_some(BlobSide::Missing);
+                self.diff_view.blobs.push(BlobEntry {
+                    path: file.path.clone(),
+                    from: from.clone(),
+                    to: to.clone(),
+                    card: BlobCard::Binary {
+                        before: before.clone(),
+                        after: after.clone(),
+                        show_hex: false,
+                    },
+                });
+                if before.is_none() {
+                    self.queue(DockFetch::DiffBlob {
+                        thread_id: self.thread_id.clone(),
+                        path: file.path.clone(),
+                        want: BlobWant::BinaryBefore,
+                        rev: from,
+                        blob_path: file.old_path.clone().unwrap_or_else(|| file.path.clone()),
+                        repo: file.repo.clone(),
+                    });
+                }
+                if after.is_none() {
+                    self.queue(DockFetch::DiffBlob {
+                        thread_id: self.thread_id.clone(),
+                        path: file.path.clone(),
+                        want: BlobWant::BinaryAfter,
+                        rev: to,
+                        blob_path: file.path.clone(),
+                        repo: file.repo,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Switch one Markdown card Preview/Source (v1
+    /// `markdownView` segmented), loading the document
+    /// when Preview first shows.
+    fn set_markdown_source(&mut self, path: &str, source: On) {
+        if source == On::Yes {
+            if !self
+                .diff_view
+                .markdown_source
+                .iter()
+                .any(|kept| kept == path)
+            {
+                self.diff_view.markdown_source.push(path.to_owned());
+            }
+        } else {
+            self.diff_view.markdown_source.retain(|kept| kept != path);
+            self.queue_diff_patches();
+        }
+    }
+
+    /// Toggle one binary card's header hex (v1
+    /// `showHex` Inspect/Hide header).
+    fn toggle_binary_hex(&mut self, path: &str) {
+        for entry in &mut self.diff_view.blobs {
+            if entry.path == path
+                && let BlobCard::Binary { show_hex, .. } = &mut entry.card
+            {
+                *show_hex = !*show_hex;
+            }
         }
     }
 
@@ -4086,6 +4301,9 @@ impl Dock {
         }
         self.diff_settings = next;
         self.save_diff_settings();
+        // Rich Markdown turned on: open cards load their
+        // documents now (v1 effect on the setting).
+        self.queue_diff_patches();
     }
 
     /// Onboarding default-layout pick (v1 StyleScene
@@ -4789,7 +5007,7 @@ fn segmented(
     pad_x: f32,
     tone: Tone,
     t: Tokens,
-    on_pick: impl Fn(&mut State, usize) + Copy + 'static,
+    on_pick: impl Fn(&mut State, usize) + Clone + 'static,
 ) -> El {
     let neutral = tone == Tone::Neutral;
     let mut track = row()
@@ -4844,10 +5062,11 @@ fn segmented(
         if active && neutral {
             segment = segment.shadow(1.0, 2.0, Color::BLACK.alpha(0.08));
         }
+        let pick = on_pick.clone();
         track = track.child(
             segment
                 .hover(t.wash(0.05))
-                .on_press(move |s: &mut State| on_pick(s, i))
+                .on_press(move |s: &mut State| pick(s, i))
                 .child(label(
                     option,
                     12.0,
@@ -6757,7 +6976,7 @@ fn comment_card_chrome(key: String, t: Tokens) -> El {
 
 /// One file's queued comments + editor / Comment button
 /// (v1 `DiffCommentCards` + `DiffCommentEditor`).
-fn comment_section(dock: &Dock, path: &str, t: Tokens) -> El {
+fn comment_section(dock: &Dock, path: &str, start: On, t: Tokens) -> El {
     let mut section = col()
         .key(format!("diff-comments-{path}"))
         .mx(6.0)
@@ -6778,7 +6997,7 @@ fn comment_section(dock: &Dock, path: &str, t: Tokens) -> El {
         .is_some_and(|draft| draft.path == path)
     {
         section = section.child(comment_editor(dock, t));
-    } else {
+    } else if start == On::Yes {
         let owned = path.to_owned();
         let starting = dock.comment_pending_start.as_deref() == Some(path);
         section = section.child(
@@ -7940,7 +8159,7 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                 // so they sit under the file row instead.
                 // Binary files carry no comment surface (v1).
                 if !change.binary {
-                    list = list.child(comment_section(dock, &change.path, t));
+                    list = list.child(comment_section(dock, &change.path, On::Yes, t));
                 }
             }
             pane.child(
@@ -7988,9 +8207,8 @@ const DIFF_ROW_CAP: usize = 600;
 /// strip, filter/find, then every changed file as an
 /// expandable patch card. A focused tab (`diff:<path>`)
 /// holds only its file and paints no strip/filter/find
-/// (v1 `!path` guards). Split layout, rich-markdown and
-/// binary previews stay owed; the unified body is the
-/// v1 default layout.
+/// (v1 `!path` guards). Rich-Markdown and binary-meta
+/// previews paint in the cards; image compare is owed.
 fn diff_pane(dock: &Dock, t: Tokens) -> El {
     if dock.thread_id.is_empty() {
         return dock_empty(
@@ -8289,8 +8507,42 @@ fn diff_file_card(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
     if !open {
         return card;
     }
+    // Rich Markdown (v1 FileDiff): a Markdown card opens
+    // as its rendered document, Source keeps the patch
+    // and line comments; the display-menu toggle turns
+    // the preview off everywhere.
+    let rich = !file.binary
+        && dock.diff_settings.rich_markdown
+        && preview_kind(&file.path) == Some(PreviewKind::Markdown);
+    let show_preview = rich && !dock.diff_view.markdown_source.contains(&file.path);
+    if rich {
+        let owned = file.path.clone();
+        card = card.child(row().items_center().px(10.0).pt(6.0).child(segmented(
+            &format!("markdown-diff-view-{}", file.path),
+            &["Preview", "Source"],
+            usize::from(!show_preview),
+            7.3,
+            Tone::Neutral,
+            t,
+            move |s: &mut State, i: usize| {
+                s.dock.set_markdown_source(&owned, On::from(i == 1));
+            },
+        )));
+    }
     if file.binary {
-        return card.child(label("Binary file changed.", 11.0, 400.0, t.dim(0.62)).padding(12.0));
+        return card.child(binary_diff_body(dock, file, t));
+    }
+    if show_preview {
+        card = card.child(markdown_diff_body(dock, file, t));
+        // Queued comments still show in Preview; the
+        // Comment start row is Source-only (v1).
+        let ready = dock.diff_view.patches.iter().any(|(kept, state)| {
+            kept == &file.path && matches!(state, DiffPatchState::Ready { .. })
+        });
+        if ready {
+            card = card.child(comment_section(dock, &file.path, On::No, t));
+        }
+        return card;
     }
     let state = dock
         .diff_view
@@ -8361,10 +8613,282 @@ fn diff_file_card(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
                     .wrap(),
                 );
             }
-            card = card.child(comment_section(dock, &file.path, t));
+            card = card.child(comment_section(dock, &file.path, On::Yes, t));
         }
     }
     card
+}
+
+/// Rich-Markdown card body (v1 `MarkdownDiff`): the
+/// rendered document at the after revision, the last
+/// version for a deleted file; a preview that cannot
+/// load says so and leaves Source as the way in.
+fn markdown_diff_body(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
+    let load = dock
+        .diff_view
+        .blobs
+        .iter()
+        .find(|entry| entry.path == file.path)
+        .and_then(|entry| match &entry.card {
+            BlobCard::Markdown(load) => Some(load),
+            BlobCard::Binary { .. } => None,
+        });
+    match load {
+        None | Some(BlobLoad::Loading) => {
+            loading_lines(&format!("dock-markdown-loading-{}", file.path), t)
+        }
+        Some(BlobLoad::Unavailable) => label(
+            "Preview unavailable. Switch to Source to see the diff.",
+            11.0,
+            400.0,
+            t.dim(0.62),
+        )
+        .padding(12.0)
+        .wrap(),
+        Some(BlobLoad::Ready(source)) => {
+            let mut body = col()
+                .key(format!("dock-markdown-diff-{}", file.path))
+                .gap(4.0)
+                .px(12.0)
+                .py(8.0);
+            if file.status == "deleted" {
+                body = body.child(label(
+                    "Deleted file. Showing the last version.",
+                    11.0,
+                    400.0,
+                    t.dim(0.45),
+                ));
+            }
+            if source.trim().is_empty() {
+                body.child(label("This file is empty.", 11.0, 400.0, t.dim(0.62)))
+            } else {
+                body.child(crate::transcript::markdown_el(
+                    &format!("dock-markdown-doc-{}", file.path),
+                    source,
+                    t,
+                ))
+            }
+        }
+    }
+}
+
+/// Binary card body (v1 `BinaryDiff` meta view): status
+/// pill, detected kind, size + delta, short blob ids,
+/// expandable header hex. No range reads v1's plain
+/// line; the image side-by-side/overlay compare is
+/// owed, so raster files paint meta too.
+fn binary_diff_body(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
+    let entry = dock
+        .diff_view
+        .blobs
+        .iter()
+        .find(|entry| entry.path == file.path);
+    let Some(BlobEntry {
+        card:
+            BlobCard::Binary {
+                before,
+                after,
+                show_hex,
+            },
+        ..
+    }) = entry
+    else {
+        return label("Binary file changed", 11.0, 400.0, t.dim(0.62)).padding(12.0);
+    };
+    let (Some(before), Some(after)) = (before, after) else {
+        return loading_lines(&format!("dock-binary-loading-{}", file.path), t);
+    };
+    fn meta(side: &BlobSide) -> Option<(&String, u64, &Option<String>, &String)> {
+        match side {
+            BlobSide::Meta {
+                label,
+                size,
+                oid,
+                header_hex,
+            } => Some((label, *size, oid, header_hex)),
+            BlobSide::Missing | BlobSide::Error(_) => None,
+        }
+    }
+    let before_meta = meta(before);
+    let after_meta = meta(after);
+    if let BlobSide::Error(message) = before
+        && after_meta.is_none()
+    {
+        return label(
+            &format!("Binary file changed \u{00b7} {message}"),
+            11.0,
+            400.0,
+            t.dim(0.62),
+        )
+        .padding(12.0)
+        .wrap();
+    }
+    if let BlobSide::Error(message) = after
+        && before_meta.is_none()
+    {
+        return label(
+            &format!("Binary file changed \u{00b7} {message}"),
+            11.0,
+            400.0,
+            t.dim(0.62),
+        )
+        .padding(12.0)
+        .wrap();
+    }
+    let (green, red) = stat_ink(t);
+    let badge = match file.status.as_str() {
+        "added" => green,
+        "deleted" => red,
+        _ => t.dim(0.62),
+    };
+    let kind = after_meta
+        .map(|(label, ..)| label.as_str())
+        .or_else(|| before_meta.map(|(label, ..)| label.as_str()))
+        .unwrap_or("Binary file");
+    let mut head = row()
+        .items_center()
+        .gap(8.0)
+        .child(
+            row()
+                .px(6.0)
+                .py(1.0)
+                .radius(999.0)
+                .fill(badge.alpha(0.14))
+                .child(label(binary_status_label(&file.status), 10.0, 600.0, badge)),
+        )
+        .child(label(kind, 11.0, 500.0, t.dim(0.62)));
+    let size_summary = match (before_meta, after_meta) {
+        (Some((_, before_size, ..)), Some((_, after_size, ..))) => Some(format!(
+            "{} \u{2192} {}",
+            format_bytes(before_size),
+            format_bytes(after_size)
+        )),
+        (None, Some((_, size, ..))) => Some(format_bytes(size)),
+        (Some((_, size, ..)), None) => Some(format!("{} deleted", format_bytes(size))),
+        (None, None) => None,
+    };
+    if let Some(summary) = size_summary {
+        head = head.child(label(&summary, 11.0, 400.0, t.dim(0.45)));
+    }
+    if let (Some((_, before_size, ..)), Some((_, after_size, ..))) = (before_meta, after_meta) {
+        let (delta, sign) = format_byte_delta(before_size, after_size);
+        let ink = match sign {
+            "add" => green,
+            "del" => red,
+            _ => t.dim(0.45),
+        };
+        head = head.child(label(&delta, 11.0, 400.0, ink));
+    }
+    let short = |side: Option<(&String, u64, &Option<String>, &String)>| {
+        side.and_then(|(_, _, oid, _)| {
+            oid.as_ref()
+                .map(|oid| oid.chars().take(7).collect::<String>())
+        })
+    };
+    let oid_label = match (short(before_meta), short(after_meta)) {
+        (Some(before), Some(after)) => Some(format!("{before} \u{2192} {after}")),
+        (before, after) => after.or(before),
+    };
+    if let Some(oid) = oid_label {
+        head = head.child(label(&oid, 11.0, 400.0, t.dim(0.45)).font(font(11.0, 400.0).mono()));
+    }
+    let before_bytes = before_meta.map_or_else(Vec::new, |(_, _, _, hex)| parse_hex(hex));
+    let after_bytes = after_meta.map_or_else(Vec::new, |(_, _, _, hex)| parse_hex(hex));
+    let has_hex = !before_bytes.is_empty() || !after_bytes.is_empty();
+    head = head.child(el().grow(1.0));
+    if has_hex {
+        let owned = file.path.clone();
+        head = head.child(button(
+            &format!("binary-hex-toggle-{}", file.path),
+            if *show_hex {
+                "Hide header"
+            } else {
+                "Inspect header"
+            },
+            t,
+            ButtonKind::Ghost,
+            move |s: &mut State| s.dock.toggle_binary_hex(&owned),
+        ));
+    }
+    let mut body = col()
+        .key(format!("dock-binary-diff-{}", file.path))
+        .gap(6.0)
+        .px(12.0)
+        .py(8.0)
+        .child(head);
+    if *show_hex && has_hex {
+        let mut panel = col()
+            .gap(6.0)
+            .padding(8.0)
+            .radius(6.0)
+            .border(1.0, t.wash(0.10))
+            .fill(t.wash(0.02));
+        if !before_bytes.is_empty() {
+            panel = panel.child(hex_dump_block(
+                if after_bytes.is_empty() {
+                    "Deleted header (first 64 bytes)"
+                } else {
+                    "Before (first 64 bytes)"
+                },
+                &before_bytes,
+                (!after_bytes.is_empty()).then_some(after_bytes.as_slice()),
+                red,
+                t,
+            ));
+        }
+        if !after_bytes.is_empty() {
+            panel = panel.child(hex_dump_block(
+                if before_bytes.is_empty() {
+                    "Added header (first 64 bytes)"
+                } else {
+                    "After (first 64 bytes)"
+                },
+                &after_bytes,
+                (!before_bytes.is_empty()).then_some(before_bytes.as_slice()),
+                green,
+                t,
+            ));
+        }
+        body = body.child(panel);
+    }
+    body
+}
+
+/// One header hex dump (v1 `HexDumpBlock`): offset,
+/// bytes with changed ones tinted, ASCII gutter.
+fn hex_dump_block(title: &str, bytes: &[u8], other: Option<&[u8]>, tint: Color, t: Tokens) -> El {
+    let mut block = col().gap(2.0).child(label(title, 10.0, 600.0, tint));
+    for row_data in format_hex_rows(bytes, other, 16) {
+        let mut line = row().items_center().gap(8.0).child(
+            label(&row_data.offset, 11.0, 400.0, t.dim(0.45))
+                .font(font(11.0, 400.0).mono())
+                .w(34.0),
+        );
+        let mut cells = row().items_center().gap(2.0);
+        for byte in &row_data.bytes {
+            let mut cell = label(
+                &byte.hex,
+                11.0,
+                400.0,
+                if byte.changed { tint } else { t.dim(0.62) },
+            )
+            .font(font(11.0, 400.0).mono())
+            .w(18.0)
+            .center()
+            .radius(2.0);
+            if byte.changed {
+                cell = cell.fill(tint.alpha(0.16));
+            }
+            cells = cells.child(cell);
+        }
+        line = line.child(cells).child(
+            label(&row_data.ascii, 11.0, 400.0, t.dim(0.45))
+                .font(font(11.0, 400.0).mono())
+                .ml(4.0),
+        );
+        block = block.child(line);
+    }
+    block
 }
 
 /// v1 `--color-background-elevated-secondary` at the
@@ -13589,6 +14113,7 @@ mod tests {
             generated,
             binary: false,
             status: "modified".into(),
+            repo: None,
         };
         dock.changes_key = Some(("t1".into(), DiffSource::Thread));
         dock.apply(
@@ -13598,6 +14123,7 @@ mod tests {
                 files: Ok(vec![row("src/a.ts", false), row("Cargo.lock", true)]),
                 base: None,
                 turns: Vec::new(),
+                range: None,
             }))),
         );
         dock.take_pending();
@@ -13669,6 +14195,132 @@ mod tests {
         dock.set_context("t2", "p2", "Other", "/work/other", Link::Online);
         assert!(!dock.tabs.contains(&Tab::Diff));
         assert!(dock.diff_view.focus.is_none());
+    }
+
+    #[test]
+    fn diff_cards_load_markdown_and_binary_blobs() {
+        // v1 MarkdownDiff/BinaryDiff: an open Markdown
+        // card reads its document at the after revision,
+        // a binary card both meta sides (added side
+        // missing without a fetch), Source stops the
+        // preview load, settles land per leg.
+        let mut dock = comment_dock();
+        dock.diff_settings.default_open = true;
+        let row = |path: &str, binary: bool, status: &str| ChangeRow {
+            path: path.into(),
+            old_path: None,
+            additions: 1,
+            deletions: 1,
+            generated: false,
+            binary,
+            status: status.into(),
+            repo: None,
+        };
+        dock.changes_key = Some(("t1".into(), DiffSource::Thread));
+        dock.apply(
+            &DockFetch::Changes {
+                thread_id: "t1".into(),
+                source: DiffSource::Thread,
+            },
+            Ok(DockData::Changes(Box::new(ChangesData {
+                git: Ok(GitRow::default()),
+                files: Ok(vec![
+                    row("README.md", false, "modified"),
+                    row("logo.png", true, "added"),
+                    row("data.db", true, "modified"),
+                ]),
+                base: None,
+                turns: Vec::new(),
+                range: Some(crate::dock_rpc::DiffRange {
+                    from: "aaa".into(),
+                    to: "bbb".into(),
+                    repos: Vec::new(),
+                }),
+            }))),
+        );
+        dock.take_pending();
+        dock.open_diff(None);
+        let pending = dock.take_pending();
+        let blobs: Vec<&DockFetch> = pending
+            .iter()
+            .filter(|fetch| matches!(fetch, DockFetch::DiffBlob { .. }))
+            .collect();
+        assert_eq!(blobs.len(), 4, "markdown + added-after + both db sides");
+        assert!(blobs.contains(&&DockFetch::DiffBlob {
+            thread_id: "t1".into(),
+            path: "README.md".into(),
+            want: BlobWant::Markdown,
+            rev: "bbb".into(),
+            blob_path: "README.md".into(),
+            repo: None,
+        }));
+        assert!(
+            !blobs.iter().any(|fetch| matches!(
+                fetch,
+                DockFetch::DiffBlob { path, want: BlobWant::BinaryBefore, .. } if path == "logo.png"
+            )),
+            "added before side never fetches"
+        );
+        // Settling the markdown leg readies the preview;
+        // Source then Preview does not refetch it.
+        let md_fetch = DockFetch::DiffBlob {
+            thread_id: "t1".into(),
+            path: "README.md".into(),
+            want: BlobWant::Markdown,
+            rev: "bbb".into(),
+            blob_path: "README.md".into(),
+            repo: None,
+        };
+        dock.apply(
+            &md_fetch,
+            Ok(DockData::DiffBlob {
+                want: BlobWant::Markdown,
+                outcome: BlobOutcome::Markdown(Some("# Hi".into())),
+            }),
+        );
+        assert!(matches!(
+            dock.diff_view.blobs[0].card,
+            BlobCard::Markdown(BlobLoad::Ready(_))
+        ));
+        dock.set_markdown_source("README.md", On::Yes);
+        dock.set_markdown_source("README.md", On::No);
+        assert!(dock.take_pending().is_empty(), "loaded preview stands");
+        // Binary sides settle independently; hex toggles.
+        let db_before = DockFetch::DiffBlob {
+            thread_id: "t1".into(),
+            path: "data.db".into(),
+            want: BlobWant::BinaryBefore,
+            rev: "aaa".into(),
+            blob_path: "data.db".into(),
+            repo: None,
+        };
+        dock.apply(
+            &db_before,
+            Ok(DockData::DiffBlob {
+                want: BlobWant::BinaryBefore,
+                outcome: BlobOutcome::Binary(BlobSide::Meta {
+                    label: "SQLite database".into(),
+                    size: 1000,
+                    oid: Some("abcdef123".into()),
+                    header_hex: "53514c".into(),
+                }),
+            }),
+        );
+        dock.toggle_binary_hex("data.db");
+        let entry = dock
+            .diff_view
+            .blobs
+            .iter()
+            .find(|entry| entry.path == "data.db")
+            .expect("db entry");
+        assert!(matches!(
+            &entry.card,
+            BlobCard::Binary {
+                before: Some(BlobSide::Meta { size: 1000, .. }),
+                after: None,
+                show_hex: true,
+            }
+        ));
     }
 
     #[test]
@@ -14048,6 +14700,7 @@ mod tests {
             generated: false,
             binary: false,
             status: "modified".into(),
+            repo: None,
         };
         dock.apply(
             &fetch,
@@ -14061,6 +14714,7 @@ mod tests {
                 files: Ok(vec![file("a.txt"), file("b.txt"), file("c.txt")]),
                 base: None,
                 turns: Vec::new(),
+                range: None,
             }))),
         );
         // Cmd-click a, Shift-click c: range of three.
@@ -14162,6 +14816,7 @@ mod tests {
             generated: false,
             binary,
             status: "modified".into(),
+            repo: None,
         };
         dock.apply(
             &DockFetch::Changes {
@@ -14177,6 +14832,7 @@ mod tests {
                 ]),
                 base: None,
                 turns: Vec::new(),
+                range: None,
             }))),
         );
         // Typing queues one patch load at a time (v1), text
@@ -14273,6 +14929,7 @@ mod tests {
                 files: Ok(Vec::new()),
                 base: None,
                 turns: Vec::new(),
+                range: None,
             }))),
         );
         assert!(dock.changes.data().is_none(), "stale settle dropped");
@@ -14293,6 +14950,7 @@ mod tests {
                 files: Ok(Vec::new()),
                 base: None,
                 turns: Vec::new(),
+                range: None,
             }))),
         );
         assert!(dock.changes.data().is_some());

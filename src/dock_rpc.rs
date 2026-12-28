@@ -405,6 +405,69 @@ pub enum DockFetch {
         /// Thread is running: queue instead of send.
         running: bool,
     },
+    /// One diff blob over HTTP (v1 `diffBlobUrl`:
+    /// `GET /threads/{id}/diff-blob?rev&path[&repo][&meta]`):
+    /// the rich-Markdown document at one revision, or one
+    /// binary side's metadata. `path` is the card key;
+    /// `blob_path` is the path at `rev` (old path for a
+    /// deleted/renamed before side).
+    DiffBlob {
+        /// Thread whose workspace is read.
+        thread_id: String,
+        /// Card path the blob belongs to.
+        path: String,
+        /// Which preview leg this is.
+        want: BlobWant,
+        /// Revision to read (`from`/`to` of the range).
+        rev: String,
+        /// Path at that revision.
+        blob_path: String,
+        /// Member repo for a group diff, when reported.
+        repo: Option<String>,
+    },
+}
+
+/// Which diff-blob leg a fetch carries (v1 `MarkdownDiff`
+/// vs `BinaryDiff` before/after sides).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlobWant {
+    /// Rendered Markdown document text.
+    Markdown,
+    /// Binary metadata before the change.
+    BinaryBefore,
+    /// Binary metadata after the change.
+    BinaryAfter,
+}
+
+/// One binary side as the meta route reports it (v1
+/// `BlobMetaSide` / missing / error).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlobSide {
+    /// Detected format, size, blob id, header bytes.
+    Meta {
+        /// Detected kind label (`json.kind`).
+        label: String,
+        /// Byte size.
+        size: u64,
+        /// Blob object id, when reported.
+        oid: Option<String>,
+        /// First header bytes as hex.
+        header_hex: String,
+    },
+    /// No blob at that revision (added/deleted side).
+    Missing,
+    /// The side could not be inspected (v1 words).
+    Error(String),
+}
+
+/// What one diff-blob fetch settled as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlobOutcome {
+    /// Markdown source; `None` = preview unavailable
+    /// (v1 `MarkdownDiff` unavailable arm).
+    Markdown(Option<String>),
+    /// One binary side.
+    Binary(BlobSide),
 }
 
 /// `git.status` subset the Environment section paints.
@@ -480,6 +543,45 @@ pub struct ChangeRow {
     /// v1 `FileChange.status`): hunk staging only
     /// applies to modified/added files.
     pub status: String,
+    /// Member repo in a group diff (v1 `FileChange.repo`);
+    /// picks the member range for diff blobs.
+    pub repo: Option<String>,
+}
+
+/// Commit range a diff compares (v1 `Diff.from`/`to` +
+/// group `repos`): the revisions diff blobs read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffRange {
+    /// Before revision.
+    pub from: String,
+    /// After revision.
+    pub to: String,
+    /// Per-member ranges in a group diff.
+    pub repos: Vec<RepoRange>,
+}
+
+/// One member repo's range in a group diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoRange {
+    /// Member repo name (`FileChange.repo` matches it).
+    pub repo: String,
+    /// Before revision.
+    pub from: String,
+    /// After revision.
+    pub to: String,
+}
+
+/// Range for one file (v1 `diffRangeFor`): the member
+/// range when the file names a repo the group reports,
+/// else the root range; no range, no blob preview.
+pub fn diff_range_for(range: Option<&DiffRange>, repo: Option<&str>) -> Option<(String, String)> {
+    let range = range?;
+    if let Some(repo) = repo
+        && let Some(member) = range.repos.iter().find(|member| member.repo == repo)
+    {
+        return Some((member.from.clone(), member.to.clone()));
+    }
+    Some((range.from.clone(), range.to.clone()))
 }
 
 /// One branch base candidate (v1 `BranchInfo` subset the
@@ -540,6 +642,9 @@ pub struct ChangesData {
     pub base: Option<String>,
     /// Turn checkpoints (empty when none/error: v1 ignores).
     pub turns: Vec<TurnRow>,
+    /// Commit range the diff compares, when reported:
+    /// rich-Markdown/binary previews read blobs at it.
+    pub range: Option<DiffRange>,
 }
 
 /// One commit-history row (`git.log` `GitLogEntry` subset).
@@ -791,6 +896,13 @@ pub enum DockData {
         /// The daemon cut the patch short; the tab says so
         /// under the body (v1 FileDiff).
         truncated: Truncated,
+    },
+    /// One diff blob leg (rich Markdown / binary meta).
+    DiffBlob {
+        /// Which leg settled.
+        want: BlobWant,
+        /// Source text or binary side.
+        outcome: BlobOutcome,
     },
     /// Branch base candidates (`git.branches`).
     Branches(Vec<BranchRow>),
@@ -2005,9 +2117,10 @@ pub fn parse_git(result: &Value) -> GitRow {
     }
 }
 
-/// Parses `threads.diff` into (files, resolved base).
-/// Generated files sort last (v1 `orderFilesGeneratedLast`).
-pub fn parse_diff(result: &Value) -> (Vec<ChangeRow>, Option<String>) {
+/// Parses `threads.diff` into (files, resolved base,
+/// commit range). Generated files sort last (v1
+/// `orderFilesGeneratedLast`).
+pub fn parse_diff(result: &Value) -> (Vec<ChangeRow>, Option<String>, Option<DiffRange>) {
     let mut files: Vec<ChangeRow> = result
         .get("files")
         .and_then(Value::as_array)
@@ -2022,12 +2135,203 @@ pub fn parse_diff(result: &Value) -> (Vec<ChangeRow>, Option<String>) {
                     generated: bool_field(row, "generated"),
                     binary: bool_field(row, "binary"),
                     status: str_field(row, "status").to_owned(),
+                    repo: opt_str(row, "repo"),
                 })
                 .collect()
         })
         .unwrap_or_default();
     files.sort_by_key(|file| file.generated);
-    (files, opt_str(result, "base"))
+    let range = match (opt_str(result, "from"), opt_str(result, "to")) {
+        (Some(from), Some(to)) if !from.is_empty() && !to.is_empty() => Some(DiffRange {
+            from,
+            to,
+            repos: result
+                .get("repos")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| {
+                            Some(RepoRange {
+                                repo: opt_str(row, "repo")?,
+                                from: opt_str(row, "from")?,
+                                to: opt_str(row, "to")?,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }),
+        _ => None,
+    };
+    (files, opt_str(result, "base"), range)
+}
+
+/// Raster image path the native viewer decodes (v1
+/// `isImageFilePath`): image diffs still paint the meta
+/// view here; side-by-side/overlay compare is owed.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "image compare owed; exercised by tests, paints meta meanwhile"
+    )
+)]
+pub fn is_image_file_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// Human-readable byte size (v1 `formatBytes`).
+pub fn format_bytes(bytes: u64) -> String {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "byte counts for a label; f64 exact past any file size shown"
+    )]
+    let value = bytes as f64;
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    if bytes < 1024 * 1024 {
+        let kb = value / 1024.0;
+        return if bytes < 10 * 1024 {
+            format!("{kb:.1} KB")
+        } else {
+            format!("{kb:.0} KB")
+        };
+    }
+    if bytes < 1024 * 1024 * 1024 {
+        let mb = value / (1024.0 * 1024.0);
+        return if bytes < 10 * 1024 * 1024 {
+            format!("{mb:.1} MB")
+        } else {
+            format!("{mb:.0} MB")
+        };
+    }
+    format!("{:.1} GB", value / (1024.0 * 1024.0 * 1024.0))
+}
+
+/// Byte-size delta label + sign (v1 `formatByteDelta`):
+/// sign is `add`/`del`/`same` for the ink pick.
+pub fn format_byte_delta(before: u64, after: u64) -> (String, &'static str) {
+    if before == after {
+        return ("same size".to_owned(), "same");
+    }
+    let (sign, prefix, diff) = if after > before {
+        ("add", "+", after - before)
+    } else {
+        ("del", "\u{2212}", before - after)
+    };
+    let pct = if before > 0 {
+        #[expect(clippy::cast_precision_loss, reason = "percent label from byte counts")]
+        let pct = (diff as f64 / before as f64 * 100.0).round();
+        format!(" ({prefix}{pct:.0}%)")
+    } else {
+        String::new()
+    };
+    (format!("{prefix}{}{pct}", format_bytes(diff)), sign)
+}
+
+/// Parse a hex string into bytes (v1 `parseHex`): odd or
+/// blank reads empty, a bad pair reads zero.
+pub fn parse_hex(hex: &str) -> Vec<u8> {
+    let clean = hex.trim();
+    if clean.is_empty() || !clean.len().is_multiple_of(2) {
+        return Vec::new();
+    }
+    clean
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .and_then(|text| u8::from_str_radix(text, 16).ok())
+                .unwrap_or(0)
+        })
+        .collect()
+}
+
+/// One hex-dump byte (v1 `HexDiffByte`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HexByte {
+    /// Two-digit lowercase hex.
+    pub hex: String,
+    /// Differs from the other side at this offset.
+    pub changed: bool,
+}
+
+/// One hex-dump row (v1 `HexDiffRow`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HexRow {
+    /// Four-digit hex offset.
+    pub offset: String,
+    /// Bytes in the row.
+    pub bytes: Vec<HexByte>,
+    /// Printable ASCII, `.` elsewhere.
+    pub ascii: String,
+}
+
+/// Fixed-width hex + ASCII rows flagging bytes that
+/// differ from `other` (v1 `formatHexRows`).
+pub fn format_hex_rows(bytes: &[u8], other: Option<&[u8]>, row_width: usize) -> Vec<HexRow> {
+    bytes
+        .chunks(row_width.max(1))
+        .enumerate()
+        .map(|(index, slice)| {
+            let offset = index * row_width.max(1);
+            let mut ascii = String::new();
+            let row_bytes = slice
+                .iter()
+                .enumerate()
+                .map(|(i, value)| {
+                    ascii.push(if (0x20..=0x7e).contains(value) {
+                        char::from(*value)
+                    } else {
+                        '.'
+                    });
+                    HexByte {
+                        hex: format!("{value:02x}"),
+                        changed: other.is_some_and(|other| {
+                            other.get(offset + i).is_none_or(|kept| kept != value)
+                        }),
+                    }
+                })
+                .collect();
+            HexRow {
+                offset: format!("{offset:04x}"),
+                bytes: row_bytes,
+                ascii,
+            }
+        })
+        .collect()
+}
+
+/// Short status pill label (v1 `binaryStatusLabel`).
+pub fn binary_status_label(status: &str) -> &'static str {
+    match status {
+        "added" => "Added",
+        "deleted" => "Deleted",
+        "renamed" => "Renamed",
+        "copied" => "Copied",
+        "type_changed" => "Type changed",
+        _ => "Modified",
+    }
+}
+
+/// Parses one binary meta answer (v1 `fetchMetaSide`):
+/// `exists:false` is the missing side, anything else
+/// reads kind/size/oid/header with v1 defaults.
+pub fn parse_blob_meta(result: &Value) -> BlobSide {
+    if result.get("exists").and_then(Value::as_bool) == Some(false) {
+        return BlobSide::Missing;
+    }
+    BlobSide::Meta {
+        label: opt_str(result, "kind").unwrap_or_else(|| "Binary file".to_owned()),
+        size: u64_field(result, "size"),
+        oid: opt_str(result, "oid"),
+        header_hex: str_field(result, "header_hex").to_owned(),
+    }
 }
 
 /// One git stash entry (v1 9f61367 `GitStash`, newest
@@ -3080,7 +3384,7 @@ mod tests {
             repo_label("git@github.com:efrizalde/alpha-service.git"),
             "efrizalde/alpha-service"
         );
-        let (files, _) = parse_diff(&json!({"files": [
+        let (files, ..) = parse_diff(&json!({"files": [
             {"path": "Cargo.lock", "additions": 12, "deletions": 12,
              "generated": true},
             {"path": "src/payments/webhook.rs", "additions": 42,
@@ -3577,6 +3881,7 @@ mod tests {
             generated: false,
             binary,
             status: status.into(),
+            repo: None,
         };
         assert!(hunk_stageable(&row("modified", false, None)));
         assert!(hunk_stageable(&row("added", false, None)));
@@ -3785,6 +4090,88 @@ mod tests {
         assert_eq!(
             git_write_blocker(Some(&git)).as_deref(),
             Some("1 file has merge conflicts. Resolve them first.")
+        );
+    }
+
+    #[test]
+    fn binary_diff_info_matches_v1() {
+        // v1 binaryDiffInfo.test.ts cases (image fit is
+        // owed with the compare view).
+        assert!(is_image_file_path("a/b/shot.png"));
+        assert!(is_image_file_path("photo.JPEG"));
+        assert!(is_image_file_path("anim.webp"));
+        assert!(is_image_file_path("icon.avif"));
+        assert!(!is_image_file_path("cache/{6AF}.db"));
+        assert!(!is_image_file_path("diagram.svg"));
+        let range = DiffRange {
+            from: "root-from".into(),
+            to: "root-to".into(),
+            repos: vec![RepoRange {
+                repo: "api".into(),
+                from: "api-from".into(),
+                to: "api-to".into(),
+            }],
+        };
+        assert_eq!(
+            diff_range_for(Some(&range), Some("api")),
+            Some(("api-from".into(), "api-to".into()))
+        );
+        assert_eq!(
+            diff_range_for(Some(&range), None),
+            Some(("root-from".into(), "root-to".into()))
+        );
+        assert_eq!(diff_range_for(None, None), None);
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KB");
+        assert_eq!(format_bytes(24 * 1024), "24 KB");
+        assert_eq!(format_bytes(2_621_440), "2.5 MB");
+        assert_eq!(format_byte_delta(1024, 1024), ("same size".into(), "same"));
+        assert_eq!(
+            format_byte_delta(1000, 1250),
+            ("+250 B (+25%)".into(), "add")
+        );
+        assert_eq!(
+            format_byte_delta(1000, 500),
+            ("\u{2212}500 B (\u{2212}50%)".into(), "del")
+        );
+        let before = parse_hex("53514c6974650001");
+        let after = parse_hex("53514c6974650002");
+        let rows = format_hex_rows(&before, Some(&after), 8);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].offset, "0000");
+        assert_eq!(rows[0].ascii, "SQLite..");
+        assert!(!rows[0].bytes[0].changed);
+        assert!(rows[0].bytes[7].changed);
+        assert_eq!(binary_status_label("added"), "Added");
+        assert_eq!(binary_status_label("deleted"), "Deleted");
+        assert_eq!(binary_status_label("renamed"), "Renamed");
+        assert_eq!(binary_status_label("modified"), "Modified");
+        // Range + repo parse off threads.diff; meta parse
+        // defaults like v1 fetchMetaSide.
+        let (files, _, range) = parse_diff(&json!({
+            "from": "aaa", "to": "bbb",
+            "repos": [{"repo": "api", "from": "a1", "to": "b1"}],
+            "files": [{"path": "logo.png", "binary": true,
+                       "status": "modified", "repo": "api"}],
+        }));
+        assert_eq!(files[0].repo.as_deref(), Some("api"));
+        assert_eq!(
+            diff_range_for(range.as_ref(), files[0].repo.as_deref()),
+            Some(("a1".into(), "b1".into()))
+        );
+        assert_eq!(
+            parse_blob_meta(&json!({"exists": false})),
+            BlobSide::Missing
+        );
+        assert_eq!(
+            parse_blob_meta(&json!({"exists": true, "size": 42})),
+            BlobSide::Meta {
+                label: "Binary file".into(),
+                size: 42,
+                oid: None,
+                header_hex: String::new(),
+            }
         );
     }
 }
