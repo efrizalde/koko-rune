@@ -1870,15 +1870,20 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                 .child(icon(&UNDO_ARROW, 13.0).color(t.dim(0.55)))
                 .child(
                     row()
-                        // Ref pill x1056-1112 y389-412:
-                        // h24, px9 (px14/h26 overpainted
-                        // the header band by ~9px a side).
+                        // Ref pill x575-631 y389-412 in
+                        // the dock frames (h24); px9
+                        // painted x576-637 with ink
+                        // x586-628 y394-403 vs ref ink
+                        // x584-623 y396-404. px7 + label
+                        // mt1 lands the left edge and ink
+                        // start; the wider text advance
+                        // keeps ~2px on the right.
                         .h(24.0)
                         .items_center()
-                        .px(9.0)
+                        .px(7.0)
                         .radius(8.0)
                         .fill(t.wash(if t.dark { 0.078 } else { 0.05 }))
-                        .child(label("Review", 13.0, 400.0, t.text)),
+                        .child(label("Review", 13.0, 400.0, t.text).mt(1.0)),
                 )
                 .child(icon(&crate::CHEV_D, 12.0).color(t.dim(0.55))),
         );

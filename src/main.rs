@@ -7232,13 +7232,20 @@ fn rail(s: &State, t: Tokens) -> El {
             el().key("rail-plus")
                 .role("button")
                 .label("New space")
-                .size(36.0, 36.0)
-                .radius(10.0)
+                // Ref tile is 32x32 at x10 y325 (a29d4c6
+                // dock frames), not the destinations'
+                // 36x36: 36 at y327 overpainted a 2px
+                // ring on every side. mt(-2) closes the
+                // divider gap to the ref 12px; the plus
+                // ink is 10px (icon 13, not 17).
+                .size(32.0, 32.0)
+                .mt(-2.0)
+                .radius(9.0)
                 .center()
                 .fill(t.wash(0.06))
                 .hover(t.wash(0.08))
                 .on_press(|s: &mut State| rest::open_new_space(s))
-                .child(icon(&PLUS, 17.0).color(t.pack(0x0067_B0EC))),
+                .child(icon(&PLUS, 13.0).color(t.pack(0x0067_B0EC))),
         )
         .child(el().grow(1.0))
         .child(rail_usage(s, t))
@@ -10546,7 +10553,13 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             .color(t.text)
             .placeholder(
                 &placeholder,
-                if legacy { t.muted(0.4) } else { t.dim(0.36) },
+                // Ref placeholder core 165 dark / 116
+                // light on the pill fill = muted ink at
+                // full strength (alpha .58/.598);
+                // dim(0.36) painted 117/171, a step too
+                // faint in both themes (a29d4c6 dock +
+                // composer-draft refs).
+                if legacy { t.muted(0.4) } else { t.muted(1.0) },
             )
             .caret(
                 t.text,
@@ -10598,7 +10611,12 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     )
     .grow(1.0)
     .shrink()
-    .mb(if legacy { 0.0 } else { 5.0 });
+    // Ref editor ink sits 2px left and 1px below ours
+    // in the a29d4c6 dock/composer refs (placeholder
+    // x406-541 y731-743 vs x408-543 y730-742 narrow);
+    // ml(-2) + mb 5->4 lands the text box on it.
+    .ml(if legacy { 0.0 } else { -2.0 })
+    .mb(if legacy { 0.0 } else { 4.0 });
     let ready = can_send(s);
     // Running-turn delivery pill (v1 #249
     // `DeliveryPicker.tsx`): rests as the mode icon
@@ -18982,9 +19000,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(
             row()
                 .key("titlebar-tooltip")
+                // Ref box x248-403 (w156), ink x256;
+                // text advance alone painted w153 with
+                // ink at x257. Fixed w + px8 lands both
+                // border columns and the ink start.
+                .w(156.0)
                 .h(27.0)
                 .items_center()
-                .px(10.0)
+                .px(8.0)
                 .radius(8.0)
                 .fill(hue(if t.dark { 0x002E_2E2E } else { 0x00F2_F1EC }))
                 .border(1.0, t.wash(0.08))
