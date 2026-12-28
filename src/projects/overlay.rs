@@ -125,6 +125,9 @@ fn view_menu(s: &State, t: Tokens, dy: f32) -> El {
             t,
             |s: &mut State| {
                 s.projects_ui.view = View::Projects;
+                // v1 rememberedActivitySections: the
+                // Settled fold is not remembered.
+                s.projects_ui.activity_settled_open = false;
                 s.projects_ui.menu = Menu::None;
             },
         ))

@@ -201,7 +201,7 @@ static NOTE: Icon = glyph(
     "note",
     r#"<path d="M6 2.5h8L19 7.5V21a.5.5 0 0 1-.5.5h-12A.5.5 0 0 1 6 21Z" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M9 12h6M9 15.5h6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
 );
-static ALARM: Icon = glyph(
+pub(crate) static ALARM: Icon = glyph(
     "wake",
     r#"<circle cx="12" cy="13" r="7.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1"/><path d="M12 9.5V13l2.5 1.8M5.5 3 3 5.5M18.5 3 21 5.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
@@ -267,11 +267,11 @@ static SPLIT: Icon = glyph(
     "split-right",
     r#"<rect x="3.5" y="4.5" width="7" height="15" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/><rect x="13.5" y="4.5" width="7" height="15" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/>"#,
 );
-static UNDO: Icon = glyph(
+pub(crate) static UNDO: Icon = glyph(
     "go-back",
     r#"<path d="M19.5 12h-15M10 5.5 4.5 12l5.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
-static CHECK_CIRCLE: Icon = glyph(
+pub(crate) static CHECK_CIRCLE: Icon = glyph(
     "settle",
     r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="m8.5 12.5 2.5 2.5 4.5-5.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
@@ -7939,8 +7939,31 @@ pub(crate) fn close_split(s: &mut State) {
     s.rest.split_down = false;
 }
 
-/// Sidebar mark-all-read (v1 section tool): clears every
-/// unread signal.
+/// What mark-all-read would clear (v1
+/// `markAllReadHere`/`markAllReadTargets`): this
+/// machine's awake unread threads — snoozed,
+/// other-machine, child/subagent and archived rows
+/// are out of scope and keep their marks.
+pub(crate) fn mark_all_read_count(s: &State) -> usize {
+    s.projects
+        .iter()
+        .flat_map(|p| &p.threads)
+        .chain(&s.recents)
+        .filter(|th| {
+            th.unread
+                && th.machine_id.is_none()
+                && !th.snoozed
+                && !th.archived
+                && !th.subagent
+                && th.parent_thread_id.is_none()
+        })
+        .count()
+}
+
+/// Sidebar mark-all-read (v1 `markAllThreadsRead`):
+/// clears exactly the [`mark_all_read_count`] scope.
+/// The port's unread signal is local (no daemon
+/// manual-unread marks yet), so no token sweep rides.
 pub(crate) fn mark_all_read(s: &mut State) {
     for th in s
         .projects
@@ -7948,7 +7971,14 @@ pub(crate) fn mark_all_read(s: &mut State) {
         .flat_map(|p| p.threads.iter_mut())
         .chain(s.recents.iter_mut())
     {
-        th.unread = false;
+        if th.machine_id.is_none()
+            && !th.snoozed
+            && !th.archived
+            && !th.subagent
+            && th.parent_thread_id.is_none()
+        {
+            th.unread = false;
+        }
     }
 }
 
@@ -8324,7 +8354,7 @@ fn snooze_preset_at(s: &mut State, idx: usize, preset: usize) {
 
 /// Wake a specific snoozed row (v1 `wakeThread`):
 /// optimistic flag clear, live WAKE_PATCH queued.
-fn wake_at(s: &mut State, idx: usize) {
+pub(crate) fn wake_at(s: &mut State, idx: usize) {
     let Some(th) = s.thread_at(idx) else { return };
     let (id, title) = (th.id.clone(), th.title.clone());
     if s.client.is_some() && id.is_empty() {
@@ -19027,7 +19057,7 @@ pub fn start_tags_at(s: &mut State, idx: usize) {
 /// `threads.update {settle|move_out_of_older}` queued,
 /// refusal rolls back in main's Palette fold. Settling
 /// also unpins, as v1's settle patch does.
-fn settle_at(s: &mut State, idx: usize) {
+pub(crate) fn settle_at(s: &mut State, idx: usize) {
     let Some(th) = s.thread_at(idx) else { return };
     let (settled, id, title, pinned) = (th.settled, th.id.clone(), th.title.clone(), th.pinned);
     if s.client.is_some() && id.is_empty() {
@@ -19073,7 +19103,7 @@ fn settle_at(s: &mut State, idx: usize) {
 /// Pin/unpin a specific row (v1 `togglePin`):
 /// optimistic, live `threads.update {pinned}` queued
 /// (coalesced), refusal restores the prior state.
-fn toggle_pin_at(s: &mut State, idx: usize) {
+pub(crate) fn toggle_pin_at(s: &mut State, idx: usize) {
     let Some(th) = s.thread_at(idx) else { return };
     let (id, previous) = (th.id.clone(), th.pinned);
     let pinned = !previous;
@@ -24075,6 +24105,32 @@ mod tests {
         s.recents[1].unread = true;
         mark_all_read(&mut s);
         assert!(!s.thread_at(9).is_some_and(|th| th.unread));
+    }
+
+    #[test]
+    fn mark_all_read_scope_matches_v1_targets() {
+        let mut s = State::default();
+        for th in s
+            .projects
+            .iter_mut()
+            .flat_map(|p| &mut p.threads)
+            .chain(&mut s.recents)
+        {
+            th.unread = true;
+        }
+        let total = mark_all_read_count(&s);
+        assert!(total > 3);
+        // Snoozed, other-machine and child rows keep
+        // their marks (v1 markAllReadTargets).
+        s.projects[0].threads[0].snoozed = true;
+        s.projects[0].threads[1].machine_id = Some("m2".to_owned());
+        s.projects[0].threads[2].parent_thread_id = Some("p".to_owned());
+        assert_eq!(mark_all_read_count(&s), total - 3);
+        mark_all_read(&mut s);
+        assert_eq!(mark_all_read_count(&s), 0);
+        assert!(s.projects[0].threads[0].unread, "snoozed kept");
+        assert!(s.projects[0].threads[1].unread, "remote kept");
+        assert!(s.projects[0].threads[2].unread, "child kept");
     }
 
     #[test]
