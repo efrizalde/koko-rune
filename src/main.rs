@@ -24522,13 +24522,14 @@ mod tests {
         // map excludes offline machines).
         rt.state.rest.machines[1].online = false;
         rt.state.projects[0].threads[0].machine_offline = true;
-        rt.frame(2.0 / 60.0);
+        // Settle past any exit fade before probing absence.
+        rt.frame(1.0);
         assert!(
             rt.find("machine-t-remote").is_none(),
             "offline row paints no machine name in Activity"
         );
         rt.state.projects_ui.view = projects::View::Projects;
-        rt.frame(3.0 / 60.0);
+        rt.frame(2.0);
         assert!(
             rt.find("machine-t-remote").is_none(),
             "offline row paints no badge in Projects"
