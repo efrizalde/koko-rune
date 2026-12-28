@@ -4284,7 +4284,7 @@ impl AccountSheet {
 // ---------------------------------------------------------------- queued follow-ups
 //
 // v1 composer tray queued section (ComposerTray.tsx at
-// 141fec4, incl. 8f381e6 Steer at rest): `queue.list`
+// a29d4c6, incl. 0bd4050 hover Steer): `queue.list`
 // rows for the open thread, hold from `holds`, blocked
 // reasons from `blocked`. Subagent/task/helper tray
 // sections are pre-existing owed surfaces, not this lane.

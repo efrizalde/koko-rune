@@ -9312,16 +9312,18 @@ fn attachments_row(s: &State, t: Tokens) -> El {
 /// (add, TextEdit editor, send) over the footer strip; the
 /// right tab carries permission / effort / model chips.
 /// Queued follow-ups tray above the composer (v1
-/// ComposerTray queued section at 141fec4). Header
+/// ComposerTray queued section at a29d4c6). Header
 /// summary toggles the body; rows are 28px with a 16px
-/// glyph column. Steer stays showing at rest on every
-/// row while the running turn can take one (8f381e6,
-/// qualified 434ec23): the actions before it collapse
-/// to nothing and reveal on hover/focus to its left,
-/// remove keeps its 26px slot to its right, so Steer
-/// never moves. A lone row with no images stays pinned
-/// with all actions at rest; a paused row, or a turn
-/// that cannot steer, keeps the plain hover reveal.
+/// glyph column. Row actions stay hidden at rest
+/// across single, attached and multi-row queues
+/// (0bd4050, superseding the 8f381e6 at-rest Steer
+/// and the lone-row pin): resting rows show metadata
+/// only, and hover or keyboard focus reveals edit,
+/// move, merge, pause and remove as icon buttons
+/// beside a labelled Steer pill on the right edge
+/// while the running turn can take a steer. A paused
+/// row, or a turn that cannot steer, omits Steer and
+/// keeps the same reveal for its remaining actions.
 /// Subagent/task/helper sections are owed elsewhere.
 fn queued_tray(s: &State, t: Tokens) -> El {
     let f = &s.features;
@@ -9555,29 +9557,16 @@ fn queued_row(
 ) -> El {
     let steerable = steerable == Steer::Yes;
     let f = &s.features;
-    let (text, detail, image_count, _images_only) = features::queued_preview(&item.message);
+    let (text, detail, image_count, images_only) = features::queued_preview(&item.message);
     let can_up = at > 0;
     let can_down = at + 1 < count;
-    let pinned = !can_up && !can_down && image_count == 0;
     let row_steer = steerable && !item.paused;
-    let reveal = pinned
-        || f.queue_hover.as_deref() == Some(item.id.as_str())
+    // v1 0bd4050: no pin, no at-rest Steer — hover or
+    // keyboard focus is the only reveal, lone row too.
+    let reveal = f.queue_hover.as_deref() == Some(item.id.as_str())
         || f.queue_focus.as_deref() == Some(item.id.as_str());
     let thread_id = item.thread_id.clone();
     let id = item.id.clone();
-    // Action slot: collapses before Steer, remove keeps
-    // its slot (8f381e6). Plain reveal rows keep layout
-    // and fade as one group instead.
-    let slot = |node: El, keep: bool| -> El {
-        if row_steer && !pinned {
-            el().w(if keep || reveal { 26.0 } else { 0.0 })
-                .h(24.0)
-                .opacity(if reveal { 1.0 } else { 0.0 })
-                .child(node.absolute(0.0, 0.0))
-        } else {
-            node
-        }
-    };
     let btn = |key: String,
                label_text: &str,
                glyph: &'static Icon,
@@ -9591,7 +9580,8 @@ fn queued_row(
             .role("button")
             .label(label_text.to_owned())
             .size(24.0, 24.0)
-            .radius(6.0)
+            // v1 kit IconButton sm: 24px, RADIUS.sm 8.
+            .radius(8.0)
             .center()
             .opacity(if disabled { 0.35 } else { 1.0 })
             .on_focus_change(move |s: &mut State, focused: bool, _tx: &mut Tx| {
@@ -9607,140 +9597,142 @@ fn queued_row(
         }
         button
     };
-    let mut actions = row()
-        .items_center()
-        .gap(if row_steer && !pinned { 0.0 } else { 2.0 })
-        .opacity(if reveal || row_steer { 1.0 } else { 0.0 });
+    let mut actions = row().items_center().gap(2.0);
     if can_up || can_down {
         let qid = id.clone();
-        actions = actions.child(slot(
-            btn(
-                format!("queued-move-up-{id}"),
-                "Move follow-up up",
-                &CHEV_U,
-                12.0,
-                !can_up,
-                Box::new(move |s: &mut State| {
-                    move_queued(s, &qid, QueueDir::Up);
-                }),
-            ),
-            false,
+        actions = actions.child(btn(
+            format!("queued-move-up-{id}"),
+            "Move follow-up up",
+            &CHEV_U,
+            12.0,
+            !can_up,
+            Box::new(move |s: &mut State| {
+                move_queued(s, &qid, QueueDir::Up);
+            }),
         ));
         let qid = id.clone();
-        actions = actions.child(slot(
-            btn(
-                format!("queued-move-down-{id}"),
-                "Move follow-up down",
-                &CHEV_D,
-                12.0,
-                !can_down,
-                Box::new(move |s: &mut State| {
-                    move_queued(s, &qid, QueueDir::Down);
-                }),
-            ),
-            false,
+        actions = actions.child(btn(
+            format!("queued-move-down-{id}"),
+            "Move follow-up down",
+            &CHEV_D,
+            12.0,
+            !can_down,
+            Box::new(move |s: &mut State| {
+                move_queued(s, &qid, QueueDir::Down);
+            }),
         ));
     }
     {
         let message = item.message.clone();
         let qid = id.clone();
-        actions = actions.child(slot(
-            btn(
-                format!("queued-edit-{id}"),
-                "Edit queued message",
-                &PENCIL_Q,
-                13.0,
-                false,
-                Box::new(move |s: &mut State| edit_queued(s, &qid, &message)),
-            ),
+        actions = actions.child(btn(
+            format!("queued-edit-{id}"),
+            "Edit queued message",
+            &PENCIL_Q,
+            13.0,
             false,
+            Box::new(move |s: &mut State| edit_queued(s, &qid, &message)),
         ));
     }
     if at > 0 && f.queued_editing.as_ref().is_none_or(|edit| edit.id != *id) {
         let (tid, qid) = (thread_id.clone(), id.clone());
         let into_id = f.queued[at - 1].id.clone();
-        actions = actions.child(slot(
-            btn(
-                format!("queued-merge-{id}"),
-                "Merge with previous follow-up",
-                &BRANCH,
-                13.0,
-                false,
-                Box::new(move |s: &mut State| {
-                    s.features.outbox.push(features::Call::QueueMerge {
-                        thread_id: tid.clone(),
-                        id: qid.clone(),
-                        into_id: into_id.clone(),
-                    });
-                }),
-            ),
+        actions = actions.child(btn(
+            format!("queued-merge-{id}"),
+            "Merge with previous follow-up",
+            &BRANCH,
+            13.0,
             false,
+            Box::new(move |s: &mut State| {
+                s.features.outbox.push(features::Call::QueueMerge {
+                    thread_id: tid.clone(),
+                    id: qid.clone(),
+                    into_id: into_id.clone(),
+                });
+            }),
         ));
     }
     if f.queue_pause_supported {
         let (tid, qid, paused) = (thread_id.clone(), id.clone(), item.paused);
-        actions = actions.child(slot(
-            btn(
-                format!("queued-pause-{id}"),
-                if paused {
-                    "Resume follow-up"
-                } else {
-                    "Pause follow-up"
-                },
-                if paused { &PLAY_Q } else { &PAUSE_Q },
-                13.0,
-                false,
-                Box::new(move |s: &mut State| {
-                    if let Some(row) = s.features.queued.iter_mut().find(|q| q.id == qid) {
-                        row.paused = !paused;
-                    }
-                    s.features.outbox.push(features::Call::QueueSetPaused {
-                        thread_id: tid.clone(),
-                        id: qid.clone(),
-                        paused: !paused,
-                    });
-                }),
-            ),
-            false,
-        ));
-    }
-    if row_steer {
-        let (tid, qid, message) = (thread_id.clone(), id.clone(), item.message.clone());
         actions = actions.child(btn(
-            format!("queued-steer-{id}"),
-            "Steer now",
-            &STEER_Q,
-            14.0,
+            format!("queued-pause-{id}"),
+            if paused {
+                "Resume follow-up"
+            } else {
+                "Pause follow-up"
+            },
+            if paused { &PLAY_Q } else { &PAUSE_Q },
+            13.0,
             false,
             Box::new(move |s: &mut State| {
-                s.features.queued.retain(|q| q.id != qid);
-                s.features.outbox.push(features::Call::QueueSteer {
+                if let Some(row) = s.features.queued.iter_mut().find(|q| q.id == qid) {
+                    row.paused = !paused;
+                }
+                s.features.outbox.push(features::Call::QueueSetPaused {
                     thread_id: tid.clone(),
                     id: qid.clone(),
-                    message: message.clone(),
+                    paused: !paused,
                 });
             }),
         ));
     }
     {
-        let (tid, qid) = (thread_id, id.clone());
-        actions = actions.child(slot(
-            btn(
-                format!("queued-remove-{id}"),
-                "Remove queued follow-up",
-                &X,
-                12.0,
-                false,
-                Box::new(move |s: &mut State| {
+        let (tid, qid) = (thread_id.clone(), id.clone());
+        actions = actions.child(btn(
+            format!("queued-remove-{id}"),
+            "Remove queued follow-up",
+            &X,
+            12.0,
+            false,
+            Box::new(move |s: &mut State| {
+                s.features.queued.retain(|q| q.id != qid);
+                s.features.outbox.push(features::Call::QueueRemove {
+                    thread_id: tid.clone(),
+                    id: qid.clone(),
+                });
+            }),
+        ));
+    }
+    if row_steer {
+        // v1 SteerButton (0bd4050): labelled secondary
+        // pill on the right edge — kit secondary fill
+        // ink 0.05 light / 0.075 dark, hover 0.08 /
+        // 0.105, marginLeft 2, padding 8/6, "Steer"
+        // 12/500 beside the 13px glyph at 0.7.
+        let (tid, qid, message) = (thread_id, id.clone(), item.message.clone());
+        let focus_id = id.clone();
+        actions = actions.child(
+            row()
+                .key(format!("queued-steer-{id}"))
+                .role("button")
+                .label("Steer now".to_owned())
+                .h(24.0)
+                .items_center()
+                .gap(4.0)
+                .ml(2.0)
+                .pl(8.0)
+                .pr(6.0)
+                .radius(8.0)
+                .fill(t.wash(if t.dark { 0.075 } else { 0.05 }))
+                .hover(t.wash(if t.dark { 0.105 } else { 0.08 }))
+                .on_focus_change(move |s: &mut State, focused: bool, _tx: &mut Tx| {
+                    if focused {
+                        s.features.queue_focus = Some(focus_id.clone());
+                    } else if s.features.queue_focus.as_deref() == Some(focus_id.as_str()) {
+                        s.features.queue_focus = None;
+                    }
+                })
+                .on_press(move |s: &mut State| {
                     s.features.queued.retain(|q| q.id != qid);
-                    s.features.outbox.push(features::Call::QueueRemove {
+                    s.features.outbox.push(features::Call::QueueSteer {
                         thread_id: tid.clone(),
                         id: qid.clone(),
+                        message: message.clone(),
                     });
-                }),
-            ),
-            true,
-        ));
+                })
+                .child(label("Steer", 12.0, 500.0, t.text))
+                .child(icon(&STEER_Q, 13.0).color(t.dim(0.7))),
+        );
     }
     let hover_id = id.clone();
     let key_id = id.clone();
@@ -9816,10 +9808,37 @@ fn queued_row(
     } else if let Some(note) = pal_note {
         // Why this Pal message waits instead of joining.
         row_ = row_.child(label(note, 13.0, 400.0, t.dim(0.55)).shrink().truncate());
-    } else if image_count > 0 {
-        row_ = row_.child(label(&format!("+{image_count}"), 12.0, 400.0, t.dim(0.45)));
     }
-    row_.child(actions)
+    // v1 Row right column: minWidth 52, padding 4/2;
+    // the visible side sizes it — the trailing value
+    // (image count) at rest, the actions on reveal.
+    // Hidden actions stay mounted out of layout so
+    // Tab still reaches them and focus reveals the
+    // row. The revealed actions are a direct child:
+    // a min-width wrapper does not grow to them in
+    // Rune layout and they would overflow the tray.
+    if reveal {
+        row_.child(actions.pl(4.0).pr(2.0))
+    } else {
+        let mut right = row()
+            .items_center()
+            .justify_end()
+            .w(52.0)
+            .h(28.0)
+            .pl(4.0)
+            .pr(2.0);
+        if image_count > 0 && !images_only {
+            right = right.child(label(&format!("+{image_count}"), 12.0, 400.0, t.dim(0.45)));
+        }
+        row_.child(
+            right.child(
+                el().w(0.0)
+                    .h(24.0)
+                    .opacity(0.0)
+                    .child(actions.absolute(0.0, 0.0)),
+            ),
+        )
+    }
 }
 
 /// Stop the open thread's running turn
@@ -20691,9 +20710,10 @@ fn seed_rail_usage(s: &mut State, mode: Mode) {
     s.features.limits_requested = true;
 }
 
-/// Seeded queued-tray scene (8f381e6): three follow-ups
-/// on a running Claude turn, third paused — Steer shows
-/// at rest on the first two, paused row has none.
+/// Seeded queued-tray scene: three follow-ups on a
+/// running Claude turn, third paused — at rest every
+/// row shows metadata only (0bd4050); hover/focus
+/// reveals the actions and the Steer pill.
 fn seed_queued_tray(s: &mut State, mode: Mode) {
     seed_transcript(s, mode, transcript::Slice::Work);
     s.agent = 1;
@@ -24698,6 +24718,72 @@ mod tests {
         assert_eq!(move_queued(&mut s, "b", QueueDir::Down), None);
         assert_eq!(move_queued(&mut s, "gone", QueueDir::Up), None);
         assert_eq!(s.features.outbox.len(), calls);
+    }
+
+    #[test]
+    fn queued_actions_hide_at_rest_and_steer_pill_reveals_on_hover() {
+        // v1 0bd4050: actions hidden at rest across
+        // single/multi-row queues (metadata only, the
+        // preview reclaims the right column), hover
+        // reveals them with the labelled Steer pill on
+        // the right edge, remove to its left; a paused
+        // row omits Steer.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State::default();
+        seed_queued_tray(&mut state, Mode::Light);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("queued-steer-c").is_none(), "paused row: no Steer");
+        // At rest the actions sit mounted out of
+        // layout past the right edge; hover brings
+        // them into the right column.
+        let (rest_x, _) = rt.find("queued-edit-a").expect("edit mounted hidden");
+        rt.state.features.queue_hover = Some("a".to_owned());
+        rt.frame(1.0 / 60.0);
+        let (edit_x, _) = rt.find("queued-edit-a").expect("edit reveals");
+        assert!(
+            edit_x < rest_x - 20.0,
+            "revealed actions take the right column: {rest_x} -> {edit_x}"
+        );
+        let (remove_x, _) = rt.find("queued-remove-a").expect("remove reveals");
+        let (steer_x, steer_y) = rt.find("queued-steer-a").expect("Steer pill reveals");
+        assert!(
+            edit_x < remove_x && remove_x < steer_x,
+            "Steer on the right edge"
+        );
+        rt.pointer_down(steer_x, steer_y);
+        rt.pointer_up(steer_x, steer_y);
+        rt.frame(2.0 / 60.0);
+        assert!(matches!(
+            rt.state.features.outbox.last(),
+            Some(features::Call::QueueSteer { id, .. }) if id == "a"
+        ));
+        assert_eq!(
+            rt.state
+                .features
+                .queued
+                .iter()
+                .map(|q| q.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "c"]
+        );
+        // A lone row hides at rest too (no pin): focus
+        // is what reveals it.
+        rt.state.features.queued.retain(|q| q.id == "b");
+        rt.state.features.queue_hover = None;
+        rt.frame(3.0 / 60.0);
+        let (lone_rest_x, _) = rt.find("queued-edit-b").expect("edit mounted hidden");
+        rt.state.features.queue_focus = Some("b".to_owned());
+        rt.frame(4.0 / 60.0);
+        let (lone_focus_x, _) = rt.find("queued-edit-b").expect("edit reveals");
+        assert!(
+            lone_focus_x < lone_rest_x - 20.0,
+            "lone row reveals on focus only: {lone_rest_x} -> {lone_focus_x}"
+        );
+        assert!(rt.find("queued-steer-b").is_some(), "lone row Steer pill");
     }
 
     #[test]
