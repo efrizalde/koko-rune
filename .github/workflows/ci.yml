@@ -68,6 +68,8 @@ jobs:
           cargo run -- --snap projects-search-dark.png --scene projects-search-dark --scale 1
           cargo run -- --snap projects-create.png --scene projects-create --scale 1
           cargo run -- --snap projects-create-dark.png --scene projects-create-dark --scale 1
+          cargo run -- --snap projects-worktrees.png --scene projects-worktrees --scale 1
+          cargo run -- --snap projects-worktrees-dark.png --scene projects-worktrees-dark --scale 1
           cargo run -- --snap settings.png --scene settings --scale 1
           cargo run -- --snap settings-dark.png --scene settings-dark --scale 1
           cargo run -- --snap requests.png --scene requests --scale 1
@@ -82,6 +84,10 @@ jobs:
           cargo run -- --snap settings-devices-dark.png --scene settings-devices-dark --scale 1
           cargo run -- --snap settings-accounts.png --scene settings-accounts --scale 1
           cargo run -- --snap settings-accounts-dark.png --scene settings-accounts-dark --scale 1
+          cargo run -- --snap settings-storage.png --scene settings-storage --scale 1
+          cargo run -- --snap settings-storage-dark.png --scene settings-storage-dark --scale 1
+          cargo run -- --snap usage-profile.png --scene usage-profile --scale 1
+          cargo run -- --snap usage-profile-dark.png --scene usage-profile-dark --scale 1
           cargo run -- --snap schedules.png --scene schedules --scale 1
           cargo run -- --snap schedules-dark.png --scene schedules-dark --scale 1
           cargo run -- --snap palette.png --scene palette --scale 1
