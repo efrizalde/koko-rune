@@ -308,6 +308,21 @@ pub enum DockFetch {
         kind: LinksKind,
         /// `open` | `closed` | `all`.
         state: String,
+        /// Issues page offset (v1 "Show more issues"
+        /// appends at the loaded count); 0 = first page
+        /// and every pull-request list.
+        offset: u64,
+    },
+    /// One pull request's detail (`github.pr.detail
+    /// {project_id, number, repo?}`, v1 pulls detail /
+    /// `prCall`): row press in PRs & issues.
+    PullDetail {
+        /// Owning project.
+        project_id: String,
+        /// Pull-request number.
+        number: u64,
+        /// Group member path, when the row named one.
+        repo: Option<String>,
     },
     /// Artifacts list page (`threads.artifacts.list`).
     Artifacts {
@@ -819,6 +834,8 @@ pub struct IssueRow {
     pub number: u64,
     /// Title.
     pub title: String,
+    /// Web URL, when reported.
+    pub url: String,
     /// Group member path, when the project is a group.
     pub repo: Option<String>,
     /// Author login (search).
@@ -841,6 +858,85 @@ pub struct LinksData {
     pub failures: Vec<String>,
     /// More issues exist past this page.
     pub has_more: bool,
+}
+
+/// One check on a pull request (`github.pr.detail`
+/// `checks[]`, v1 detail checks list).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRow {
+    /// Check name.
+    pub name: String,
+    /// Run status word (`COMPLETED`, `IN_PROGRESS`, ...).
+    pub status: String,
+    /// Conclusion word (`SUCCESS`, `FAILURE`, ...), when done.
+    pub conclusion: String,
+}
+
+/// `github.pr.detail` answer, detail-pane subset: the
+/// `pull_request` record plus checks / comment count /
+/// head. Fields the daemon omits stay empty/`None` and
+/// the pane paints only what arrived (never invented).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PrDetail {
+    /// Title as the daemon reports it now.
+    pub title: String,
+    /// Web URL.
+    pub url: String,
+    /// State word (`OPEN`/`MERGED`/`CLOSED`).
+    pub state: String,
+    /// Draft pull request.
+    pub draft: bool,
+    /// Review decision word, when reported.
+    pub review: String,
+    /// Mergeable word, when reported.
+    pub mergeable: String,
+    /// Merge-state word, when reported.
+    pub merge_state: String,
+    /// Head commit id, when reported.
+    pub head_sha: String,
+    /// Comment count, when reported.
+    pub comment_count: Option<u64>,
+    /// Checks, daemon order.
+    pub checks: Vec<CheckRow>,
+}
+
+impl PrDetail {
+    /// Checks whose conclusion failed (v1 `checkBucket`
+    /// failed arm, shared wording with pull-follow).
+    pub fn failing_checks(&self) -> usize {
+        self.checks
+            .iter()
+            .filter(|check| {
+                matches!(
+                    check.conclusion.to_ascii_uppercase().as_str(),
+                    "FAILURE"
+                        | "TIMED_OUT"
+                        | "CANCELLED"
+                        | "ACTION_REQUIRED"
+                        | "STARTUP_FAILURE"
+                        | "ERROR"
+                )
+            })
+            .count()
+    }
+}
+
+/// Append one issues page (v1 "Show more issues"): rows
+/// already loaded (same repo + number) are not repeated,
+/// `has_more`/failures come from the new page.
+pub fn append_issues_page(mut loaded: LinksData, page: LinksData) -> LinksData {
+    for issue in page.issues {
+        if !loaded
+            .issues
+            .iter()
+            .any(|kept| kept.number == issue.number && kept.repo == issue.repo)
+        {
+            loaded.issues.push(issue);
+        }
+    }
+    loaded.failures = page.failures;
+    loaded.has_more = page.has_more;
+    loaded
 }
 
 /// Artifact publication state (v1 `artifactView` status).
@@ -1001,6 +1097,8 @@ pub enum DockData {
     },
     /// PRs/issues page.
     Links(LinksData),
+    /// One pull request's detail (`github.pr.detail`).
+    PullDetail(PrDetail),
     /// Artifacts page + next cursor.
     Artifacts {
         /// Cards, newest first.
@@ -2992,6 +3090,7 @@ pub fn parse_issues(result: &Value) -> LinksData {
                     Some(IssueRow {
                         number,
                         title: str_field(row, "title").to_owned(),
+                        url: str_field(row, "url").to_owned(),
                         repo: opt_str(row, "repo"),
                         author: str_field(row, "author").to_owned(),
                         labels,
@@ -3007,6 +3106,43 @@ pub fn parse_issues(result: &Value) -> LinksData {
         has_more: bool_field(result, "has_more"),
         ..LinksData::default()
     }
+}
+
+/// Parses `github.pr.detail`; `None` when the answer
+/// carries no `pull_request` record (not a detail shape).
+pub fn parse_pr_detail(result: &Value) -> Option<PrDetail> {
+    let pr = result.get("pull_request")?;
+    let checks = result
+        .get("checks")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|check| CheckRow {
+                    name: str_field(check, "name").to_owned(),
+                    status: str_field(check, "status").to_owned(),
+                    conclusion: str_field(check, "conclusion").to_owned(),
+                })
+                .filter(|check| !check.name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(PrDetail {
+        title: str_field(pr, "title").to_owned(),
+        url: str_field(pr, "url").to_owned(),
+        state: str_field(pr, "state").to_owned(),
+        draft: pr.get("is_draft").and_then(Value::as_bool).unwrap_or(false),
+        review: str_field(pr, "review_decision").to_owned(),
+        mergeable: str_field(pr, "mergeable").to_owned(),
+        merge_state: result
+            .get("merge_state_status")
+            .and_then(Value::as_str)
+            .filter(|word| !word.is_empty())
+            .unwrap_or_else(|| str_field(pr, "merge_state_status"))
+            .to_owned(),
+        head_sha: str_field(result, "head_sha").to_owned(),
+        comment_count: result.get("comment_count").and_then(Value::as_u64),
+        checks,
+    })
 }
 
 /// A claude.ai artifact URL, exactly as v1 `claudeArtifactUrl`
@@ -3715,6 +3851,46 @@ mod tests {
 
     /// Mirrors v1 `linkedItemsModel.test.ts` sort/search cases
     /// (a29d4c6): mixed states with #12 stacked on #11.
+    #[test]
+    fn pr_detail_parse_and_issues_paging() {
+        let detail = parse_pr_detail(&json!({
+            "pull_request": {"title": "Retry", "url": "https://x/pull/7",
+                "state": "OPEN", "is_draft": true,
+                "review_decision": "CHANGES_REQUESTED",
+                "mergeable": "CONFLICTING"},
+            "merge_state_status": "DIRTY", "head_sha": "abc1234def",
+            "comment_count": 3,
+            "checks": [
+                {"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE"},
+                {"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"name": "", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"name": "e2e", "status": "IN_PROGRESS"}]
+        }))
+        .expect("detail shape");
+        assert!(detail.draft && detail.merge_state == "DIRTY");
+        assert_eq!(detail.comment_count, Some(3));
+        assert_eq!(detail.checks.len(), 3);
+        assert_eq!(detail.failing_checks(), 1);
+        assert!(parse_pr_detail(&json!({"checks": []})).is_none());
+        // Issues pages append deduped by repo+number;
+        // has_more/failures ride the newest page.
+        let page = |numbers: &[u64], has_more: bool| {
+            parse_issues(&json!({
+                "issues": numbers.iter().map(|n| json!({
+                    "number": n, "title": format!("i{n}"),
+                    "url": format!("https://x/issues/{n}")})).collect::<Vec<_>>(),
+                "has_more": has_more
+            }))
+        };
+        let loaded = append_issues_page(page(&[1, 2], true), page(&[2, 3], false));
+        assert_eq!(
+            loaded.issues.iter().map(|i| i.number).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert!(!loaded.has_more);
+        assert_eq!(loaded.issues[0].url, "https://x/issues/1");
+    }
+
     #[test]
     fn linked_sort_and_search_match_v1() {
         let pr = |number: u64, over: Value| {

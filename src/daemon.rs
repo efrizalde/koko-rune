@@ -4882,6 +4882,7 @@ impl Client<'_> {
                 project_id,
                 kind,
                 state,
+                offset,
             } => match kind {
                 LinksKind::Pulls => self
                     .call_rpc(
@@ -4900,11 +4901,32 @@ impl Client<'_> {
                             "project_id": project_id,
                             "state": state,
                             "limit": LINKS_LIMIT,
-                            "offset": 0,
+                            "offset": offset,
                         }),
                     )?
                     .map(|result| DockData::Links(parse_issues(&result))),
             },
+            DockFetch::PullDetail {
+                project_id,
+                number,
+                repo,
+            } => {
+                // v1 `prCall`: repo omitted for a plain
+                // project, never null.
+                let mut params = json!({
+                    "project_id": project_id,
+                    "number": number,
+                });
+                if let Some(repo) = repo {
+                    params["repo"] = json!(repo);
+                }
+                self.call_rpc("github.pr.detail", params)?
+                    .and_then(|result| {
+                        crate::dock_rpc::parse_pr_detail(&result)
+                            .map(DockData::PullDetail)
+                            .ok_or_else(|| "the daemon returned no pull request".to_owned())
+                    })
+            }
             DockFetch::Artifacts {
                 thread_id,
                 before_seq,
@@ -7632,6 +7654,7 @@ mod tests {
                 project_id: "p1".into(),
                 kind: LinksKind::Pulls,
                 state: "open".into(),
+                offset: 0,
             },
         )
         .unwrap();
@@ -7646,6 +7669,7 @@ mod tests {
                 project_id: "p1".into(),
                 kind: LinksKind::Issues,
                 state: "open".into(),
+                offset: 0,
             },
         );
         assert_eq!(issues.unwrap_err(), "gh is not authenticated");
