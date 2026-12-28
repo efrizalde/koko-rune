@@ -1778,6 +1778,11 @@ pub struct Rest {
     /// Trimmed query `archived` belongs to / is loading.
     archived_key: Option<String>,
     pub machine_menu_open: bool,
+    /// Settings select popover type-ahead (v1 kit
+    /// Select `typed`): owner tag, prefix typed so
+    /// far, and when the last key landed (epoch ms);
+    /// keys within 500 ms extend the prefix.
+    select_typed: (String, String, i64),
     pub find_open: bool,
     pub find_query: TextEdit,
     pub find_from: TextEdit,
@@ -2289,6 +2294,7 @@ impl Default for Rest {
             archived: Load::Idle,
             archived_key: None,
             machine_menu_open: false,
+            select_typed: (String::new(), String::new(), 0),
             find_open: false,
             find_query: TextEdit::default(),
             find_from: TextEdit::default(),
@@ -8738,6 +8744,60 @@ fn space_key_on(s: &mut State, ev: &KeyEvent, mac: bool) -> bool {
     true
 }
 
+/// Type-ahead hit (v1 kit Select `typeahead`): the
+/// first label starting with `query` (case-folded),
+/// searching from just after `active` for a
+/// single-char query (repeated presses cycle) and
+/// from `active` itself once the prefix grows,
+/// wrapping either way. `None` keeps the highlight.
+fn typeahead_hit<T: AsRef<str>>(labels: &[T], active: usize, query: &str) -> Option<usize> {
+    if labels.is_empty() || query.is_empty() {
+        return None;
+    }
+    let start = active.min(labels.len() - 1);
+    let offset = usize::from(query.chars().count() == 1);
+    let q = query.to_lowercase();
+    (0..labels.len())
+        .map(|i| (start + offset + i) % labels.len())
+        .find(|&i| labels[i].as_ref().to_lowercase().starts_with(&q))
+}
+
+impl Rest {
+    /// Fold one type-ahead key into the prefix (v1:
+    /// keys within 500 ms extend it, a later key or a
+    /// different popover starts over) and return the
+    /// prefix to match.
+    fn typeahead_query(&mut self, owner: &str, c: char, now_ms: i64) -> String {
+        let (at_owner, text, at) = &mut self.select_typed;
+        if at_owner != owner || now_ms - *at >= 500 {
+            text.clear();
+        }
+        *at_owner = owner.to_owned();
+        text.push(c);
+        *at = now_ms;
+        text.clone()
+    }
+}
+
+/// Printable type-ahead key (v1 kit Select
+/// `printable`): one non-space char, never with
+/// Cmd/Ctrl (Alt still counts there).
+fn typeahead_char(ev: &KeyEvent) -> Option<char> {
+    if ev.mods.cmd || ev.mods.ctrl {
+        return None;
+    }
+    match &ev.key {
+        Key::Text(text) => {
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if c != ' ' => Some(c),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Root keyboard entry (Rune `on_key_preview`, capture
 /// phase so chords work while a field has focus): ⌘K
 /// toggles the palette, ⌘F opens find on the open thread,
@@ -8769,7 +8829,8 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         // settings/Memory.tsx Select): Escape/Tab close
         // without leaving Settings, arrows/Home/End
         // move the highlight clamped, Enter/Space pick
-        // the highlighted scope. Innermost wins.
+        // the highlighted scope, printable keys
+        // type-ahead. Innermost wins.
         match ev.key {
             Key::Escape | Key::Tab => {
                 s.settings.memory.scope_menu_open = false;
@@ -8803,13 +8864,29 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
                 }
                 return true;
             }
-            _ => {}
+            _ => {
+                if let Some(c) = typeahead_char(ev) {
+                    let query = s.rest.typeahead_query("memory-scope", c, update_now_ms());
+                    let labels = s.settings.memory.scope_labels();
+                    if let Some(hit) =
+                        typeahead_hit(&labels, s.settings.memory.scope_active, &query)
+                    {
+                        s.settings.memory.scope_active = hit;
+                    }
+                    return true;
+                }
+            }
         }
     }
     if s.settings.open && s.settings.select_menu.is_some() {
         // Select popover (v1 kit Select keyboard):
         // Escape/Tab close, arrows/Home/End move the
-        // highlight clamped, Enter/Space pick. The
+        // highlight clamped, Enter/Space pick,
+        // printable keys type-ahead (dynamic menus
+        // carry their labels in `select_options`; the
+        // static menus' labels live in settings.rs, so
+        // their type-ahead lands with that seam — the
+        // key is still the popover's, as in v1). The
         // innermost overlay wins over settings keys.
         match ev.key {
             Key::Escape | Key::Tab => {
@@ -8842,7 +8919,33 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
                 s.settings.pick_select(active);
                 return true;
             }
-            _ => {}
+            _ => {
+                if let Some(c) = typeahead_char(ev) {
+                    use crate::settings::SelectMenu;
+                    if matches!(
+                        s.settings.select_menu,
+                        Some(
+                            SelectMenu::ProjectPick
+                                | SelectMenu::ProjectOlderAfter
+                                | SelectMenu::ProjectSettleAfter
+                        )
+                    ) {
+                        let owner = format!("{:?}", s.settings.select_menu);
+                        let query = s.rest.typeahead_query(&owner, c, update_now_ms());
+                        let labels: Vec<&str> = s
+                            .settings
+                            .select_options
+                            .iter()
+                            .map(|(_, label)| label.as_str())
+                            .collect();
+                        if let Some(hit) = typeahead_hit(&labels, s.settings.select_active, &query)
+                        {
+                            s.settings.select_active = hit;
+                        }
+                    }
+                    return true;
+                }
+            }
         }
     }
     if ev.key == Key::Escape && s.settings.open && !s.settings.tools_query.text.is_empty() {
@@ -19948,6 +20051,90 @@ mod tests {
             mods: Mods::default(),
         };
         assert!(!key(&mut s, &plain, &mut tx));
+    }
+
+    #[test]
+    fn select_popover_typeahead_matches_v1() {
+        use rune::Mods;
+        // v1 kit Select `typeahead`: single char
+        // searches after the highlight and wraps,
+        // a grown prefix includes the highlight,
+        // case folds, no match keeps the highlight.
+        let labels = ["Alpha", "Alpine", "Beta", "alphabet"];
+        assert_eq!(typeahead_hit(&labels, 0, "a"), Some(1));
+        assert_eq!(typeahead_hit(&labels, 3, "a"), Some(0), "wraps");
+        assert_eq!(typeahead_hit(&labels, 1, "al"), Some(1), "prefix keeps");
+        assert_eq!(typeahead_hit(&labels, 0, "ALP"), Some(0));
+        assert_eq!(typeahead_hit(&labels, 0, "b"), Some(2));
+        assert_eq!(typeahead_hit(&labels, 0, "z"), None);
+        assert_eq!(typeahead_hit(&labels, 0, ""), None);
+        // Buffer: <500 ms extends, later or another
+        // popover starts over (v1 `typed`).
+        let mut rest = Rest::default();
+        assert_eq!(rest.typeahead_query("m", 'a', 1_000), "a");
+        assert_eq!(rest.typeahead_query("m", 'l', 1_499), "al");
+        assert_eq!(rest.typeahead_query("m", 'b', 1_999), "b", "500 ms resets");
+        assert_eq!(rest.typeahead_query("other", 'x', 2_000), "x");
+        // Key path: dynamic Projects popover moves
+        // the highlight, never picks; Cmd/Ctrl keys
+        // are not type-ahead (v1 `printable`).
+        let mut s = State::default();
+        let mut tx = rune::Tx::default();
+        s.settings.open = true;
+        s.settings.toggle_dynamic_select_menu(
+            crate::settings::SelectMenu::ProjectPick,
+            vec![
+                ("a".to_owned(), "Alpha".to_owned()),
+                ("b".to_owned(), "Beta".to_owned()),
+                ("c".to_owned(), "Alpine".to_owned()),
+            ],
+            0,
+            String::new(),
+            0.0,
+        );
+        let text = |t: &str, mods: Mods| KeyEvent {
+            key: Key::Text(t.to_owned()),
+            mods,
+        };
+        assert!(key(&mut s, &text("a", Mods::default()), &mut tx));
+        assert_eq!(s.settings.select_active, 2, "next A after Alpha");
+        assert!(s.settings.select_menu.is_some(), "type-ahead never picks");
+        let _ = key(
+            &mut s,
+            &text(
+                "b",
+                Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            ),
+            &mut tx,
+        );
+        assert_eq!(s.settings.select_active, 2, "ctrl chord ignored");
+        // Memory scope popover type-aheads over the
+        // painted titles ("About you" first).
+        s.settings.select_menu = None;
+        s.settings.memory.scopes = vec![
+            crate::pals_memory::ScopeInfo {
+                scope: crate::pals_memory::Scope::User,
+                label: "ignored".to_owned(),
+                entries: 0,
+                index_bytes: 0,
+                enabled: true,
+            },
+            crate::pals_memory::ScopeInfo {
+                scope: crate::pals_memory::Scope::Pal("p1".to_owned()),
+                label: "Miso".to_owned(),
+                entries: 0,
+                index_bytes: 0,
+                enabled: true,
+            },
+        ];
+        s.settings.memory.scope_menu_open = true;
+        s.settings.memory.scope_active = 0;
+        assert!(key(&mut s, &text("m", Mods::default()), &mut tx));
+        assert_eq!(s.settings.memory.scope_active, 1);
+        assert!(s.settings.memory.scope_menu_open, "still open");
     }
 
     #[test]

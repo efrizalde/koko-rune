@@ -650,6 +650,14 @@ impl MemoryState {
         self.scope_menu_open = true;
     }
 
+    /// Scope row titles in menu order (v1 Select
+    /// option labels): the user scope paints "About
+    /// you", a Pal scope its label. Type-ahead
+    /// matches these, exactly what the rows paint.
+    pub fn scope_labels(&self) -> Vec<String> {
+        self.scopes.iter().map(scope_title).collect()
+    }
+
     /// Highlight move (v1 Select `move`): clamps at
     /// both ends, never wraps; Home/End arrive as
     /// `isize::MIN/MAX` sentinels folded by the clamp.
@@ -1216,6 +1224,15 @@ pub fn pane(s: &State, t: Tokens) -> Vec<El> {
     sections
 }
 
+/// One scope row's title (v1 Select option label).
+fn scope_title(info: &ScopeInfo) -> String {
+    if info.scope == Scope::User {
+        "About you".to_owned()
+    } else {
+        info.label.clone()
+    }
+}
+
 /// Scope picker menu (v1 Select popover): every
 /// scope from `memory.scopes`, About you first, with
 /// its count (and memory-off note) and a check on
@@ -1233,11 +1250,7 @@ fn scope_menu(memory: &MemoryState, current: &ScopeInfo, t: Tokens) -> El {
         .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
     for (index, info) in memory.scopes.iter().enumerate() {
         let key = info.scope.key();
-        let title = if info.scope == Scope::User {
-            "About you".to_owned()
-        } else {
-            info.label.clone()
-        };
+        let title = scope_title(info);
         let detail = format!(
             "{}{}",
             if info.entries == 1 {
