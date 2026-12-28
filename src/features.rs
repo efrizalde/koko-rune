@@ -4569,9 +4569,7 @@ fn plain_line(text: &str, limit: usize) -> String {
     }
     let prefix: String = plain.chars().take(limit).collect();
     let cut = match prefix.rfind(' ') {
-        Some(space) if prefix[..space].chars().count() as f64 > limit as f64 * 0.65 => {
-            &prefix[..space]
-        }
+        Some(space) if prefix[..space].chars().count() * 20 > limit * 13 => &prefix[..space],
         _ => prefix.as_str(),
     };
     format!("{}\u{2026}", cut.trim_end())

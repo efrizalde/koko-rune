@@ -1557,7 +1557,7 @@ pub fn tag_chips(idx: usize, th: &crate::Thread, s: &State, t: Tokens) -> Option
 /// (server glyph + name, v1 rows.tsx activity form;
 /// the Projects form wears the glyph badge instead),
 /// and an offline machine's cached row dims whole.
-
+///
 /// Second hover action on a thread row (v1 rows.tsx
 /// reveal: snoozed wakes, Activity settles/reopens
 /// where `canSettle`, Projects archives).
@@ -1570,7 +1570,16 @@ pub enum HoverSecond {
     None,
 }
 
-pub fn hover_second(th: &crate::Thread, activity: bool) -> HoverSecond {
+/// Which list a thread row paints in (v1 rows.tsx
+/// Activity vs Projects forms).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowForm {
+    Activity,
+    Projects,
+}
+
+pub fn hover_second(th: &crate::Thread, form: RowForm) -> HoverSecond {
+    let activity = form == RowForm::Activity;
     if th.snoozed {
         HoverSecond::Wake
     } else if activity && th.settled {
@@ -1607,7 +1616,7 @@ fn hover_button(
 /// pin/unpin, then the [`hover_second`] action, each
 /// a 24px button with a 15px glyph. Presses ride the
 /// same rest actions as the context menu.
-pub fn hover_actions(idx: usize, th: &crate::Thread, activity: bool, t: Tokens) -> El {
+pub fn hover_actions(idx: usize, th: &crate::Thread, form: RowForm, t: Tokens) -> El {
     let id = if th.id.is_empty() {
         idx.to_string()
     } else {
@@ -1620,7 +1629,7 @@ pub fn hover_actions(idx: usize, th: &crate::Thread, activity: bool, t: Tokens) 
         t,
         move |s: &mut State| crate::rest::toggle_pin_at(s, idx),
     ));
-    cluster = match hover_second(th, activity) {
+    cluster = match hover_second(th, form) {
         HoverSecond::Wake => cluster.child(hover_button(
             format!("wake-{id}"),
             &crate::rest::ALARM,
@@ -1720,7 +1729,7 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
     // Hover swaps the relative time for the reveal
     // cluster (v1: time paints only when not revealed).
     if s.projects_ui.hover_thread == Some(idx) {
-        top = top.child(hover_actions(idx, th, true, t));
+        top = top.child(hover_actions(idx, th, RowForm::Activity, t));
     } else if !when.is_empty() {
         top = top.child(label(&when, 12.0, 400.0, t.dim(0.52)));
     }
@@ -2074,19 +2083,19 @@ mod tests {
         th.status = Status::Idle;
         th.snoozed = false;
         th.settled = false;
-        assert_eq!(hover_second(th, false), HoverSecond::Archive);
-        assert_eq!(hover_second(th, true), HoverSecond::Settle);
+        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Archive);
+        assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Settle);
         th.settled = true;
-        assert_eq!(hover_second(th, true), HoverSecond::Reopen);
-        assert_eq!(hover_second(th, false), HoverSecond::Archive);
+        assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Reopen);
+        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Archive);
         th.settled = false;
         th.status = Status::Running;
-        assert_eq!(hover_second(th, true), HoverSecond::None);
+        assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::None);
         th.status = Status::Pending;
-        assert_eq!(hover_second(th, true), HoverSecond::None);
+        assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::None);
         th.snoozed = true;
-        assert_eq!(hover_second(th, true), HoverSecond::Wake);
-        assert_eq!(hover_second(th, false), HoverSecond::Wake);
+        assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Wake);
+        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Wake);
     }
 
     #[test]

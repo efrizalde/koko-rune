@@ -7721,7 +7721,12 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
     if hovered {
         // v1 reveal: the resting glyph swaps for pin +
         // archive/wake (Projects view).
-        row_.child(projects::hover_actions(idx, th, false, t))
+        row_.child(projects::hover_actions(
+            idx,
+            th,
+            projects::RowForm::Projects,
+            t,
+        ))
     } else {
         row_.child(el().center().child(trailing))
     }
@@ -9960,8 +9965,14 @@ fn queued_thumb(item: &features::QueuedItem) -> Option<Pixels> {
 /// send-oldest on the first) and a chord is bound.
 /// Rune help is plain text, so caps ride the line
 /// after a middot instead of v1's key-cap chips.
-fn queued_tip(s: &State, label_text: &str, command_id: &str, on_row: bool) -> String {
-    if !on_row {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TipRow {
+    Acted,
+    Other,
+}
+
+fn queued_tip(s: &State, label_text: &str, command_id: &str, row: TipRow) -> String {
+    if row == TipRow::Other {
         return label_text.to_owned();
     }
     let chord = keybindings::COMMANDS
@@ -10065,7 +10076,16 @@ fn queued_row(
         actions = actions.child(btn(
             format!("queued-edit-{id}"),
             "Edit queued message",
-            queued_tip(s, "Edit queued message", "edit-newest-queued", !can_down),
+            queued_tip(
+                s,
+                "Edit queued message",
+                "edit-newest-queued",
+                if can_down {
+                    TipRow::Other
+                } else {
+                    TipRow::Acted
+                },
+            ),
             &PENCIL_Q,
             13.0,
             false,
@@ -10190,7 +10210,7 @@ fn queued_row(
                     s,
                     "Send to the running turn",
                     "send-oldest-queued",
-                    !can_up,
+                    if can_up { TipRow::Other } else { TipRow::Acted },
                 ))
                 .help_side(rune::Side::Top)
                 .h(24.0)
@@ -22895,7 +22915,8 @@ fn main() {
                 s.settings.compaction_background = vec!["claude-code".to_owned()];
                 // Seeded catalog compaction rows: codex,
                 // claude-code, opencode, pi, omp.
-                let (center, _, _) = settings::compaction_select_centers(0, 5, false, true);
+                let (center, _, _) =
+                    settings::compaction_select_centers(0, 5, 0.0, settings::StartBlock::Shown);
                 s.settings.toggle_dynamic_select_menu_sized(
                     settings::SelectMenu::CompactionIdle,
                     vec![
@@ -26251,22 +26272,42 @@ mod tests {
         // the last row's edit tip, send-oldest the
         // first row's Steer tip; other rows plain.
         let s = State::default();
-        let edit = queued_tip(&s, "Edit queued message", "edit-newest-queued", true);
+        let edit = queued_tip(
+            &s,
+            "Edit queued message",
+            "edit-newest-queued",
+            TipRow::Acted,
+        );
         assert!(
             edit.starts_with("Edit queued message \u{b7} "),
             "newest row carries caps: {edit}"
         );
         assert_eq!(
-            queued_tip(&s, "Edit queued message", "edit-newest-queued", false),
+            queued_tip(
+                &s,
+                "Edit queued message",
+                "edit-newest-queued",
+                TipRow::Other
+            ),
             "Edit queued message"
         );
-        let steer = queued_tip(&s, "Send to the running turn", "send-oldest-queued", true);
+        let steer = queued_tip(
+            &s,
+            "Send to the running turn",
+            "send-oldest-queued",
+            TipRow::Acted,
+        );
         assert!(
             steer.starts_with("Send to the running turn \u{b7} "),
             "oldest row carries caps: {steer}"
         );
         assert_eq!(
-            queued_tip(&s, "Send to the running turn", "send-oldest-queued", false),
+            queued_tip(
+                &s,
+                "Send to the running turn",
+                "send-oldest-queued",
+                TipRow::Other
+            ),
             "Send to the running turn"
         );
     }

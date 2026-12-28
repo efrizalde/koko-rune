@@ -10768,7 +10768,11 @@ fn notifications_pane(s: &State, t: Tokens) -> Vec<El> {
         // v1 Notifications.tsx: compact Selects over
         // HOUR_OPTIONS (00:00..23:00); the popover
         // anchors after the Pull requests section.
-        let (from_center, until_center) = quiet_select_centers(st.notify_error.is_some());
+        let (from_center, until_center) = quiet_select_centers(if st.notify_error.is_some() {
+            1.0 + 76.8
+        } else {
+            0.0
+        });
         for (title, key, menu, hour, center) in [
             (
                 "Quiet from",
@@ -10917,9 +10921,8 @@ fn notifications_pane(s: &State, t: Tokens) -> Vec<El> {
 /// after the Pull requests section: title-only rows
 /// pitch 60 (quiet) / 54 (event switches, divider
 /// included), section pad 30. Frame-tested.
-pub(crate) fn quiet_select_centers(error: bool) -> (f32, f32) {
+pub(crate) fn quiet_select_centers(error_block: f32) -> (f32, f32) {
     let events = 7.0 * 54.0;
-    let error_block = if error { 1.0 + 76.8 } else { 0.0 };
     let until = -(30.0 + events + error_block + 30.0);
     let from = until - 61.0;
     (from, until)
@@ -11947,6 +11950,14 @@ const COMPACTION_CHOICES: [Option<u64>; 9] = [
 /// BACKGROUND_START_CHOICES), percent.
 const COMPACTION_STARTS: [u64; 8] = [50, 60, 70, 75, 80, 85, 90, 95];
 
+/// Whether the compaction start row paints (any
+/// background agent on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartBlock {
+    Shown,
+    Hidden,
+}
+
 /// Popover trigger centres for the Compaction
 /// selects, as offsets up from the zero-height anchor
 /// after the section: (idle, threshold row `i`,
@@ -11958,19 +11969,19 @@ const COMPACTION_STARTS: [u64; 8] = [50, 60, 70, 75, 80, 85, 90, 95];
 pub(crate) fn compaction_select_centers(
     idle_idx: usize,
     agents: usize,
-    details: bool,
-    background_on: bool,
+    details_block: f32,
+    start_block_on: StartBlock,
 ) -> (f32, impl Fn(usize) -> f32, f32) {
     #[expect(clippy::cast_precision_loss, reason = "agent count is small")]
     let agents_f = agents as f32;
     let idle_row = if idle_idx == 1 { 124.2 } else { 101.8 };
-    let start_block = if background_on && agents > 0 {
+    let start_block = if start_block_on == StartBlock::Shown && agents > 0 {
         1.0 + 101.8
     } else {
         0.0
     };
     let footer_block = if agents > 0 {
-        1.0 + 62.0 + if details { 65.0 } else { 0.0 }
+        1.0 + 62.0 + details_block
     } else {
         0.0
     };
@@ -12016,8 +12027,12 @@ fn compaction_section(s: &State, t: Tokens) -> El {
     let (idle_center, threshold_center, start_center) = compaction_select_centers(
         idle_idx,
         agents.len(),
-        st.compaction_details,
-        !st.compaction_background.is_empty(),
+        if st.compaction_details { 65.0 } else { 0.0 },
+        if st.compaction_background.is_empty() {
+            StartBlock::Hidden
+        } else {
+            StartBlock::Shown
+        },
     );
     let mut rows = vec![setting_row(
         "Compact idle threads",
@@ -12092,7 +12107,8 @@ fn compaction_section(s: &State, t: Tokens) -> El {
                 .unwrap_or(0);
             let center = threshold_center(row_idx);
             let trigger = format!("settings-auto-compact-{kind}");
-            select(&trigger, &label_text, t, move |s: &mut State| {
+            let trigger2 = trigger.clone();
+            select(&trigger2, &label_text, t, move |s: &mut State| {
                 let options = COMPACTION_CHOICES
                     .iter()
                     .map(|choice| {
