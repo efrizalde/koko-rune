@@ -2575,6 +2575,20 @@ fn viewing_thread(s: &State, thread_id: &str) -> bool {
             .is_some_and(|(i, _, _)| i == s.selected || s.rest.panes.contains(&i))
 }
 
+/// Reader is looking at the terminal pane (v1
+/// `viewingTerminals`): home page, no settings overlay,
+/// pane open, window visible and focused. Off home or
+/// under settings the active tab is not on screen, so
+/// its marker stays and its notice still announces.
+fn viewing_terminal(s: &State) -> bool {
+    s.rest.page == rest::Page::Home
+        && !s.settings.open
+        && !s.settings.schedules_open
+        && s.rest.terminal_open
+        && s.window_visible
+        && s.window_focused
+}
+
 /// Sync the terminal votes with the daemon (v1
 /// `voteVisibility` on open/change + activity link
 /// gate): feature-gated, deduped per connection in
@@ -19522,7 +19536,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             s.window_visible = visible;
             sync_terminal_votes(s);
         }
-        let viewing = s.rest.terminal_open && s.window_visible && s.window_focused;
+        let viewing = viewing_terminal(s);
         s.rest.term.set_viewing(viewing);
         s.rest.term.set_window_visible(s.window_visible);
         // Embedded login terminal cursor blink (v1
@@ -19624,7 +19638,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         if s.toasts.needs_tick() {
             let before = s.toasts.visible.len();
-            for delivery in s.toasts.tick(dt) {
+            for delivery in s.toasts.tick(dt, s.window_visible) {
                 deliver_agent(s, delivery);
             }
             if s.toasts.visible.len() != before {
@@ -22971,6 +22985,32 @@ mod tests {
             thread_status_label(Status::Running, ReadState::Read, damaged),
             Some("Working")
         );
+    }
+
+    #[test]
+    fn viewing_terminal_needs_home_uncovered_pane() {
+        // v1 viewingTerminals: home + no settings +
+        // visible + focused, pane open.
+        let mut s = State::default();
+        s.rest.terminal_open = true;
+        assert!(viewing_terminal(&s));
+        s.settings.open = true;
+        assert!(!viewing_terminal(&s), "settings covers it");
+        s.settings.open = false;
+        s.settings.schedules_open = true;
+        assert!(!viewing_terminal(&s), "schedules covers it");
+        s.settings.schedules_open = false;
+        s.rest.page = rest::Page::Tasks;
+        assert!(!viewing_terminal(&s), "off home");
+        s.rest.page = rest::Page::Home;
+        s.window_focused = false;
+        assert!(!viewing_terminal(&s), "unfocused");
+        s.window_focused = true;
+        s.window_visible = false;
+        assert!(!viewing_terminal(&s), "hidden");
+        s.window_visible = true;
+        s.rest.terminal_open = false;
+        assert!(!viewing_terminal(&s), "pane closed");
     }
 
     #[test]
