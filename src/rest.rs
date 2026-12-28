@@ -365,6 +365,17 @@ impl TaskStatus {
         }
     }
 
+    /// v1 `dropAction`: what dropping a task on this
+    /// status does — Running opens Send to agent,
+    /// Needs review refuses, the rest move there.
+    const fn drop_action(self) -> TaskDropAction {
+        match self {
+            Self::Running => TaskDropAction::Send,
+            Self::NeedsReview => TaskDropAction::None,
+            _ => TaskDropAction::Move,
+        }
+    }
+
     /// Parses a wire word; a status this client predates is
     /// `None` and its row is skipped, never painted wrong.
     pub fn from_wire(word: &str) -> Option<Self> {
@@ -378,6 +389,59 @@ impl TaskStatus {
             _ => None,
         }
     }
+}
+
+/// What a task drop does (v1 `dropAction`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskDropAction {
+    Move,
+    Send,
+    None,
+}
+
+/// One resolved drop slot (v1 drag `Target`): the status
+/// region under the pointer and, in manual ordering, the
+/// task it would land before (`None` = end of the group;
+/// always `None` for Done/Canceled, whose rank is dead).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskDrop {
+    pub status: TaskStatus,
+    pub before: Option<String>,
+    pub action: TaskDropAction,
+}
+
+/// One painted status group at drag start, in list-content
+/// coordinates (header top to the next header; rows are
+/// 40px, Done paints its header only). Travel (`dy`) plus
+/// the grab offset resolves the pointer against this, so
+/// the scroll offset never enters the math.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskDragRegion {
+    pub status: TaskStatus,
+    pub top: f32,
+    pub bottom: f32,
+    /// `(identity, row top)` in painted order.
+    pub rows: Vec<(String, f32)>,
+}
+
+/// A list-row drag in flight (v1 `tasks/drag.tsx`): armed
+/// on press, active past 5px of travel, resolved against
+/// the layout measured at press. The board has no measured
+/// column geometry here, so board drag stays owed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskDrag {
+    /// Dragged task identity (daemon id, seeded key).
+    pub ident: String,
+    pub from_status: TaskStatus,
+    pub dx: f32,
+    pub dy: f32,
+    /// Pointer offset inside the source row at press.
+    pub grab_y: f32,
+    /// Source row top in list-content coordinates.
+    pub source_top: f32,
+    pub active: bool,
+    pub target: Option<TaskDrop>,
+    pub regions: Vec<TaskDragRegion>,
 }
 
 /// One task row (v1 `TaskItem` subset the page paints).
@@ -496,6 +560,15 @@ pub enum TaskCall {
     SetStatus { id: String, status: TaskStatus },
     /// `tasks.items.update { id, priority }`.
     SetPriority { id: String, priority: usize },
+    /// `tasks.items.update { id, status, before_id }`
+    /// (v1 drag drop): `before_id` is the manual-order
+    /// neighbour it lands before, `None` sends null (end
+    /// of group / Done / Canceled).
+    Move {
+        id: String,
+        status: TaskStatus,
+        before_id: Option<String>,
+    },
     /// `tasks.items.update { id, title, expected_revision }`
     /// (in-place title edit, v1 autosave patch shape).
     SetTitle {
@@ -587,6 +660,7 @@ impl TaskCall {
             Self::Create { title, .. } => format!("add “{title}”"),
             Self::SetStatus { .. }
             | Self::SetPriority { .. }
+            | Self::Move { .. }
             | Self::SetTitle { .. }
             | Self::SetBody { .. } => "save the task".to_owned(),
             Self::Delete { .. } => "delete the task".to_owned(),
@@ -2029,6 +2103,12 @@ pub struct Rest {
     /// leave one and it stays a batch, never a follow-up).
     /// Empty = closed. Shares the draft/busy below.
     pub task_run_batch: Vec<String>,
+    /// List-row drag in flight (v1 `tasks/drag.tsx`).
+    pub task_drag: Option<TaskDrag>,
+    /// Identity whose release press a finished drag eats
+    /// (v1 `suppressTaskClick`): the drop must not also
+    /// open/pick the row it started on.
+    pub task_drag_suppress: Option<String>,
     /// Batch mode (v1 `batchMode`, default `separate`):
     /// true = `combined`, one run for all tasks.
     pub task_run_combined: bool,
@@ -2314,6 +2394,8 @@ impl Default for Rest {
             task_federation_footer: None,
             task_run_open: None,
             task_run_batch: Vec::new(),
+            task_drag: None,
+            task_drag_suppress: None,
             task_run_combined: false,
             task_run_draft: TextEdit::default(),
             task_run_busy: false,
@@ -4176,6 +4258,42 @@ impl Rest {
         }
     }
 
+    /// Move one row in the vec to its dropped slot: before
+    /// the named neighbour, else after the last row of the
+    /// target status, else the end. Open/focused indices
+    /// follow their task across the move.
+    fn reposition_task(&mut self, ident: &str, status: TaskStatus, before: Option<&str>) {
+        let Some(from) = self.tasks.iter().position(|t| task_ident(t) == ident) else {
+            return;
+        };
+        let open = self
+            .task_open
+            .and_then(|i| self.tasks.get(i))
+            .map(task_ident);
+        let focused = self
+            .task_focused
+            .and_then(|i| self.tasks.get(i))
+            .map(task_ident);
+        let mut row = self.tasks.remove(from);
+        row.status = status;
+        let at = before
+            .and_then(|b| self.tasks.iter().position(|t| task_ident(t) == b))
+            .or_else(|| {
+                self.tasks
+                    .iter()
+                    .rposition(|t| t.status == status)
+                    .map(|i| i + 1)
+            })
+            .unwrap_or(self.tasks.len());
+        self.tasks.insert(at, row);
+        if let Some(open) = open {
+            self.task_open = self.tasks.iter().position(|t| task_ident(t) == open);
+        }
+        if let Some(focused) = focused {
+            self.task_focused = self.tasks.iter().position(|t| task_ident(t) == focused);
+        }
+    }
+
     /// A queued call settled ok. Create clears+closes
     /// quick-add (v1 submit); delete drops the row and
     /// offers Undo; restore upserts via `apply_task` first.
@@ -4214,6 +4332,21 @@ impl Rest {
                 if let TaskCall::Restore { id } = call {
                     self.task_deleted.retain(|gone| gone != id);
                 }
+            }
+            TaskCall::Move {
+                id,
+                status,
+                before_id,
+            } => {
+                // The answered row carries the new rank;
+                // the vec repositions to match, since paint
+                // order inside a group is vec order here
+                // (v1 re-sorts by rank every render).
+                if let Some(task) = task {
+                    self.apply_task(task);
+                }
+                self.reposition_task(id, *status, before_id.as_deref());
+                self.task_problem = None;
             }
             TaskCall::Delete { id } => {
                 let open = self.open_task_id();
@@ -8806,6 +8939,10 @@ fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
         open_quick_add(s);
         return true;
     }
+    if ev.key == Key::Escape && s.rest.task_drag.is_some() {
+        end_task_drag(s, crate::pals_ui::DragEnd::Cancel);
+        return true;
+    }
     if s.rest.task_quick_scope_open && ev.key == Key::Escape {
         s.rest.task_quick_scope_open = false;
         return true;
@@ -12920,9 +13057,27 @@ fn task_row(s: &State, i: usize, t: Tokens) -> El {
     };
     let selected = s.rest.task_selected.contains(&task_ident(task));
     let focused = s.rest.task_focused == Some(i);
+    // Drag (v1): the held source dims to 0.35, the drop
+    // slot takes an accent insertion line. No drag held =
+    // opacity 1 + zero border, seeded paint unchanged.
+    let dragging = s
+        .rest
+        .task_drag
+        .as_ref()
+        .is_some_and(|d| d.active && d.ident == task_ident(task));
+    let edge = task_drop_edge(s, task);
     row()
         .key(format!("task-row-{i}"))
         .h(40.0)
+        .opacity(if dragging { 0.35 } else { 1.0 })
+        .border_sides(
+            match edge {
+                Some(true) => [2.0, 0.0, 0.0, 0.0],
+                Some(false) => [0.0, 0.0, 2.0, 0.0],
+                None => [0.0, 0.0, 0.0, 0.0],
+            },
+            t.accent(),
+        )
         .items_center()
         .pl(9.0)
         .pr(20.0)
@@ -12961,10 +13116,28 @@ fn task_row(s: &State, i: usize, t: Tokens) -> El {
                 .grow(1.0)
                 .items_center()
                 .press_fill(t.wash(0.06))
-                .on_press(move |s: &mut State| {
-                    s.rest.task_focused = Some(i);
-                    s.rest.task_open = Some(i);
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    press_task_row(s, i, tx.mods());
                 })
+                .on_drag(
+                    move |s: &mut State, drag: &mut rune::Drag, tx: &mut rune::Tx| {
+                        if tx.button() != rune::PointerButton::Primary {
+                            return;
+                        }
+                        match drag.phase {
+                            rune::Phase::Down => begin_task_drag(s, i, drag.y),
+                            rune::Phase::Move => track_task_drag(s, drag.dx, drag.dy),
+                            rune::Phase::Up => end_task_drag(
+                                s,
+                                if drag.cancelled() {
+                                    crate::pals_ui::DragEnd::Cancel
+                                } else {
+                                    crate::pals_ui::DragEnd::Commit
+                                },
+                            ),
+                        }
+                    },
+                )
                 .child(el().w(16.0).center().child(priority))
                 .child(el().w(12.0))
                 .child(
@@ -13204,6 +13377,233 @@ fn pick_task(s: &mut State, i: usize, pick: Pick) {
         s.rest.task_anchor = Some(id);
     }
     s.rest.task_focused = Some(i);
+}
+
+/// Painted list layout at drag start (v1 measured bounds,
+/// here the fixed metrics the list paints): groups in
+/// `TaskStatus::ORDER`, first header 41, later 50, rows
+/// 40, Done header-only (collapsed). Filtered exactly as
+/// painted, so a search narrows the drop candidates the
+/// same way v1's sequence does.
+fn task_drag_layout(s: &State) -> Vec<TaskDragRegion> {
+    let visible = visible_tasks(s);
+    let mut regions = Vec::new();
+    let mut y = 0.0;
+    let mut first = true;
+    for status in TaskStatus::ORDER {
+        let rows: Vec<usize> = visible
+            .iter()
+            .copied()
+            .filter(|i| s.rest.tasks[*i].status == status)
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let top = y;
+        y += if first { 41.0 } else { 50.0 };
+        first = false;
+        let mut painted = Vec::new();
+        if status != TaskStatus::Done {
+            for i in rows {
+                painted.push((task_ident(&s.rest.tasks[i]), y));
+                y += 40.0;
+            }
+        }
+        regions.push(TaskDragRegion {
+            status,
+            top,
+            bottom: y,
+            rows: painted,
+        });
+    }
+    regions
+}
+
+/// Resolve the drop under a list-content pointer y (v1
+/// `resolveTarget`, manual ordering — the only ordering
+/// this client paints; v1's priority/updated prefs are
+/// owed with the Display menu): the region holding the
+/// pointer, `before` the first candidate whose midpoint
+/// is below it. Done/Canceled take no `before` (rank is
+/// dead there); outside every region is no target.
+fn resolve_task_drop(drag: &TaskDrag, y: f32) -> Option<TaskDrop> {
+    let region = drag.regions.iter().find(|r| y >= r.top && y < r.bottom)?;
+    let action = region.status.drop_action();
+    let manual = !matches!(region.status, TaskStatus::Done | TaskStatus::Canceled);
+    let before = if action == TaskDropAction::Move && manual {
+        region
+            .rows
+            .iter()
+            .find(|(ident, top)| ident != &drag.ident && y < top + 20.0)
+            .map(|(ident, _)| ident.clone())
+    } else {
+        None
+    };
+    Some(TaskDrop {
+        status: region.status,
+        before,
+        action,
+    })
+}
+
+/// Press on a list row arms the drag (v1 `beginTaskDrag`);
+/// a plain press that never lifts stays a click, handled
+/// by the row's press. Board rows arm nothing (no measured
+/// column geometry; board drag owed).
+fn begin_task_drag(s: &mut State, i: usize, grab_y: f32) {
+    s.rest.task_drag_suppress = None;
+    if s.rest.task_view != TaskView::List {
+        return;
+    }
+    let Some(task) = s.rest.tasks.get(i) else {
+        return;
+    };
+    let ident = task_ident(task);
+    let from_status = task.status;
+    let regions = task_drag_layout(s);
+    let Some(source_top) = regions
+        .iter()
+        .flat_map(|r| &r.rows)
+        .find(|(row, _)| row == &ident)
+        .map(|(_, top)| *top)
+    else {
+        return;
+    };
+    s.rest.task_drag = Some(TaskDrag {
+        ident,
+        from_status,
+        dx: 0.0,
+        dy: 0.0,
+        grab_y,
+        source_top,
+        active: false,
+        target: None,
+        regions,
+    });
+}
+
+/// Pointer travel on the armed drag (v1 `trackTaskDrag`):
+/// past 5px it lifts and the target follows the pointer.
+fn track_task_drag(s: &mut State, dx: f32, dy: f32) {
+    let Some(drag) = &mut s.rest.task_drag else {
+        return;
+    };
+    drag.dx = dx;
+    drag.dy = dy;
+    if !drag.active && dx.hypot(dy) < 5.0 {
+        return;
+    }
+    drag.active = true;
+    let y = drag.source_top + drag.grab_y + dy;
+    drag.target = resolve_task_drop(drag, y);
+}
+
+/// Release (v1 `releaseDrag`): Send opens the run
+/// composer (never for a running task), Move queues
+/// `tasks.items.update {status, before_id}` live or
+/// repositions seeded rows at once, None/outside/cancel
+/// lands nothing. An active drag eats its release press.
+/// Dropping back on the exact slot it left sends nothing
+/// (v1 re-sends the same rank write; named deviation).
+fn end_task_drag(s: &mut State, end: crate::pals_ui::DragEnd) {
+    let Some(drag) = s.rest.task_drag.take() else {
+        return;
+    };
+    if !drag.active {
+        return;
+    }
+    s.rest.task_drag_suppress = Some(drag.ident.clone());
+    if end == crate::pals_ui::DragEnd::Cancel {
+        return;
+    }
+    let Some(target) = drag.target else {
+        return;
+    };
+    match target.action {
+        TaskDropAction::None => {}
+        TaskDropAction::Send => {
+            if drag.from_status != TaskStatus::Running {
+                open_task_composer(s, vec![drag.ident]);
+            }
+        }
+        TaskDropAction::Move => {
+            if target.status == drag.from_status {
+                let region = drag.regions.iter().find(|r| r.status == target.status);
+                let home = region.and_then(|r| {
+                    let at = r.rows.iter().position(|(id, _)| id == &drag.ident)?;
+                    Some(r.rows.get(at + 1).map(|(id, _)| id.clone()))
+                });
+                if home == Some(target.before.clone()) {
+                    return;
+                }
+            }
+            let Some(i) = s
+                .rest
+                .tasks
+                .iter()
+                .position(|t| task_ident(t) == drag.ident)
+            else {
+                return;
+            };
+            if s.rest.tasks_seeded || s.rest.tasks[i].id.is_empty() {
+                s.rest
+                    .reposition_task(&drag.ident, target.status, target.before.as_deref());
+            } else {
+                let id = s.rest.tasks[i].id.clone();
+                s.rest.task_problem = None;
+                s.rest.task_outbox.push(TaskCall::Move {
+                    id,
+                    status: target.status,
+                    before_id: target.before,
+                });
+            }
+        }
+    }
+}
+
+/// Row/card press (v1 `finishClick`): Cmd/Ctrl-click
+/// toggles the pick, Shift-click range-picks, plain opens.
+/// A finished drag's release press is eaten once.
+fn press_task_row(s: &mut State, i: usize, mods: rune::Mods) {
+    let Some(task) = s.rest.tasks.get(i) else {
+        return;
+    };
+    let ident = task_ident(task);
+    if s.rest.task_drag_suppress.as_deref() == Some(ident.as_str()) {
+        s.rest.task_drag_suppress = None;
+        return;
+    }
+    if mods.shift {
+        pick_task(s, i, Pick::Range);
+    } else if mods.cmd || mods.ctrl {
+        pick_task(s, i, Pick::Toggle);
+    } else {
+        s.rest.task_focused = Some(i);
+        s.rest.task_open = Some(i);
+    }
+}
+
+/// Insertion edge for the active drop on this row: the
+/// `before` row takes the line on top, an end-of-group
+/// drop lines the group's last candidate underneath.
+fn task_drop_edge(s: &State, task: &Task) -> Option<bool> {
+    let drag = s.rest.task_drag.as_ref().filter(|d| d.active)?;
+    let target = drag.target.as_ref()?;
+    if target.action != TaskDropAction::Move || task.status != target.status {
+        return None;
+    }
+    let ident = task_ident(task);
+    if target.before.as_deref() == Some(ident.as_str()) {
+        return Some(true);
+    }
+    if target.before.is_none() {
+        let region = drag.regions.iter().find(|r| r.status == target.status)?;
+        let last = region.rows.iter().rev().find(|(id, _)| id != &drag.ident)?;
+        if last.0 == ident {
+            return Some(false);
+        }
+    }
+    None
 }
 
 /// Apply a status to every target (v1 `updateMany`): each
@@ -14234,6 +14634,29 @@ fn tasks_content(s: &State, t: Tokens) -> El {
             head = head
                 .child(label(&rows.len().to_string(), 13.0, 400.0, t.dim(0.45)))
                 .child(el().grow(1.0));
+            // Drop hint (v1 ghost Hint, here on the target
+            // group header): Send/Cannot-drop name
+            // themselves while the drag is over the group.
+            if let Some(drag) = s.rest.task_drag.as_ref().filter(|d| d.active)
+                && let Some(target) = &drag.target
+                && target.status == status
+                && target.action != TaskDropAction::Move
+            {
+                head = head.child(label(
+                    if target.action == TaskDropAction::Send {
+                        "Send to agent"
+                    } else {
+                        "Cannot drop here"
+                    },
+                    12.0,
+                    400.0,
+                    if target.action == TaskDropAction::None {
+                        t.red
+                    } else {
+                        t.dim(0.55)
+                    },
+                ));
+            }
             if matches!(status, TaskStatus::Todo | TaskStatus::Inbox) {
                 head = head.child(icon(&CALENDAR, 14.0).color(t.dim(0.45)));
             }
@@ -14365,9 +14788,8 @@ fn task_board(s: &State, visible: &[usize], t: Tokens) -> El {
                     )
                     .shadow(1.0, 2.0, Color::BLACK.alpha(0.05))
                     .hover(t.wash(0.02))
-                    .on_press(move |s: &mut State| {
-                        s.rest.task_focused = Some(i);
-                        s.rest.task_open = Some(i);
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        press_task_row(s, i, tx.mods());
                     })
                     .child(label(&task.key, 12.0, 400.0, t.dim(0.45)))
                     .child(label(&task.title, 13.0, 400.0, t.text).wrap())
@@ -19542,6 +19964,188 @@ mod tests {
             live.rest.task_deleted,
             vec!["k1".to_owned(), "k2".to_owned()]
         );
+    }
+
+    #[test]
+    fn task_drag_reorder_status_send_and_pick() {
+        use rune::Mods;
+        // Seeded layout: Running 0-81, NeedsReview 81-171,
+        // Todo 171-301 (BET-7 221, BET-6 261), Inbox
+        // 301-391, Done header 391-441.
+        let mut s = State::default();
+        s.rest.seed_scene();
+        s.rest.page = Page::Tasks;
+        // Under the 5px threshold nothing lifts or suppresses.
+        begin_task_drag(&mut s, 3, 20.0);
+        track_task_drag(&mut s, 0.0, 3.0);
+        assert!(!s.rest.task_drag.as_ref().unwrap().active);
+        end_task_drag(&mut s, crate::pals_ui::DragEnd::Commit);
+        assert!(s.rest.task_drag_suppress.is_none());
+        // BET-6 up before BET-7: seeded reorder in place.
+        begin_task_drag(&mut s, 3, 20.0);
+        track_task_drag(&mut s, 0.0, -50.0);
+        let drag = s.rest.task_drag.as_ref().unwrap();
+        assert!(drag.active);
+        assert_eq!(
+            drag.target,
+            Some(TaskDrop {
+                status: TaskStatus::Todo,
+                before: Some("BET-7".to_owned()),
+                action: TaskDropAction::Move,
+            })
+        );
+        end_task_drag(&mut s, crate::pals_ui::DragEnd::Commit);
+        assert_eq!(s.rest.tasks[2].key, "BET-6");
+        assert_eq!(s.rest.tasks[3].key, "BET-7");
+        assert!(s.rest.task_outbox.is_empty(), "seeded never dials");
+        // The release press is eaten once, then plain opens.
+        press_task_row(&mut s, 2, Mods::default());
+        assert!(s.rest.task_open.is_none(), "drop press eaten");
+        press_task_row(&mut s, 2, Mods::default());
+        assert_eq!(s.rest.task_open, Some(2));
+        s.rest.task_open = None;
+        // GAM-3 (Inbox) onto Todo's tail: status + end slot.
+        begin_task_drag(&mut s, 4, 20.0);
+        track_task_drag(&mut s, 0.0, -80.0);
+        end_task_drag(&mut s, crate::pals_ui::DragEnd::Commit);
+        let gam = s.rest.tasks.iter().find(|t| t.key == "GAM-3").unwrap();
+        assert_eq!(gam.status, TaskStatus::Todo);
+        assert_eq!(s.rest.tasks[4].key, "GAM-3", "after the Todo rows");
+        // Onto Done's header: move, no before (rank dead).
+        begin_task_drag(&mut s, 2, 20.0);
+        track_task_drag(&mut s, 0.0, 130.0);
+        assert_eq!(
+            s.rest.task_drag.as_ref().unwrap().target,
+            Some(TaskDrop {
+                status: TaskStatus::Done,
+                before: None,
+                action: TaskDropAction::Move,
+            })
+        );
+        // Escape cancels: nothing lands.
+        let mut tx = rune::Tx::default();
+        assert!(key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default()
+            },
+            &mut tx
+        ));
+        assert!(s.rest.task_drag.is_none());
+        assert_eq!(s.rest.tasks[2].status, TaskStatus::Todo);
+        // Onto Running: Send opens the run composer.
+        begin_task_drag(&mut s, 2, 20.0);
+        track_task_drag(&mut s, 0.0, -200.0);
+        assert_eq!(
+            s.rest
+                .task_drag
+                .as_ref()
+                .unwrap()
+                .target
+                .as_ref()
+                .unwrap()
+                .action,
+            TaskDropAction::Send
+        );
+        end_task_drag(&mut s, crate::pals_ui::DragEnd::Commit);
+        assert_eq!(s.rest.task_open, Some(2));
+        assert!(s.rest.task_run_open.is_some());
+        s.rest.task_open = None;
+        s.rest.task_run_open = None;
+        // Onto Needs review: cannot drop, nothing changes.
+        begin_task_drag(&mut s, 2, 20.0);
+        track_task_drag(&mut s, 0.0, -110.0);
+        assert_eq!(
+            s.rest
+                .task_drag
+                .as_ref()
+                .unwrap()
+                .target
+                .as_ref()
+                .unwrap()
+                .action,
+            TaskDropAction::None
+        );
+        end_task_drag(&mut s, crate::pals_ui::DragEnd::Commit);
+        assert_eq!(s.rest.tasks[2].status, TaskStatus::Todo);
+        assert!(s.rest.task_run_open.is_none());
+        // Cmd-click toggles the pick, Shift-click ranges.
+        s.rest.task_drag_suppress = None;
+        press_task_row(
+            &mut s,
+            2,
+            Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        );
+        assert_eq!(selected_task_indices(&s), vec![2]);
+        assert!(s.rest.task_open.is_none());
+        press_task_row(&mut s, 4, Mods::SHIFT);
+        assert_eq!(selected_task_indices(&s), vec![2, 3, 4]);
+
+        // Live: home slot sends nothing; a real move queues
+        // one update and the settle repositions the vec.
+        let mut live = State::default();
+        live.rest.page = Page::Tasks;
+        let rows: Vec<Task> = ["k1", "k2", "k3"]
+            .iter()
+            .map(|id| {
+                let mut task = live_task(id, 1, "2026-12-09T10:00:00Z");
+                task.key = id.to_uppercase();
+                task.status = TaskStatus::Todo;
+                task
+            })
+            .collect();
+        live.rest.apply_task_list(rows, None);
+        begin_task_drag(&mut live, 1, 20.0);
+        track_task_drag(&mut live, 0.0, 10.0);
+        end_task_drag(&mut live, crate::pals_ui::DragEnd::Commit);
+        assert!(live.rest.task_outbox.is_empty(), "home slot is a no-op");
+        begin_task_drag(&mut live, 1, 20.0);
+        track_task_drag(&mut live, 0.0, -50.0);
+        end_task_drag(&mut live, crate::pals_ui::DragEnd::Commit);
+        assert_eq!(
+            live.rest.task_outbox,
+            vec![TaskCall::Move {
+                id: "k2".to_owned(),
+                status: TaskStatus::Todo,
+                before_id: Some("k1".to_owned()),
+            }]
+        );
+        assert_eq!(live.rest.tasks[0].id, "k1", "nothing paints before settle");
+        let call = live.rest.task_outbox.remove(0);
+        let mut moved = live_task("k2", 2, "2026-12-09T11:00:00Z");
+        moved.key = "K2".to_owned();
+        moved.status = TaskStatus::Todo;
+        moved.rank = -1024.0;
+        live.rest.apply_task_settled(&call, Some(moved), None);
+        assert_eq!(
+            live.rest
+                .tasks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["k2", "k1", "k3"]
+        );
+        // Failure names the save, order untouched.
+        live.rest.apply_task_failed(
+            &TaskCall::Move {
+                id: "k2".to_owned(),
+                status: TaskStatus::Done,
+                before_id: None,
+            },
+            TaskFailure::from("boom"),
+        );
+        assert!(
+            live.rest
+                .task_problem
+                .as_deref()
+                .unwrap()
+                .contains("save the task")
+        );
+        assert_eq!(live.rest.tasks[0].id, "k2");
     }
 
     #[test]
