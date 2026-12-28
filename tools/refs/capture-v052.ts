@@ -204,13 +204,23 @@ async function capture(theme: 'light' | 'dark') {
     await shot(app, theme, 'composer-skill-insert')
     await app.getByTestId('app-ready').press('escape')
 
-    // Usage Profile (#293): rail Usage page, highlight
-    // tiles + 26-week calendar from usage.summary.
+    // Usage Profile (#293): rail Usage page. At 52d4680
+    // the profile ("Most active" highlight tiles) is a
+    // section below chart + breakdown in a virtual list,
+    // and there is no usage-calendar testid in v1
+    // (UsageProfile.tsx); scroll until the section mounts
+    // (refs-v052 52404838290 debug shot: page painted,
+    // profile below the fold).
     await app.getByTestId('rail-usage').click()
+    await until(app, theme, 'usage-page', async () =>
+      (await count(app, 'page-usage')) > 0, 20_000)
+    for (let i = 0; i < 16; i++) {
+      if ((await count(app, 'usage-profile')) > 0) break
+      await app.mouse.wheel({ x: 700, y: 500 }, 0, -900)
+      await sleep(700)
+    }
     await until(app, theme, 'usage-profile', async () =>
-      (await count(app, 'page-usage')) > 0 &&
-      (await count(app, 'usage-profile')) > 0 &&
-      (await count(app, 'usage-calendar')) > 0, 20_000)
+      (await count(app, 'usage-profile')) > 0, 20_000)
     await sleep(2000)
     await shot(app, theme, 'usage-profile')
 
