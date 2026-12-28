@@ -35,6 +35,76 @@ pub const FIND_DEBOUNCE: f64 = 0.12;
 /// Find result rows drawn at once (v1 `RENDER_PAGE`).
 pub const FIND_RENDER_PAGE: usize = 50;
 
+/// The find session fields the bar's count reads (v1
+/// `findCount`'s `Pick<FindSession, …>` in
+/// `find/store.ts`): the criteria as edited, whether the
+/// held hits are for them, and the held page itself —
+/// which survives an edit until the next search settles.
+pub struct FindCount<'a> {
+    /// The fields search for anything (v1
+    /// `hasFindCriteria`).
+    pub criteria: bool,
+    /// Failure headline while status is `failed`; a
+    /// failed further page never sets it (v1 keeps the
+    /// shown results and their count).
+    pub failure: Option<&'a str>,
+    /// The held hits are for the current criteria (v1
+    /// `searchedKey === findKey(query, from, to)`).
+    pub searched_current: bool,
+    /// A fresh search is in flight (v1 status
+    /// `searching`; paging is not).
+    pub searching: bool,
+    /// Hits the session holds, stale criteria included.
+    pub hits: usize,
+    /// Rank of the first held hit among every match.
+    pub hits_offset: u64,
+    /// More matches exist beyond the held page.
+    pub truncated: bool,
+    /// Every match; `None` when the daemon did not count.
+    pub total: Option<u64>,
+    /// The hit the bar points at, within the held page.
+    pub index: usize,
+}
+
+/// The bar's count (v1 `findCount`): "3 of 41" against
+/// the whole-history total, "Searching…" only while the
+/// daemon actually looks. Editing the criteria keeps the
+/// old count until the new search settles — the debounce
+/// is not a search, and with no hits held it paints
+/// nothing, never "Searching…". A failure headline
+/// likewise survives an edit until the retry settles.
+pub fn find_count(count: &FindCount<'_>) -> String {
+    if !count.criteria {
+        return String::new();
+    }
+    if let Some(failure) = count.failure {
+        return failure.to_owned();
+    }
+    if !count.searched_current && count.hits == 0 {
+        return if count.searching {
+            "Searching\u{2026}".to_owned()
+        } else {
+            String::new()
+        };
+    }
+    if count.hits == 0 {
+        return if count.searching {
+            "Searching\u{2026}".to_owned()
+        } else {
+            "No results".to_owned()
+        };
+    }
+    let held = count.hits_offset + u64::try_from(count.hits).unwrap_or(u64::MAX);
+    let of = count.total.map_or_else(
+        || format!("{held}{}", if count.truncated { "+" } else { "" }),
+        |total| total.to_string(),
+    );
+    format!(
+        "{} of {of}",
+        count.hits_offset + u64::try_from(count.index).unwrap_or(u64::MAX) + 1
+    )
+}
+
 /// One search fetch/write the rest surfaces queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchFetch {
@@ -912,6 +982,98 @@ mod tests {
         assert!(fetch("2026-12-31", "2026-12-01", 0).call().is_none());
         assert!(fetch("2026-02-29", "", 0).call().is_none());
         assert!(fetch("", "2024-02-29", 0).call().is_some(), "leap day");
+    }
+
+    #[test]
+    fn find_count_matches_v1_find_count() {
+        // v1 find.test.ts count cases, then the edit
+        // window store.ts keeps: stale hits/failure paint
+        // until the new search settles, debounce alone
+        // never reads as searching.
+        let base = FindCount {
+            criteria: true,
+            failure: None,
+            searched_current: true,
+            searching: false,
+            hits: 1,
+            hits_offset: 0,
+            truncated: true,
+            total: Some(1234),
+            index: 0,
+        };
+        assert_eq!(find_count(&base), "1 of 1234");
+        assert_eq!(
+            find_count(&FindCount {
+                total: None,
+                ..base
+            }),
+            "1 of 1+"
+        );
+        assert_eq!(
+            find_count(&FindCount {
+                hits: 0,
+                total: Some(0),
+                truncated: false,
+                ..base
+            }),
+            "No results"
+        );
+        assert_eq!(
+            find_count(&FindCount {
+                hits: 0,
+                total: None,
+                searched_current: false,
+                searching: true,
+                ..base
+            }),
+            "Searching\u{2026}"
+        );
+        // Jump window rank (v1: 1234 of 1234).
+        assert_eq!(
+            find_count(&FindCount {
+                hits_offset: 1233,
+                truncated: false,
+                ..base
+            }),
+            "1234 of 1234"
+        );
+        // Edited criteria, debounce pending: old count
+        // stands; with nothing held, nothing paints.
+        assert_eq!(
+            find_count(&FindCount {
+                searched_current: false,
+                ..base
+            }),
+            "1 of 1234"
+        );
+        assert_eq!(
+            find_count(&FindCount {
+                searched_current: false,
+                hits: 0,
+                total: None,
+                ..base
+            }),
+            ""
+        );
+        // A failure headline survives the edit; clearing
+        // the criteria clears the count outright.
+        assert_eq!(
+            find_count(&FindCount {
+                failure: Some("Check the dates"),
+                searched_current: false,
+                hits: 0,
+                ..base
+            }),
+            "Check the dates"
+        );
+        assert_eq!(
+            find_count(&FindCount {
+                criteria: false,
+                failure: Some("Check the dates"),
+                ..base
+            }),
+            ""
+        );
     }
 
     #[test]
