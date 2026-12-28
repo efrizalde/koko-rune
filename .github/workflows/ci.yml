@@ -170,6 +170,8 @@ jobs:
           cargo run -- --snap machines-footer.png --scene machines-footer --scale 1
           cargo run -- --snap machines-footer-dark.png --scene machines-footer-dark --scale 1
           cargo run -- --snap startup-failed-dark.png --scene startup-failed-dark --scale 1
+          cargo run -- --snap queued-tray.png --scene queued-tray --scale 1
+          cargo run -- --snap queued-tray-dark.png --scene queued-tray-dark --scale 1
           cargo run -- --snap pal-export-dark.png --scene pal-export-dark --scale 1
           cargo run -- --snap pals-collapsed.png --scene pals-collapsed --scale 1
           cargo run -- --snap pals-collapsed-dark.png --scene pals-collapsed-dark --scale 1

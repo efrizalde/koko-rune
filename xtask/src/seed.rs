@@ -14,6 +14,9 @@
 //!   approvals on tid(1) + seeded schedules (seed_r4.rs).
 //! - `r5`: full thread set + seeded tasks/find hits/terminal
 //!   for the rest+projects refs (seed_r5.rs).
+//! - `v052`: full thread set + the v0.5.2 surfaces (worktree
+//!   groups, Storage worktrees, Usage Profile, queued tray,
+//!   skill insert) for their first refs (seed_v052.rs).
 
 use serde_json::{Value, json};
 
@@ -23,6 +26,7 @@ use crate::seed_dock::{
 };
 use crate::seed_r4::{pending_approvals, schedules};
 use crate::seed_r5;
+use crate::seed_v052;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
@@ -31,6 +35,7 @@ pub enum Profile {
     Composer,
     R4,
     R5,
+    V052,
 }
 
 impl Profile {
@@ -41,6 +46,7 @@ impl Profile {
             "composer" => Some(Self::Composer),
             "r4" => Some(Self::R4),
             "r5" => Some(Self::R5),
+            "v052" => Some(Self::V052),
             _ => None,
         }
     }
@@ -52,6 +58,7 @@ impl Profile {
             Self::Composer => "composer",
             Self::R4 => "r4",
             Self::R5 => "r5",
+            Self::V052 => "v052",
         }
     }
 }
@@ -249,6 +256,13 @@ fn threads(profile: Profile) -> Value {
             "12:01",
         ),
     ]);
+    if profile == Profile::V052 {
+        for row in &mut rows {
+            if let Some(worktree) = seed_v052::thread_worktree(row["id"].as_str().unwrap_or("")) {
+                row["worktree"] = worktree;
+            }
+        }
+    }
     json!({
         "threads": rows, "activity": [], "head_seq": 100,
         "archived": [{"project_id": "alpha", "count": 1}],
@@ -448,7 +462,12 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
             "os": "linux", "arch": "x86_64",
             "data_dir": "/tmp/parity-new/data", "scopes": [],
             "started_at": "2026-12-20T00:00:00Z",
-            "machine_id": "127.0.0.1", "features": [],
+            "machine_id": "127.0.0.1",
+            "features": if profile == Profile::V052 {
+                seed_v052::features()
+            } else {
+                json!([])
+            },
         }),
         "projects.list" => projects(),
         // Idempotent per path in v1; the seed answers the
@@ -611,7 +630,13 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
         "ports.list" => json!({"forwards": []}),
         // Thread-page RPCs: wrong list keys crash the content
         // page while the sidebar paints fine.
-        "queue.list" => json!({"messages": []}),
+        "queue.list" => {
+            if profile == Profile::V052 {
+                seed_v052::queue_list(params)
+            } else {
+                json!({"messages": []})
+            }
+        }
         "tasks.list" => json!({"tasks": []}),
         "threads.messages.list" => json!({"messages": []}),
         "threads.target.get" => json!({
@@ -649,7 +674,34 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
             "branches": [{"name": "main", "is_current": true, "committed_at": 1765267200}],
         }),
         "threads.search" => json!({"hits": []}),
-        "skills.list" => json!({"skills": []}),
+        "skills.list" => {
+            if profile == Profile::V052 {
+                seed_v052::skills()
+            } else {
+                json!({"skills": []})
+            }
+        }
+        "storage.worktrees" => {
+            if profile == Profile::V052 {
+                seed_v052::storage_worktrees()
+            } else {
+                json!({"worktrees": []})
+            }
+        }
+        "storage.stats" => {
+            if profile == Profile::V052 {
+                seed_v052::storage_stats()
+            } else {
+                json!({})
+            }
+        }
+        "usage.summary" => {
+            if profile == Profile::V052 {
+                seed_v052::usage_summary(params)
+            } else {
+                json!({"rows": [], "total": {}})
+            }
+        }
         "files.search" => json!({"files": []}),
         _ if method.ends_with(".list") => json!({"items": []}),
         _ => json!({}),
@@ -672,6 +724,36 @@ mod tests {
         assert_eq!(count(Profile::Composer), 13);
         assert_eq!(count(Profile::Sidebar), 10);
         assert_eq!(count(Profile::R4), 10);
+        assert_eq!(count(Profile::V052), 13);
+        let v052 = result("threads.list", &json!({}), Profile::V052);
+        let stamped = v052["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r.get("worktree").is_some())
+            .count();
+        assert_eq!(stamped, 4);
+        assert_eq!(
+            result("storage.worktrees", &json!({}), Profile::V052)["worktrees"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        assert_eq!(
+            result("queue.list", &json!({"thread_id": tid(13)}), Profile::V052)["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            result("skills.list", &json!({}), Profile::V052)["skills"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
         let got = result("threads.get", &json!({"thread_id": tid(1)}), Profile::R4);
         assert_eq!(got["pending_approvals"].as_array().unwrap().len(), 3);
         let listed = result("schedules.list", &json!({}), Profile::R4);

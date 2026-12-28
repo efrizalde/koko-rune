@@ -50,7 +50,9 @@ pub fn fakedaemon(args: &[String]) -> Result<(), Error> {
         .ok_or_else(|| format!("bad port {port_text:?} (want 1-65535)"))?;
     let profile_name = args.get(1).map_or("full", String::as_str);
     let profile = Profile::parse(profile_name).ok_or_else(|| {
-        format!("unknown profile {profile_name:?} (want one of full, sidebar, composer, r4, r5)")
+        format!(
+            "unknown profile {profile_name:?} (want one of full, sidebar, composer, r4, r5, v052)"
+        )
     })?;
     let server = TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| format!("cannot bind 127.0.0.1:{port}: {e}"))?;

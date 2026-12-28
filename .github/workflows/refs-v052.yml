@@ -1,0 +1,60 @@
+name: refs-v052
+# Capture v1 v0.5.2-surface reference snaps (worktree
+# groups, Storage worktrees, Usage Profile, queued tray,
+# skill insert-as-text, startup-failed) at efrizalde/koko
+# a29d4c6 (docs/seed052-r58.md). Manual + on harness
+# changes on main; PNGs land in the repo from a reviewed
+# artifact download, not straight from CI, and the parity
+# denominator grows only when they do.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - tools/refs/**
+      - xtask/**
+      - .github/workflows/refs-v052.yml
+jobs:
+  capture:
+    # ubuntu-22.04 is v1's proven Xvfb + lavapipe capture image
+    # (koko .github/workflows/gpuix-platforms.yml).
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GPUI system packages, Xvfb, lavapipe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc g++ clang pkg-config \
+            libfontconfig-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev \
+            libssl-dev libzstd-dev libvulkan1 \
+            mesa-vulkan-drivers vulkan-tools xvfb xauth \
+            x11-utils imagemagick fonts-dejavu-core dbus \
+            fonts-noto-color-emoji fonts-noto-cjk
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "1.97.1" }
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: "1.4.3" }
+      - uses: pnpm/action-setup@v4
+        with: { version: "11.25.0" }
+      - name: Cache v1 checkout + fork addon build
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
+          key: refs-addon-a29d4c6-v1
+      - name: Capture seeded v052 refs (light + dark)
+        run: bash tools/refs/capture-v1-v052.sh "$GITHUB_WORKSPACE/refs-out"
+      # actions/cache's post-save is skipped on job failure;
+      # save the built addon explicitly so a failed capture
+      # still leaves the next run a warm cache.
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
+          key: refs-addon-a29d4c6-v1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v052-refs-a29d4c6
+          path: refs-out/
