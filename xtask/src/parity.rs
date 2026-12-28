@@ -507,6 +507,52 @@ pub fn manifest_r5(args: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
+/// v0.5.2 surfaces first captured in r58: the Rune seeded
+/// scenes that had no v1 ref (worktree groups, Storage
+/// worktrees, Usage Profile, queued tray, skill
+/// insert-as-text, startup-failed). Scene names match the
+/// Rune `--scene` names so compare pairs line up; the
+/// denominator grows by these 12 frames only once a
+/// reviewed capture lands under `parity/v052/`.
+pub fn manifest_v052(args: &[String]) -> Result<(), Error> {
+    if args.len() != 2 {
+        return Err("usage: xtask manifest-v052 OUT_ROOT V1_REV".into());
+    }
+    let dir = PathBuf::from(&args[0])
+        .join("v052")
+        .join(reference_dir(&args[1])?);
+    let mut files = Map::new();
+    let mut names = Vec::new();
+    for scene in [
+        "projects-worktrees",
+        "settings-storage",
+        "usage-profile",
+        "queued-tray",
+        "composer-skill-insert",
+        "startup-failed",
+    ] {
+        for theme in ["light", "dark"] {
+            let name = format!("{scene}-{theme}-1280x820.png");
+            manifest_entry(&dir, &name, &mut files)?;
+            names.push(name);
+        }
+    }
+    write_manifest(
+        &dir,
+        &json!({
+            "v1_repo": "efrizalde/koko",
+            "v1_rev": args[1],
+            "surface": "v052",
+            "size": [1280, 820],
+            "seed": "fakedaemon v052 profile, Transcript parity fixture thread; startup-failed from a no-daemon launch",
+            "material": "solid",
+            "files": files,
+        }),
+    )?;
+    println!("refs: verified v052 {}", names.join(", "));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
