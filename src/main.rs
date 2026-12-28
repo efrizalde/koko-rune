@@ -10087,9 +10087,12 @@ fn queued_row(
     // v1 Row right column: minWidth 52, padding 4/2;
     // the visible side sizes it — the trailing value
     // (image count) at rest, the actions on reveal.
-    // Hidden actions stay mounted out of layout so
-    // Tab still reaches them and focus reveals the
-    // row. The revealed actions are a direct child:
+    // Hidden actions stay mounted out of layout past
+    // the right column so Tab still reaches them and
+    // focus reveals the row; at offset 0 a lone row's
+    // hidden edit landed exactly on its revealed x
+    // (CI 52209501549: rest = focus = 1156). The
+    // revealed actions are a direct child:
     // a min-width wrapper does not grow to them in
     // Rune layout and they would overflow the tray.
     if reveal {
@@ -10110,7 +10113,7 @@ fn queued_row(
                 el().w(0.0)
                     .h(24.0)
                     .opacity(0.0)
-                    .child(actions.absolute(0.0, 0.0)),
+                    .child(actions.absolute(52.0, 0.0)),
             ),
         )
     }
@@ -25127,19 +25130,33 @@ mod tests {
             ["b", "c"]
         );
         // A lone row hides at rest too (no pin): focus
-        // is what reveals it.
-        rt.state.features.queued.retain(|q| q.id == "b");
-        rt.state.features.queue_hover = None;
-        rt.frame(3.0 / 60.0);
+        // is what reveals it. Fresh runtime: reusing
+        // the clicked runtime left row b's presented
+        // geometry frozen at rest in CI (edit/remove/
+        // steer/preview identical rest vs focus), so
+        // probe the lone row from a clean seed.
+        let mut state = State::default();
+        seed_queued_tray(&mut state, Mode::Light);
+        state.features.queued.retain(|q| q.id == "b");
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
         let (lone_rest_x, _) = rt.find("queued-edit-b").expect("edit mounted hidden");
+        let (rest_steer_x, _) = rt.find("queued-steer-b").expect("steer mounted hidden");
         rt.state.features.queue_focus = Some("b".to_owned());
-        rt.frame(4.0 / 60.0);
+        rt.frame(1.0 / 60.0);
         let (lone_focus_x, _) = rt.find("queued-edit-b").expect("edit reveals");
+        let (focus_steer_x, _) = rt.find("queued-steer-b").expect("lone row Steer pill");
         assert!(
             lone_focus_x < lone_rest_x - 20.0,
-            "lone row reveals on focus only: {lone_rest_x} -> {lone_focus_x}"
+            "lone row reveals on focus only: edit {lone_rest_x} -> {lone_focus_x} \
+             steer {rest_steer_x} -> {focus_steer_x} hover={:?} focus={:?}",
+            rt.state.features.queue_hover,
+            rt.state.features.queue_focus
         );
-        assert!(rt.find("queued-steer-b").is_some(), "lone row Steer pill");
     }
 
     #[test]
