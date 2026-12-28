@@ -10483,6 +10483,7 @@ mod tests {
             tailscale_missing: false,
             follow_updates: None,
             tailscale: None,
+            outbox_queued: 0,
         };
         assert_eq!(
             wanted_machines(&status),
