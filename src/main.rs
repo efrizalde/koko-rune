@@ -6931,9 +6931,10 @@ fn ring_icon(half: Option<features::RailHalf>, fraction: f64) -> &'static Icon {
 /// limits, 5h arc (40%) above the 11px logo and Weekly
 /// arc (60%) below, tightest reading per window, fill by
 /// the reader's direction, tone near a limit, stale
-/// dimmed to half. Click opens Usage > Limits. Hover
-/// card and untracked-provider filtering are owed
-/// (docs/usage-limits.md); no limits = no rings (v1).
+/// dimmed to half. Click opens Usage > Limits.
+/// Untracked providers fold out (v1 railEntries);
+/// hover card still owed (docs/usage-limits.md); no
+/// limits = no rings (v1).
 fn rail_usage(s: &State, t: Tokens) -> El {
     let Some(limits) = &s.features.limits else {
         return el().size(0.0, 0.0);
@@ -6941,7 +6942,7 @@ fn rail_usage(s: &State, t: Tokens) -> El {
     let now = daemon::now_unix();
     let mut col_ = col().key("rail-usage-rings").items_center().gap(6.0);
     let mut any = false;
-    for (kind, cards) in limits.groups() {
+    for (kind, cards) in limits.groups_excluding(&s.features.untracked) {
         // Default account's entry (v1 railEntries), else first.
         let Some(card) = cards
             .iter()
@@ -17609,6 +17610,247 @@ fn usage_profile_view(s: &State, t: Tokens) -> El {
 /// chunks. Hover detail paints as a line under the
 /// header (v1's floating HourTip popover is the named
 /// deviation; figures are v1's). Entry motion owed.
+/// Subscription value (v1 usage PlanValue at
+/// a29d4c6): combined multiple, per-agent rows with
+/// hand-set monthly plan cost. Gated like v1: rows
+/// present, no provider filter, total cost known.
+fn usage_plan_view(s: &State, t: Tokens) -> Option<El> {
+    let f = &s.features;
+    let summary = f.usage.as_ref()?;
+    if summary.rows.is_empty()
+        || !f.usage_provider.is_empty()
+        || features::usage_missing(&summary.total, 0)
+    {
+        return None;
+    }
+    let agents = f.plan_agents()?;
+    let period = f.usage_period;
+    let plans: Vec<(String, Option<String>)> = agents
+        .iter()
+        .map(|(kind, _)| {
+            let plan = f.limits.as_ref().and_then(|limits| {
+                limits
+                    .providers
+                    .iter()
+                    .chain(&limits.accounts)
+                    .find(|entry| &entry.provider == kind)
+                    .and_then(|entry| entry.plan.clone())
+            });
+            (kind.clone(), plan)
+        })
+        .collect();
+    let priced: Vec<&(String, f64)> = agents
+        .iter()
+        .filter(|(kind, _)| f.plan_price(kind).is_some())
+        .collect();
+    let combined = features::plan_combined_multiple(
+        &agents
+            .iter()
+            .map(|(kind, cost)| (*cost, f.plan_price(kind)))
+            .collect::<Vec<_>>(),
+        period,
+    );
+    let period_spent: f64 = priced
+        .iter()
+        .filter_map(|(kind, _)| {
+            f.plan_price(kind)
+                .and_then(|price| features::plan_period_cost(price, period))
+        })
+        .sum();
+    let period_label = match period {
+        0 => "in the last 24 hours",
+        1 => "in the last 7 days",
+        2 => "in the last 30 days",
+        _ => "so far",
+    };
+    let mut section = col()
+        .key("usage-plan")
+        .gap(10.0)
+        .padding(18.0)
+        .radius(12.0)
+        .border(1.0, t.card_edge)
+        .child(label("Subscription value", 13.0, 600.0, t.text));
+    if let Some(error) = &f.plan_error {
+        section = section.child(label(error, 12.0, 400.0, t.red).wrap());
+    }
+    if let Some(moved) = &f.plan_moved_to {
+        section = section.child(
+            label(
+                &format!(
+                    "Your old plan cost moved to {}. Change it below if that is wrong.",
+                    features::provider_name(moved)
+                ),
+                12.0,
+                400.0,
+                t.dim(0.62),
+            )
+            .wrap(),
+        );
+    }
+    if let Some(legacy) = f.plan_legacy {
+        let mut assign = row().gap(8.0);
+        for (kind, _) in &agents {
+            let kind = kind.clone();
+            assign = assign.child(dialog_button(
+                &format!("usage-plan-assign-{kind}"),
+                features::provider_name(&kind),
+                DialogButton::Secondary,
+                settings::On::Yes,
+                t,
+                move |s: &mut State| s.features.assign_plan_legacy(&kind),
+            ));
+        }
+        section = section.child(
+            col()
+                .gap(8.0)
+                .child(
+                    label(
+                        &format!(
+                            "Your old plan cost of ${legacy}/mo is not assigned to an agent yet. Pick the agent it belonged to."
+                        ),
+                        12.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .wrap(),
+                )
+                .child(assign),
+        );
+    }
+    if let Some(combined) = combined {
+        section = section.child(label(
+            &features::plan_multiple_label(combined),
+            42.0,
+            600.0,
+            t.text,
+        ));
+    }
+    let caption = if combined.is_some() {
+        format!(
+            "You ran {} of pay-as-you-go compute on {} of subscription {period_label}{}.",
+            features::format_usd(priced.iter().map(|(_, cost)| cost).sum()),
+            features::format_usd(period_spent),
+            if priced.len() < agents.len() {
+                ", counting only agents with a plan price"
+            } else {
+                ""
+            }
+        )
+    } else if !priced.is_empty() {
+        "Pick a 7- or 30-day period to see your value multiple.".to_owned()
+    } else {
+        "Add a plan cost per agent to see how much pay-as-you-go compute each flat fee actually covers."
+            .to_owned()
+    };
+    section = section.child(
+        label(&caption, 12.0, 400.0, t.dim(0.62))
+            .wrap()
+            .max_w(480.0),
+    );
+    for ((kind, cost), (_, plan)) in agents.iter().zip(&plans) {
+        let price = f.plan_price(kind);
+        let mut left = row().items_center().gap(8.0).grow(1.0).min_w(0.0);
+        if kind != "all" {
+            left = left.child(settings::provider_mark(kind, 14.0, t));
+        }
+        left = left.child(label(
+            if kind == "all" {
+                "All agents"
+            } else {
+                features::provider_name(kind)
+            },
+            13.0,
+            400.0,
+            t.text,
+        ));
+        if let Some(plan) = plan {
+            left = left.child(label(plan, 12.0, 400.0, t.dim(0.62)));
+        }
+        if let Some(multiple) =
+            price.and_then(|price| features::plan_value_multiple(*cost, price, period))
+        {
+            left = left.child(label(
+                &features::plan_multiple_label(multiple),
+                13.0,
+                600.0,
+                t.text,
+            ));
+        }
+        left = left.child(label(
+            &features::format_usd(*cost),
+            12.0,
+            400.0,
+            t.dim(0.62),
+        ));
+        let mut line = row()
+            .key(format!("usage-plan-row-{kind}"))
+            .items_center()
+            .gap(12.0)
+            .child(left);
+        if f.plan_edit.as_deref() == Some(kind.as_str()) {
+            let save_kind = kind.clone();
+            line = line
+                .child(
+                    text_input(&f.plan_draft, font(13.5, 400.0))
+                        .single_line()
+                        .key(format!("usage-plan-input-{kind}"))
+                        .label(format!(
+                            "Monthly plan cost for {}",
+                            features::provider_name(kind)
+                        ))
+                        .color(t.text)
+                        .placeholder("200".to_owned(), t.dim(0.36))
+                        .on_edit(|s: &mut State| &mut s.features.plan_draft)
+                        .on_submit(move |s: &mut State, _: &mut Tx| {
+                            s.features.save_plan_cost(&save_kind);
+                        })
+                        .padding(9.0)
+                        .radius(9.0)
+                        .w(96.0)
+                        .fill(t.wash(if t.dark { 0.05 } else { 0.03 }))
+                        .border(1.0, t.wash(0.10)),
+                )
+                .child(dialog_button(
+                    &format!("usage-plan-save-{kind}"),
+                    "Save",
+                    DialogButton::Primary,
+                    settings::On::Yes,
+                    t,
+                    {
+                        let kind = kind.clone();
+                        move |s: &mut State| s.features.save_plan_cost(&kind)
+                    },
+                ));
+        } else {
+            let edit_kind = kind.clone();
+            line = line.child(dialog_button(
+                &format!("usage-plan-edit-{kind}"),
+                &price.map_or_else(
+                    || "Set plan cost".to_owned(),
+                    |price| format!("${price}/mo"),
+                ),
+                if price.is_some() {
+                    DialogButton::Secondary
+                } else {
+                    DialogButton::Primary
+                },
+                settings::On::Yes,
+                t,
+                move |s: &mut State| {
+                    let current = s
+                        .features
+                        .plan_price(&edit_kind)
+                        .map_or_else(String::new, |price| price.to_string());
+                    s.features.plan_draft = TextEdit::new(&current);
+                    s.features.plan_edit = Some(edit_kind.clone());
+                },
+            ));
+        }
+        section = section.child(line);
+    }
+    Some(section)
+}
+
 fn usage_hours_view(s: &State, t: Tokens) -> El {
     let f = &s.features;
     let now = if f.usage_now > 0 {
@@ -18136,6 +18378,9 @@ fn usage_view(s: &State, t: Tokens) -> El {
                 body = body.child(table.scroll(ScrollSpec::default()).shrink().min_h(0.0));
                 body = body.child(usage_profile_view(s, t));
                 body = body.child(usage_hours_view(s, t));
+                if let Some(plan) = usage_plan_view(s, t) {
+                    body = body.child(plan);
+                }
             }
         }
     }
@@ -18237,6 +18482,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 return true;
             }
             // New Pal dialog: Escape closes it (v1 Dialog).
+            if ev.key == Key::Escape && s.features.plan_edit.is_some() {
+                s.features.plan_edit = None;
+                return true;
+            }
             if ev.key == Key::Escape && s.features.report.is_some() {
                 s.features.close_report();
                 return true;
@@ -21157,6 +21406,12 @@ fn seed_usage_profile(s: &mut State, mode: Mode) {
         ));
     }
     s.features.usage_profile_days = Some(days);
+    // Hand-set plan costs so Subscription value paints
+    // its combined multiple in the seeded scene.
+    s.features.plan_costs = vec![
+        ("claude-code".to_owned(), 200.0),
+        ("codex".to_owned(), 20.0),
+    ];
     // Daily-cost chart timeline: last 7 days split by
     // provider, ending the pinned capture day.
     let mut timeline = Vec::new();
