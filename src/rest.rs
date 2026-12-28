@@ -5249,6 +5249,10 @@ fn icon_btn(
 
 /// Find-bar icon button (v1 kit IconButton md): 28 square,
 /// radius 9, glyph 16, ghost hover/press ink washes.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1 IconButton disabled flag; an enum would only rename it"
+)]
 fn find_btn(
     key: &str,
     glyph: &'static Icon,
