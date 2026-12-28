@@ -8875,6 +8875,7 @@ mod tests {
                                 "id": "k1",
                                 "provider": {"kind": "codex", "instance": "default"},
                                 "permission_mode": "supervised",
+                                "use_worktree": true,
                                 "project_id": "p1",
                                 "message": {"parts": [
                                     {"type": "text", "text": "do it"}]},
