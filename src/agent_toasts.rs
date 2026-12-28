@@ -700,13 +700,25 @@ impl Toasts {
 
     /// Advance timers by `dt` frame seconds; expired done
     /// waits deliver the generic body. Returns deliveries.
-    pub fn tick(&mut self, dt: f64) -> Vec<Delivery> {
+    /// Painted-toast timers run only for the newest
+    /// [`VISIBLE`] while the window is visible (v1
+    /// `reconcile`: paused while hidden, unshown toasts
+    /// keep their full duration); the done-quote wait is
+    /// not a painted toast and always runs.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    pub fn tick(&mut self, dt: f64, window_visible: bool) -> Vec<Delivery> {
         if dt <= 0.0 {
             return Vec::new();
         }
-        for toast in &mut self.visible {
-            if let Some(left) = &mut toast.remaining {
-                *left -= dt;
+        if window_visible {
+            let shown_from = self.visible.len().saturating_sub(VISIBLE);
+            for toast in &mut self.visible[shown_from..] {
+                if let Some(left) = &mut toast.remaining {
+                    *left -= dt;
+                }
             }
         }
         self.visible
@@ -964,8 +976,8 @@ mod tests {
                 )
                 .is_empty()
         );
-        assert!(toasts.tick(2.0).is_empty());
-        let out = toasts.tick(1.5);
+        assert!(toasts.tick(2.0, true).is_empty());
+        let out = toasts.tick(1.5, true);
         assert_eq!(out[0].body, DONE_GENERIC_BODY);
         // Superseded by a newer turn: nothing ever delivers.
         let mut done = notice(Kind::Done, 2);
@@ -993,7 +1005,7 @@ mod tests {
                 allowed: true,
             },
         );
-        assert!(toasts.tick(10.0).is_empty());
+        assert!(toasts.tick(10.0, true).is_empty());
     }
 
     #[test]
@@ -1007,7 +1019,7 @@ mod tests {
             body: "Needs approval: run tests".into(),
         };
         toasts.show(&delivery, "Fix login".into());
-        toasts.tick(60.0);
+        toasts.tick(60.0, true);
         assert_eq!(toasts.visible.len(), 1, "blocked never times out");
         toasts.apply(
             Raw::Resolved {
@@ -1030,9 +1042,33 @@ mod tests {
             ..delivery
         };
         toasts.show(&done, "Fix login".into());
-        toasts.tick(5.0);
+        toasts.tick(5.0, true);
         assert_eq!(toasts.visible.len(), 1);
-        toasts.tick(1.5);
+        toasts.tick(1.5, true);
+        assert!(toasts.visible.is_empty());
+    }
+
+    #[test]
+    fn toast_timers_pause_hidden_and_unshown() {
+        let mut toasts = Toasts::default();
+        let notice = crate::terminal::Notice {
+            terminal_id: "term-1".into(),
+            thread_id: Some("t1".into()),
+            title: "Terminal".into(),
+            body: "Command finished.".into(),
+        };
+        for seq in 1..=4 {
+            toasts.show_terminal(&notice, seq);
+        }
+        // Hidden window: nothing ages (v1 reconcile).
+        toasts.tick(60.0, false);
+        assert_eq!(toasts.visible.len(), 4);
+        // Visible: only the newest three shown age out;
+        // the unshown oldest keeps its full duration.
+        toasts.tick(6.5, true);
+        assert_eq!(toasts.visible.len(), 1);
+        assert_eq!(toasts.visible[0].id, "terminal:term-1:1");
+        toasts.tick(6.5, true);
         assert!(toasts.visible.is_empty());
     }
 

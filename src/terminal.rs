@@ -4812,10 +4812,20 @@ impl Terminals {
         match kind {
             ActivityKind::Output { bytes } => {
                 match self.episodes.iter_mut().find(|(id, _)| id == terminal_id) {
-                    // Output extends the open episode; the
-                    // 1s quiet tick is what closes it (a
-                    // sustained span needs reports >10s
-                    // apart to accumulate at all).
+                    // Output extends the open episode,
+                    // unless the gap already reached the
+                    // quiet window: then it starts a new
+                    // episode (v1 `output`), so a program
+                    // logging every quarter minute never
+                    // accumulates a span even when the 1s
+                    // quiet tick was paused (hidden window).
+                    Some((_, episode)) if now_ms.saturating_sub(episode.last_ms) >= QUIET_MS => {
+                        *episode = Episode {
+                            first_ms: now_ms,
+                            last_ms: now_ms,
+                            bytes,
+                        };
+                    }
                     Some((_, episode)) => {
                         episode.last_ms = now_ms;
                         episode.bytes = episode.bytes.saturating_add(bytes);
@@ -7659,21 +7669,17 @@ mod tests {
             );
         }
         assert!(term.notices.is_empty() && term.marker("term-2").is_none());
-        // Sustained output then quiet: one Idle notice.
-        term.apply_at(
-            In::Activity {
-                terminal_id: "term-2".into(),
-                kind: ActivityKind::Output { bytes: 300 },
-            },
-            0,
-        );
-        term.apply_at(
-            In::Activity {
-                terminal_id: "term-2".into(),
-                kind: ActivityKind::Output { bytes: 300 },
-            },
-            21_000,
-        );
+        // Sustained output (heartbeats inside the quiet
+        // window) then quiet: one Idle notice.
+        for at_ms in [0, 7_000, 14_000, 21_000] {
+            term.apply_at(
+                In::Activity {
+                    terminal_id: "term-2".into(),
+                    kind: ActivityKind::Output { bytes: 150 },
+                },
+                at_ms,
+            );
+        }
         term.tick_attention(30_000);
         assert!(term.notices.is_empty(), "not quiet yet");
         term.tick_attention(31_000);
@@ -7681,6 +7687,20 @@ mod tests {
         assert_eq!(term.notices.len(), 1);
         term.tick_attention(60_000);
         assert_eq!(term.notices.len(), 1, "once per episode");
+        // Sparse output a quiet window apart starts a
+        // new episode each time (v1 `output`): it never
+        // accumulates a sustained span, tick or no tick.
+        for at_ms in [40_000, 55_000, 70_000] {
+            term.apply_at(
+                In::Activity {
+                    terminal_id: "term-2".into(),
+                    kind: ActivityKind::Output { bytes: 600 },
+                },
+                at_ms,
+            );
+        }
+        term.tick_attention(85_000);
+        assert_eq!(term.notices.len(), 1, "sparse logs stay silent");
         // Viewing the active tab settles its exit silently
         // but still marks it exited.
         term.set_viewing(true);
