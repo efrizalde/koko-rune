@@ -3601,6 +3601,12 @@ pub enum SelectMenu {
     ProjectOlderAfter,
     /// Projects > Settle threads.
     ProjectSettleAfter,
+    /// Models > OMP profiles > Default profile source.
+    OmpProfile,
+    /// Models > OMP profiles > Project picker.
+    OmpProject,
+    /// Models > OMP profiles > Project profile source.
+    OmpProjectProfile,
 }
 
 impl SelectMenu {
@@ -3617,14 +3623,24 @@ impl SelectMenu {
             // Dynamic menus carry their options in
             // `Settings::select_options`; see
             // `select_len`.
-            Self::ProjectPick | Self::ProjectOlderAfter | Self::ProjectSettleAfter => 0,
+            Self::ProjectPick
+            | Self::ProjectOlderAfter
+            | Self::ProjectSettleAfter
+            | Self::OmpProfile
+            | Self::OmpProject
+            | Self::OmpProjectProfile => 0,
         }
     }
 
     fn dynamic(self) -> bool {
         matches!(
             self,
-            Self::ProjectPick | Self::ProjectOlderAfter | Self::ProjectSettleAfter
+            Self::ProjectPick
+                | Self::ProjectOlderAfter
+                | Self::ProjectSettleAfter
+                | Self::OmpProfile
+                | Self::OmpProject
+                | Self::OmpProjectProfile
         )
     }
 }
@@ -3703,7 +3719,10 @@ impl Settings {
             // `toggle_dynamic_select_menu` only.
             SelectMenu::ProjectPick
             | SelectMenu::ProjectOlderAfter
-            | SelectMenu::ProjectSettleAfter => self.select_selected,
+            | SelectMenu::ProjectSettleAfter
+            | SelectMenu::OmpProfile
+            | SelectMenu::OmpProject
+            | SelectMenu::OmpProjectProfile => self.select_selected,
         };
         self.select_menu = Some(menu);
     }
@@ -3841,6 +3860,24 @@ impl Settings {
                 let pid = self.select_target.clone();
                 let value = self.select_options[index].0.clone();
                 self.set_thread_cleanup(&pid, &serde_json::json!({ "settle_after": value }));
+            }
+            SelectMenu::OmpProfile if index != self.select_selected => {
+                self.pick_omp_profile(None, index);
+            }
+            SelectMenu::OmpProjectProfile if index != self.select_selected => {
+                let path = self.select_target.clone();
+                self.pick_omp_profile(Some(&path), index);
+            }
+            SelectMenu::OmpProject => {
+                let value = self.select_options[index].0.clone();
+                if value != self.omp_project {
+                    self.omp_project = value;
+                    // v1 ProfileField remounts per
+                    // project: naming/draft reset.
+                    self.omp_project_naming = false;
+                    self.omp_project_name = TextEdit::default();
+                    self.omp_project_name_for = String::new();
+                }
             }
             _ => {}
         }
@@ -4076,25 +4113,16 @@ impl Settings {
         });
     }
 
-    /// Cycle one OMP profile source (v1 `ProfileField`
-    /// select, house cycle): inherit -> OMP default ->
-    /// named -> inherit. Picking named only opens the
-    /// name field (v1 `setNaming`, no save); the other
-    /// two save at once ("" / "default").
-    pub(crate) fn cycle_omp_profile(&mut self, project: Option<&str>) {
-        let value = omp_profile(self.doc.as_ref(), project);
-        let naming = if project.is_some() {
-            self.omp_project_naming
-        } else {
-            self.omp_naming
-        };
-        match omp_mode(value.as_deref(), naming.into()) {
-            // inherit -> default: save "default".
-            0 => self.save_omp_profile(project, "default"),
-            // default -> named: open the field, seeded
-            // from the stored value like v1's draft.
-            1 => {
-                let seed = value.unwrap_or_default();
+    /// Pick one OMP profile source (v1 `ProfileField`
+    /// select `onChange`): 0 inherit, 1 OMP default,
+    /// 2 named. Picking named only opens the name
+    /// field (v1 `setNaming`, no save), seeded from
+    /// the stored value like v1's draft; the other
+    /// two close it and save at once ("" / "default").
+    pub(crate) fn pick_omp_profile(&mut self, project: Option<&str>, mode: usize) {
+        match mode {
+            2 => {
+                let seed = omp_profile(self.doc.as_ref(), project).unwrap_or_default();
                 if project.is_some() {
                     self.omp_project_naming = true;
                     self.omp_project_name = TextEdit::new(&seed);
@@ -4105,16 +4133,29 @@ impl Settings {
                     self.omp_name_for = seed;
                 }
             }
-            // named -> inherit: save "", field closes.
             _ => {
                 if project.is_some() {
                     self.omp_project_naming = false;
                 } else {
                     self.omp_naming = false;
                 }
-                self.save_omp_profile(project, "");
+                self.save_omp_profile(project, if mode == 1 { "default" } else { "" });
             }
         }
+    }
+
+    /// Cycle one OMP profile source (kept for the
+    /// seeded/unit path): inherit -> OMP default ->
+    /// named -> inherit, through the same pick.
+    pub(crate) fn cycle_omp_profile(&mut self, project: Option<&str>) {
+        let value = omp_profile(self.doc.as_ref(), project);
+        let naming = if project.is_some() {
+            self.omp_project_naming
+        } else {
+            self.omp_naming
+        };
+        let next = (omp_mode(value.as_deref(), naming.into()) + 1) % 3;
+        self.pick_omp_profile(project, next);
     }
 
     /// Save the typed OMP profile name (v1 `ProfileField`
@@ -8616,13 +8657,16 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
             5,
             -(62.1 + 30.0),
         ),
-        // Projects pane: options/selected/anchor were
-        // snapshotted at the trigger press (row
-        // presence varies); anchor after the first
+        // Projects / OMP panes: options/selected/
+        // anchor were snapshotted at the trigger press
+        // (row presence varies); anchor after the first
         // section, 190 trigger like the settle rows.
         SelectMenu::ProjectPick
         | SelectMenu::ProjectOlderAfter
-        | SelectMenu::ProjectSettleAfter => (
+        | SelectMenu::ProjectSettleAfter
+        | SelectMenu::OmpProfile
+        | SelectMenu::OmpProject
+        | SelectMenu::OmpProjectProfile => (
             st.select_options
                 .iter()
                 .map(|(_, label)| label.clone())
@@ -11981,12 +12025,19 @@ fn muse_section(s: &State, t: Tokens) -> Option<El> {
 }
 
 /// One OMP profile field (v1 `ProfileField`): source
-/// select (inherit / OMP default / Named profile, house
-/// cycle) over a name field shown while naming or while
-/// a name is stored. Enter saves, blur saves a changed
-/// name; blank never saves. `project` is the override
-/// path, `None` the default profile.
-fn omp_profile_field(s: &State, project: Option<&str>, inherit: &str, t: Tokens) -> El {
+/// select popover (inherit / OMP default / Named
+/// profile) over a name field shown while naming or
+/// while a name is stored. Enter saves, blur saves a
+/// changed name; blank never saves. `project` is the
+/// override path, `None` the default profile;
+/// `center` is the pane-computed popover anchor.
+fn omp_profile_field(
+    s: &State,
+    project: Option<&str>,
+    inherit: &str,
+    center: f32,
+    t: Tokens,
+) -> El {
     let st = &s.settings;
     let value = omp_profile(st.doc.as_ref(), project);
     let naming = if project.is_some() {
@@ -12001,10 +12052,22 @@ fn omp_profile_field(s: &State, project: Option<&str>, inherit: &str, t: Tokens)
     } else {
         "settings-omp-profile"
     };
-    let cycle_project = project.map(str::to_owned);
+    let menu = if project.is_some() {
+        SelectMenu::OmpProjectProfile
+    } else {
+        SelectMenu::OmpProfile
+    };
+    let target = project.unwrap_or_default().to_owned();
+    let inherit = inherit.to_owned();
     let mut field = col().gap(6.0).child(
         select(key, label_text, t, move |s: &mut State| {
-            s.settings.cycle_omp_profile(cycle_project.as_deref());
+            let options = vec![
+                ("inherit".to_owned(), inherit.clone()),
+                ("default".to_owned(), "OMP default".to_owned()),
+                ("named".to_owned(), "Named profile".to_owned()),
+            ];
+            s.settings
+                .toggle_dynamic_select_menu(menu, options, mode, target.clone(), center);
         })
         .w(190.0),
     );
@@ -12086,6 +12149,45 @@ fn omp_profile_field(s: &State, project: Option<&str>, inherit: &str, t: Tokens)
     field
 }
 
+/// Popover trigger centres for the OMP pane, as
+/// offsets up from the zero-height anchor after the
+/// section: (default profile, project, project
+/// profile). Row pitches: setting row 79.4 (98 with
+/// the name field: 28 select + 6 gap + 32 field over
+/// the 47.4 text block, 32 pads), disclosure 56,
+/// project row 96 (134 named: 28 picker + 8 gap +
+/// profile field), 1px dividers, section pad 30.
+/// Frame-tested alignment.
+pub(crate) fn omp_select_centers(
+    has_projects: bool,
+    overrides_open: bool,
+    default_named: bool,
+    project_named: bool,
+) -> (f32, f32, f32) {
+    let default_row = if default_named { 98.0 } else { 79.4 };
+    // Trigger centre from its row top: centred while
+    // unnamed, 17 pad + half the 28 trigger once the
+    // name field stretches the control column.
+    let default_at = if default_named { 31.0 } else { 39.7 };
+    let project_row = if project_named { 134.0 } else { 96.0 };
+    let below_default = if has_projects {
+        1.0 + 56.0
+            + if overrides_open {
+                1.0 + project_row
+            } else {
+                0.0
+            }
+    } else {
+        0.0
+    };
+    let default_center = -(30.0 + 1.0 + below_default + (default_row - default_at));
+    // Project picker trigger sits 31 below its row
+    // top; the profile trigger 36 further (28 + 8).
+    let project_center = -(30.0 + 1.0 + (project_row - 31.0));
+    let profile_center = -(30.0 + 1.0 + (project_row - 67.0));
+    (default_center, project_center, profile_center)
+}
+
 /// Models page OMP section (v1 `OmpProfiles`,
 /// primary.tsx): default profile row, plus the
 /// Project overrides disclosure when projects exist.
@@ -12093,18 +12195,38 @@ fn omp_profile_field(s: &State, project: Option<&str>, inherit: &str, t: Tokens)
 /// offer none. Copy verbatim.
 fn omp_pane(s: &State, t: Tokens) -> Vec<El> {
     let st = &s.settings;
-    let mut rows = vec![setting_row(
-        "Default profile",
-        "New chats use this profile. Existing chats keep theirs.",
-        omp_profile_field(s, None, "Use environment", t),
-        t,
-    )];
     let projects: Vec<(String, String)> = s
         .projects
         .iter()
         .filter(|p| !p.path.is_empty())
         .map(|p| (p.path.clone(), p.name.clone()))
         .collect();
+    let at = projects
+        .iter()
+        .position(|(path, _)| *path == st.omp_project)
+        .unwrap_or(0);
+    let default_named = omp_mode(
+        omp_profile(st.doc.as_ref(), None).as_deref(),
+        st.omp_naming.into(),
+    ) == 2;
+    let project_named = projects.get(at).is_some_and(|(path, _)| {
+        omp_mode(
+            omp_profile(st.doc.as_ref(), Some(path)).as_deref(),
+            st.omp_project_naming.into(),
+        ) == 2
+    });
+    let (default_center, project_center, profile_center) = omp_select_centers(
+        !projects.is_empty(),
+        st.omp_overrides_open,
+        default_named,
+        project_named,
+    );
+    let mut rows = vec![setting_row(
+        "Default profile",
+        "New chats use this profile. Existing chats keep theirs.",
+        omp_profile_field(s, None, "Use environment", default_center, t),
+        t,
+    )];
     if !projects.is_empty() {
         let open = st.omp_overrides_open;
         rows.push(
@@ -12118,31 +12240,35 @@ fn omp_pane(s: &State, t: Tokens) -> Vec<El> {
                 .hover(t.wash(0.04))
                 .on_press(|s: &mut State| {
                     s.settings.omp_overrides_open = !s.settings.omp_overrides_open;
+                    s.settings.select_menu = None;
                 })
                 .child(label("Project overrides", 14.0, 400.0, t.text).grow(1.0))
                 .child(icon(if open { &CHEV_D } else { &CHEV_R }, 14.0).color(t.dim(0.62))),
         );
         if open {
-            let at = projects
-                .iter()
-                .position(|(path, _)| *path == st.omp_project)
-                .unwrap_or(0);
             let (path, name) = projects[at].clone();
-            let paths: Vec<String> = projects.iter().map(|(p, _)| p.clone()).collect();
+            let options = projects.clone();
             let control = col()
                 .gap(8.0)
                 .child(
                     select("settings-omp-project", &name, t, move |s: &mut State| {
-                        s.settings.omp_project = paths[(at + 1) % paths.len()].clone();
-                        // v1 ProfileField remounts per
-                        // project: naming/draft reset.
-                        s.settings.omp_project_naming = false;
-                        s.settings.omp_project_name = TextEdit::default();
-                        s.settings.omp_project_name_for = String::new();
+                        s.settings.toggle_dynamic_select_menu(
+                            SelectMenu::OmpProject,
+                            options.clone(),
+                            at,
+                            String::new(),
+                            project_center,
+                        );
                     })
                     .w(190.0),
                 )
-                .child(omp_profile_field(s, Some(&path), "Use default above", t));
+                .child(omp_profile_field(
+                    s,
+                    Some(&path),
+                    "Use default above",
+                    profile_center,
+                    t,
+                ));
             rows.push(setting_row(
                 "Project",
                 "Also applies to this project\u{2019}s worktrees.",
@@ -12151,7 +12277,13 @@ fn omp_pane(s: &State, t: Tokens) -> Vec<El> {
             ));
         }
     }
-    vec![section("OMP profiles", rows, t)]
+    let mut sections = vec![section("OMP profiles", rows, t)];
+    // Select popover floats over the pane (zero-height
+    // anchor after the section), like Projects.
+    if let Some((at, menu)) = select_menu_view(st, t) {
+        sections.insert(at.min(sections.len()), menu);
+    }
+    sections
 }
 
 fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
@@ -15298,7 +15430,10 @@ fn agent_pages(s: &State, t: Tokens) -> El {
                     Color::TRANSPARENT
                 })
                 .hover(t.wash(0.04))
-                .on_press(move |s: &mut State| s.settings.agent_page = i)
+                .on_press(move |s: &mut State| {
+                    s.settings.agent_page = i;
+                    s.settings.select_menu = None;
+                })
                 .child(label(
                     name,
                     13.0,
@@ -24443,5 +24578,113 @@ mod tests {
         st.pick_select(1);
         assert_eq!(st.cleanup_project, "p2");
         assert_eq!(st.cleanup_folders_for, "");
+    }
+
+    #[test]
+    fn omp_select_popovers_pick_and_patch() {
+        let mut st = Settings::default();
+        st.apply_doc(serde_json::json!({
+            "providers": {"omp": {"env": {"OTHER": "1"}}},
+        }));
+        let options = vec![
+            ("inherit".to_owned(), "Use environment".to_owned()),
+            ("default".to_owned(), "OMP default".to_owned()),
+            ("named".to_owned(), "Named profile".to_owned()),
+        ];
+        // Opens highlighting inherit; re-pick writes
+        // nothing, re-press closes.
+        st.toggle_dynamic_select_menu(
+            SelectMenu::OmpProfile,
+            options.clone(),
+            0,
+            String::new(),
+            0.0,
+        );
+        assert_eq!(st.select_active, 0);
+        st.pick_select(0);
+        assert!(st.outbox.is_empty());
+        st.toggle_dynamic_select_menu(
+            SelectMenu::OmpProfile,
+            options.clone(),
+            0,
+            String::new(),
+            0.0,
+        );
+        st.toggle_dynamic_select_menu(
+            SelectMenu::OmpProfile,
+            options.clone(),
+            0,
+            String::new(),
+            0.0,
+        );
+        assert_eq!(st.select_menu, None);
+        // Direct jump inherit -> named opens the field
+        // only (no cycle through default, no save).
+        st.toggle_dynamic_select_menu(
+            SelectMenu::OmpProfile,
+            options.clone(),
+            0,
+            String::new(),
+            0.0,
+        );
+        st.pick_select(2);
+        assert!(st.omp_naming);
+        assert!(st.outbox.is_empty());
+        // Named -> OMP default closes the field and
+        // saves "default", siblings survive.
+        st.toggle_dynamic_select_menu(
+            SelectMenu::OmpProfile,
+            options.clone(),
+            2,
+            String::new(),
+            0.0,
+        );
+        st.pick_select(1);
+        assert!(!st.omp_naming);
+        assert_eq!(
+            st.doc.as_ref().unwrap()["providers"]["omp"]["env"]["OMP_PROFILE"],
+            "default"
+        );
+        assert_eq!(
+            st.doc.as_ref().unwrap()["providers"]["omp"]["env"]["OTHER"],
+            "1"
+        );
+        // Project profile pick keys by the snapshot
+        // target path only.
+        st.toggle_dynamic_select_menu(
+            SelectMenu::OmpProjectProfile,
+            options,
+            0,
+            "/a".to_owned(),
+            0.0,
+        );
+        st.pick_select(1);
+        assert_eq!(
+            st.doc.as_ref().unwrap()["providers"]["omp"]["project_profiles"]["/a"],
+            "default"
+        );
+        // Project pick moves the selection and resets
+        // the naming draft; same pick keeps it.
+        st.omp_project = "/a".to_owned();
+        st.omp_project_naming = true;
+        st.omp_project_name = TextEdit::new("draft");
+        let projects = vec![
+            ("/a".to_owned(), "Alpha".to_owned()),
+            ("/b".to_owned(), "Beta".to_owned()),
+        ];
+        st.toggle_dynamic_select_menu(
+            SelectMenu::OmpProject,
+            projects.clone(),
+            0,
+            String::new(),
+            0.0,
+        );
+        st.pick_select(0);
+        assert!(st.omp_project_naming);
+        st.toggle_dynamic_select_menu(SelectMenu::OmpProject, projects, 0, String::new(), 0.0);
+        st.pick_select(1);
+        assert_eq!(st.omp_project, "/b");
+        assert!(!st.omp_project_naming);
+        assert_eq!(st.omp_project_name.text, "");
     }
 }
