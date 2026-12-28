@@ -1197,6 +1197,20 @@ pub enum TaskBatchChip {
     Mode,
 }
 
+/// Batch run mode (v1 `BatchModeChip`): one agent per
+/// task, or one agent for all tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskBatchMode {
+    Separate,
+    Combined,
+}
+
+impl TaskBatchMode {
+    fn combined(self) -> bool {
+        self == Self::Combined
+    }
+}
+
 /// Detail in-place edit field (v1 `Content.tsx`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskEditField {
@@ -15104,8 +15118,8 @@ fn toggle_task_batch_chip(s: &mut State, chip: TaskBatchChip) {
 
 /// Batch mode pick (v1 `BatchModeChip.onChange`): sets
 /// the mode and closes the menu (PickerItem pick).
-fn pick_task_batch_mode(s: &mut State, combined: bool) {
-    s.rest.task_run_combined = combined;
+fn pick_task_batch_mode(s: &mut State, mode: TaskBatchMode) {
+    s.rest.task_run_combined = mode.combined();
     s.rest.task_batch_chip = None;
 }
 
@@ -16553,10 +16567,19 @@ fn task_batch_chip_view(s: &State, picked: &[Task], t: Tokens) -> Option<El> {
                 .border(1.0, t.wash(0.10))
                 .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
                 .child(label_row("Run tasks as"));
-            for (combined, name, hint) in [
-                (false, "Separate runs", "One agent per task"),
-                (true, "One run", "One agent for all tasks"),
+            for (mode, name, hint) in [
+                (
+                    TaskBatchMode::Separate,
+                    "Separate runs",
+                    "One agent per task",
+                ),
+                (
+                    TaskBatchMode::Combined,
+                    "One run",
+                    "One agent for all tasks",
+                ),
             ] {
+                let combined = mode.combined();
                 let checked = s.rest.task_run_combined == combined;
                 panel = panel.child(
                     row()
@@ -16574,7 +16597,7 @@ fn task_batch_chip_view(s: &State, picked: &[Task], t: Tokens) -> Option<El> {
                         .py(4.0)
                         .radius(8.0)
                         .hover(t.wash(0.05))
-                        .on_press(move |s: &mut State| pick_task_batch_mode(s, combined))
+                        .on_press(move |s: &mut State| pick_task_batch_mode(s, mode))
                         .child(
                             col()
                                 .grow(1.0)
@@ -22028,7 +22051,7 @@ mod tests {
         assert_eq!(s.rest.task_batch_chip, None);
         // Mode pick sets and closes (v1 PickerItem).
         toggle_task_batch_chip(&mut s, TaskBatchChip::Mode);
-        pick_task_batch_mode(&mut s, true);
+        pick_task_batch_mode(&mut s, TaskBatchMode::Combined);
         assert!(s.rest.task_run_combined);
         assert_eq!(s.rest.task_batch_chip, None);
         // Escape closes the menu only, composer stays.

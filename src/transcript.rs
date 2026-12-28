@@ -4406,7 +4406,7 @@ fn tool_activity_state(call: &ToolCall, tense: Tense, outcome: Outcome) -> Activ
         {
             return Activity {
                 kind: ActivityKind::Other,
-                verb: if complete { *settled } else { *live },
+                verb: if complete { settled } else { live },
                 detail: input_string(&input, &["title", "path", "section", "query", "app"])
                     .unwrap_or_default(),
                 image: false,
