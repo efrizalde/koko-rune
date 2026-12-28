@@ -1537,16 +1537,41 @@ pub fn tag_chips(idx: usize, th: &crate::Thread, s: &State, t: Tokens) -> Option
 /// the bottom line with the unsent-draft pencil and
 /// worktree fork at the bottom-right under the
 /// timestamp, each with its tooltip. Projects rows keep
-/// the markers on the top line instead.
+/// the markers on the top line instead. A connected
+/// remote machine names itself on the bottom line
+/// (server glyph + name, v1 rows.tsx activity form;
+/// the Projects form wears the glyph badge instead),
+/// and an offline machine's cached row dims whole.
 fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tokens) -> El {
     let selected = idx == s.selected && !s.new_chat;
     let when = crate::rest::relative_when(&th.updated_at, now_secs());
+    let machine_name = crate::remote_machine_name(s, th);
     let mut bottom = row().items_center().gap(4.0).child(
         label(project, 12.0, 400.0, t.dim(0.52))
             .grow(1.0)
             .shrink()
             .truncate(),
     );
+    if let Some(name) = &machine_name {
+        // v1: h18, gap 4, max-width 80, server 14 +
+        // name 12/500 secondary truncated, tooltip and
+        // label "Remote machine: {name}" on the right.
+        let words = format!("Remote machine: {name}");
+        bottom = bottom.child(
+            row()
+                .key(format!("machine-{}", th.id))
+                .label(words.clone())
+                .help(words)
+                .help_side(rune::Side::Right)
+                .h(18.0)
+                .max_w(80.0)
+                .shrink()
+                .items_center()
+                .gap(4.0)
+                .child(icon(&crate::onboarding::SERVER, 14.0).color(t.dim(0.52)))
+                .child(label(name, 12.0, 500.0, t.dim(0.52)).shrink().truncate()),
+        );
+    }
     if th.has_draft(crate::live_draft(s, idx)) {
         bottom = bottom.child(crate::draft_marker(crate::MarkerSide::Right, t));
     }
@@ -1582,10 +1607,21 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
     }
     row()
         .key(format!("thread-{idx}"))
+        // An offline machine's cached rows dim whole
+        // (v1 rows.tsx `remote.offline` opacity 0.5).
+        .opacity(if th.machine_offline { 0.5 } else { 1.0 })
         .role("button")
-        .label(match &th.compare_label {
-            Some(compare) => format!("{}, {compare}", th.title),
-            None => th.title.clone(),
+        .label(match (&machine_name, &th.compare_label) {
+            // v1 activity aria-label: title, project,
+            // remote machine, then the compare label.
+            (Some(name), Some(compare)) => {
+                format!("{}, {project}, remote machine: {name}, {compare}", th.title)
+            }
+            (Some(name), None) => {
+                format!("{}, {project}, remote machine: {name}", th.title)
+            }
+            (None, Some(compare)) => format!("{}, {compare}", th.title),
+            (None, None) => th.title.clone(),
         })
         .a11y_selected(selected)
         .h(46.0)
