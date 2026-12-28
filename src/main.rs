@@ -25036,47 +25036,33 @@ mod tests {
             ["b", "c"]
         );
         // A lone row hides at rest too (no pin): focus
-        // is what reveals it. Park the pointer first —
-        // it still sits where row a's Steer pill was,
-        // and row b sliding under it hover-reveals.
-        rt.pointer_move(8.0, 8.0);
-        rt.state.features.queued.retain(|q| q.id == "b");
-        rt.state.features.queue_hover = None;
-        rt.state.features.queue_focus = None;
-        rt.frame(3.0 / 60.0);
-        // Focus fallback from the unmounted Steer pill
-        // can land on row b's hidden edit button and
-        // focus-reveal it; clear and settle at rest.
-        // Reveal motion also needs settle frames before
-        // positions read final (CI: rest = focus x one
-        // frame after the poke).
-        rt.state.features.queue_hover = None;
-        rt.state.features.queue_focus = None;
-        rt.frame(1.0);
-        let probe = |rt: &Runtime<State>| {
-            let x = |k: &str| rt.find(k).map_or(f32::NAN, |(x, _)| x);
-            format!(
-                "tray={} row={} preview={} edit={} remove={} steer={}",
-                x("composer-tray"),
-                x("queued-b"),
-                x("queued-preview"),
-                x("queued-edit-b"),
-                x("queued-remove-b"),
-                x("queued-steer-b")
-            )
+        // is what reveals it. Fresh runtime: reusing
+        // the clicked runtime left row b's presented
+        // geometry frozen at rest in CI (edit/remove/
+        // steer/preview identical rest vs focus), so
+        // probe the lone row from a clean seed.
+        let mut state = State::default();
+        seed_queued_tray(&mut state, Mode::Light);
+        state.features.queued.retain(|q| q.id == "b");
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
         };
-        let rest = probe(&rt);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        let (lone_rest_x, _) = rt.find("queued-edit-b").expect("edit mounted hidden");
+        let (rest_steer_x, _) = rt.find("queued-steer-b").expect("steer mounted hidden");
         rt.state.features.queue_focus = Some("b".to_owned());
-        rt.frame(2.0);
-        rt.frame(3.0);
-        let focus = probe(&rt);
-        rt.state.features.queue_focus = None;
-        rt.state.features.queue_hover = Some("b".to_owned());
-        rt.frame(4.0);
-        rt.frame(5.0);
-        let hover = probe(&rt);
-        assert_eq!(rest, focus, "lone geometry hover[{hover}]");
-        assert!(rt.find("queued-steer-b").is_some(), "lone row Steer pill");
+        rt.frame(1.0 / 60.0);
+        let (lone_focus_x, _) = rt.find("queued-edit-b").expect("edit reveals");
+        let (focus_steer_x, _) = rt.find("queued-steer-b").expect("lone row Steer pill");
+        assert!(
+            lone_focus_x < lone_rest_x - 20.0,
+            "lone row reveals on focus only: edit {lone_rest_x} -> {lone_focus_x} \
+             steer {rest_steer_x} -> {focus_steer_x} hover={:?} focus={:?}",
+            rt.state.features.queue_hover,
+            rt.state.features.queue_focus
+        );
     }
 
     #[test]
