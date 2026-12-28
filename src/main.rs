@@ -9987,7 +9987,7 @@ fn queued_row(
     // is the one being edited.
     let editing_id = f.queued_editing.as_ref().map(|edit| edit.id.as_str());
     if at > 0
-        && features::can_merge_queued(&f.queued, id)
+        && features::can_merge_queued(&f.queued, &id)
         && editing_id != Some(id.as_str())
         && editing_id != Some(f.queued[at - 1].id.as_str())
     {
@@ -9996,7 +9996,7 @@ fn queued_row(
         // When an attachment would change paragraph,
         // the order it will send in is confirmed first
         // (v1 `mergeConfirmation` + dialog).
-        let confirm = features::merge_confirmation(&f.queued, id).is_some();
+        let confirm = features::merge_confirmation(&f.queued, &id).is_some();
         actions = actions.child(btn(
             format!("queued-merge-{id}"),
             "Merge with previous follow-up",
