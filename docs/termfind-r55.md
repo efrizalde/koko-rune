@@ -86,6 +86,21 @@ at that pin.
   (topmost visible, cross-thread reset, settle
   lands first hit at/after reading seq).
 
+## Measured
+
+CI `52201952280` linux green at `cf89e9b`
+(fmt + clippy `-D warnings` + workspace test
+incl. the new/extended tests + gates + snaps
+127; windows still in progress at record time,
+no windows claim; local test lock-starved by
+the 12-lane swarm, CI is the gate). Δ8/255
+whole-frame 1280x820 from its snaps artifact
+vs `reference-a29d4c6`: terminal light
+95.9567 / dark 95.5413, find light 95.7251 /
+dark 95.3828 — the r54 numbers (95.96/95.54,
+95.73/95.38) frame for frame, no regression.
+Behaviour slice; no parity gain claimed.
+
 ## Left (named, not hidden)
 
 - Find already-in-view no-scroll: Rune has no
