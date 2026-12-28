@@ -5377,6 +5377,7 @@ fn task_route(call: &TaskCall, owners: &[(String, String, String)]) -> TaskRoute
     match call {
         TaskCall::SetStatus { id, .. }
         | TaskCall::SetPriority { id, .. }
+        | TaskCall::Move { id, .. }
         | TaskCall::SetTitle { id, .. }
         | TaskCall::SetBody { id, .. }
         | TaskCall::Delete { id }
@@ -5421,6 +5422,14 @@ fn task_call_rpc(call: &TaskCall) -> (&'static str, Value) {
         TaskCall::SetPriority { id, priority } => (
             "tasks.items.update",
             json!({ "id": id, "priority": priority }),
+        ),
+        TaskCall::Move {
+            id,
+            status,
+            before_id,
+        } => (
+            "tasks.items.update",
+            json!({ "id": id, "status": status.wire(), "before_id": before_id }),
         ),
         TaskCall::SetTitle {
             id,
@@ -8753,6 +8762,24 @@ mod tests {
             params,
             json!({ "id": "k1", "title": "Ship it", "expected_revision": 3 })
         );
+        // Drag drop wire (v1 updateTask {status, before_id};
+        // end-of-group sends before_id null, never omitted).
+        let (method, params) = task_call_rpc(&TaskCall::Move {
+            id: "k1".to_owned(),
+            status: TaskStatus::Todo,
+            before_id: Some("k2".to_owned()),
+        });
+        assert_eq!(method, "tasks.items.update");
+        assert_eq!(
+            params,
+            json!({ "id": "k1", "status": "todo", "before_id": "k2" })
+        );
+        let (_, params) = task_call_rpc(&TaskCall::Move {
+            id: "k1".to_owned(),
+            status: TaskStatus::Done,
+            before_id: None,
+        });
+        assert_eq!(params["before_id"], Value::Null);
         // Batch send wire: ids + mode ride the single-send
         // common params (v1 RunComposer batch arm).
         let (method, params) = task_call_rpc(&TaskCall::SendBatch {
