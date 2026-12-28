@@ -682,9 +682,13 @@ fn actions_menu(group: &Group, t: Tokens) -> El {
             "Group settings\u{2026}",
             t.text,
             t,
-            move |s: &mut State| {
+            move |s: &mut State, tx: &mut rune::Tx| {
                 s.pals_ui.group_actions_open = false;
-                s.pals_ui.open_group_settings(&settings_id);
+                // Menu row unmounts; focus returns to
+                // the title-bar actions button.
+                s.pals_ui
+                    .open_group_settings_from(&settings_id, "group-actions-button");
+                tx.focus("group-settings-sheet", false);
             },
         ));
     if talking {
@@ -693,7 +697,7 @@ fn actions_menu(group: &Group, t: Tokens) -> El {
             "Stop discussion",
             t.text,
             t,
-            |s: &mut State| s.pals_ui.stop_group(),
+            |s: &mut State, _tx: &mut rune::Tx| s.pals_ui.stop_group(),
         ));
     }
     let menu = menu
@@ -703,7 +707,7 @@ fn actions_menu(group: &Group, t: Tokens) -> El {
             "Delete group\u{2026}",
             t.red,
             t,
-            move |s: &mut State| {
+            move |s: &mut State, _tx: &mut rune::Tx| {
                 s.pals_ui.group_actions_open = false;
                 s.pals_ui.ask_delete_group(&delete_id);
             },
@@ -722,7 +726,7 @@ fn menu_row(
     text: &str,
     ink: Color,
     t: Tokens,
-    press: impl Fn(&mut State) + 'static,
+    press: impl Fn(&mut State, &mut rune::Tx) + 'static,
 ) -> El {
     row()
         .key(key.to_owned())
@@ -840,6 +844,7 @@ pub fn detail_pane(s: &State, t: Tokens) -> Option<El> {
                     .key("group-detail-settings")
                     .role("button")
                     .label("Edit group settings\u{2026}")
+                    .focusable(true)
                     .h(30.0)
                     .items_center()
                     .justify_center()
@@ -847,8 +852,10 @@ pub fn detail_pane(s: &State, t: Tokens) -> Option<El> {
                     .radius(8.0)
                     .fill(t.text)
                     .hover(t.dim(0.85))
-                    .on_press(move |s: &mut State| {
-                        s.pals_ui.open_group_settings(&settings_id);
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.pals_ui
+                            .open_group_settings_from(&settings_id, "group-detail-settings");
+                        tx.focus("group-settings-sheet", false);
                     })
                     .child(icon(&GEAR, 13.0).color(t.content))
                     .child(label("Edit group settings\u{2026}", 13.0, 500.0, t.content)),
