@@ -497,6 +497,10 @@ pub struct GroupSettingsForm {
     pub error: Option<String>,
     /// Last save landed (v1 "Saved" footer line).
     pub saved: bool,
+    /// Opener element key focus returns to when the
+    /// sheet closes (v1 Sheet `useReturnFocus`);
+    /// `None` for seeded/direct opens with no opener.
+    pub return_to: Option<String>,
 }
 
 impl GroupSettingsForm {
@@ -517,6 +521,7 @@ impl GroupSettingsForm {
             busy: false,
             error: None,
             saved: false,
+            return_to: None,
         }
     }
 
@@ -534,6 +539,7 @@ impl GroupSettingsForm {
             busy: false,
             error: None,
             saved: false,
+            return_to: None,
         }
     }
 
@@ -928,6 +934,14 @@ pub struct PalsUi {
     /// Group settings sheet (v1 `GroupsUi.settings`),
     /// seeded on open; `None` while closed.
     pub group_settings: Option<Box<GroupSettingsForm>>,
+    /// Opener key for the New group dialog: focus
+    /// returns there when it closes (v1 Dialog
+    /// `useReturnFocus`); set by the opener press.
+    pub create_group_return: Option<String>,
+    /// Pending sheet opener from a group-menu Settings
+    /// pick, consumed when the intent opens the sheet
+    /// (the pick itself only records the intent).
+    pub group_settings_return: Option<String>,
     pub intent: Option<Intent>,
     /// Daemon calls queued for `poll` to drain.
     pub outbox: Vec<PalAction>,
@@ -1541,10 +1555,24 @@ impl PalsUi {
     /// v1 `openGroupSettings`: seed the sheet form
     /// from the held group. False when it is not held.
     pub fn open_group_settings(&mut self, group_id: &str) -> bool {
+        self.open_group_settings_to(group_id, None)
+    }
+
+    /// Sheet open from a named opener element: focus
+    /// moves into the sheet at the press and returns
+    /// to `opener` when it closes (v1 Sheet `focus` +
+    /// `useReturnFocus`).
+    pub fn open_group_settings_from(&mut self, group_id: &str, opener: &str) -> bool {
+        self.open_group_settings_to(group_id, Some(opener.to_owned()))
+    }
+
+    fn open_group_settings_to(&mut self, group_id: &str, return_to: Option<String>) -> bool {
         let Some(group) = self.groups.iter().find(|group| group.id == group_id) else {
             return false;
         };
-        self.group_settings = Some(Box::new(GroupSettingsForm::open(group)));
+        let mut form = GroupSettingsForm::open(group);
+        form.return_to = return_to;
+        self.group_settings = Some(Box::new(form));
         true
     }
 
@@ -2033,6 +2061,9 @@ impl PalsUi {
             GroupMenuItem::Settings => {
                 self.selected_group = Some(group_id.to_owned());
                 self.selected_pal = None;
+                // The menu row itself unmounts; focus
+                // returns to the group row behind it.
+                self.group_settings_return = Some(format!("pal-group-row-{group_id}"));
                 self.intent = Some(Intent::OpenGroupSettings(group_id.to_owned()));
             }
             GroupMenuItem::Delete => {
@@ -2561,6 +2592,7 @@ impl PalsUi {
                 None
             }
             Intent::OpenGroupSettings(group_id) => {
+                let return_to = self.group_settings_return.take();
                 if live == Link::Offline {
                     self.selected_group = self.open_group.clone();
                     return refusal("Not connected to kokod \u{2014} this group was not opened.");
@@ -2568,7 +2600,7 @@ impl PalsUi {
                 // v1 opens the group with its settings
                 // sheet up.
                 let _ = self.open_group(group_id.clone());
-                self.open_group_settings(&group_id);
+                self.open_group_settings_to(&group_id, return_to);
                 Some(Effect::OpenGroupSettings { group_id })
             }
             Intent::DeleteGroup(group_id) => {
@@ -5181,7 +5213,7 @@ fn group_menu(ui: &PalsUi, t: Tokens) -> Option<El> {
         .fill(t.popover)
         .border(1.0, t.wash(0.08))
         .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
-        .on_key(|s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| {
+        .on_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
             let Some(menu) = &s.pals_ui.group_menu else {
                 return false;
             };
@@ -5212,6 +5244,11 @@ fn group_menu(ui: &PalsUi, t: Tokens) -> Option<El> {
                 Key::Enter => {
                     if let Some(item) = menu.active.and_then(|at| items.get(at).copied()) {
                         s.pals_ui.pick_group_menu_item(&group_id, item);
+                        if item == GroupMenuItem::Settings {
+                            // v1 Sheet `focus`: into the
+                            // sheet once the intent mounts it.
+                            tx.focus_when_shown("group-settings-sheet", false);
+                        }
                     }
                     true
                 }
@@ -5247,8 +5284,11 @@ fn group_menu(ui: &PalsUi, t: Tokens) -> Option<El> {
                     Color::TRANSPARENT
                 })
                 .hover(t.wash(0.05))
-                .on_press(move |s: &mut State| {
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                     s.pals_ui.pick_group_menu_item(&group_id, item);
+                    if item == GroupMenuItem::Settings {
+                        tx.focus_when_shown("group-settings-sheet", false);
+                    }
                 })
                 .child(icon(glyph, 16.0).color(if danger { t.red } else { t.dim(0.8) }))
                 .child(
@@ -6613,8 +6653,15 @@ fn group_settings_sheet(ui: &PalsUi, form: &GroupSettingsForm, t: Tokens) -> Opt
     }
     footer = footer.child(save);
 
-    let panel = col()
+    // v1 kit Sheet `focus` + `useReturnFocus`: the
+    // sheet itself takes focus on open (opener press
+    // asks for it) and hands it back to the opener
+    // on close, whichever path closes it.
+    let mut panel = col()
         .key("group-settings-sheet")
+        .role("dialog")
+        .label("Group settings")
+        .focusable(true)
         .w(600.0)
         .h_full()
         .fill(t.popover)
@@ -6630,6 +6677,9 @@ fn group_settings_sheet(ui: &PalsUi, form: &GroupSettingsForm, t: Tokens) -> Opt
         )
         .child(el().h(1.0).fill(t.wash(0.08)))
         .child(footer);
+    if let Some(opener) = &form.return_to {
+        panel = panel.focus_return(opener.clone());
+    }
     Some(
         row()
             .key("group-settings-scrim")
@@ -6650,7 +6700,23 @@ pub fn overlay(ui: &PalsUi, t: Tokens) -> Option<El> {
         return Some(delete_dialog(form, t));
     }
     if let Some(form) = &ui.deleting_group {
-        return Some(delete_group_dialog(form, t));
+        let dialog = delete_group_dialog(form, t);
+        // v1 layering: the settings sheet stays
+        // mounted under the confirm (ask_delete_group),
+        // so its focus/return-focus survives the ask.
+        if let Some(sheet_form) = &ui.group_settings
+            && let Some(sheet) = group_settings_sheet(ui, sheet_form, t)
+        {
+            return Some(
+                el().key("pals-overlay-stack")
+                    .w_full()
+                    .h_full()
+                    .absolute(0.0, 0.0)
+                    .child(sheet)
+                    .child(dialog),
+            );
+        }
+        return Some(dialog);
     }
     if let Some(form) = &ui.group_settings {
         return group_settings_sheet(ui, form, t);
@@ -6783,8 +6849,10 @@ pub fn overlay(ui: &PalsUi, t: Tokens) -> Option<El> {
     } else {
         Vec::new()
     };
-    let panel = col()
+    let mut panel = col()
         .key("create-group")
+        .role("dialog")
+        .label("New group")
         .w(520.0)
         .child(crate::spoken::announcer(
             // v1 `key={attempt}`: remount per problem
@@ -6897,6 +6965,12 @@ pub fn overlay(ui: &PalsUi, t: Tokens) -> Option<El> {
                 )),
         )
         .child(footer);
+    // v1 Dialog `useReturnFocus`: closing (Cancel,
+    // close, Escape, created) hands focus back to
+    // the opener the press recorded.
+    if let Some(opener) = &ui.create_group_return {
+        panel = panel.focus_return(opener.clone());
+    }
     Some(
         col()
             .key("create-group-scrim")
@@ -7137,15 +7211,19 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
                     .child(el().size(6.0, 6.0).radius(3.0).fill(t.accent())),
             );
         }
-        let mut groups =
-            col()
-                .key("pal-groups")
-                .pt(4.0)
-                .child(groups_header.child(el().grow(1.0)).child(
-                    icon_btn("pal-groups-new", &PLUS, "New group", t).on_press(|s: &mut State| {
+        let mut groups = col().key("pal-groups").pt(4.0).child(
+            groups_header.child(el().grow(1.0)).child(
+                icon_btn("pal-groups-new", &PLUS, "New group", t)
+                    .focusable(true)
+                    .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                        s.pals_ui.create_group_return = Some("pal-groups-new".to_owned());
                         s.pals_ui.intent = Some(Intent::NewGroup);
+                        // v1 CreateGroup name `autoFocus`
+                        // once the intent mounts it.
+                        tx.focus_when_shown("create-group-name-input", false);
                     }),
-                ));
+            ),
+        );
         if !ui.groups_collapsed {
             for (index, group) in ui.groups.iter().enumerate() {
                 groups = groups.child(group_row(ui, group, index, t));
@@ -9539,6 +9617,49 @@ mod tests {
         assert_eq!(ui.selected_group, None);
         // The sheet closes with its group.
         assert!(ui.group_settings.is_none());
+    }
+
+    #[test]
+    fn dialog_focus_returns_to_the_recorded_opener() {
+        let mut ui = PalsUi::seeded();
+        // Group-menu Settings: the pending opener is
+        // the group row, consumed into the sheet form.
+        ui.open_group_menu("group-release".into(), 6.0, 100.0);
+        ui.pick_group_menu_item("group-release", GroupMenuItem::Settings);
+        assert_eq!(
+            ui.group_settings_return.as_deref(),
+            Some("pal-group-row-group-release")
+        );
+        assert!(ui.take_intent(Link::Online).is_some());
+        assert_eq!(ui.group_settings_return, None);
+        assert_eq!(
+            ui.group_settings.as_ref().unwrap().return_to.as_deref(),
+            Some("pal-group-row-group-release")
+        );
+        // Direct opener (detail pane / actions menu)
+        // reseeds the form with its own return target;
+        // an unknown group opens nothing.
+        assert!(ui.open_group_settings_from("group-release", "group-detail-settings"));
+        assert_eq!(
+            ui.group_settings.as_ref().unwrap().return_to.as_deref(),
+            Some("group-detail-settings")
+        );
+        assert!(!ui.open_group_settings_from("nope", "group-detail-settings"));
+        // Offline menu pick drops the pending opener
+        // with the refusal, never leaking it onwards.
+        ui.group_settings = None;
+        ui.pick_group_menu_item("group-release", GroupMenuItem::Settings);
+        assert!(ui.take_intent(Link::Offline).is_some());
+        assert_eq!(ui.group_settings_return, None);
+        assert!(ui.group_settings.is_none());
+        // New group: the opener press records the
+        // return key and the intent keeps it for the
+        // dialog paint.
+        ui.create_group_return = Some("pal-groups-new".to_owned());
+        ui.intent = Some(Intent::NewGroup);
+        assert_eq!(ui.take_intent(Link::Online), None);
+        assert!(ui.creating_group);
+        assert_eq!(ui.create_group_return.as_deref(), Some("pal-groups-new"));
     }
 
     #[test]
