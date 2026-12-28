@@ -7572,6 +7572,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         Status::Idle if th.pinned => icon(&PIN, 12.0).color(t.dim(0.20)),
         Status::Idle => el().size(0.0, 0.0),
     };
+    let hovered = s.projects_ui.hover_thread == Some(idx);
     let mut row_ = row()
         .key(format!("thread-{idx}"))
         // An offline machine's cached rows dim whole
@@ -7610,7 +7611,9 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         // Ref trailing status ink ends ~14px shy of the
         // card edge, idle rows included. mx(6) shifts the
         // w_full row right, so pr carries both insets.
-        .pr(20.0)
+        // Hovered, the reveal cluster sits at v1
+        // TRAILING right 2 inside the inset instead.
+        .pr(if hovered { 8.0 } else { 20.0 })
         .radius(8.0)
         .fill(if selected {
             t.wash(0.037)
@@ -7620,6 +7623,13 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         .hover(t.wash(0.037))
         .press_fill(t.wash(0.06))
         .on_press(move |s: &mut State| s.select_thread(idx))
+        .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut Tx| {
+            if hovered {
+                s.projects_ui.hover_thread = Some(idx);
+            } else if s.projects_ui.hover_thread == Some(idx) {
+                s.projects_ui.hover_thread = None;
+            }
+        })
         // v1 thread context menu at the pointer; the
         // row is not selected first.
         .on_secondary_press_local(
@@ -7679,7 +7689,13 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
     if let Some(badge) = machine_badge(s, th, t) {
         row_ = row_.child(badge);
     }
-    row_.child(el().center().child(trailing))
+    if hovered {
+        // v1 reveal: the resting glyph swaps for pin +
+        // archive/wake (Projects view).
+        row_.child(projects::hover_actions(idx, th, false, t))
+    } else {
+        row_.child(el().center().child(trailing))
+    }
 }
 
 fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens) -> El {
@@ -8750,14 +8766,31 @@ fn sidebar(s: &State, t: Tokens) -> El {
             },
         ));
     }
+    // v1 mark-all-read holds its slot dimmed at zero,
+    // tooltip naming the scope either way.
+    let mark_all = rest::mark_all_read_count(s);
     let trailing = trailing
-        .child(press_button(
-            "mark-all-read",
-            &CHECKS,
-            t,
-            t.pack(0x008C_D7A8),
-            |s: &mut State| rest::mark_all_read(s),
-        ))
+        .child(
+            icon_button(
+                "mark-all-read",
+                &CHECKS,
+                t,
+                if mark_all > 0 {
+                    t.pack(0x008C_D7A8)
+                } else {
+                    t.dim(0.35)
+                },
+            )
+            .role("button")
+            .label("Mark all as read on this machine")
+            .help(if mark_all > 0 {
+                "Mark all as read on this machine"
+            } else {
+                "No unread threads on this machine"
+            })
+            .opacity(if mark_all > 0 { 1.0 } else { 0.55 })
+            .on_press(|s: &mut State| rest::mark_all_read(s)),
+        )
         .child(
             press_button(
                 "filter",

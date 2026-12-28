@@ -28,7 +28,7 @@ pub(crate) use overlay::{FOLDER_PLUS, TAG};
 
 use rune::{Color, El, TextEdit, col, el, icon, row};
 
-use crate::{MARK, State, Status, Tokens, label};
+use crate::{ARCHIVE, CHEV_D, CHEV_R, MARK, PIN, State, Status, Tokens, label};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum View {
@@ -402,6 +402,18 @@ pub struct Ui {
     /// into view (v1 `focusRow`).
     pub pill_scroll: Option<String>,
     pub hide_empty: bool,
+    /// Sidebar thread row under the pointer (v1 row
+    /// `useHover`): its resting glyph swaps for the
+    /// pin + archive/settle/wake actions.
+    pub hover_thread: Option<usize>,
+    /// Activity sections folded shut (v1 nav
+    /// `activityCollapsed`); Settled is the inverse
+    /// flag below, closed until opened.
+    pub activity_collapsed: std::collections::BTreeSet<&'static str>,
+    /// Settled section open (v1 `activityCollapsed
+    /// .settled === false`); picking the Projects
+    /// view forgets it (`rememberedActivitySections`).
+    pub activity_settled_open: bool,
     /// Group each project's threads by worktree (v1
     /// nav `groupByWorktree`, a29d4c6 #267): main-checkout
     /// threads keep the plain list, each worktree follows
@@ -1542,6 +1554,106 @@ pub fn tag_chips(idx: usize, th: &crate::Thread, s: &State, t: Tokens) -> Option
 /// (server glyph + name, v1 rows.tsx activity form;
 /// the Projects form wears the glyph badge instead),
 /// and an offline machine's cached row dims whole.
+
+/// Second hover action on a thread row (v1 rows.tsx
+/// reveal: snoozed wakes, Activity settles/reopens
+/// where `canSettle`, Projects archives).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoverSecond {
+    Wake,
+    Settle,
+    Reopen,
+    Archive,
+    None,
+}
+
+pub fn hover_second(th: &crate::Thread, activity: bool) -> HoverSecond {
+    if th.snoozed {
+        HoverSecond::Wake
+    } else if activity && th.settled {
+        HoverSecond::Reopen
+    } else if activity && !matches!(th.status, Status::Running | Status::Pending) {
+        HoverSecond::Settle
+    } else if activity {
+        HoverSecond::None
+    } else {
+        HoverSecond::Archive
+    }
+}
+
+fn hover_button(
+    key: String,
+    glyph: &'static rune::Icon,
+    words: &'static str,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(words)
+        .help(words)
+        .size(24.0, 24.0)
+        .radius(6.0)
+        .center()
+        .hover(t.wash(0.075))
+        .on_press(on_press)
+        .child(icon(glyph, 15.0).color(t.dim(0.72)))
+}
+
+/// Hover reveal cluster (v1 `Reveal` in `TRAILING`):
+/// pin/unpin, then the [`hover_second`] action, each
+/// a 24px button with a 15px glyph. Presses ride the
+/// same rest actions as the context menu.
+pub fn hover_actions(idx: usize, th: &crate::Thread, activity: bool, t: Tokens) -> El {
+    let id = if th.id.is_empty() {
+        idx.to_string()
+    } else {
+        th.id.clone()
+    };
+    let mut cluster = row().items_center().child(hover_button(
+        format!("pin-{id}"),
+        &PIN,
+        if th.pinned { "Unpin" } else { "Pin" },
+        t,
+        move |s: &mut State| crate::rest::toggle_pin_at(s, idx),
+    ));
+    cluster = match hover_second(th, activity) {
+        HoverSecond::Wake => cluster.child(hover_button(
+            format!("wake-{id}"),
+            &crate::rest::ALARM,
+            "Wake",
+            t,
+            move |s: &mut State| crate::rest::wake_at(s, idx),
+        )),
+        HoverSecond::Settle => cluster.child(hover_button(
+            format!("settle-{id}"),
+            &crate::rest::CHECK_CIRCLE,
+            "Settle thread",
+            t,
+            move |s: &mut State| crate::rest::settle_at(s, idx),
+        )),
+        HoverSecond::Reopen => cluster.child(hover_button(
+            format!("reopen-{id}"),
+            &crate::rest::UNDO,
+            "Reopen thread",
+            t,
+            move |s: &mut State| crate::rest::settle_at(s, idx),
+        )),
+        HoverSecond::Archive => {
+            let thread_id = th.id.clone();
+            cluster.child(hover_button(
+                format!("archive-{id}"),
+                &ARCHIVE,
+                "Archive",
+                t,
+                move |s: &mut State| crate::rest::confirm_archive(s, idx, &thread_id),
+            ))
+        }
+        HoverSecond::None => cluster,
+    };
+    cluster
+}
+
 fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tokens) -> El {
     let selected = idx == s.selected && !s.new_chat;
     let when = crate::rest::relative_when(&th.updated_at, now_secs());
@@ -1602,7 +1714,11 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
     if let Some(chips) = tag_chips(idx, th, s, t) {
         top = top.child(chips);
     }
-    if !when.is_empty() {
+    // Hover swaps the relative time for the reveal
+    // cluster (v1: time paints only when not revealed).
+    if s.projects_ui.hover_thread == Some(idx) {
+        top = top.child(hover_actions(idx, th, true, t));
+    } else if !when.is_empty() {
         top = top.child(label(&when, 12.0, 400.0, t.dim(0.52)));
     }
     row()
@@ -1639,6 +1755,13 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
         .hover(t.wash(0.037))
         .press_fill(t.wash(0.06))
         .on_press(move |s: &mut State| s.select_thread(idx))
+        .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
+            if hovered {
+                s.projects_ui.hover_thread = Some(idx);
+            } else if s.projects_ui.hover_thread == Some(idx) {
+                s.projects_ui.hover_thread = None;
+            }
+        })
         .on_secondary_press_local(
             move |s: &mut State, e: rune::PointerEvent, _tx: &mut rune::Tx| {
                 crate::rest::open_thread_menu(s, idx, e.window_x, e.window_y);
@@ -1718,6 +1841,7 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
             .cmp(&wake(b.1))
             .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
     });
+    let mut first = true;
     for (key, name, rows) in [
         ("activity-pinned", "Pinned", pinned),
         ("activity-active", "Active", active),
@@ -1728,18 +1852,72 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
         if rows.is_empty() {
             continue;
         }
+        // v1 ActivityHeader: a card header (28px, tint
+        // 0.04, settled dim 0.02 at rest), chevron +
+        // 600 label + count; press folds the section.
+        // Settled starts closed, the rest open.
+        let section = &key["activity-".len()..];
+        let open = if section == "settled" {
+            s.projects_ui.activity_settled_open
+        } else {
+            !s.projects_ui.activity_collapsed.contains(section)
+        };
+        let dim = section == "settled" && !open;
+        let ink = if dim {
+            t.dim(if t.dark { 0.57 } else { 0.64 })
+        } else {
+            t.text
+        };
         list = list.child(
             row()
                 .key(key.to_owned())
+                .role("button")
+                .label(format!(
+                    "{} {name}, {}",
+                    if open { "Collapse" } else { "Expand" },
+                    rows.len()
+                ))
+                .a11y_selected(open)
                 .h(28.0)
-                .mt(6.0)
+                .mt(if first { 0.0 } else { 12.0 })
                 .items_center()
-                .gap(6.0)
-                .pl(10.0)
-                .pr(8.0)
-                .child(label(name, 14.0, 400.0, t.dim(0.52)))
-                .child(label(&rows.len().to_string(), 12.0, 400.0, t.dim(0.45))),
+                .gap(4.0)
+                .pl(7.0)
+                .pr(10.0)
+                .corners(if open {
+                    [8.0, 8.0, 0.0, 0.0]
+                } else {
+                    [8.0, 8.0, 8.0, 8.0]
+                })
+                .fill(t.wash(if dim { 0.02 } else { 0.04 }))
+                .hover(t.wash(0.075))
+                .border_sides([1.0, 1.0, 1.0, if open { 0.0 } else { 1.0 }], t.wash(0.12))
+                .on_press(move |s: &mut State| {
+                    if section == "settled" {
+                        s.projects_ui.activity_settled_open = !s.projects_ui.activity_settled_open;
+                    } else if !s.projects_ui.activity_collapsed.remove(section) {
+                        s.projects_ui.activity_collapsed.insert(section);
+                    }
+                })
+                .child(el().size(16.0, 16.0).center().child(
+                    icon(if open { &CHEV_D } else { &CHEV_R }, 14.0).color(if dim {
+                        ink
+                    } else {
+                        t.dim(0.52)
+                    }),
+                ))
+                .child(label(name, 14.0, 600.0, ink).grow(1.0).shrink().truncate())
+                .child(label(
+                    &rows.len().to_string(),
+                    12.0,
+                    400.0,
+                    if dim { ink } else { t.dim(0.52) },
+                )),
         );
+        first = false;
+        if !open {
+            continue;
+        }
         for (at, th, project) in rows {
             list = list
                 .child(activity_row(at, th, project, s, t))
@@ -1885,6 +2063,28 @@ pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_second_matches_v1_reveal() {
+        let mut s = State::default();
+        let th = &mut s.projects[0].threads[0];
+        th.status = Status::Idle;
+        th.snoozed = false;
+        th.settled = false;
+        assert_eq!(hover_second(th, false), HoverSecond::Archive);
+        assert_eq!(hover_second(th, true), HoverSecond::Settle);
+        th.settled = true;
+        assert_eq!(hover_second(th, true), HoverSecond::Reopen);
+        assert_eq!(hover_second(th, false), HoverSecond::Archive);
+        th.settled = false;
+        th.status = Status::Running;
+        assert_eq!(hover_second(th, true), HoverSecond::None);
+        th.status = Status::Pending;
+        assert_eq!(hover_second(th, true), HoverSecond::None);
+        th.snoozed = true;
+        assert_eq!(hover_second(th, true), HoverSecond::Wake);
+        assert_eq!(hover_second(th, false), HoverSecond::Wake);
+    }
 
     #[test]
     fn order_and_move_match_v1_sidebar_organize() {
