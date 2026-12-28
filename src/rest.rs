@@ -431,6 +431,9 @@ pub struct TaskDragRegion {
 /// column geometry here, so board drag stays owed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskDrag {
+    /// Ordering at press (v1 drag reads prefs live; a
+    /// press-time copy cannot drift mid-drag here).
+    pub ordering: TaskOrdering,
     /// Dragged task identity (daemon id, seeded key).
     pub ident: String,
     pub from_status: TaskStatus,
@@ -476,6 +479,9 @@ pub struct Task {
     pub created_at: String,
     /// RFC 3339 last update (upsert freshness tiebreak).
     pub updated_at: String,
+    /// RFC 3339 last status change (v1 closed-group sort:
+    /// finished work reads newest first, rank is dead).
+    pub status_changed_at: String,
     /// Notes attached as context (v1 `note_ids`); sent with
     /// a run, plus `source_note_id`, as v1 `RunComposer`.
     pub note_ids: Vec<String>,
@@ -1104,6 +1110,54 @@ pub enum TaskView {
     #[default]
     List,
     Board,
+}
+
+/// Tasks order inside a group/column (v1
+/// `prefs.ordering`, DisplayMenu "Order by").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskOrdering {
+    #[default]
+    Manual,
+    Priority,
+    Updated,
+}
+
+impl TaskOrdering {
+    /// v1 DisplayMenu label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "Manual",
+            Self::Priority => "Priority",
+            Self::Updated => "Last updated",
+        }
+    }
+
+    /// Stored pref word (v1 `TaskOrdering`).
+    const fn wire(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Priority => "priority",
+            Self::Updated => "updated",
+        }
+    }
+
+    /// v1 `readTaskPrefs` oneOf rule: junk keeps Manual.
+    fn from_wire(word: &str) -> Self {
+        match word {
+            "priority" => Self::Priority,
+            "updated" => Self::Updated,
+            _ => Self::Manual,
+        }
+    }
+
+    /// Display row cycle (menu order).
+    const fn next(self) -> Self {
+        match self {
+            Self::Manual => Self::Priority,
+            Self::Priority => Self::Updated,
+            Self::Updated => Self::Manual,
+        }
+    }
 }
 
 /// One machine card: a `network.status` member live, or a
@@ -2107,6 +2161,10 @@ pub struct Rest {
     pub task_quick_scope_open: bool,
     pub task_display_open: bool,
     pub task_show_done: bool,
+    /// v1 `prefs.showCanceled` (default false).
+    pub task_show_canceled: bool,
+    /// v1 `prefs.ordering` (default manual).
+    pub task_ordering: TaskOrdering,
     /// v1 `prefs.showHints` (default true): the hints bar
     /// paints only while set. Device-local, persisted in
     /// `task-prefs.json` once live (seeded scenes keep the
@@ -2424,6 +2482,8 @@ impl Default for Rest {
             task_quick_scope_open: false,
             task_display_open: false,
             task_show_done: true,
+            task_show_canceled: false,
+            task_ordering: TaskOrdering::Manual,
             task_show_hints: true,
             task_hints_loaded: false,
             task_all_machines: false,
@@ -4221,6 +4281,7 @@ impl Rest {
             rank: 0.0,
             created_at: String::new(),
             updated_at: String::new(),
+            status_changed_at: String::new(),
             note_ids: Vec::new(),
             source_note_id: None,
             pending_followup: None,
@@ -4287,6 +4348,11 @@ impl Rest {
                 ),
                 ("Backfill runs in batches of 5k".to_owned(), false),
             ];
+        }
+        // Seeded ranks keep the painted order under manual
+        // ordering (rank, then key): BET-7 before BET-6.
+        for (i, task) in self.tasks.iter_mut().enumerate() {
+            task.rank = (i as f64 + 1.0) * 1024.0;
         }
         self.machines = vec![
             Machine {
@@ -4412,6 +4478,20 @@ impl Rest {
             {
                 self.task_all_machines = all;
             }
+            // v1 `readTaskPrefs`: ordering oneOf, flags only
+            // real booleans, junk keeps the default.
+            if let Some(word) = value.get("ordering").and_then(serde_json::Value::as_str) {
+                self.task_ordering = TaskOrdering::from_wire(word);
+            }
+            if let Some(show) = value.get("showDone").and_then(serde_json::Value::as_bool) {
+                self.task_show_done = show;
+            }
+            if let Some(show) = value
+                .get("showCanceled")
+                .and_then(serde_json::Value::as_bool)
+            {
+                self.task_show_canceled = show;
+            }
         }
     }
 
@@ -4443,6 +4523,25 @@ impl Rest {
         self.persist_task_prefs();
     }
 
+    /// v1 DisplayMenu "Order by" pick (the inline row
+    /// cycles in menu order, the stand-in pattern here).
+    pub fn cycle_task_ordering(&mut self) {
+        self.task_ordering = self.task_ordering.next();
+        self.persist_task_prefs();
+    }
+
+    /// v1 DisplayMenu "Show done" toggle.
+    pub fn toggle_task_show_done(&mut self) {
+        self.task_show_done = !self.task_show_done;
+        self.persist_task_prefs();
+    }
+
+    /// v1 DisplayMenu "Show canceled" toggle.
+    pub fn toggle_task_show_canceled(&mut self) {
+        self.task_show_canceled = !self.task_show_canceled;
+        self.persist_task_prefs();
+    }
+
     /// v1 DisplayMenu "Show keyboard hints" toggle.
     pub fn toggle_task_hints(&mut self) {
         self.task_show_hints = !self.task_show_hints;
@@ -4459,6 +4558,9 @@ impl Rest {
         }
         let show = self.task_show_hints;
         let all = self.task_all_machines;
+        let ordering = self.task_ordering.wire();
+        let done = self.task_show_done;
+        let canceled = self.task_show_canceled;
         // A hand-set choice wins over a stored one a later
         // list answer would fold.
         self.task_hints_loaded = true;
@@ -4466,7 +4568,14 @@ impl Rest {
         let saved = std::fs::create_dir_all(&root).and_then(|()| {
             std::fs::write(
                 root.join("task-prefs.json"),
-                serde_json::json!({ "showHints": show, "allMachines": all }).to_string(),
+                serde_json::json!({
+                    "showHints": show,
+                    "allMachines": all,
+                    "ordering": ordering,
+                    "showDone": done,
+                    "showCanceled": canceled,
+                })
+                .to_string(),
             )
         });
         if let Err(err) = saved {
@@ -4503,9 +4612,11 @@ impl Rest {
         }
     }
 
-    /// `tasks.items.list` answered: replace (v1), rows in
-    /// daemon order — the list view groups by status and
-    /// rank order inside a group is the daemon's.
+    /// `tasks.items.list` answered: replace (v1). Paint
+    /// order inside a group is `visible_tasks` sorting by
+    /// the ordering pref, never vec order, so an external
+    /// reorder folded by `tasks.items.changed` repaints
+    /// in its new slot (v1 re-sorts every render).
     pub fn apply_task_list(&mut self, tasks: Vec<Task>, footer: Option<String>) {
         let prefs_were_loaded = self.task_hints_loaded;
         self.load_task_hints_once();
@@ -4591,6 +4702,25 @@ impl Rest {
             .map(task_ident);
         let mut row = self.tasks.remove(from);
         row.status = status;
+        if self.tasks_seeded {
+            // Paint sorts by rank (v1), so a seeded move
+            // must land a rank in the slot too (v1
+            // placeAt/rankBetween); live rows keep the
+            // daemon's answered rank.
+            let mut group: Vec<&Task> = self.tasks.iter().filter(|t| t.status == status).collect();
+            group.sort_by(|a, b| task_order_cmp(a, b, TaskOrdering::Manual));
+            let slot = before
+                .and_then(|b| group.iter().position(|t| task_ident(t) == b))
+                .unwrap_or(group.len());
+            let previous = slot.checked_sub(1).and_then(|i| group.get(i));
+            let next = group.get(slot);
+            row.rank = match (previous, next) {
+                (None, None) => 0.0,
+                (None, Some(next)) => next.rank - 1024.0,
+                (Some(previous), None) => previous.rank + 1024.0,
+                (Some(previous), Some(next)) => (previous.rank + next.rank) / 2.0,
+            };
+        }
         let at = before
             .and_then(|b| self.tasks.iter().position(|t| task_ident(t) == b))
             .or_else(|| {
@@ -9214,7 +9344,7 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
 /// Painted task order for keyboard moves (v1 `sequence`):
 /// list groups in `TaskStatus::ORDER` with the collapsed
 /// Done group left out, board columns left to right
-/// (Canceled has no board column). Indices into
+/// (Canceled last, only while shown). Indices into
 /// `rest.tasks`, filtered exactly as painted.
 fn task_sequence(s: &State) -> Vec<usize> {
     let visible = visible_tasks(s);
@@ -9232,6 +9362,7 @@ fn task_sequence(s: &State) -> Vec<usize> {
             TaskStatus::Running,
             TaskStatus::NeedsReview,
             TaskStatus::Done,
+            TaskStatus::Canceled,
         ],
     };
     order
@@ -13174,6 +13305,54 @@ fn task_search_rank(task: &Task, q: &str) -> Option<u8> {
     task.body.to_lowercase().contains(q).then_some(5)
 }
 
+/// v1 `compareTaskKeys`: prefix, then number (ADE-9
+/// before ADE-10); unparseable keys compare as text.
+fn compare_task_keys(a: &str, b: &str) -> std::cmp::Ordering {
+    fn split(key: &str) -> Option<(&str, u64)> {
+        let (prefix, number) = key.trim().rsplit_once('-')?;
+        let mut chars = prefix.chars();
+        if !(2..=5).contains(&prefix.len())
+            || !chars.next().is_some_and(|c| c.is_ascii_uppercase())
+            || !chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            || number.is_empty()
+            || !number.bytes().all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        Some((prefix, number.parse().ok()?))
+    }
+    match (split(a), split(b)) {
+        (Some((pa, na)), Some((pb, nb))) => pa.cmp(pb).then(na.cmp(&nb)),
+        _ => a.cmp(b),
+    }
+}
+
+/// v1 `sortTasks` within one status group/column:
+/// updated is newest first outright; finished work reads
+/// newest status-change first (rank dead); priority is
+/// urgent first, no priority last, rank inside; manual
+/// is rank, then key.
+fn task_order_cmp(a: &Task, b: &Task, ordering: TaskOrdering) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if ordering == TaskOrdering::Updated {
+        return b.updated_at.cmp(&a.updated_at);
+    }
+    let closed = |t: &Task| matches!(t.status, TaskStatus::Done | TaskStatus::Canceled);
+    if closed(a) && closed(b) {
+        return b.status_changed_at.cmp(&a.status_changed_at);
+    }
+    let by_rank = a
+        .rank
+        .partial_cmp(&b.rank)
+        .unwrap_or(Ordering::Equal)
+        .then_with(|| compare_task_keys(&a.key, &b.key));
+    if ordering == TaskOrdering::Priority {
+        let weight = |t: &Task| if t.priority == 0 { 5 } else { t.priority };
+        return weight(a).cmp(&weight(b)).then(by_rank);
+    }
+    by_rank
+}
+
 fn visible_tasks(s: &State) -> Vec<usize> {
     let q = s.rest.task_query.text.trim().to_lowercase();
     let mut rows: Vec<(u8, usize)> = s
@@ -13184,6 +13363,7 @@ fn visible_tasks(s: &State) -> Vec<usize> {
         .filter(|(_, task)| {
             s.rest.task_filter.matches(task)
                 && (s.rest.task_show_done || task.status != TaskStatus::Done)
+                && (s.rest.task_show_canceled || task.status != TaskStatus::Canceled)
         })
         .filter_map(|(i, task)| {
             if q.is_empty() {
@@ -13193,9 +13373,28 @@ fn visible_tasks(s: &State) -> Vec<usize> {
             }
         })
         .collect();
-    // Stable: painted order holds inside a rank tier;
-    // no query keeps the list order untouched.
-    if !q.is_empty() {
+    if q.is_empty() {
+        // v1 groupTasks/boardColumns sort each group by
+        // the ordering pref; paint and sequence regroup
+        // by status, so sorting the flat list with the
+        // within-status comparator orders every group.
+        let ordering = s.rest.task_ordering;
+        // Status partitions first: the within-status
+        // comparator is not transitive across groups
+        // (closed sorts by date, open by rank).
+        let group = |i: usize| {
+            TaskStatus::ORDER
+                .iter()
+                .position(|status| *status == s.rest.tasks[i].status)
+                .unwrap_or(usize::MAX)
+        };
+        rows.sort_by(|(_, a), (_, b)| {
+            group(*a)
+                .cmp(&group(*b))
+                .then_with(|| task_order_cmp(&s.rest.tasks[*a], &s.rest.tasks[*b], ordering))
+        });
+    } else {
+        // Stable: painted order holds inside a search tier.
         rows.sort_by_key(|(rank, _)| *rank);
     }
     rows.into_iter().map(|(_, i)| i).collect()
@@ -13653,6 +13852,7 @@ fn submit_quick(s: &mut State) {
             rank: 0.0,
             created_at: String::new(),
             updated_at: String::new(),
+            status_changed_at: String::new(),
             note_ids: Vec::new(),
             source_note_id: None,
             pending_followup: None,
@@ -13795,16 +13995,17 @@ fn task_drag_layout(s: &State) -> Vec<TaskDragRegion> {
 }
 
 /// Resolve the drop under a list-content pointer y (v1
-/// `resolveTarget`, manual ordering — the only ordering
-/// this client paints; v1's priority/updated prefs are
-/// owed with the Display menu): the region holding the
-/// pointer, `before` the first candidate whose midpoint
-/// is below it. Done/Canceled take no `before` (rank is
-/// dead there); outside every region is no target.
+/// `resolveTarget`): the region holding the pointer,
+/// `before` the first candidate whose midpoint is below
+/// it, manual ordering only. Done/Canceled take no
+/// `before` (rank is dead there), and a non-manual
+/// cross-status drop sends `before_id: null`; outside
+/// every region is no target.
 fn resolve_task_drop(drag: &TaskDrag, y: f32) -> Option<TaskDrop> {
     let region = drag.regions.iter().find(|r| y >= r.top && y < r.bottom)?;
     let action = region.status.drop_action();
-    let manual = !matches!(region.status, TaskStatus::Done | TaskStatus::Canceled);
+    let manual = drag.ordering == TaskOrdering::Manual
+        && !matches!(region.status, TaskStatus::Done | TaskStatus::Canceled);
     let before = if action == TaskDropAction::Move && manual {
         region
             .rows
@@ -13845,6 +14046,7 @@ fn begin_task_drag(s: &mut State, i: usize, grab_y: f32) {
         return;
     };
     s.rest.task_drag = Some(TaskDrag {
+        ordering: s.rest.task_ordering,
         ident,
         from_status,
         dx: 0.0,
@@ -13902,6 +14104,12 @@ fn end_task_drag(s: &mut State, end: crate::pals_ui::DragEnd) {
             }
         }
         TaskDropAction::Move => {
+            // v1 releaseDrag: a same-status drop only
+            // moves in manual ordering; priority/updated
+            // order is not the user's to drag.
+            if target.status == drag.from_status && drag.ordering != TaskOrdering::Manual {
+                return;
+            }
             if target.status == drag.from_status {
                 let region = drag.regions.iter().find(|r| r.status == target.status);
                 let home = region.and_then(|r| {
@@ -14781,6 +14989,12 @@ fn tasks_content(s: &State, t: Tokens) -> El {
         body = body.child(
             display_row
                 .child(button(
+                    "task-ordering",
+                    &format!("Order: {}", s.rest.task_ordering.label()),
+                    t,
+                    |s: &mut State| s.rest.cycle_task_ordering(),
+                ))
+                .child(button(
                     "task-show-done",
                     if s.rest.task_show_done {
                         "Hide done"
@@ -14788,7 +15002,17 @@ fn tasks_content(s: &State, t: Tokens) -> El {
                         "Show done"
                     },
                     t,
-                    |s: &mut State| s.rest.task_show_done = !s.rest.task_show_done,
+                    |s: &mut State| s.rest.toggle_task_show_done(),
+                ))
+                .child(button(
+                    "task-show-canceled",
+                    if s.rest.task_show_canceled {
+                        "Hide canceled"
+                    } else {
+                        "Show canceled"
+                    },
+                    t,
+                    |s: &mut State| s.rest.toggle_task_show_canceled(),
                 ))
                 .child(button(
                     "task-show-hints",
@@ -15111,18 +15335,25 @@ fn task_board(s: &State, visible: &[usize], t: Tokens) -> El {
         .gap(12.0)
         .pt(8.0)
         .px(16.0);
+    // v1 boardColumns: Canceled only while Display
+    // allows it and it has tasks (visible already
+    // filters it out while hidden).
     for status in [
         TaskStatus::Inbox,
         TaskStatus::Todo,
         TaskStatus::Running,
         TaskStatus::NeedsReview,
         TaskStatus::Done,
+        TaskStatus::Canceled,
     ] {
         let rows: Vec<usize> = visible
             .iter()
             .copied()
             .filter(|i| s.rest.tasks[*i].status == status)
             .collect();
+        if status == TaskStatus::Canceled && rows.is_empty() {
+            continue;
+        }
         let mut column = col().grow(1.0).shrink().min_w(0.0).gap(8.0).child(
             row()
                 .h(34.0)
@@ -18905,8 +19136,9 @@ mod tests {
             row("needle", "Exact key", ""),
             row("TSK-6", "Nothing", "nothing either"),
         ];
-        // No query: list order untouched.
-        assert_eq!(visible_tasks(&s), [0, 1, 2, 3, 4, 5]);
+        // No query: manual ordering, rank (all 0) then
+        // key, prefix then number (v1 sortTasks).
+        assert_eq!(visible_tasks(&s), [2, 0, 1, 3, 5, 4]);
         s.rest.task_query.text = "  Needle ".to_owned();
         // Exact key, key prefix, title prefix, title
         // substring, body substring; non-match drops out.
@@ -18986,6 +19218,7 @@ mod tests {
             rank: 0.0,
             created_at: "2026-12-09T09:00:00Z".to_owned(),
             updated_at: updated_at.to_owned(),
+            status_changed_at: updated_at.to_owned(),
             note_ids: Vec::new(),
             source_note_id: None,
             pending_followup: None,
@@ -19298,6 +19531,79 @@ mod tests {
         assert!(!rest.task_hints_loaded, "persistence never arms seeded");
         rest.load_task_hints_once();
         assert!(!rest.task_hints_loaded);
+    }
+
+    #[test]
+    fn display_ordering_show_canceled_and_drag_rule() {
+        // v1 sortTasks + DisplayMenu defaults: manual,
+        // done shown, canceled hidden.
+        let mut s = State::default();
+        s.rest.page = Page::Tasks;
+        assert_eq!(s.rest.task_ordering, TaskOrdering::Manual);
+        assert!(s.rest.task_show_done && !s.rest.task_show_canceled);
+        let row = |id: &str, key: &str, status: TaskStatus, priority: usize, rank: f64| {
+            let mut task = live_task(id, 1, "2026-12-09T10:00:00Z");
+            task.key = key.to_owned();
+            task.status = status;
+            task.priority = priority;
+            task.rank = rank;
+            task
+        };
+        let mut old_done = row("d1", "TSK-1", TaskStatus::Done, 0, 0.0);
+        old_done.status_changed_at = "2026-12-01T10:00:00Z".to_owned();
+        let mut new_done = row("d2", "TSK-2", TaskStatus::Done, 0, 99.0);
+        new_done.status_changed_at = "2026-12-08T10:00:00Z".to_owned();
+        let mut fresh = row("t3", "TSK-10", TaskStatus::Todo, 0, 30.0);
+        fresh.updated_at = "2026-12-09T12:00:00Z".to_owned();
+        s.rest.tasks = vec![
+            row("t1", "TSK-9", TaskStatus::Todo, 4, 10.0),
+            row("t2", "TSK-2", TaskStatus::Todo, 1, 20.0),
+            fresh,
+            old_done,
+            new_done,
+            row("c1", "TSK-3", TaskStatus::Canceled, 0, 0.0),
+        ];
+        let keys = |s: &State| {
+            visible_tasks(s)
+                .iter()
+                .map(|i| s.rest.tasks[*i].id.clone())
+                .collect::<Vec<_>>()
+        };
+        // Manual: rank in group; done newest change first
+        // despite rank; canceled hidden.
+        assert_eq!(keys(&s), ["t1", "t2", "t3", "d2", "d1"]);
+        s.rest.task_ordering = TaskOrdering::Priority;
+        // Urgent, low, none last; done still by change.
+        assert_eq!(keys(&s), ["t2", "t1", "t3", "d2", "d1"]);
+        s.rest.task_ordering = TaskOrdering::Updated;
+        assert_eq!(keys(&s)[0], "t3", "newest update first");
+        // Show canceled folds it in; external rank change
+        // repaints manual order without a vec move.
+        s.rest.task_ordering = TaskOrdering::Manual;
+        let mut moved = s.rest.tasks[0].clone();
+        moved.revision = 2;
+        moved.rank = 25.0;
+        s.rest.apply_task_changed(Some(moved), None);
+        assert_eq!(keys(&s)[..3], ["t2", "t1", "t3"]);
+        // Seeded from here: toggles flip in memory only,
+        // never write the real prefs file from a test.
+        s.rest.tasks_seeded = true;
+        s.rest.toggle_task_show_canceled();
+        assert!(keys(&s).contains(&"c1".to_owned()));
+        // Pref words round-trip; junk keeps manual (v1).
+        assert_eq!(TaskOrdering::from_wire("priority"), TaskOrdering::Priority);
+        assert_eq!(TaskOrdering::from_wire("junk"), TaskOrdering::Manual);
+        assert_eq!(TaskOrdering::Updated.label(), "Last updated");
+        // Non-manual same-status drag lands nothing;
+        // cross-status still moves with no before.
+        s.rest.task_ordering = TaskOrdering::Priority;
+        begin_task_drag(&mut s, 1, 20.0);
+        track_task_drag(&mut s, 0.0, -50.0);
+        end_task_drag(&mut s, crate::pals_ui::DragEnd::Commit);
+        assert!(
+            s.rest.task_outbox.is_empty(),
+            "priority order is not draggable"
+        );
     }
 
     #[test]
