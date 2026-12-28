@@ -33,7 +33,7 @@
 //! group instructions when set). Group settings/delete
 //! ride the sheet + confirm in `crate::pals_ui`.
 
-use rune::{Color, El, Icon, ScrollSpec, TextEdit, auto_grow, col, el, icon, row, text_input};
+use rune::{Color, El, Icon, Key, ScrollSpec, TextEdit, auto_grow, col, el, icon, row, text_input};
 
 use crate::pals_rpc::{
     PAL_GROUP_ATTACHMENTS_MAX, PAL_GROUP_KEEP_TALKING_MAX_ROUNDS, PAL_GROUP_MESSAGE_MAX_CHARS,
@@ -775,6 +775,24 @@ fn rule_row(name: &str, value: &str, t: Tokens) -> El {
         .child(label(value, 12.0, 500.0, t.text))
 }
 
+/// Open a group member's Pal (v1 `openPal`): select
+/// it, drop the group selection, queue `pals.open`.
+fn open_member(s: &mut State, id: &str) {
+    s.pals_ui.selected_pal = Some(id.to_owned());
+    s.pals_ui.selected_group = None;
+    s.pals_ui.intent = Some(Intent::OpenPal(id.to_owned()));
+}
+
+/// v1 member-row `onKeyDown`: Enter or Space opens,
+/// every other key falls through.
+fn member_key_opens(key: &Key) -> bool {
+    match key {
+        Key::Enter => true,
+        Key::Text(text) => text == " ",
+        _ => false,
+    }
+}
+
 /// The Group Details pane (v1 `GroupDetailPane`): the
 /// dock content while a group chat is open, replacing
 /// the coding dock. None when no group is open, so the
@@ -884,16 +902,26 @@ pub fn detail_pane(s: &State, t: Tokens) -> Option<El> {
                 .font(font(11.0, 500.0).lh(14.0)),
             );
         if let Some(pal) = pal {
+            // v1 member row: role button, tabIndex 0,
+            // Enter/Space opens the Pal like a press; a
+            // member who left gets none of it (above).
             let id = pal.id.clone();
+            let key_id = pal.id.clone();
             row_el = row_el
                 .role("button")
                 .label(pal.name.clone())
+                .focusable(true)
                 .hover(t.wash(0.037))
-                .on_press(move |s: &mut State| {
-                    s.pals_ui.selected_pal = Some(id.clone());
-                    s.pals_ui.selected_group = None;
-                    s.pals_ui.intent = Some(Intent::OpenPal(id.clone()));
-                });
+                .on_press(move |s: &mut State| open_member(s, &id))
+                .on_key(
+                    move |s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| {
+                        if member_key_opens(&ev.key) {
+                            open_member(s, &key_id);
+                            return true;
+                        }
+                        false
+                    },
+                );
         }
         member_rows = member_rows.child(row_el);
     }
@@ -1910,6 +1938,23 @@ mod tests {
             speaking_label(&PalGroupSpeakingMode::Unknown("x".into())),
             "All at once, then in turns"
         );
+    }
+
+    #[test]
+    fn detail_member_row_opens_on_enter_and_space() {
+        // v1 GroupDetailPane member row onKeyDown.
+        assert!(member_key_opens(&Key::Enter));
+        assert!(member_key_opens(&Key::Text(" ".into())));
+        assert!(!member_key_opens(&Key::Escape));
+        assert!(!member_key_opens(&Key::Tab));
+        assert!(!member_key_opens(&Key::Text("r".into())));
+        // The key path lands the same state as a press.
+        let mut s = State::default();
+        s.pals_ui.selected_group = Some("group".into());
+        open_member(&mut s, "rhea");
+        assert_eq!(s.pals_ui.selected_pal.as_deref(), Some("rhea"));
+        assert_eq!(s.pals_ui.selected_group, None);
+        assert_eq!(s.pals_ui.intent, Some(Intent::OpenPal("rhea".into())));
     }
 
     #[test]
