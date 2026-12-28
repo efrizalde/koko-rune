@@ -21970,6 +21970,25 @@ fn main() {
                     -(30.0 + 121.4 + 102.8 + 102.8 + 80.4 + 1.0 + 50.9) - 102.8,
                 );
             }),
+            ("settings-omp-select", |s: &mut State| {
+                seed_settings_tab(s, Mode::Light, settings::AGENTS_TAB);
+                s.settings.agent_page = 1;
+                s.projects[0].path = "/a".to_owned();
+                s.projects[1].path = "/b".to_owned();
+                s.settings.omp_overrides_open = true;
+                let (_, _, center) = settings::omp_select_centers(true, true, false, false);
+                s.settings.toggle_dynamic_select_menu(
+                    settings::SelectMenu::OmpProjectProfile,
+                    vec![
+                        ("inherit".to_owned(), "Use default above".to_owned()),
+                        ("default".to_owned(), "OMP default".to_owned()),
+                        ("named".to_owned(), "Named profile".to_owned()),
+                    ],
+                    0,
+                    "/a".to_owned(),
+                    center,
+                );
+            }),
             ("settings-appearance", |s: &mut State| {
                 seed_settings_tab(s, Mode::Light, 1)
             }),
@@ -22743,6 +22762,119 @@ mod tests {
             assert!(
                 (oy - ty).abs() < 6.0,
                 "{trigger} older={older}: option y {oy} vs trigger y {ty}"
+            );
+            assert!(
+                ((ox + 105.0) - (tx + 95.0) - 1.0).abs() < 2.0,
+                "{trigger}: option x {ox} vs trigger x {tx}"
+            );
+        }
+    }
+
+    #[test]
+    fn omp_select_popovers_align_over_triggers() {
+        // Models > OMP profiles (r56): each popover's
+        // selected row sits over its 190 trigger, with
+        // the overrides closed/open and the name fields
+        // shown/hidden. Centres come from the pane's
+        // own `omp_select_centers`.
+        for (menu, trigger, selected, open, default_named, project_named) in [
+            (
+                settings::SelectMenu::OmpProfile,
+                "settings-omp-profile",
+                0,
+                false,
+                false,
+                false,
+            ),
+            (
+                settings::SelectMenu::OmpProfile,
+                "settings-omp-profile",
+                0,
+                true,
+                false,
+                false,
+            ),
+            (
+                settings::SelectMenu::OmpProfile,
+                "settings-omp-profile",
+                2,
+                true,
+                true,
+                true,
+            ),
+            (
+                settings::SelectMenu::OmpProject,
+                "settings-omp-project",
+                0,
+                true,
+                false,
+                false,
+            ),
+            (
+                settings::SelectMenu::OmpProject,
+                "settings-omp-project",
+                0,
+                true,
+                true,
+                true,
+            ),
+            (
+                settings::SelectMenu::OmpProjectProfile,
+                "settings-omp-project-profile",
+                0,
+                true,
+                false,
+                false,
+            ),
+            (
+                settings::SelectMenu::OmpProjectProfile,
+                "settings-omp-project-profile",
+                2,
+                true,
+                true,
+                true,
+            ),
+        ] {
+            let mut state = State::default();
+            state.projects[0].path = "/a".to_owned();
+            state.projects[1].path = "/b".to_owned();
+            state.settings.open = true;
+            state.settings.tab = settings::AGENTS_TAB;
+            state.settings.agent_page = 1;
+            state.settings.omp_overrides_open = open;
+            state.settings.omp_naming = default_named;
+            state.settings.omp_project_naming = project_named;
+            let (default_center, project_center, profile_center) =
+                settings::omp_select_centers(true, open, default_named, project_named);
+            let center = match menu {
+                settings::SelectMenu::OmpProfile => default_center,
+                settings::SelectMenu::OmpProject => project_center,
+                _ => profile_center,
+            };
+            let options = vec![
+                ("inherit".to_owned(), "Use environment".to_owned()),
+                ("default".to_owned(), "OMP default".to_owned()),
+                ("named".to_owned(), "Named profile".to_owned()),
+            ];
+            state.settings.toggle_dynamic_select_menu(
+                menu,
+                options,
+                selected,
+                String::new(),
+                center,
+            );
+            let env = Env {
+                system_dark: false,
+                scale: 1.0,
+            };
+            let mut rt = Runtime::new(state, view, (1280.0, 1600.0), env);
+            rt.frame(0.0);
+            let (tx, ty) = rt.find(trigger).expect(trigger);
+            let key = format!("settings-select-option-{selected}");
+            let (ox, oy) = rt.find(&key).expect(&key);
+            assert!(
+                (oy - ty).abs() < 6.0,
+                "{trigger} open={open} dn={default_named} pn={project_named}: option y {oy} vs trigger y {ty}"
             );
             assert!(
                 ((ox + 105.0) - (tx + 95.0) - 1.0).abs() < 2.0,
