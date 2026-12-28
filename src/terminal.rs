@@ -1695,7 +1695,7 @@ impl Session {
         let may_hold = text.contains("?2026") || self.pending_escape.contains("?2026");
         let before = (self.held_frame.is_none() && may_hold).then(|| HeldFrame {
             rows: self.paint_rows(),
-            cursor: self.cursor_paint(self.focused),
+            cursor: self.cursor_paint(self.focused, false),
             since: std::time::Instant::now(),
         });
         self.push_text(&text);
@@ -1804,15 +1804,17 @@ impl Session {
 
     /// Whether the cursor blinks now (v1 `blink`):
     /// DECSCUSR blink, else the pane option, only
-    /// while focused and shown. Reduced motion has
-    /// no signal in this app yet (owed, doc'd).
+    /// while focused, shown and motion is allowed
+    /// (v1 `!REDUCED_MOTION`; the caller reads the
+    /// host signal from Rune's `Cx` in the view).
     #[expect(
         clippy::fn_params_excessive_bools,
-        reason = "v1-shaped flag parameter; an enum would only rename it"
+        reason = "v1-shaped flag parameters; an enum would only rename them"
     )]
-    pub fn cursor_blinking(&self, focused: bool) -> bool {
+    pub fn cursor_blinking(&self, focused: bool, reduced_motion: bool) -> bool {
         self.grid.cursor_blink.unwrap_or(self.grid.blink_option)
             && focused
+            && !reduced_motion
             && self.grid.cursor_visible
             && self.info.alive
     }
@@ -1825,9 +1827,15 @@ impl Session {
         clippy::fn_params_excessive_bools,
         reason = "v1-shaped flag parameters; an enum would only rename them"
     )]
-    pub fn tick_blink(&mut self, now: f64, focused: bool, window_visible: bool) -> bool {
+    pub fn tick_blink(
+        &mut self,
+        now: f64,
+        focused: bool,
+        window_visible: bool,
+        reduced_motion: bool,
+    ) -> bool {
         self.tick_now = now;
-        if !self.cursor_blinking(focused) {
+        if !self.cursor_blinking(focused, reduced_motion) {
             let changed = !self.blink_on;
             self.blink_on = true;
             self.blink_at = now;
@@ -1873,7 +1881,11 @@ impl Session {
         clippy::fn_params_excessive_bools,
         reason = "v1-shaped flag parameter; an enum would only rename it"
     )]
-    pub fn cursor_paint(&self, focused: bool) -> Option<(usize, usize, CursorShape)> {
+    pub fn cursor_paint(
+        &self,
+        focused: bool,
+        reduced_motion: bool,
+    ) -> Option<(usize, usize, CursorShape)> {
         if let Some(held) = &self.held_frame {
             return held.cursor;
         }
@@ -1881,7 +1893,7 @@ impl Session {
             || !self.grid.cursor_initialized
             || !self.info.alive
             || self.info.id.is_empty()
-            || (focused && !self.blink_on)
+            || (focused && !reduced_motion && !self.blink_on)
         {
             return None;
         }
@@ -4333,6 +4345,10 @@ pub struct Terminals {
     /// blink interval skips its toggle (v1
     /// `isWindowVisible` check inside the timer).
     window_hidden: bool,
+    /// Host reduced-motion preference (caller told
+    /// from the view's `Cx`): the cursor stays solid
+    /// and the blink timer stops (v1 `REDUCED_MOTION`).
+    reduced_motion: bool,
     /// Tabs whose program exited, with the epoch-ms
     /// deadline they close themselves at (v1 Screen
     /// `closing` timer: 600 ms after `terminal.exited`
@@ -4499,6 +4515,10 @@ impl Terminals {
         for session in &mut self.sessions {
             session.subscribed = false;
         }
+        // A create in flight died with the socket (v1
+        // `busy` clears in `finally`): the next pick
+        // must not stay blocked behind it.
+        self.pending_cli.clear();
         self.loading = false;
     }
 
@@ -4518,7 +4538,9 @@ impl Terminals {
     }
 
     fn create_command(&mut self, command: Option<Vec<String>>, cli: Option<(String, String)>) {
-        if self.seeded {
+        // One create in flight (v1 `busy`): a second
+        // pick while the daemon answers opens no tab.
+        if self.seeded || !self.pending_cli.is_empty() {
             return;
         }
         self.loading = true;
@@ -4590,7 +4612,18 @@ impl Terminals {
         self.focused
             && self
                 .active_session()
-                .is_some_and(|session| session.cursor_blinking(true))
+                .is_some_and(|session| session.cursor_blinking(true, self.reduced_motion))
+    }
+
+    /// Host reduced-motion preference, told by the
+    /// view (the only place Rune's `Cx` signal
+    /// exists): solid cursor, no blink timer.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    pub fn set_reduced_motion(&mut self, reduced_motion: bool) {
+        self.reduced_motion = reduced_motion;
     }
 
     /// Blink tick for the active session; true when
@@ -4598,8 +4631,9 @@ impl Terminals {
     pub fn tick_blink(&mut self, now: f64) -> bool {
         let focused = self.focused;
         let visible = !self.window_hidden;
+        let reduced_motion = self.reduced_motion;
         match self.active_session_mut() {
-            Some(session) => session.tick_blink(now, focused, visible),
+            Some(session) => session.tick_blink(now, focused, visible, reduced_motion),
             None => false,
         }
     }
@@ -5445,8 +5479,17 @@ impl Terminals {
                         self.sessions.push(session);
                     }
                 }
-                self.active = Some(id);
-                let at = self.sessions.len() - 1;
+                self.active = Some(id.clone());
+                let at = self
+                    .sessions
+                    .iter()
+                    .position(|s| s.info.id == id)
+                    .unwrap_or(self.sessions.len() - 1);
+                // Fit before replay (v1 `attach`): a
+                // create clamped to 20 cols, or answered
+                // at another size, resizes to the pane
+                // before its scrollback draws.
+                self.ensure_pane_size(at);
                 self.ensure_subscribed(at);
                 // Screen already focused (menu pick
                 // focuses it): the new tab's cursor
@@ -6532,16 +6575,21 @@ mod tests {
         out(&mut term, b"$ ls");
         // Uninitialized: no cursor until first focus
         // (v1 `cursorInitialized`).
-        assert_eq!(term.active_session().unwrap().cursor_paint(false), None);
+        assert_eq!(
+            term.active_session().unwrap().cursor_paint(false, false),
+            None
+        );
         term.focus_in();
         let session = term.active_session().unwrap();
         assert_eq!(
-            session.cursor_paint(true).map(|(_, _, shape)| shape),
+            session.cursor_paint(true, false).map(|(_, _, shape)| shape),
             Some(CursorShape::Default),
             "focused bar (default shape)"
         );
         assert_eq!(
-            session.cursor_paint(false).map(|(_, _, shape)| shape),
+            session
+                .cursor_paint(false, false)
+                .map(|(_, _, shape)| shape),
             Some(CursorShape::Outline),
             "unfocused outline"
         );
@@ -6550,9 +6598,28 @@ mod tests {
         assert!(term.blink_active());
         assert!(!term.tick_blink(0.5));
         assert!(term.tick_blink(0.6), "blink off");
-        assert_eq!(term.active_session().unwrap().cursor_paint(true), None);
+        assert_eq!(
+            term.active_session().unwrap().cursor_paint(true, false),
+            None
+        );
+        // Reduced motion: solid even in a blink-off
+        // phase, timer stopped (v1 `!REDUCED_MOTION`).
         assert!(
-            term.active_session().unwrap().cursor_paint(false).is_some(),
+            term.active_session()
+                .unwrap()
+                .cursor_paint(true, true)
+                .is_some(),
+            "reduced motion paints solid"
+        );
+        term.set_reduced_motion(true);
+        assert!(!term.blink_active(), "no blink timer under reduced motion");
+        assert!(term.tick_blink(0.6), "tick settles solid");
+        term.set_reduced_motion(false);
+        assert!(
+            term.active_session()
+                .unwrap()
+                .cursor_paint(false, false)
+                .is_some(),
             "outline never blinks"
         );
         term.set_window_visible(false);
@@ -6562,7 +6629,10 @@ mod tests {
         term.tick_blink(1.8);
         term.focus_out();
         assert!(
-            term.active_session().unwrap().cursor_paint(false).is_some(),
+            term.active_session()
+                .unwrap()
+                .cursor_paint(false, false)
+                .is_some(),
             "blur restarts solid"
         );
         assert!(!term.blink_active());
@@ -6571,20 +6641,23 @@ mod tests {
         term.focus_in();
         out(&mut term, b"\x1b[2 q\x1b[1;3H");
         let session = term.active_session().unwrap();
-        assert!(!session.cursor_blinking(true), "even style is steady");
+        assert!(
+            !session.cursor_blinking(true, false),
+            "even style is steady"
+        );
         assert_eq!(
-            session.cursor_paint(true).map(|(_, _, shape)| shape),
+            session.cursor_paint(true, false).map(|(_, _, shape)| shape),
             Some(CursorShape::Block)
         );
         assert_eq!(session.cursor_char(), "l");
         // DECSCUSR 0 returns to the pane option;
         // DECSET 12 turns that option off.
         out(&mut term, b"\x1b[0 q");
-        assert!(term.active_session().unwrap().cursor_blinking(true));
+        assert!(term.active_session().unwrap().cursor_blinking(true, false));
         out(&mut term, b"\x1b[?12l");
-        assert!(!term.active_session().unwrap().cursor_blinking(true));
+        assert!(!term.active_session().unwrap().cursor_blinking(true, false));
         out(&mut term, b"\x1b[?12h\x1b[5 q");
-        assert!(term.active_session().unwrap().cursor_blinking(true));
+        assert!(term.active_session().unwrap().cursor_blinking(true, false));
         // OSC 12 cursor colour wins over the palette.
         out(&mut term, b"\x1b]12;rgb:ff/00/00\x07");
         assert_eq!(
@@ -6617,6 +6690,39 @@ mod tests {
         term.create();
         term.apply(In::Created(Ok(info("term-4"))));
         assert_eq!(term.active_session().unwrap().cli, None);
+        // One create in flight (v1 `busy`): a second
+        // pick queues nothing until the first settles;
+        // a disconnect clears the block.
+        term.outbox.clear();
+        term.create_cli("codex", "Codex", "/usr/bin/codex");
+        term.create();
+        term.create_cli("pi", "Pi", "/usr/bin/pi");
+        assert_eq!(term.outbox.len(), 1, "busy create guard");
+        term.disconnected();
+        term.outbox.clear();
+        term.create();
+        assert_eq!(term.outbox.len(), 1, "disconnect unblocks create");
+        // Created at another size fits the pane before
+        // subscribing (v1 `attach` fit-then-replay).
+        term.outbox.clear();
+        let mut wide = info("term-5");
+        wide.cols = 120;
+        wide.rows = 32;
+        term.apply(In::Created(Ok(wide)));
+        assert_eq!(
+            term.outbox,
+            [
+                Out::Resize {
+                    terminal_id: "term-5".into(),
+                    cols: COLS,
+                    rows: ROWS,
+                },
+                Out::Subscribe {
+                    terminal_id: "term-5".into()
+                },
+            ],
+            "created terminal resizes before replay"
+        );
     }
 
     #[test]
@@ -7075,10 +7181,13 @@ mod tests {
         out(&mut term, b"\x1b[?2026h\x1b[?25l");
         let session = term.active_session().unwrap();
         assert!(session.synchronized_output());
-        assert!(session.cursor_paint(false).is_some(), "held frame");
+        assert!(session.cursor_paint(false, false).is_some(), "held frame");
         out(&mut term, b"\x1b[?2026l");
         assert!(!term.active_session().unwrap().synchronized_output());
-        assert_eq!(term.active_session().unwrap().cursor_paint(false), None);
+        assert_eq!(
+            term.active_session().unwrap().cursor_paint(false, false),
+            None
+        );
         out(&mut term, b"\x1b[?25h");
         // OSC 8 link pen + palette override query.
         out(

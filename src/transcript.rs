@@ -14,7 +14,8 @@
 //! metrics stay v1's.
 
 use rune::{
-    Align, Color, El, Icon, ScrollSpec, Span, TextHighlight, col, el, icon, rich, row, text,
+    Align, Color, El, Icon, IntersectionSpec, ScrollSpec, Span, TextHighlight, col, el, icon, rich,
+    row, text,
 };
 
 use crate::search_rpc::{FIND_BAR_CLEARANCE, FindTarget, find_ranges};
@@ -1976,6 +1977,26 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
 
 fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<FindPaint>) -> El {
     let mut col_el = col().key(format!("turn-{idx}")).w_full();
+    // Reading position for find's first jump (v1
+    // `setFindReadingPosition`): live turns report
+    // viewport intersection, topmost visible wins.
+    // Seeded slices stay handler-free for parity.
+    let reading_seq = if turn.user_seq > 0 {
+        turn.user_seq
+    } else {
+        turn.assistant_seq
+    };
+    if s.slice == Slice::Live && reading_seq > 0 {
+        let thread = s.open_thread.clone();
+        col_el = col_el.on_intersection(
+            IntersectionSpec::new(),
+            move |s: &mut State, entry: rune::IntersectionEntry, tx: &mut rune::Tx| {
+                s.rest
+                    .note_turn_visible(&thread, reading_seq, entry.is_intersecting);
+                tx.live_only();
+            },
+        );
+    }
     if !turn.date.is_empty() {
         col_el = col_el.child(
             row()

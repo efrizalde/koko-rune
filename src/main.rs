@@ -4700,6 +4700,10 @@ struct State {
     /// the `terminals.visibility` vote's state.
     /// Starts visible; poll/focus events correct it.
     window_visible: bool,
+    /// Host reduced-motion preference (view's `Cx`,
+    /// told through the login terminal's layout):
+    /// its cursor stays solid (v1 `REDUCED_MOTION`).
+    reduced_motion: bool,
     /// Terminal notice sequence (toast/OS ids).
     term_notice_seq: u64,
     /// Agent event toasts (src/agent_toasts.rs).
@@ -4829,6 +4833,7 @@ impl Default for State {
             edit_menu: None,
             window_focused: true,
             window_visible: true,
+            reduced_motion: false,
             term_notice_seq: 0,
             toasts: agent_toasts::Toasts::default(),
             pals_ui: pals_ui::PalsUi::default(),
@@ -13420,7 +13425,11 @@ fn quota_edit(at: usize) -> fn(&mut State) -> &mut TextEdit {
 /// 382x256 in the sheet): styled PTY rows + cursor,
 /// click/autofocus keys and paste go to the program.
 /// Root chords yield while it holds focus.
-fn account_terminal_el(s: &State, t: Tokens) -> El {
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "host reduced-motion flag from the view's Cx; an enum would only rename it"
+)]
+fn account_terminal_el(s: &State, t: Tokens, reduced_motion: bool) -> El {
     // Same v1 terminal metrics as the pane: 11.667px
     // weight 300, one glyph per 7px cell.
     let mono = term_font();
@@ -13456,6 +13465,9 @@ fn account_terminal_el(s: &State, t: Tokens) -> El {
                 }
             }
         })
+        .on_layout(move |s: &mut State, _rect: [f32; 4]| {
+            s.reduced_motion = reduced_motion;
+        })
         .h(256.0)
         .radius(8.0)
         .border(1.0, t.wash(0.10))
@@ -13470,7 +13482,7 @@ fn account_terminal_el(s: &State, t: Tokens) -> El {
     };
     let start = session.paint_row_count().saturating_sub(12);
     let rows = session.paint_window(start..usize::MAX);
-    let cursor = session.cursor_paint(s.features.login_term_focused);
+    let cursor = session.cursor_paint(s.features.login_term_focused, reduced_motion);
     for (offset, paint_row) in rows.iter().enumerate() {
         let i = start + offset;
         let mut text = String::new();
@@ -13685,7 +13697,11 @@ fn account_problem_details(detail: &str, open: settings::On, key: &str, t: Token
     col
 }
 
-fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "host reduced-motion flag from the view's Cx; an enum would only rename it"
+)]
+fn account_sheet_overlay(s: &State, t: Tokens, reduced_motion: bool) -> Option<El> {
     let sheet = s.features.account_sheet.as_ref()?;
     let kind = sheet.kind.clone().unwrap_or_default();
     let agent = features::provider_name(&kind).to_owned();
@@ -14945,7 +14961,7 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
         body = body
             .child(title(&format!("Finish in the terminal{on_machine}"), false))
             .child(desc(&copy, false))
-            .child(account_terminal_el(s, t));
+            .child(account_terminal_el(s, t, reduced_motion));
         if verifying {
             body = body.child(desc("Checking the sign-in\u{2026}", true));
         }
@@ -17889,7 +17905,12 @@ fn usage_view(s: &State, t: Tokens) -> El {
     body
 }
 
-fn view(s: &State, _: &mut Cx<State>) -> El {
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    // Host reduced-motion (v1 `REDUCED_MOTION`):
+    // terminal cursors stay solid under it. Read
+    // here, the only place the signal exists; the
+    // screens tell their blink timers via layout.
+    let reduced_motion = cx.is_reduced_motion();
     let variant = if s.mode == Mode::Dark {
         theme::Variant::Dark
     } else {
@@ -17942,7 +17963,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             if s.rest.panes.len() != 2 {
                 card = card.child(el().key("terminal-divider").w(1.0).fill(t.border_light()));
             }
-            card = card.child(rest::terminal_view(s, t));
+            card = card.child(rest::terminal_view(s, t, reduced_motion));
         } else if s.dock.open {
             if s.rest.panes.len() != 2 {
                 // The dock's left hairline as its own column
@@ -18171,7 +18192,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(overlay) = usage_dialog_overlay(s, t) {
         root = root.child(overlay);
     }
-    if let Some(overlay) = account_sheet_overlay(s, t) {
+    if let Some(overlay) = account_sheet_overlay(s, t, reduced_motion) {
         root = root.child(overlay);
     }
     if let Some(overlay) = pals_create::overlay(s, t) {
@@ -18656,15 +18677,18 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // Embedded login terminal cursor blink (v1
         // Screen interval, same 600 ms).
         if let Some(session) = &mut s.features.login_term
-            && session.tick_blink(now, s.features.login_term_focused, s.window_visible)
+            && session.tick_blink(
+                now,
+                s.features.login_term_focused,
+                s.window_visible,
+                s.reduced_motion,
+            )
         {
             clicks_changed = true;
         }
-        if s.features
-            .login_term
-            .as_ref()
-            .is_some_and(|session| session.cursor_blinking(s.features.login_term_focused))
-        {
+        if s.features.login_term.as_ref().is_some_and(|session| {
+            session.cursor_blinking(s.features.login_term_focused, s.reduced_motion)
+        }) {
             tx.request_poll();
         }
         if s.rest.term.needs_attention_tick() {
