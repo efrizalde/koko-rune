@@ -90,6 +90,10 @@ static CLOSE: Icon = glyph(
     "pal-settings-close",
     r#"<path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
 );
+static SPINNER: Icon = glyph(
+    "pal-settings-spinner",
+    r#"<path d="M12 3a9 9 0 1 0 9 9" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#,
+);
 static CHECK: Icon = glyph(
     "pal-settings-check",
     r#"<path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -999,7 +1003,8 @@ impl Drawer {
             }
             (PalAction::ChannelsCreate(params), Err(reason)) => {
                 self.channel_busy = None;
-                self.channels_error = format!("Couldn't add {}. {reason}", params.provider.label());
+                self.channels_error =
+                    channel_refusal(&format!("add {}", params.provider.label()), &reason);
                 (Vec::new(), Settled::None)
             }
             (PalAction::ChannelsUpdate(params), Ok(value)) => {
@@ -1013,7 +1018,7 @@ impl Drawer {
             (PalAction::ChannelsUpdate(params), Err(reason)) => {
                 self.channel_busy = None;
                 let id = params.channel_id.clone();
-                self.channel_error(&id, format!("Couldn't save the connection. {reason}"));
+                self.channel_error(&id, channel_refusal("save the connection", &reason));
                 (Vec::new(), Settled::None)
             }
             (PalAction::ChannelsSetSecrets(params), Ok(value)) => {
@@ -1035,7 +1040,7 @@ impl Drawer {
             (PalAction::ChannelsSetSecrets(params), Err(reason)) => {
                 self.channel_busy = None;
                 let id = params.channel_id.clone();
-                self.channel_error(&id, format!("Couldn't save the token. {reason}"));
+                self.channel_error(&id, channel_refusal("save the token", &reason));
                 (Vec::new(), Settled::None)
             }
             (PalAction::ChannelsTest { channel_id }, Ok(value)) => {
@@ -1079,7 +1084,7 @@ impl Drawer {
             (PalAction::ChannelsTest { channel_id }, Err(reason)) => {
                 self.channel_busy = None;
                 let id = channel_id.clone();
-                self.channel_error(&id, format!("Couldn't check the tokens. {reason}"));
+                self.channel_error(&id, channel_refusal("check the tokens", &reason));
                 (Vec::new(), Settled::None)
             }
             (PalAction::ChannelsDelete { channel_id }, Ok(_)) => {
@@ -1102,7 +1107,7 @@ impl Drawer {
                 if let Some(draft) = self.channel_drafts.iter_mut().find(|draft| draft.id == id) {
                     draft.confirm_until = None;
                 }
-                self.channel_error(&id, format!("Couldn't remove the connection. {reason}"));
+                self.channel_error(&id, channel_refusal("remove the connection", &reason));
                 (Vec::new(), Settled::None)
             }
             _ => (Vec::new(), Settled::None),
@@ -2998,6 +3003,73 @@ fn commit_limit(s: &mut State, channel_id: &str) {
     }
 }
 
+/// One chat-apps refusal in v1 `problemSentence`
+/// shape ("{headline}. {body}", wire jargon kept
+/// detail-only) over the shared problem port.
+fn channel_refusal(action: &str, reason: &str) -> String {
+    crate::rest::TaskFailure::from(reason).sentence(action)
+}
+
+/// v1 `NumberField` arrow step: from the typed
+/// value (the saved one when the box does not
+/// parse), clamped to the field's 1..=50.
+fn limit_step(text: &str, saved: u32, delta: i32) -> u32 {
+    let saved = i32::try_from(saved).unwrap_or(50);
+    let base = text.trim().parse::<i32>().unwrap_or(saved);
+    u32::try_from((base + delta).clamp(1, 50)).unwrap_or(1)
+}
+
+/// Arrow-key step on the guest limit: paint the
+/// stepped value and commit it at once (the same
+/// queue-only-on-a-move, busy-guarded path as
+/// Enter/blur, so a step in flight is not doubled).
+fn step_limit(s: &mut State, channel_id: &str, delta: i32) {
+    let Some(drawer) = &mut s.pals_settings else {
+        return;
+    };
+    let Some(saved) = drawer
+        .channels
+        .iter()
+        .find(|channel| channel.id == channel_id)
+        .map(|channel| channel.guest_reply_limit)
+    else {
+        return;
+    };
+    let Some(draft) = drawer
+        .channel_drafts
+        .iter_mut()
+        .find(|draft| draft.id == channel_id)
+    else {
+        return;
+    };
+    draft.limit = TextEdit::new(limit_step(&draft.limit.text, saved, delta).to_string());
+    commit_limit(s, channel_id);
+}
+
+/// Escape on the guest limit (v1 `NumberField`
+/// revert): the box re-seeds from the saved value
+/// and nothing queues.
+fn revert_limit(s: &mut State, channel_id: &str) {
+    let Some(drawer) = &mut s.pals_settings else {
+        return;
+    };
+    let Some(saved) = drawer
+        .channels
+        .iter()
+        .find(|channel| channel.id == channel_id)
+        .map(|channel| channel.guest_reply_limit)
+    else {
+        return;
+    };
+    if let Some(draft) = drawer
+        .channel_drafts
+        .iter_mut()
+        .find(|draft| draft.id == channel_id)
+    {
+        draft.limit = TextEdit::new(saved.to_string());
+    }
+}
+
 /// Save the token boxes (v1 `saveChannelTokens`):
 /// only non-empty trimmed boxes travel, so an
 /// empty box never removes a saved token.
@@ -3072,7 +3144,12 @@ fn channel_button(
 /// One single-line box on a channel card; Enter
 /// commits, and blur too where v1 does (`IdField` /
 /// `NumberField` `onBlur`; token boxes never save
-/// on blur, v1 `TokenFields` has no blur save).
+/// on blur, v1 `TokenFields` has no blur save). The
+/// guest-limit box also takes v1 `NumberField` keys:
+/// bare ArrowUp/Down step and commit, Escape
+/// reverts to the saved value without closing the
+/// drawer (preview, so the root Escape never sees
+/// it).
 #[expect(
     clippy::too_many_arguments,
     reason = "one box: identity, paint and commit travel together"
@@ -3084,6 +3161,7 @@ fn channel_input(
     placeholder: &str,
     secure: On,
     blur_commit: On,
+    number_keys: On,
     channel_id: String,
     pick: fn(&mut ChannelDraft) -> &mut TextEdit,
     commit: fn(&mut State, &str),
@@ -3137,11 +3215,33 @@ fn channel_input(
             let channel_id = channel_id.clone();
             move |s: &mut State, _: &mut rune::Tx| commit(s, &channel_id)
         })
-        .on_focus_change(move |s: &mut State, focused, _: &mut rune::Tx| {
-            if !focused && blur_commit == On::Yes {
-                commit(s, &channel_id);
+        .on_focus_change({
+            let channel_id = channel_id.clone();
+            move |s: &mut State, focused, _: &mut rune::Tx| {
+                if !focused && blur_commit == On::Yes {
+                    commit(s, &channel_id);
+                }
             }
         })
+        .on_key_preview(
+            move |s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+                if number_keys != On::Yes
+                    || ev.mods.cmd
+                    || ev.mods.ctrl
+                    || ev.mods.alt
+                    || ev.mods.shift
+                {
+                    return false;
+                }
+                match ev.key {
+                    rune::Key::Up => step_limit(s, &channel_id, 1),
+                    rune::Key::Down => step_limit(s, &channel_id, -1),
+                    rune::Key::Escape => revert_limit(s, &channel_id),
+                    _ => return false,
+                }
+                true
+            },
+        )
         .grow(1.0)
         .shrink();
     if secure == On::Yes {
@@ -3214,6 +3314,25 @@ fn radio_group(title: &str, rows: Vec<El>, t: Tokens) -> El {
     out
 }
 
+/// Chat-apps busy spinner (v1 kit `Spinner` on the
+/// busy card / add row, replacing the dim-only
+/// stand-in): one revolution per 0.9s off the
+/// drawer clock, which the open drawer polls.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "spinner angle in [0, TAU); f32 paint precision is enough"
+)]
+fn channel_spinner(drawer: &Drawer, key: String, t: Tokens) -> El {
+    let angle = ((drawer.clock / 0.9).fract() * std::f64::consts::TAU) as f32;
+    icon(&SPINNER, 14.0)
+        .key(key)
+        .role("status")
+        .label("Working".to_owned())
+        .color(t.dim(0.65))
+        .rotate(angle)
+        .rotate_motion(rune::Anim::INSTANT)
+}
+
 /// One connection card (v1 `ChannelCard`).
 fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
     let slug = provider_slug(&channel.provider);
@@ -3260,7 +3379,12 @@ fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
                                     .radius(999.0)
                                     .fill(chip_ink.alpha(if t.dark { 0.16 } else { 0.1 }))
                                     .child(label(chip_words, 11.0, 600.0, chip_ink)),
-                            ),
+                            )
+                            .child(if busy {
+                                channel_spinner(drawer, format!("pal-chat-app-{slug}-busy"), t)
+                            } else {
+                                el().size(0.0, 0.0)
+                            }),
                     )
                     .child(
                         label(
@@ -3347,6 +3471,7 @@ fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
         },
         On::Yes,
         On::No,
+        On::No,
         channel.id.clone(),
         |draft| &mut draft.bot,
         save_tokens,
@@ -3363,6 +3488,7 @@ fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
                 "App-level token (xapp-)"
             },
             On::Yes,
+            On::No,
             On::No,
             channel.id.clone(),
             |draft| &mut draft.app,
@@ -3433,6 +3559,7 @@ fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
             "",
             On::No,
             On::Yes,
+            On::No,
             channel.id.clone(),
             |draft| &mut draft.owner,
             |s, id| commit_ids(s, id, IdKind::Owner),
@@ -3499,6 +3626,7 @@ fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
                 "",
                 On::No,
                 On::Yes,
+                On::No,
                 channel.id.clone(),
                 |draft| &mut draft.people,
                 |s, id| commit_ids(s, id, IdKind::People),
@@ -3524,6 +3652,7 @@ fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
             "",
             On::No,
             On::Yes,
+            On::No,
             channel.id.clone(),
             |draft| &mut draft.chats,
             |s, id| commit_ids(s, id, IdKind::Chats),
@@ -3682,6 +3811,7 @@ fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
                         "",
                         On::No,
                         On::Yes,
+                        On::Yes,
                         channel.id.clone(),
                         |draft| &mut draft.limit,
                         commit_limit,
@@ -3806,6 +3936,17 @@ fn chat_apps_page(drawer: &Drawer, t: Tokens) -> El {
                         owner_user_ids: Vec::new(),
                     })));
             },
+        ));
+    }
+    if drawer
+        .channel_busy
+        .as_deref()
+        .is_some_and(|busy| busy.starts_with("add:"))
+    {
+        add = add.child(channel_spinner(
+            drawer,
+            "pal-chat-apps-add-busy".to_owned(),
+            t,
         ));
     }
     body = body.child(add);
@@ -4713,7 +4854,7 @@ mod tests {
         drawer.apply(&update, Err("daemon said no".into()));
         assert_eq!(
             drawer.channel_drafts[0].error,
-            "Couldn't save the connection. daemon said no"
+            "Couldn\u{2019}t save the connection. daemon said no."
         );
         assert!(drawer.channels[0].enabled);
 
@@ -4769,5 +4910,32 @@ mod tests {
         drawer.apply(&read, Err("method not found".into()));
         assert_eq!(drawer.channels_supported, Some(false));
         assert!(drawer.channels.is_empty());
+    }
+
+    #[test]
+    fn guest_limit_number_keys_and_refusal_copy() {
+        // v1 NumberField arrows: step the typed value,
+        // clamp 1..=50, unparsable steps from saved.
+        assert_eq!(limit_step("5", 5, 1), 6);
+        assert_eq!(limit_step("5", 5, -1), 4);
+        assert_eq!(limit_step("50", 5, 1), 50);
+        assert_eq!(limit_step("1", 5, -1), 1);
+        assert_eq!(limit_step(" 9 ", 5, 1), 10);
+        assert_eq!(limit_step("", 5, 1), 6);
+        assert_eq!(limit_step("abc", 5, -1), 4);
+        // v1 problemSentence: plain daemon words ride
+        // the headline; wire jargon stays detail-only.
+        assert_eq!(
+            channel_refusal("save the token", "That token was refused"),
+            "Couldn\u{2019}t save the token. That token was refused."
+        );
+        assert_eq!(
+            channel_refusal("check the tokens", "method not found: pals.channels.test"),
+            "Update Koko to check the tokens. This needs a newer Koko on this computer."
+        );
+        assert_eq!(
+            channel_refusal("remove the connection", "connection lost"),
+            "Can't reach Koko to remove the connection. Check the connection. Koko keeps trying."
+        );
     }
 }
