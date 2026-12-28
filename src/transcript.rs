@@ -2228,23 +2228,89 @@ pub fn find_placement_center_y(viewport_h: f32) -> f32 {
     FIND_BAR_CLEARANCE + ((viewport_h - FIND_BAR_CLEARANCE) / 3.0 - 24.0).max(0.0) + 12.0
 }
 
+/// Whether the active match already sits in view (v1
+/// `useFindJump` unless-visible): wholly below the find
+/// bar's clearance and above the viewport's bottom —
+/// the composer sits outside the transcript viewport,
+/// so its bottom is v1's above-the-composer edge. A
+/// match taller than that band is never already in
+/// view; it places third-down like any other.
+pub fn find_already_in_view(top: f32, bottom: f32, viewport_h: f32) -> bool {
+    viewport_h > 0.0 && top >= FIND_BAR_CLEARANCE && bottom <= viewport_h
+}
+
+/// Which jump a queued reveal belongs to, so a stale
+/// post-layout read (the reader stepped again, or
+/// closed the bar, before it landed) scrolls nothing:
+/// the exact daemon target, generation included, or
+/// the seeded local fold's index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FindReveal {
+    Target(FindTarget),
+    Local(usize),
+}
+
+impl FindReveal {
+    fn is_current(&self, mark: Option<&FindMark>) -> bool {
+        let Some(mark) = mark else {
+            return false;
+        };
+        match self {
+            Self::Target(target) => mark.target.as_ref() == Some(target),
+            Self::Local(index) => mark.target.is_none() && mark.local_index == Some(*index),
+        }
+    }
+}
+
 /// Reveal the active find match in the transcript scroll
-/// viewport (v1 `useFindJump` placement): placed a third
-/// down below the bar ([`find_placement_center_y`]) via
-/// Rune's anchored highlight placement, instant as v1's
-/// `scrollToItem` placement is. Until the transcript has
+/// viewport (v1 `useFindJump` placement): a match
+/// already in view below the bar scrolls nothing;
+/// otherwise it is placed a third down below the bar
+/// ([`find_placement_center_y`]) via Rune's anchored
+/// highlight placement, instant as v1's `scrollToItem`
+/// placement is. Rune has no unless-visible anchored
+/// placement, so with a known viewport the active
+/// highlight's post-layout geometry is read first
+/// (`read_highlights_after_layout`: the frame that
+/// paints the new active match, fold opened, measures
+/// it) and the placement is queued from there, a frame
+/// later than the old unconditional place. A highlight
+/// the read cannot resolve (unmounted/elided) places
+/// unconditionally, as before. Until the transcript has
 /// reported its viewport height there is no third to
 /// compute, so the centre-unless-visible reveal stands
-/// in. Named deviation: v1 scrolls nothing when the
-/// match is already in view below the bar; Rune has no
-/// unless-visible anchored placement and no synchronous
-/// highlight bounds, so a known viewport always places.
-pub fn scroll_to_active(tx: &mut rune::Tx, viewport_h: f32) {
-    if viewport_h > 0.0 {
-        tx.scroll_key_center_at(FIND_ACTIVE_KEY, find_placement_center_y(viewport_h));
-    } else {
+/// in.
+pub fn scroll_to_active(tx: &mut rune::Tx, viewport_h: f32, reveal: FindReveal) {
+    if viewport_h <= 0.0 {
         tx.scroll_center_unless_visible_in("transcript-scroll", FIND_ACTIVE_KEY);
+        return;
     }
+    tx.read_highlights_after_layout(
+        "transcript-scroll",
+        [FIND_ACTIVE_KEY],
+        move |s: &mut State, batch, tx| {
+            if !reveal.is_current(s.rest.find_mark().as_ref()) {
+                tx.live_only();
+                return;
+            }
+            let height = batch
+                .viewport_rect
+                .map_or(viewport_h, |rect| rect[3])
+                .max(0.0);
+            let in_view = batch
+                .highlights
+                .first()
+                .and_then(Option::as_ref)
+                .is_some_and(|highlight| {
+                    find_already_in_view(highlight.top(), highlight.bottom(), height)
+                });
+            if in_view {
+                tx.live_only();
+            } else {
+                tx.scroll_key_center_at(FIND_ACTIVE_KEY, find_placement_center_y(height));
+            }
+        },
+    );
 }
 
 /// Jump to `target` (v1 `selectFind`/`stepFind` landing):
@@ -2287,7 +2353,7 @@ pub fn jump_to_target(
     {
         turn.work_open = true;
     }
-    scroll_to_active(tx, viewport_h);
+    scroll_to_active(tx, viewport_h, FindReveal::Target(target.clone()));
     true
 }
 
@@ -6796,6 +6862,39 @@ mod tests {
         assert!((find_placement_center_y(600.0) - 225.333_33).abs() < 0.001);
         assert_eq!(find_placement_center_y(100.0), 68.0);
         assert_eq!(find_placement_center_y(56.0), 68.0);
+        // Already in view (v1 unless-visible): wholly
+        // below the 56 bar clearance and above the
+        // viewport bottom scrolls nothing; under the bar,
+        // past the bottom, taller than the band, or an
+        // unknown viewport all place.
+        assert!(find_already_in_view(56.0, 80.0, 600.0));
+        assert!(find_already_in_view(300.0, 600.0, 600.0));
+        assert!(!find_already_in_view(55.0, 80.0, 600.0));
+        assert!(!find_already_in_view(580.0, 604.0, 600.0));
+        assert!(!find_already_in_view(-24.0, 0.0, 600.0));
+        assert!(!find_already_in_view(56.0, 700.0, 600.0));
+        assert!(!find_already_in_view(56.0, 80.0, 0.0));
+        // A queued reveal only scrolls for its own jump:
+        // stepped-again, closed-bar, and local/target
+        // mismatches are stale.
+        let mark = FindMark {
+            query: "x".to_owned(),
+            target: Some(target(21, "message", 0)),
+            local_index: None,
+        };
+        assert!(FindReveal::Target(target(21, "message", 0)).is_current(Some(&mark)));
+        let mut stepped = target(21, "message", 0);
+        stepped.generation = 2;
+        assert!(!FindReveal::Target(stepped).is_current(Some(&mark)));
+        assert!(!FindReveal::Target(target(21, "message", 0)).is_current(None));
+        assert!(!FindReveal::Local(0).is_current(Some(&mark)));
+        let local = FindMark {
+            query: "x".to_owned(),
+            target: None,
+            local_index: Some(2),
+        };
+        assert!(FindReveal::Local(2).is_current(Some(&local)));
+        assert!(!FindReveal::Local(3).is_current(Some(&local)));
         // Older page only when the row is missing and older
         // than everything loaded.
         assert!(needs_older_page(

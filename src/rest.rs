@@ -8870,7 +8870,11 @@ fn reveal_find(s: &mut State, tx: &mut rune::Tx) {
                 s.rest.transcript_viewport_h,
             );
         }
-        None => crate::transcript::scroll_to_active(tx, s.rest.transcript_viewport_h),
+        None => crate::transcript::scroll_to_active(
+            tx,
+            s.rest.transcript_viewport_h,
+            crate::transcript::FindReveal::Local(s.rest.find_index),
+        ),
     }
 }
 
