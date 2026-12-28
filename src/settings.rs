@@ -349,6 +349,7 @@ pub const ACCOUNTS_TAB: usize = 6;
 pub const TOOLS_TAB: usize = 8;
 pub const DEVICES_TAB: usize = 14;
 pub const COMPUTER_TAB: usize = 12;
+pub const PROJECTS_TAB: usize = 11;
 
 /// Index of the Appearance tab in `TABS` (v1 order); the
 /// theme search entries below land here.
@@ -2926,6 +2927,16 @@ pub struct Settings {
     /// `active`): opens on the selected option, arrows
     /// clamp at the ends, Enter/Space pick it.
     pub select_active: usize,
+    /// Snapshot behind a dynamic select popover
+    /// (Projects pane): (value, label) options, the
+    /// selected index at open, the target project id
+    /// for cleanup writes, and the trigger-centre
+    /// offset from the pane anchor the pane computed
+    /// (its row presence varies). Session-only.
+    pub select_options: Vec<(String, String)>,
+    pub select_selected: usize,
+    pub select_target: String,
+    pub select_center: f32,
     pub worktrees_default: bool,
     pub fetch_base_branch: bool,
     pub automatic_worktree_cleanup: bool,
@@ -3374,6 +3385,10 @@ impl Default for Settings {
             default_permission: 0,
             select_menu: None,
             select_active: 0,
+            select_options: Vec::new(),
+            select_selected: 0,
+            select_target: String::new(),
+            select_center: 0.0,
             worktrees_default: false,
             fetch_base_branch: true,
             automatic_worktree_cleanup: false,
@@ -3580,6 +3595,12 @@ pub enum SelectMenu {
     AcpIdleLimit,
     /// Notes > Global notes.
     GlobalNotes,
+    /// Projects > Project picker (dynamic options).
+    ProjectPick,
+    /// Projects > Auto-settle inactive threads.
+    ProjectOlderAfter,
+    /// Projects > Settle threads.
+    ProjectSettleAfter,
 }
 
 impl SelectMenu {
@@ -3593,7 +3614,18 @@ impl SelectMenu {
             Self::TitleAgent => AGENTS.len() + 1,
             Self::AcpIdleLimit => ACP_IDLE_LIMIT_CHOICES.len(),
             Self::GlobalNotes => 2,
+            // Dynamic menus carry their options in
+            // `Settings::select_options`; see
+            // `select_len`.
+            Self::ProjectPick | Self::ProjectOlderAfter | Self::ProjectSettleAfter => 0,
         }
+    }
+
+    fn dynamic(self) -> bool {
+        matches!(
+            self,
+            Self::ProjectPick | Self::ProjectOlderAfter | Self::ProjectSettleAfter
+        )
     }
 }
 
@@ -3667,7 +3699,45 @@ impl Settings {
                 settle_index(&ACP_IDLE_LIMIT_CHOICES, Some(&self.acp_idle_limit))
             }
             SelectMenu::GlobalNotes => usize::from(self.global_notes_separate),
+            // Dynamic menus open through
+            // `toggle_dynamic_select_menu` only.
+            SelectMenu::ProjectPick
+            | SelectMenu::ProjectOlderAfter
+            | SelectMenu::ProjectSettleAfter => self.select_selected,
         };
+        self.select_menu = Some(menu);
+    }
+
+    /// Option count behind the open popover.
+    fn select_len(&self, menu: SelectMenu) -> usize {
+        if menu.dynamic() {
+            self.select_options.len()
+        } else {
+            menu.len()
+        }
+    }
+
+    /// Trigger press for a dynamic select (Projects
+    /// pane, v1 kit Select): snapshots the options,
+    /// selected index, cleanup target and anchor
+    /// offset, or closes when already open here.
+    pub fn toggle_dynamic_select_menu(
+        &mut self,
+        menu: SelectMenu,
+        options: Vec<(String, String)>,
+        selected: usize,
+        target: String,
+        center: f32,
+    ) {
+        if self.select_menu == Some(menu) {
+            self.select_menu = None;
+            return;
+        }
+        self.select_selected = selected.min(options.len().saturating_sub(1));
+        self.select_active = self.select_selected;
+        self.select_options = options;
+        self.select_target = target;
+        self.select_center = center;
         self.select_menu = Some(menu);
     }
 
@@ -3679,7 +3749,7 @@ impl Settings {
         let Some(menu) = self.select_menu else {
             return;
         };
-        let last = menu.len().saturating_sub(1);
+        let last = self.select_len(menu).saturating_sub(1);
         self.select_active = self
             .select_active
             .saturating_add_signed(step.clamp(-64, 64))
@@ -3693,7 +3763,7 @@ impl Settings {
         let Some(menu) = self.select_menu.take() else {
             return;
         };
-        if index >= menu.len() {
+        if index >= self.select_len(menu) {
             return;
         }
         match menu {
@@ -3749,6 +3819,28 @@ impl Settings {
                     },
                 );
                 self.save_global_notes_home();
+            }
+            SelectMenu::ProjectPick => {
+                let value = self.select_options[index].0.clone();
+                if value != self.cleanup_project {
+                    self.cleanup_project = value;
+                    self.cleanup_folders_for = String::new();
+                }
+            }
+            SelectMenu::ProjectOlderAfter if index != self.select_selected => {
+                let pid = self.select_target.clone();
+                // Index 0 is inherit: v1 deletes the key.
+                let patch = if index == 0 {
+                    serde_json::json!({ "older_after": null })
+                } else {
+                    serde_json::json!({ "older_after": self.select_options[index].0 })
+                };
+                self.set_thread_cleanup(&pid, &patch);
+            }
+            SelectMenu::ProjectSettleAfter if index != self.select_selected => {
+                let pid = self.select_target.clone();
+                let value = self.select_options[index].0.clone();
+                self.set_thread_cleanup(&pid, &serde_json::json!({ "settle_after": value }));
             }
             _ => {}
         }
@@ -8426,17 +8518,26 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
     // 101.8 two-line-desc rows (archive/tell/ask),
     // half the trigger row, card pad 1, section pad
     // 29, 1px dividers. Frame-tested alignment.
-    let (options, selected, width, at, center): (Vec<&str>, usize, f32, usize, f32) = match menu {
-        SelectMenu::DefaultAgent => (AGENTS.to_vec(), st.default_provider, 144.0, 1, 75.7),
+    let (options, selected, width, at, center): (Vec<String>, usize, f32, usize, f32) = match menu {
+        SelectMenu::DefaultAgent => (
+            AGENTS.iter().map(|a| (*a).to_owned()).collect(),
+            st.default_provider,
+            144.0,
+            1,
+            75.7,
+        ),
         SelectMenu::DefaultPermission => (
-            PERMISSION_LABELS.to_vec(),
+            PERMISSION_LABELS.iter().map(|a| (*a).to_owned()).collect(),
             st.default_permission,
             144.0,
             1,
             155.1,
         ),
         SelectMenu::OlderAfter => (
-            OLDER_AFTER_CHOICES.iter().map(|(_, l)| *l).collect(),
+            OLDER_AFTER_CHOICES
+                .iter()
+                .map(|(_, l)| (*l).to_owned())
+                .collect(),
             settle_index(&OLDER_AFTER_CHOICES, st.older_after.as_deref()),
             190.0,
             3,
@@ -8454,7 +8555,7 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
         SelectMenu::ArchiveSettledAfter => (
             ARCHIVE_SETTLED_AFTER_CHOICES
                 .iter()
-                .map(|(_, l)| *l)
+                .map(|(_, l)| (*l).to_owned())
                 .collect(),
             settle_index(
                 &ARCHIVE_SETTLED_AFTER_CHOICES,
@@ -8470,8 +8571,8 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
         // tell/ask. Global notes anchors after its own
         // section (index 5), nothing below it.
         SelectMenu::TitleAgent => (
-            std::iter::once("Thread's agent")
-                .chain(AGENTS.iter().copied())
+            std::iter::once("Thread's agent".to_owned())
+                .chain(AGENTS.iter().map(|a| (*a).to_owned()))
                 .collect(),
             st.title_agent_index(),
             190.0,
@@ -8488,7 +8589,10 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
                 + 30.0),
         ),
         SelectMenu::AcpIdleLimit => (
-            ACP_IDLE_LIMIT_CHOICES.iter().map(|(_, l)| *l).collect(),
+            ACP_IDLE_LIMIT_CHOICES
+                .iter()
+                .map(|(_, l)| (*l).to_owned())
+                .collect(),
             settle_index(&ACP_IDLE_LIMIT_CHOICES, Some(&st.acp_idle_limit)),
             190.0,
             3,
@@ -8503,11 +8607,30 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
                 + 30.0),
         ),
         SelectMenu::GlobalNotes => (
-            vec!["Shared across environments", "Separate per environment"],
+            vec![
+                "Shared across environments".to_owned(),
+                "Separate per environment".to_owned(),
+            ],
             usize::from(st.global_notes_separate),
             224.0,
             5,
             -(62.1 + 30.0),
+        ),
+        // Projects pane: options/selected/anchor were
+        // snapshotted at the trigger press (row
+        // presence varies); anchor after the first
+        // section, 190 trigger like the settle rows.
+        SelectMenu::ProjectPick
+        | SelectMenu::ProjectOlderAfter
+        | SelectMenu::ProjectSettleAfter => (
+            st.select_options
+                .iter()
+                .map(|(_, label)| label.clone())
+                .collect(),
+            st.select_selected,
+            190.0,
+            1,
+            st.select_center,
         ),
     };
     let mut popup = col()
@@ -8524,7 +8647,7 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
             row()
                 .key(format!("settings-select-option-{i}"))
                 .role("menuitem")
-                .label((*option).to_owned())
+                .label(option.clone())
                 .a11y_selected(checked)
                 .h(21.0)
                 .items_center()
@@ -8557,7 +8680,10 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
     // and far below the pane top, no clamp.
     #[expect(clippy::cast_precision_loss, reason = "option index is small")]
     let top = center - (selected as f32 * 21.0 + 10.5);
-    let y = if at == 1 {
+    let y = if matches!(
+        menu,
+        SelectMenu::DefaultAgent | SelectMenu::DefaultPermission
+    ) {
         top.max(0.0) - (1.0 + 36.0 + 79.4 * 3.0 + 1.0 + 29.0)
     } else {
         top
@@ -13150,8 +13276,10 @@ fn computer_setup_rows(st: &Settings, live: On, t: Tokens) -> Vec<El> {
 /// `set_thread_cleanup` (`settings.update` live); the
 /// auto-settle row paints only when the daemon document
 /// carries the global `older_after` (v1
-/// `settings.older_after !== undefined`). Selects cycle
-/// on press like every select here (popover owed). The
+/// `settings.older_after !== undefined`). All three
+/// selects are kit Select popovers (r55, same seam as
+/// General): press opens highlighting the saved choice,
+/// pick writes change-only, re-press/Escape close. The
 /// Worktrees list (`cleanup.worktrees` + usage/clean)
 /// is still owed; its section keeps the unknown-size
 /// row rather than inventing sizes.
@@ -13193,16 +13321,38 @@ fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
     };
+    // Popover anchor: zero-height after this section,
+    // centre offset up over the rows below each
+    // trigger (pitches: project 60, two-line-desc
+    // rows 101.8 + 1 divider, one-line switch 79.4,
+    // folders 121.4, section pad 30). Frame-tested.
+    let below_settle = 30.0 + 121.4 + 102.8 + 102.8 + 80.4;
+    let settle_center = -(below_settle + 1.0 + 50.9);
+    let older_center = settle_center - 102.8;
+    let project_center =
+        -(below_settle + 102.8 + if st.older_after.is_some() { 102.8 } else { 0.0 } + 30.0);
     let mut rows: Vec<El> = Vec::new();
     if s.projects.len() > 1 {
-        let keys: Vec<String> = s.projects.iter().map(&key_of).collect();
-        let at = keys.iter().position(|k| *k == sel_key).unwrap_or(0);
+        let options: Vec<(String, String)> = s
+            .projects
+            .iter()
+            .map(|p| (key_of(p), p.name.clone()))
+            .collect();
+        let at = options
+            .iter()
+            .position(|(key, _)| *key == sel_key)
+            .unwrap_or(0);
         rows.push(setting_row(
             "Project",
             "",
             select("projects-select", &project.name, t, move |s: &mut State| {
-                s.settings.cleanup_project = keys[(at + 1) % keys.len()].clone();
-                s.settings.cleanup_folders_for = String::new();
+                s.settings.toggle_dynamic_select_menu(
+                    SelectMenu::ProjectPick,
+                    options.clone(),
+                    at,
+                    String::new(),
+                    project_center,
+                );
             })
             .w(190.0),
             t,
@@ -13224,28 +13374,35 @@ fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
                 .map_or("Use the general setting", |(_, label)| label)
         };
         let pid = pid.clone();
+        let selected = if current == "inherit" {
+            0
+        } else {
+            OLDER_AFTER_CHOICES
+                .iter()
+                .position(|(value, _)| *value == current)
+                .map_or(0, |i| i + 1)
+        };
         rows.push(setting_row(
             "Auto-settle inactive threads",
             "Threads in this project with no new turn settle into the Settled group. Pinned, working, waiting and unread threads stay active.",
             select("projects-older-after", label, t, move |s: &mut State| {
-                let held = s.settings.cleanup_of(&pid);
-                let cur = held
-                    .get("older_after")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|v| {
-                        OLDER_AFTER_CHOICES
-                            .iter()
-                            .position(|(value, _)| *value == v)
-                            .map(|i| i + 1)
-                    })
-                    .unwrap_or(0);
-                let next = (cur + 1) % (OLDER_AFTER_CHOICES.len() + 1);
-                let patch = if next == 0 {
-                    serde_json::json!({ "older_after": null })
-                } else {
-                    serde_json::json!({ "older_after": OLDER_AFTER_CHOICES[next - 1].0 })
-                };
-                s.settings.set_thread_cleanup(&pid, &patch);
+                let options = std::iter::once((
+                    "inherit".to_owned(),
+                    "Use the general setting".to_owned(),
+                ))
+                .chain(
+                    OLDER_AFTER_CHOICES
+                        .iter()
+                        .map(|(value, label)| ((*value).to_owned(), (*label).to_owned())),
+                )
+                .collect();
+                s.settings.toggle_dynamic_select_menu(
+                    SelectMenu::ProjectOlderAfter,
+                    options,
+                    selected,
+                    pid.clone(),
+                    older_center,
+                );
             })
             .w(190.0),
             t,
@@ -13262,24 +13419,24 @@ fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
             .find(|(value, _)| *value == current)
             .map_or(SETTLE_AFTER_CHOICES[0].1, |(_, label)| label);
         let pid = pid.clone();
+        let selected = SETTLE_AFTER_CHOICES
+            .iter()
+            .position(|(value, _)| *value == current)
+            .unwrap_or(0);
         rows.push(setting_row(
             "Settle threads",
             "A thread settles when you archive it, or after it sits idle this long. Finishing a turn never settles it.",
             select("projects-settle-after", label, t, move |s: &mut State| {
-                let held = s.settings.cleanup_of(&pid);
-                let cur = held
-                    .get("settle_after")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|v| {
-                        SETTLE_AFTER_CHOICES
-                            .iter()
-                            .position(|(value, _)| *value == v)
-                    })
-                    .unwrap_or(0);
-                let next = SETTLE_AFTER_CHOICES[(cur + 1) % SETTLE_AFTER_CHOICES.len()].0;
-                s.settings.set_thread_cleanup(
-                    &pid,
-                    &serde_json::json!({ "settle_after": next }),
+                let options = SETTLE_AFTER_CHOICES
+                    .iter()
+                    .map(|(value, label)| ((*value).to_owned(), (*label).to_owned()))
+                    .collect();
+                s.settings.toggle_dynamic_select_menu(
+                    SelectMenu::ProjectSettleAfter,
+                    options,
+                    selected,
+                    pid.clone(),
+                    settle_center,
                 );
             })
             .w(190.0),
@@ -13395,7 +13552,7 @@ fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
                     ),
             ),
     );
-    vec![
+    let mut sections = vec![
         section("When a thread settles", rows, t),
         section(
             "Worktrees",
@@ -13407,7 +13564,13 @@ fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
             )],
             t,
         ),
-    ]
+    ];
+    // Select popover floats over the pane (zero-height
+    // anchor after its section), like General.
+    if let Some((at, menu)) = select_menu_view(st, t) {
+        sections.insert(at.min(sections.len()), menu);
+    }
+    sections
 }
 
 fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
@@ -24103,5 +24266,106 @@ mod tests {
         reloaded.load_device_prefs_from(dir.join("device-prefs.json"));
         assert!(reloaded.global_notes_separate, "home reads back");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn projects_select_popovers_pick_and_patch() {
+        let mut st = Settings {
+            older_after: Some("seven_days".to_owned()),
+            ..Settings::default()
+        };
+        st.apply_doc(serde_json::json!({
+            "thread_cleanup": { "p1": { "older_after": "one_day", "settle_after": "never" } }
+        }));
+        let older_options: Vec<(String, String)> =
+            std::iter::once(("inherit".to_owned(), "Use the general setting".to_owned()))
+                .chain(
+                    OLDER_AFTER_CHOICES
+                        .iter()
+                        .map(|(v, l)| ((*v).to_owned(), (*l).to_owned())),
+                )
+                .collect();
+        // Opens highlighting the saved choice (one_day
+        // is index 4 with inherit first); picking it
+        // again writes nothing.
+        st.toggle_dynamic_select_menu(
+            SelectMenu::ProjectOlderAfter,
+            older_options.clone(),
+            4,
+            "p1".to_owned(),
+            0.0,
+        );
+        assert_eq!(st.select_active, 4);
+        st.move_select_active(isize::MAX);
+        assert_eq!(st.select_active, older_options.len() - 1);
+        st.pick_select(4);
+        assert!(st.patches.is_empty(), "current value: no patch");
+        // Inherit deletes the key, siblings survive.
+        st.toggle_dynamic_select_menu(
+            SelectMenu::ProjectOlderAfter,
+            older_options,
+            4,
+            "p1".to_owned(),
+            0.0,
+        );
+        st.pick_select(0);
+        assert_eq!(st.cleanup_of("p1")["settle_after"], "never");
+        assert!(st.cleanup_of("p1").get("older_after").is_none());
+        assert!(
+            st.doc.as_ref().unwrap()["thread_cleanup"]["p1"]
+                .get("older_after")
+                .is_none()
+        );
+        // Settle pick patches the wire field once;
+        // re-press closes without a write.
+        let settle_options: Vec<(String, String)> = SETTLE_AFTER_CHOICES
+            .iter()
+            .map(|(v, l)| ((*v).to_owned(), (*l).to_owned()))
+            .collect();
+        st.toggle_dynamic_select_menu(
+            SelectMenu::ProjectSettleAfter,
+            settle_options.clone(),
+            0,
+            "p1".to_owned(),
+            0.0,
+        );
+        st.toggle_dynamic_select_menu(
+            SelectMenu::ProjectSettleAfter,
+            settle_options.clone(),
+            0,
+            "p1".to_owned(),
+            0.0,
+        );
+        assert_eq!(st.select_menu, None);
+        st.toggle_dynamic_select_menu(
+            SelectMenu::ProjectSettleAfter,
+            settle_options,
+            0,
+            "p1".to_owned(),
+            0.0,
+        );
+        st.pick_select(2);
+        assert_eq!(st.cleanup_of("p1")["settle_after"], "two_hours");
+        // Project pick moves the selection and drops
+        // the folders draft key; same pick is a no-op.
+        st.cleanup_project = "p1".to_owned();
+        st.cleanup_folders_for = "p1".to_owned();
+        let projects = vec![
+            ("p1".to_owned(), "Alpha".to_owned()),
+            ("p2".to_owned(), "Beta".to_owned()),
+        ];
+        st.toggle_dynamic_select_menu(
+            SelectMenu::ProjectPick,
+            projects.clone(),
+            0,
+            String::new(),
+            0.0,
+        );
+        st.pick_select(0);
+        assert_eq!(st.cleanup_folders_for, "p1");
+        st.toggle_dynamic_select_menu(SelectMenu::ProjectPick, projects, 0, String::new(), 0.0);
+        st.pick_select(1);
+        assert_eq!(st.cleanup_project, "p2");
+        assert_eq!(st.cleanup_folders_for, "");
     }
 }
