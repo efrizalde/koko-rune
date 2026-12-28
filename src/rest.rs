@@ -129,7 +129,7 @@ use rune::{
 };
 
 use crate::dock::{Link, Load};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use crate::machines_rpc::{
     DoctorReport, FoundRow, MachineAction, MachineOutcome, NetworkStatus, OutboxItem,
@@ -2097,6 +2097,16 @@ pub struct Rest {
     /// Live status has replaced the seeded/placeholder rows:
     /// live-only controls (self rename, pause) may paint.
     pub machines_live: bool,
+    /// Assigned machine glyph letters by machine id (v1
+    /// `record.glyph`): a machine keeps the letter it was
+    /// first given, so a rename or a new machine never
+    /// reshuffles the row badges. Persisted live to
+    /// `machine-glyphs.json` (members are daemon-owned
+    /// here, no client record store to save into).
+    pub machine_glyphs: HashMap<String, String>,
+    /// Where the letters persist; `None` until the live
+    /// load arms it (seeded/tests write nothing).
+    machine_glyphs_path: Option<std::path::PathBuf>,
     /// Outbox work waiting for away machines (v1
     /// `status.outbox.queued`): sidebar footer only.
     pub outbox_queued: u64,
@@ -2549,6 +2559,8 @@ impl Default for Rest {
             machines: Vec::new(),
             machines_loaded: false,
             machines_live: false,
+            machine_glyphs: HashMap::new(),
+            machine_glyphs_path: None,
             outbox_queued: 0,
             network_enabled: false,
             machines_problem: None,
@@ -3912,6 +3924,7 @@ impl Rest {
                 update_progress: row.update_progress,
             })
             .collect();
+        self.assign_machine_glyphs();
         // v1 emit(): every status reconciles the update
         // run against the members' reports.
         let machines = self.update_machines();
@@ -4108,6 +4121,70 @@ impl Rest {
         }
         self.name_hint_busy = Some(id.to_owned());
         true
+    }
+
+    /// Give every member without a letter its first free
+    /// candidate and persist the fresh ones (v1
+    /// `MachineSet.glyphs()`: assigned letters stand
+    /// across renames, new machines take the first free
+    /// candidate of their name in id order). Letters of
+    /// machines absent from this status stay assigned:
+    /// a transient omission must not free a letter and
+    /// reshuffle the rest (v1 frees it with the removed
+    /// record; named deviation).
+    fn assign_machine_glyphs(&mut self) {
+        let machines: Vec<(&str, &str)> = self
+            .machines
+            .iter()
+            .map(|machine| (machine.id.as_str(), machine.name.as_str()))
+            .collect();
+        let (_, fresh) = crate::merged::machine_glyphs(&machines, &self.machine_glyphs);
+        if fresh.is_empty() {
+            return;
+        }
+        self.machine_glyphs.extend(fresh);
+        self.persist_machine_glyphs();
+    }
+
+    /// Live load of the assigned glyph letters; arms
+    /// the write path. Missing/damaged = none assigned
+    /// (fresh letters are given on the next status).
+    pub fn load_machine_glyphs(&mut self) {
+        let path = crate::bundle::app_root().join("machine-glyphs.json");
+        self.load_machine_glyphs_from(path);
+    }
+
+    fn load_machine_glyphs_from(&mut self, path: std::path::PathBuf) {
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+            && let Some(map) = value.as_object()
+        {
+            self.machine_glyphs = map
+                .iter()
+                .filter_map(|(id, letter)| {
+                    let letter = letter.as_str()?.trim();
+                    (!id.is_empty() && !letter.is_empty()).then(|| (id.clone(), letter.to_owned()))
+                })
+                .collect();
+        }
+        self.machine_glyphs_path = Some(path);
+    }
+
+    /// Persist the assigned letters (v1 record save). A
+    /// failed write is silent and the next fresh letter
+    /// retries; the in-memory letters stand either way.
+    fn persist_machine_glyphs(&self) {
+        let Some(path) = &self.machine_glyphs_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            drop(std::fs::create_dir_all(parent));
+        }
+        let sorted: std::collections::BTreeMap<&String, &String> =
+            self.machine_glyphs.iter().collect();
+        if let Ok(text) = serde_json::to_string(&sorted) {
+            drop(std::fs::write(path, text));
+        }
     }
 
     /// Live load of the dismissal (v1
@@ -22948,6 +23025,79 @@ mod tests {
         let mut reloaded = Rest::default();
         reloaded.load_names_hint_from(path);
         assert!(reloaded.names_hint_dismissed);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn machine_glyph_letters_persist_across_renames() {
+        use crate::machines_rpc::{MachineRow, NetworkStatus};
+        let row = |id: &str, name: &str, local: bool| MachineRow {
+            id: id.into(),
+            name: name.into(),
+            detail: String::new(),
+            status: "Online".into(),
+            online: true,
+            local,
+            paused: false,
+            version: None,
+            ts_name: None,
+            update: None,
+            update_progress: false,
+        };
+        let status = |machines: Vec<MachineRow>| NetworkStatus {
+            enabled: true,
+            machines,
+            found: Vec::new(),
+            tailscale_note: None,
+            tailscale_missing: false,
+            follow_updates: Some(true),
+            tailscale: None,
+            outbox_queued: 0,
+        };
+        let dir = std::env::temp_dir().join(format!("koko-rune-glyphs-{}", std::process::id()));
+        let path = dir.join("machine-glyphs.json");
+        let mut rest = Rest::default();
+        rest.load_machine_glyphs_from(path.clone());
+        assert!(
+            rest.machine_glyphs.is_empty(),
+            "missing file = none assigned"
+        );
+        // v1's own pair: satyamas and srv1544252 show S
+        // and Sr, assigned in id order on the first fold
+        // and written beside the device prefs.
+        rest.network_changed(
+            Some(status(vec![
+                row("m1", "satyamas", true),
+                row("m2", "srv1544252", false),
+            ])),
+            MachinesPane::Hidden,
+        );
+        assert_eq!(rest.machine_glyphs["m1"], "S");
+        assert_eq!(rest.machine_glyphs["m2"], "Sr");
+        assert!(path.exists(), "fresh letters persist");
+        // Renames never reshuffle (v1 record.glyph); a
+        // new same-initial machine takes the next free
+        // candidate instead of stealing S.
+        rest.network_changed(
+            Some(status(vec![
+                row("m1", "renamed", true),
+                row("m2", "zebra", false),
+                row("m3", "sierra", false),
+            ])),
+            MachinesPane::Hidden,
+        );
+        assert_eq!(rest.machine_glyphs["m1"], "S");
+        assert_eq!(rest.machine_glyphs["m2"], "Sr");
+        assert_eq!(rest.machine_glyphs["m3"], "Si");
+        // Reload keeps every letter; a damaged file
+        // restores none, never a guessed letter.
+        let mut reloaded = Rest::default();
+        reloaded.load_machine_glyphs_from(path.clone());
+        assert_eq!(reloaded.machine_glyphs, rest.machine_glyphs);
+        std::fs::write(&path, "not json").unwrap();
+        let mut damaged = Rest::default();
+        damaged.load_machine_glyphs_from(path);
+        assert!(damaged.machine_glyphs.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

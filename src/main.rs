@@ -7370,9 +7370,10 @@ pub(crate) fn remote_machine_name(s: &State, th: &Thread) -> Option<String> {
 /// monogram letter tinted `oklch` from the machine id,
 /// full name as the accessible label and the tooltip
 /// (v1 `Tip`, top side; two machines can share a
-/// letter). Letters are assigned over the current
-/// machine set (v1 persists assignments across
-/// renames; that store is owed). `None` for local and
+/// letter). Letters come from the persisted assignment
+/// (`Rest::machine_glyphs`, v1 `record.glyph`), so a
+/// rename or a new machine never reshuffles badges.
+/// `None` for local and
 /// offline rows and lone-machine networks (v1
 /// `showMachineGlyph` + `connectedRemoteNames`).
 fn machine_badge(s: &State, th: &Thread, t: Tokens) -> Option<El> {
@@ -7387,7 +7388,7 @@ fn machine_badge(s: &State, th: &Thread, t: Tokens) -> Option<El> {
         .iter()
         .map(|machine| (machine.id.as_str(), machine.name.as_str()))
         .collect();
-    let (glyphs, _) = merged::machine_glyphs(&machines, &std::collections::HashMap::new());
+    let (glyphs, _) = merged::machine_glyphs(&machines, &s.rest.machine_glyphs);
     let glyph = glyphs.get(machine_id)?;
     let hue = f64::from(glyph.hue);
     // Two letters set smaller so they stay in the square.
@@ -19275,6 +19276,9 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // "Name your machines" dismissal (machine-names-hint.json)
     // loads live only; seeded scenes never paint the hint.
     s.rest.load_names_hint();
+    // Assigned machine glyph letters (machine-glyphs.json)
+    // load live only; seeded scenes assign on the fly.
+    s.rest.load_machine_glyphs();
     // Persisted update run (machine-updates.json) loads
     // live only; seeded scenes keep no run.
     s.rest.load_update_run();
