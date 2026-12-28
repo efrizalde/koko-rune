@@ -159,6 +159,11 @@ async function capture(theme: 'light' | 'dark') {
   try {
     await until(app, theme, 'seeded-thread', async () =>
       (await count(app, `thread-${THREAD_ID}`)) > 0)
+    // Fresh config opens the Machines intro over the whole
+    // window; dismiss it before the first sidebar click or
+    // the click lands on the modal and the filter menu
+    // never opens (refs-v052 52325536830 debug shot).
+    await cleanFrame(app, theme)
 
     // Worktree groups (#267): the sidebar filter menu's
     // Group by worktree toggle, then the cluster rows
