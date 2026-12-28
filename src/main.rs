@@ -20800,6 +20800,10 @@ fn seed_settings_storage(s: &mut State, mode: Mode) {
 /// Seeded Usage page with the a29d4c6 Profile section:
 /// highlight tiles + 26-week calendar. `usage_now` is
 /// pinned so the calendar frame is deterministic.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "seed turn counts are tiny literals"
+)]
 fn seed_usage_profile(s: &mut State, mode: Mode) {
     s.mode = mode;
     s.selected = SELECTED;
