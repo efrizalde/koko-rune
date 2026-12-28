@@ -17694,9 +17694,10 @@ fn usage_plan_view(s: &State, t: Tokens) -> Option<El> {
         let mut assign = row().gap(8.0);
         for (kind, _) in &agents {
             let kind = kind.clone();
+            let name = features::provider_name(&kind).to_owned();
             assign = assign.child(dialog_button(
                 &format!("usage-plan-assign-{kind}"),
-                features::provider_name(&kind),
+                &name,
                 DialogButton::Secondary,
                 settings::On::Yes,
                 t,
