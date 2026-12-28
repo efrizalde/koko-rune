@@ -19101,7 +19101,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             s.window_focused = focused;
             s.window_visible = tx.window_visible();
             sync_terminal_votes(s);
-        })
+        });
+    if let Some(scrim) = settings::select_outside_scrim(s) {
+        // First (bottom) absolute child: catches
+        // outside presses on empty chrome the in-pane
+        // select scrim is clipped away from, while
+        // the card/popup above keep their presses
+        // (see settings::select_outside_scrim).
+        root = root.child(scrim);
+    }
+    root = root
         .child(titlebar(s, t))
         .child(row().grow(1.0).w_full().child(rail(s, t)).child(card));
     if let Some(layer) = backdrop_layer(s, t) {
@@ -23871,7 +23880,13 @@ mod tests {
             let (x, y) = rt.find(key).expect(key);
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
-            rt.frame(1.0 / 60.0);
+            // Settle: sequential menus reuse the
+            // retained popover element and morph from
+            // the previous menu's geometry; alignment
+            // is judged at rest.
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
             (x, y)
         };
         let mut state = State::default();

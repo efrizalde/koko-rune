@@ -8911,7 +8911,12 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
     let right = if menu.dynamic() { st.select_right } else { 0.0 };
     Some((
         at,
-        el().h(0.0)
+        // Keyed: inserting this anchor ahead of the
+        // unkeyed sections below must not reassign
+        // their retained identity (stale popup layout
+        // from the previous menu otherwise).
+        el().key("settings-select-anchor")
+            .h(0.0)
             .child(
                 el().key("settings-select-scrim")
                     .size(4000.0, 4000.0)
@@ -8922,6 +8927,29 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
             )
             .child(popup.absolute(680.0 - 19.0 - right - (width + 20.0) + 1.0, y)),
     ))
+}
+
+/// Document-level outside press for the select
+/// popover (v1 kit Select `onMouseDownOutside`): the
+/// in-pane scrim in `select_menu_view` is clipped to
+/// the settings scroll pane, so a press on the
+/// titlebar/sidebar never lands on it. This
+/// full-window scrim sits under the root card (the
+/// popup rows and in-pane scrim stay above it, so
+/// picks and in-pane outside presses are unchanged)
+/// and catches presses on empty chrome outside the
+/// pane. Same lesson as the memory-scope root
+/// overlay.
+pub fn select_outside_scrim(s: &State) -> Option<El> {
+    s.settings.select_menu?;
+    Some(
+        el().key("settings-select-outside-scrim")
+            .size(4000.0, 4000.0)
+            .on_press(|s: &mut State| {
+                s.settings.select_menu = None;
+            })
+            .absolute(0.0, 0.0),
+    )
 }
 
 /// Option pick with the State-level side effect a
