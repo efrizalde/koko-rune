@@ -136,10 +136,10 @@ use crate::machines_rpc::{
     TailscaleState,
 };
 use crate::search_rpc::{
-    ArchivedRow, FIND_DEBOUNCE, FIND_LIMIT, FIND_RENDER_PAGE, FindHit, FindPage, FindStep,
-    FindTarget, MAX_JUMP_PROBES, PALETTE_DEBOUNCE, SearchData, SearchFetch, SearchHitPage,
-    SearchJumpTarget, find_day, first_index_from, resolve_search_hit, search_hit_page_direction,
-    step_index, target_of,
+    ArchivedRow, FIND_DEBOUNCE, FIND_LIMIT, FIND_RENDER_PAGE, FindCount, FindHit, FindPage,
+    FindStep, FindTarget, MAX_JUMP_PROBES, PALETTE_DEBOUNCE, SearchData, SearchFetch,
+    SearchHitPage, SearchJumpTarget, find_count, find_day, first_index_from, resolve_search_hit,
+    search_hit_page_direction, step_index, target_of,
 };
 use crate::update_run::{UpdateMachine, UpdatePhase, UpdateRunRow};
 use crate::{
@@ -10494,40 +10494,35 @@ fn find_bar(s: &State, t: Tokens) -> El {
             })
             .collect(),
     };
-    // v1 findCount: failure headline, Searching… while the
-    // daemon looks, No results, else "3 of 41" against the
-    // whole-history total.
-    let failed = live && searched_current && s.rest.find.error().is_some();
-    let count = if criteria.is_none() && !(!live && !s.rest.find_query.text.trim().is_empty()) {
+    // v1 findCount over the session, held page included:
+    // an edit keeps the old count (and a failure its
+    // headline) until the new search settles, and the
+    // debounce alone never paints "Searching…". The
+    // seeded local fold (no daemon, no settled page for
+    // the edited query) counts its own rows instead.
+    let failed = live && s.rest.find.error().is_some();
+    let held = s.rest.find.data();
+    let count = if live || searched_current {
+        find_count(&FindCount {
+            criteria: criteria.is_some(),
+            failure: if live { s.rest.find.error() } else { None },
+            searched_current,
+            searching: s.rest.find.loading(),
+            hits: held.map_or(0, |page| page.hits.len()),
+            hits_offset: s.rest.find_hits_offset,
+            truncated: held.is_some_and(|page| page.truncated),
+            total: held.and_then(|page| page.total),
+            index: s.rest.find_index,
+        })
+    } else if criteria.is_none() {
         String::new()
-    } else if failed {
-        s.rest.find.error().unwrap_or_default().to_owned()
     } else if rows.is_empty() {
-        if live && (s.rest.find.loading() || !searched_current) {
-            "Searching\u{2026}".to_owned()
-        } else {
-            "No results".to_owned()
-        }
+        "No results".to_owned()
     } else {
-        let total = page.and_then(|page| page.total).map_or_else(
-            || {
-                format!(
-                    "{}{}",
-                    s.rest.find_hits_offset + u64::try_from(rows.len()).unwrap_or(u64::MAX),
-                    if page.is_some_and(|page| page.truncated) {
-                        "+"
-                    } else {
-                        ""
-                    }
-                )
-            },
-            |total| total.to_string(),
-        );
         format!(
             "{} of {}",
-            s.rest.find_hits_offset
-                + u64::try_from(s.rest.find_index.min(rows.len() - 1) + 1).unwrap_or(u64::MAX),
-            total
+            s.rest.find_index.min(rows.len() - 1) + 1,
+            rows.len()
         )
     };
     let shown = rows.len().min(s.rest.find_render_cap);
@@ -10750,18 +10745,25 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     )
                     .ml(1.0),
                 )
-                .child(if rows.is_empty() {
-                    el().size(0.0, 0.0)
-                } else {
-                    // v1: Showing {shown} of {total|loaded+}
-                    let of = page.and_then(|page| page.total).map_or_else(
-                        || format!("{}{}", rows.len(), if more_loaded { "+" } else { "" }),
-                        |total| total.to_string(),
-                    );
-                    label(&format!("Showing {shown} of {of}"), 11.0, 400.0, faint)
-                        .mt(2.0)
-                        .truncate()
-                }),
+                .child(
+                    if rows.is_empty()
+                        || (live && (s.rest.find.loading() || s.rest.find.error().is_some()))
+                    {
+                        // v1 paints Showing only once the search
+                        // for the current criteria is done; a
+                        // re-search keeps the rows, not the line.
+                        el().size(0.0, 0.0)
+                    } else {
+                        // v1: Showing {shown} of {total|loaded+}
+                        let of = page.and_then(|page| page.total).map_or_else(
+                            || format!("{}{}", rows.len(), if more_loaded { "+" } else { "" }),
+                            |total| total.to_string(),
+                        );
+                        label(&format!("Showing {shown} of {of}"), 11.0, 400.0, faint)
+                            .mt(2.0)
+                            .truncate()
+                    },
+                ),
         );
     if !rows.is_empty() {
         let mut results = col().key("thread-find-results").max_h(320.0).pr(2.0);
