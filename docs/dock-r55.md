@@ -62,10 +62,23 @@ together.
   never fetches, Source/Preview refetch-free, hex
   toggle).
 
-Seeded scenes never open the diff tab, so seeded
-paint is unchanged by construction; no Δ8 movement
-claimed, dock 95.1386 / editor-dark 94.28 vs
-a29d4c6 stands.
+Seeded scenes never open the diff tab, and the
+measure proves it: CI linux `52202527099` snaps
+(127 scenes) vs `reference-a29d4c6` dock frames,
+Δ8/255 whole-frame — changes 95.3429/94.9506,
+history 95.1365/94.6631, files 95.9350/95.5454,
+editor 95.0620/94.2761, pulls 95.3193/94.9164,
+previews 95.6408/95.2088, notes 95.1926/94.7445,
+dock mean 95.1382 exact (95.1386 per-frame-2dp as
+r54) — delta 0.0000, behaviour-only lane. Gate:
+fmt clean locally and in CI, clippy `--workspace
+--all-targets -D warnings` + `cargo test
+--workspace` + no-JS/Python + snaps green on CI
+linux (local cargo hit disk quota under the
+12-lane swarm, target deleted; CI is the record,
+as r51-r54). ohmyrust audit `--changed`: 0 errors,
+7 pre-existing warnings (file size / clone density
+/ bool-param shape on the three touched files).
 
 ## Owed still
 
