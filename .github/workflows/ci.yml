@@ -42,6 +42,8 @@ jobs:
           cargo run -- --snap composer-flat-dark.png --scene composer-flat-dark --scale 1
           cargo run -- --snap composer-legacy.png --scene composer-legacy --scale 1
           cargo run -- --snap composer-legacy-dark.png --scene composer-legacy-dark --scale 1
+          cargo run -- --snap composer-skill-insert.png --scene composer-skill-insert --scale 1
+          cargo run -- --snap composer-skill-insert-dark.png --scene composer-skill-insert-dark --scale 1
           cargo run -- --snap picker-open.png --scene picker-open --scale 1
           cargo run -- --snap picker-open-dark.png --scene picker-open-dark --scale 1
           cargo run -- --snap dock-changes.png --scene dock-changes --scale 1
