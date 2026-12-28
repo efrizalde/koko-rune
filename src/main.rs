@@ -10005,9 +10005,12 @@ fn queued_row(
     // v1 Row right column: minWidth 52, padding 4/2;
     // the visible side sizes it — the trailing value
     // (image count) at rest, the actions on reveal.
-    // Hidden actions stay mounted out of layout so
-    // Tab still reaches them and focus reveals the
-    // row. The revealed actions are a direct child:
+    // Hidden actions stay mounted out of layout past
+    // the right column so Tab still reaches them and
+    // focus reveals the row; at offset 0 a lone row's
+    // hidden edit landed exactly on its revealed x
+    // (CI 52209501549: rest = focus = 1156). The
+    // revealed actions are a direct child:
     // a min-width wrapper does not grow to them in
     // Rune layout and they would overflow the tray.
     if reveal {
@@ -10028,7 +10031,7 @@ fn queued_row(
                 el().w(0.0)
                     .h(24.0)
                     .opacity(0.0)
-                    .child(actions.absolute(0.0, 0.0)),
+                    .child(actions.absolute(52.0, 0.0)),
             ),
         )
     }
