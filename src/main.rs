@@ -22871,6 +22871,31 @@ fn main() {
                     center,
                 );
             }),
+            ("settings-compaction-select", |s: &mut State| {
+                seed_settings_tab(s, Mode::Light, settings::AGENTS_TAB);
+                s.settings.agent_page = 2;
+                s.settings.compaction_background = vec!["claude-code".to_owned()];
+                // Seeded catalog compaction rows: codex,
+                // claude-code, opencode, pi, omp.
+                let (center, _, _) = settings::compaction_select_centers(0, 5, false, true);
+                s.settings.toggle_dynamic_select_menu_sized(
+                    settings::SelectMenu::CompactionIdle,
+                    vec![
+                        ("when_you_return".to_owned(), "When you return".to_owned()),
+                        (
+                            "before_cache_expires".to_owned(),
+                            "Before the cache expires".to_owned(),
+                        ),
+                        ("never".to_owned(), "Never".to_owned()),
+                    ],
+                    0,
+                    String::new(),
+                    center,
+                    190.0,
+                    0.0,
+                    "settings-idle-compaction",
+                );
+            }),
             ("settings-appearance", |s: &mut State| {
                 seed_settings_tab(s, Mode::Light, 1)
             }),
@@ -23763,6 +23788,102 @@ mod tests {
                 "{trigger}: option x {ox} vs trigger x {tx}"
             );
         }
+    }
+
+    #[test]
+    fn compaction_and_quiet_select_popovers_align_and_dismiss() {
+        // Behavior > Compaction + Notifications quiet
+        // hours (r58): pressing a trigger opens its
+        // popover with the selected row over the
+        // trigger (compact/centred triggers included),
+        // an outside press closes without picking, a
+        // row press picks through the scrim.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let press = |rt: &mut Runtime<State>, key: &str| {
+            let (x, y) = rt.find(key).expect(key);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            (x, y)
+        };
+        let mut state = State::default();
+        state.settings.open = true;
+        state.settings.tab = settings::AGENTS_TAB;
+        state.settings.agent_page = 2;
+        state.catalog = seed_catalog();
+        state.settings.compaction_background = vec!["codex".to_owned()];
+        state.settings.compaction_tokens = vec![("codex".to_owned(), 200_000)];
+        let mut rt = Runtime::new(state, view, (1280.0, 1600.0), env);
+        rt.frame(0.0);
+        for (trigger, selected, width) in [
+            ("settings-idle-compaction", 0, 190.0),
+            ("settings-auto-compact-codex", 3, 96.0),
+            ("settings-background-compaction-start", 3, 96.0),
+        ] {
+            let (tx, ty) = press(&mut rt, trigger);
+            assert!(rt.state.settings.select_menu.is_some(), "{trigger} opens");
+            let key = format!("settings-select-option-{selected}");
+            let (ox, oy) = rt.find(&key).expect(&key);
+            assert!(
+                (oy - ty).abs() < 6.0,
+                "{trigger}: option y {oy} vs trigger y {ty}"
+            );
+            assert!(
+                ((ox + (width + 20.0) / 2.0) - (tx + width / 2.0) - 1.0).abs() < 2.0,
+                "{trigger}: option x {ox} vs trigger x {tx}"
+            );
+            // Outside press closes, value unchanged.
+            rt.pointer_down(8.0, 8.0);
+            rt.pointer_up(8.0, 8.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.state.settings.select_menu.is_none(),
+                "{trigger} outside closes"
+            );
+        }
+        assert_eq!(rt.state.settings.compaction_idle, "when_you_return");
+        // Row pick through the scrim patches.
+        press(&mut rt, "settings-idle-compaction");
+        press(&mut rt, "settings-select-option-2");
+        assert_eq!(rt.state.settings.compaction_idle, "never");
+        assert!(rt.state.settings.select_menu.is_none());
+
+        // Quiet hours: 24 hour options, selected row
+        // over the compact trigger.
+        let mut state = State::default();
+        state.settings.open = true;
+        state.settings.tab = 2; // Notifications
+        state.settings.notify.quiet.enabled = true;
+        let mut rt = Runtime::new(state, view, (1280.0, 1600.0), env);
+        rt.frame(0.0);
+        for (trigger, selected) in [
+            ("settings-pull-quiet-from", 22),
+            ("settings-pull-quiet-until", 7),
+        ] {
+            let (tx, ty) = press(&mut rt, trigger);
+            let key = format!("settings-select-option-{selected}");
+            let (ox, oy) = rt.find(&key).expect(&key);
+            assert!(
+                (oy - ty).abs() < 6.0,
+                "{trigger}: option y {oy} vs trigger y {ty}"
+            );
+            assert!(
+                ((ox + 58.0) - (tx + 48.0) - 1.0).abs() < 2.0,
+                "{trigger}: option x {ox} vs trigger x {tx}"
+            );
+            rt.pointer_down(8.0, 8.0);
+            rt.pointer_up(8.0, 8.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.state.settings.select_menu.is_none(),
+                "{trigger} outside closes"
+            );
+        }
+        assert_eq!(rt.state.settings.notify.quiet.start, 22);
+        assert_eq!(rt.state.settings.notify.quiet.end, 7);
     }
 
     #[test]

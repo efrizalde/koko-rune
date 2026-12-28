@@ -2937,6 +2937,15 @@ pub struct Settings {
     pub select_selected: usize,
     pub select_target: String,
     pub select_center: f32,
+    /// Trigger width + extra right inset beyond the
+    /// row's 19 pad (r58: compact/centred triggers —
+    /// compaction threshold, quiet hours — are not the
+    /// 190 right-aligned shape), and the trigger key
+    /// focus returns to on a keyboard close/pick (v1
+    /// kit Select `focusTrigger`).
+    pub select_width: f32,
+    pub select_right: f32,
+    pub select_trigger: String,
     pub worktrees_default: bool,
     pub fetch_base_branch: bool,
     pub automatic_worktree_cleanup: bool,
@@ -3389,6 +3398,9 @@ impl Default for Settings {
             select_selected: 0,
             select_target: String::new(),
             select_center: 0.0,
+            select_width: 190.0,
+            select_right: 0.0,
+            select_trigger: String::new(),
             worktrees_default: false,
             fetch_base_branch: true,
             automatic_worktree_cleanup: false,
@@ -3607,6 +3619,17 @@ pub enum SelectMenu {
     OmpProject,
     /// Models > OMP profiles > Project profile source.
     OmpProjectProfile,
+    /// Behavior > Compaction > Compact idle threads.
+    CompactionIdle,
+    /// Behavior > Compaction > per-agent threshold
+    /// (target = agent kind).
+    CompactionThreshold,
+    /// Behavior > Compaction > Start preparing at.
+    CompactionStart,
+    /// Notifications > Pull requests > Quiet from.
+    QuietFrom,
+    /// Notifications > Pull requests > Quiet until.
+    QuietUntil,
 }
 
 impl SelectMenu {
@@ -3628,11 +3651,16 @@ impl SelectMenu {
             | Self::ProjectSettleAfter
             | Self::OmpProfile
             | Self::OmpProject
-            | Self::OmpProjectProfile => 0,
+            | Self::OmpProjectProfile
+            | Self::CompactionIdle
+            | Self::CompactionThreshold
+            | Self::CompactionStart
+            | Self::QuietFrom
+            | Self::QuietUntil => 0,
         }
     }
 
-    fn dynamic(self) -> bool {
+    pub(crate) fn dynamic(self) -> bool {
         matches!(
             self,
             Self::ProjectPick
@@ -3641,7 +3669,28 @@ impl SelectMenu {
                 | Self::OmpProfile
                 | Self::OmpProject
                 | Self::OmpProjectProfile
+                | Self::CompactionIdle
+                | Self::CompactionThreshold
+                | Self::CompactionStart
+                | Self::QuietFrom
+                | Self::QuietUntil
         )
+    }
+
+    /// Trigger element key for a static menu (focus
+    /// return); dynamic menus snapshot theirs at the
+    /// press, since one variant serves many rows.
+    fn trigger_key(self) -> &'static str {
+        match self {
+            Self::DefaultAgent => "settings-default-agent",
+            Self::DefaultPermission => "settings-permissions",
+            Self::OlderAfter => "settings-older-after",
+            Self::ArchiveSettledAfter => "settings-archive-settled-after",
+            Self::TitleAgent => "settings-title-agent",
+            Self::AcpIdleLimit => "settings-acp-idle-limit",
+            Self::GlobalNotes => "settings-global-notes",
+            _ => "",
+        }
     }
 }
 
@@ -3717,14 +3766,54 @@ impl Settings {
             SelectMenu::GlobalNotes => usize::from(self.global_notes_separate),
             // Dynamic menus open through
             // `toggle_dynamic_select_menu` only.
-            SelectMenu::ProjectPick
-            | SelectMenu::ProjectOlderAfter
-            | SelectMenu::ProjectSettleAfter
-            | SelectMenu::OmpProfile
-            | SelectMenu::OmpProject
-            | SelectMenu::OmpProjectProfile => self.select_selected,
+            _ => self.select_selected,
         };
+        self.select_trigger = menu.trigger_key().to_owned();
         self.select_menu = Some(menu);
+    }
+
+    /// Painted option labels behind the open popover,
+    /// in order — the type-ahead seam (r57 dynamic,
+    /// r58 static too): dynamic menus snapshot theirs,
+    /// static menus read the same tables the view
+    /// paints, so the two can never drift.
+    pub fn select_labels(&self) -> Vec<String> {
+        let Some(menu) = self.select_menu else {
+            return Vec::new();
+        };
+        if menu.dynamic() {
+            return self
+                .select_options
+                .iter()
+                .map(|(_, label)| label.clone())
+                .collect();
+        }
+        match menu {
+            SelectMenu::DefaultAgent => AGENTS.iter().map(|a| (*a).to_owned()).collect(),
+            SelectMenu::DefaultPermission => {
+                PERMISSION_LABELS.iter().map(|a| (*a).to_owned()).collect()
+            }
+            SelectMenu::OlderAfter => OLDER_AFTER_CHOICES
+                .iter()
+                .map(|(_, l)| (*l).to_owned())
+                .collect(),
+            SelectMenu::ArchiveSettledAfter => ARCHIVE_SETTLED_AFTER_CHOICES
+                .iter()
+                .map(|(_, l)| (*l).to_owned())
+                .collect(),
+            SelectMenu::TitleAgent => std::iter::once("Thread's agent".to_owned())
+                .chain(AGENTS.iter().map(|a| (*a).to_owned()))
+                .collect(),
+            SelectMenu::AcpIdleLimit => ACP_IDLE_LIMIT_CHOICES
+                .iter()
+                .map(|(_, l)| (*l).to_owned())
+                .collect(),
+            SelectMenu::GlobalNotes => vec![
+                "Shared across environments".to_owned(),
+                "Separate per environment".to_owned(),
+            ],
+            _ => Vec::new(),
+        }
     }
 
     /// Option count behind the open popover.
@@ -3748,7 +3837,36 @@ impl Settings {
         target: String,
         center: f32,
     ) {
-        if self.select_menu == Some(menu) {
+        self.toggle_dynamic_select_menu_sized(
+            menu, options, selected, target, center, 190.0, 0.0, "",
+        );
+    }
+
+    /// Dynamic toggle for a trigger that is not the
+    /// 190 right-aligned shape (r58): `width` is the
+    /// trigger width (popup paints width + 20), `right`
+    /// the extra inset of its right edge beyond the
+    /// row's 19 pad, `trigger` its element key for
+    /// focus return. Re-pressing the same trigger
+    /// closes; a different row of the same menu (the
+    /// per-agent compaction thresholds share one
+    /// variant) reopens on that row instead.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the dynamic snapshot seam; a struct would only rename it"
+    )]
+    pub fn toggle_dynamic_select_menu_sized(
+        &mut self,
+        menu: SelectMenu,
+        options: Vec<(String, String)>,
+        selected: usize,
+        target: String,
+        center: f32,
+        width: f32,
+        right: f32,
+        trigger: &str,
+    ) {
+        if self.select_menu == Some(menu) && self.select_trigger == trigger {
             self.select_menu = None;
             return;
         }
@@ -3757,6 +3875,9 @@ impl Settings {
         self.select_options = options;
         self.select_target = target;
         self.select_center = center;
+        self.select_width = width;
+        self.select_right = right;
+        self.select_trigger = trigger.to_owned();
         self.select_menu = Some(menu);
     }
 
@@ -3878,6 +3999,38 @@ impl Settings {
                     self.omp_project_name = TextEdit::default();
                     self.omp_project_name_for = String::new();
                 }
+            }
+            SelectMenu::CompactionIdle if index != self.select_selected => {
+                let next = self.select_options[index].0.clone();
+                self.compaction_idle = next.clone();
+                self.patch("compaction.idle", &next);
+            }
+            SelectMenu::CompactionThreshold if index != self.select_selected => {
+                let kind = self.select_target.clone();
+                let value = self.select_options[index].0.clone();
+                self.compaction_tokens.retain(|(k, _)| k != &kind);
+                if let Ok(n) = value.parse::<u64>() {
+                    self.compaction_tokens.push((kind.clone(), n));
+                }
+                // Empty value = Default: the patch
+                // clears the kind (apply_patch_to_doc).
+                self.patch("compaction.auto_compact_tokens", &format!("{kind}={value}"));
+            }
+            SelectMenu::CompactionStart if index != self.select_selected => {
+                if let Ok(next) = self.select_options[index].0.parse::<u64>() {
+                    self.compaction_start = next;
+                    self.patch("compaction.background_start_percent", &next.to_string());
+                }
+            }
+            SelectMenu::QuietFrom | SelectMenu::QuietUntil if index != self.select_selected => {
+                #[expect(clippy::cast_possible_truncation, reason = "hour index < 24")]
+                let hour = index as u8;
+                if menu == SelectMenu::QuietFrom {
+                    self.notify.quiet.start = hour;
+                } else {
+                    self.notify.quiet.end = hour;
+                }
+                save_notify(self);
             }
             _ => {}
         }
@@ -7525,6 +7678,9 @@ fn select_mark(
         .key(key.to_owned())
         .role("button")
         .label(value.to_owned())
+        // v1 SelectTrigger is in the tab order; focus
+        // returns here when its popover closes by key.
+        .focusable(true)
         .h(28.0)
         .items_center()
         .gap(6.0)
@@ -8662,19 +8818,26 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
         // anchor were snapshotted at the trigger press
         // (row presence varies); anchor after the first
         // section, 190 trigger like the settle rows.
-        SelectMenu::ProjectPick
-        | SelectMenu::ProjectOlderAfter
-        | SelectMenu::ProjectSettleAfter
-        | SelectMenu::OmpProfile
-        | SelectMenu::OmpProject
-        | SelectMenu::OmpProjectProfile => (
+        _ => (
             st.select_options
                 .iter()
                 .map(|(_, label)| label.clone())
                 .collect(),
             st.select_selected,
-            190.0,
-            1,
+            st.select_width,
+            // Anchor section index per pane: General/
+            // Projects/OMP after the first section,
+            // Behavior after Compaction (Delegation,
+            // Compaction), Notifications after Pull
+            // requests (Agent activity, Terminal, Pull
+            // requests). Panes clamp to their length.
+            match menu {
+                SelectMenu::CompactionIdle
+                | SelectMenu::CompactionThreshold
+                | SelectMenu::CompactionStart => 2,
+                SelectMenu::QuietFrom | SelectMenu::QuietUntil => 3,
+                _ => 1,
+            },
             st.select_center,
         ),
     };
@@ -8705,9 +8868,16 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
                 } else {
                     Color::TRANSPARENT
                 })
+                .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
+                    // v1 Select onMouseMove: the hovered
+                    // row takes the highlight.
+                    if hovered {
+                        s.settings.select_active = i;
+                    }
+                })
                 .on_press(move |s: &mut State| {
                     s.settings.select_active = i;
-                    s.settings.pick_select(i);
+                    pick_select_in(s, i);
                 })
                 .child(if checked {
                     icon(&CHECK, 12.0).color(t.text)
@@ -8733,11 +8903,37 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
     } else {
         top
     };
+    // Outside-press scrim (v1 Select
+    // onMouseDownOutside, the memory-scope pattern):
+    // any press off the popup — trigger included,
+    // which toggles shut anyway — closes without
+    // picking; option rows paint above it.
+    let right = if menu.dynamic() { st.select_right } else { 0.0 };
     Some((
         at,
         el().h(0.0)
-            .child(popup.absolute(680.0 - 19.0 - (width + 20.0) + 1.0, y)),
+            .child(
+                el().key("settings-select-scrim")
+                    .size(4000.0, 4000.0)
+                    .on_press(|s: &mut State| {
+                        s.settings.select_menu = None;
+                    })
+                    .absolute(-2000.0, -2000.0),
+            )
+            .child(popup.absolute(680.0 - 19.0 - right - (width + 20.0) + 1.0, y)),
     ))
+}
+
+/// Option pick with the State-level side effect a
+/// quiet-hours pick carries (v1 `setQuietHours`:
+/// the pull-follow due set clears, as the old cycle
+/// press did). Every other pick is Settings-only.
+pub(crate) fn pick_select_in(s: &mut State, index: usize) {
+    let before = (s.settings.notify.quiet.start, s.settings.notify.quiet.end);
+    s.settings.pick_select(index);
+    if (s.settings.notify.quiet.start, s.settings.notify.quiet.end) != before {
+        s.features.follow.quiet_changed();
+    }
 }
 
 /// Segmented control (v1 kit Segmented): track wash, thumb
@@ -10569,38 +10765,48 @@ fn notifications_pane(s: &State, t: Tokens) -> Vec<El> {
         ),
     ];
     if quiet.enabled {
-        pull_rows.push(setting_row(
-            "Quiet from",
-            "",
-            select(
+        // v1 Notifications.tsx: compact Selects over
+        // HOUR_OPTIONS (00:00..23:00); the popover
+        // anchors after the Pull requests section.
+        let (from_center, until_center) = quiet_select_centers(st.notify_error.is_some());
+        for (title, key, menu, hour, center) in [
+            (
+                "Quiet from",
                 "settings-pull-quiet-from",
-                &format!("{:02}:00", quiet.start),
-                t,
-                |s: &mut State| {
-                    let q = &mut s.settings.notify.quiet;
-                    q.start = (q.start + 1) % 24;
-                    s.features.follow.quiet_changed();
-                    save_notify(&mut s.settings);
-                },
+                SelectMenu::QuietFrom,
+                quiet.start,
+                from_center,
             ),
-            t,
-        ));
-        pull_rows.push(setting_row(
-            "Quiet until",
-            "",
-            select(
+            (
+                "Quiet until",
                 "settings-pull-quiet-until",
-                &format!("{:02}:00", quiet.end),
-                t,
-                |s: &mut State| {
-                    let q = &mut s.settings.notify.quiet;
-                    q.end = (q.end + 1) % 24;
-                    s.features.follow.quiet_changed();
-                    save_notify(&mut s.settings);
-                },
+                SelectMenu::QuietUntil,
+                quiet.end,
+                until_center,
             ),
-            t,
-        ));
+        ] {
+            pull_rows.push(setting_row(
+                title,
+                "",
+                select(key, &format!("{hour:02}:00"), t, move |s: &mut State| {
+                    let options = (0..24)
+                        .map(|h| (h.to_string(), format!("{h:02}:00")))
+                        .collect();
+                    s.settings.toggle_dynamic_select_menu_sized(
+                        menu,
+                        options,
+                        usize::from(hour.min(23)),
+                        String::new(),
+                        center,
+                        96.0,
+                        0.0,
+                        key,
+                    );
+                })
+                .w(96.0),
+                t,
+            ));
+        }
     }
     for (i, (kind, title)) in crate::features::FOLLOW_KINDS.iter().enumerate() {
         pull_rows.push(setting_row(
@@ -10626,7 +10832,7 @@ fn notifications_pane(s: &State, t: Tokens) -> Vec<El> {
             t,
         ));
     }
-    vec![
+    let mut sections = vec![
         section(
             "Agent activity",
             vec![
@@ -10699,7 +10905,24 @@ fn notifications_pane(s: &State, t: Tokens) -> Vec<El> {
             },
             t,
         ),
-    ]
+    ];
+    if let Some((at, menu)) = select_menu_view(st, t) {
+        sections.insert(at.min(sections.len()), menu);
+    }
+    sections
+}
+
+/// Popover trigger centres for the quiet-hours
+/// selects, as offsets up from the zero-height anchor
+/// after the Pull requests section: title-only rows
+/// pitch 60 (quiet) / 54 (event switches, divider
+/// included), section pad 30. Frame-tested.
+pub(crate) fn quiet_select_centers(error: bool) -> (f32, f32) {
+    let events = 7.0 * 54.0;
+    let error_block = if error { 1.0 + 76.8 } else { 0.0 };
+    let until = -(30.0 + events + error_block + 30.0);
+    let from = until - 61.0;
+    (from, until)
 }
 
 /// Persists local notify prefs; failure is named in the
@@ -11688,65 +11911,97 @@ fn registry_section(s: &State, t: Tokens) -> Vec<El> {
     out
 }
 
+/// Compaction idle choices (v1 Compaction.tsx
+/// IDLE_COMPACTION_OPTIONS): wire, label, description.
+const COMPACTION_IDLE: [(&str, &str, &str); 3] = [
+    (
+        "when_you_return",
+        "When you return",
+        "When you come back to a long thread after its cache expired, the agent offers to compact it first.",
+    ),
+    (
+        "before_cache_expires",
+        "Before the cache expires",
+        "Threads over 200K tokens are compacted about 2 minutes before their prompt cache expires, while the history is still cached.",
+    ),
+    (
+        "never",
+        "Never",
+        "Long idle threads are left as they are; the next message pays to re-read them.",
+    ),
+];
+/// Auto-compact threshold choices (v1
+/// AUTO_COMPACT_CHOICES); `None` paints Default.
+const COMPACTION_CHOICES: [Option<u64>; 9] = [
+    None,
+    Some(100_000),
+    Some(150_000),
+    Some(200_000),
+    Some(300_000),
+    Some(400_000),
+    Some(500_000),
+    Some(750_000),
+    Some(1_000_000),
+];
+/// Background-start choices (v1
+/// BACKGROUND_START_CHOICES), percent.
+const COMPACTION_STARTS: [u64; 8] = [50, 60, 70, 75, 80, 85, 90, 95];
+
+/// Popover trigger centres for the Compaction
+/// selects, as offsets up from the zero-height anchor
+/// after the section: (idle, threshold row `i`,
+/// start). Row pitches: idle 101.8 (124.2 while the
+/// three-line cache-expiry description paints),
+/// column header 36.8, agent rows 46, footer 62
+/// (+65 with details open), start row 101.8, 1px
+/// dividers, section pad 30. Frame-tested.
+pub(crate) fn compaction_select_centers(
+    idle_idx: usize,
+    agents: usize,
+    details: bool,
+    background_on: bool,
+) -> (f32, impl Fn(usize) -> f32, f32) {
+    #[expect(clippy::cast_precision_loss, reason = "agent count is small")]
+    let agents_f = agents as f32;
+    let idle_row = if idle_idx == 1 { 124.2 } else { 101.8 };
+    let start_block = if background_on && agents > 0 {
+        1.0 + 101.8
+    } else {
+        0.0
+    };
+    let footer_block = if agents > 0 {
+        1.0 + 62.0 + if details { 65.0 } else { 0.0 }
+    } else {
+        0.0
+    };
+    let start = -(30.0 + 50.9);
+    let threshold = move |i: usize| {
+        #[expect(clippy::cast_precision_loss, reason = "agent count is small")]
+        let below = (agents - 1 - i.min(agents - 1)) as f32;
+        -(30.0 + start_block + footer_block + below * 47.0 + 23.0)
+    };
+    let agent_block = if agents > 0 {
+        agents_f * 46.0 + (agents_f - 1.0)
+    } else {
+        0.0
+    };
+    let header_block = if agents > 0 { 1.0 + 36.8 } else { 0.0 };
+    let idle = -(30.0 + start_block + footer_block + agent_block + header_block + idle_row / 2.0);
+    (idle, threshold, start)
+}
+
 /// Compaction (v1 CompactionSection): idle choice, then
 /// one aligned row per available agent — auto-compact
 /// threshold select + background switch — token-cost
 /// footer with the "How it works" disclosure.
 fn compaction_section(s: &State, t: Tokens) -> El {
     let st = &s.settings;
-    const IDLE: [(&str, &str, &str); 3] = [
-        (
-            "when_you_return",
-            "When you return",
-            "When you come back to a long thread after its cache expired, the agent offers to compact it first.",
-        ),
-        (
-            "before_cache_expires",
-            "Before the cache expires",
-            "Threads over 200K tokens are compacted about 2 minutes before their prompt cache expires, while the history is still cached.",
-        ),
-        (
-            "never",
-            "Never",
-            "Long idle threads are left as they are; the next message pays to re-read them.",
-        ),
-    ];
     const AUTO: [&str; 4] = ["claude-code", "codex", "opencode", "omp"];
     const BACKGROUND: [&str; 5] = ["claude-code", "codex", "opencode", "pi", "omp"];
-    const CHOICES: [Option<u64>; 9] = [
-        None,
-        Some(100_000),
-        Some(150_000),
-        Some(200_000),
-        Some(300_000),
-        Some(400_000),
-        Some(500_000),
-        Some(750_000),
-        Some(1_000_000),
-    ];
-    let idle_idx = IDLE
+    let idle_idx = COMPACTION_IDLE
         .iter()
         .position(|(v, _, _)| *v == st.compaction_idle)
         .unwrap_or(0);
-    let mut rows = vec![setting_row(
-        "Compact idle threads",
-        IDLE[idle_idx].2,
-        select(
-            "settings-idle-compaction",
-            IDLE[idle_idx].1,
-            t,
-            |s: &mut State| {
-                let cur = IDLE
-                    .iter()
-                    .position(|(v, _, _)| *v == s.settings.compaction_idle)
-                    .unwrap_or(0);
-                let next = IDLE[(cur + 1) % IDLE.len()].0;
-                s.settings.compaction_idle = next.to_owned();
-                s.settings.patch("compaction.idle", next);
-            },
-        ),
-        t,
-    )];
     let agents: Vec<&crate::daemon::ProviderRow> = s
         .catalog
         .iter()
@@ -11755,6 +12010,42 @@ fn compaction_section(s: &State, t: Tokens) -> El {
                 && (AUTO.contains(&p.kind.as_str()) || BACKGROUND.contains(&p.kind.as_str()))
         })
         .collect();
+    // v1 Compaction.tsx: idle is a plain Select,
+    // threshold/start are compact; all three open
+    // popovers (r58) instead of cycling on press.
+    let (idle_center, threshold_center, start_center) = compaction_select_centers(
+        idle_idx,
+        agents.len(),
+        st.compaction_details,
+        !st.compaction_background.is_empty(),
+    );
+    let mut rows = vec![setting_row(
+        "Compact idle threads",
+        COMPACTION_IDLE[idle_idx].2,
+        select(
+            "settings-idle-compaction",
+            COMPACTION_IDLE[idle_idx].1,
+            t,
+            move |s: &mut State| {
+                let options = COMPACTION_IDLE
+                    .iter()
+                    .map(|(v, l, _)| ((*v).to_owned(), (*l).to_owned()))
+                    .collect();
+                s.settings.toggle_dynamic_select_menu_sized(
+                    SelectMenu::CompactionIdle,
+                    options,
+                    idle_idx,
+                    String::new(),
+                    idle_center,
+                    190.0,
+                    0.0,
+                    "settings-idle-compaction",
+                );
+            },
+        )
+        .w(190.0),
+        t,
+    )];
     if !agents.is_empty() {
         rows.push(
             row()
@@ -11776,7 +12067,7 @@ fn compaction_section(s: &State, t: Tokens) -> El {
                 ))),
         );
     }
-    for provider in &agents {
+    for (row_idx, provider) in agents.iter().enumerate() {
         let kind = provider.kind.clone();
         let tokens = st
             .compaction_tokens
@@ -11795,28 +12086,47 @@ fn compaction_section(s: &State, t: Tokens) -> El {
                 },
             );
             let kind2 = kind.clone();
-            select(
-                &format!("settings-auto-compact-{kind}"),
-                &label_text,
-                t,
-                move |s: &mut State| {
-                    let cur = s
-                        .settings
-                        .compaction_tokens
-                        .iter()
-                        .find(|(k, _)| k == &kind2)
-                        .map(|(_, n)| *n);
-                    let idx = CHOICES.iter().position(|c| *c == cur).unwrap_or(0);
-                    let next = CHOICES[(idx + 1) % CHOICES.len()];
-                    s.settings.compaction_tokens.retain(|(k, _)| k != &kind2);
-                    if let Some(n) = next {
-                        s.settings.compaction_tokens.push((kind2.clone(), n));
-                    }
-                    let value =
-                        next.map_or_else(|| format!("{kind2}="), |n| format!("{kind2}={n}"));
-                    s.settings.patch("compaction.auto_compact_tokens", &value);
-                },
-            )
+            let selected = COMPACTION_CHOICES
+                .iter()
+                .position(|c| *c == tokens)
+                .unwrap_or(0);
+            let center = threshold_center(row_idx);
+            let trigger = format!("settings-auto-compact-{kind}");
+            select(&trigger, &label_text, t, move |s: &mut State| {
+                let options = COMPACTION_CHOICES
+                    .iter()
+                    .map(|choice| {
+                        (
+                            choice.map_or_else(String::new, |n| n.to_string()),
+                            choice.map_or_else(
+                                || "Default".to_owned(),
+                                |n| {
+                                    if n >= 1_000_000 {
+                                        "1M".to_owned()
+                                    } else {
+                                        format!("{}K", n / 1000)
+                                    }
+                                },
+                            ),
+                        )
+                    })
+                    .collect();
+                s.settings.toggle_dynamic_select_menu_sized(
+                    SelectMenu::CompactionThreshold,
+                    options,
+                    selected,
+                    kind2.clone(),
+                    center,
+                    // Compact trigger centred in the
+                    // 140 column, left of the 116
+                    // background column: right inset
+                    // 18 + 116 + 22 - 19.
+                    96.0,
+                    137.0,
+                    &trigger,
+                );
+            })
+            .w(96.0)
         } else {
             label("Agent default", 13.0, 400.0, t.dim(0.45))
         };
@@ -11903,6 +12213,10 @@ fn compaction_section(s: &State, t: Tokens) -> El {
         }
         rows.push(footer);
         if !st.compaction_background.is_empty() {
+            let selected = COMPACTION_STARTS
+                .iter()
+                .position(|n| *n == st.compaction_start)
+                .unwrap_or(3);
             rows.push(setting_row(
                 "Start preparing at",
                 "Start the background summary at this percentage of the auto-compact limit.",
@@ -11910,18 +12224,24 @@ fn compaction_section(s: &State, t: Tokens) -> El {
                     "settings-background-compaction-start",
                     &format!("{}%", st.compaction_start),
                     t,
-                    |s: &mut State| {
-                        const STARTS: [u64; 8] = [50, 60, 70, 75, 80, 85, 90, 95];
-                        let idx = STARTS
+                    move |s: &mut State| {
+                        let options = COMPACTION_STARTS
                             .iter()
-                            .position(|n| *n == s.settings.compaction_start)
-                            .unwrap_or(3);
-                        let next = STARTS[(idx + 1) % STARTS.len()];
-                        s.settings.compaction_start = next;
-                        s.settings
-                            .patch("compaction.background_start_percent", &next.to_string());
+                            .map(|n| (n.to_string(), format!("{n}%")))
+                            .collect();
+                        s.settings.toggle_dynamic_select_menu_sized(
+                            SelectMenu::CompactionStart,
+                            options,
+                            selected,
+                            String::new(),
+                            start_center,
+                            96.0,
+                            0.0,
+                            "settings-background-compaction-start",
+                        );
                     },
-                ),
+                )
+                .w(96.0),
                 t,
             ));
         }
@@ -12067,8 +12387,16 @@ fn omp_profile_field(
                 ("default".to_owned(), "OMP default".to_owned()),
                 ("named".to_owned(), "Named profile".to_owned()),
             ];
-            s.settings
-                .toggle_dynamic_select_menu(menu, options, mode, target.clone(), center);
+            s.settings.toggle_dynamic_select_menu_sized(
+                menu,
+                options,
+                mode,
+                target.clone(),
+                center,
+                190.0,
+                0.0,
+                key,
+            );
         })
         .w(190.0),
     );
@@ -12257,12 +12585,15 @@ fn omp_pane(s: &State, t: Tokens) -> Vec<El> {
                 .gap(8.0)
                 .child(
                     select("settings-omp-project", &name, t, move |s: &mut State| {
-                        s.settings.toggle_dynamic_select_menu(
+                        s.settings.toggle_dynamic_select_menu_sized(
                             SelectMenu::OmpProject,
                             options.clone(),
                             at,
                             String::new(),
                             project_center,
+                            190.0,
+                            0.0,
+                            "settings-omp-project",
                         );
                     })
                     .w(190.0),
@@ -12297,40 +12628,46 @@ fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
         // Models: OMP profiles (image/audio support owed).
         1 => omp_pane(s, t),
         // Behavior: delegation + compaction + questions.
-        2 => vec![
-            section(
-                "Delegation",
-                vec![setting_row(
-                    "Active agents per thread",
-                    "At this limit, the thread waits for an agent to finish before delegating again.",
-                    select(
-                        "settings-max-agents",
-                        &format!("{} agents", st.max_active_children),
+        2 => {
+            let mut sections = vec![
+                section(
+                    "Delegation",
+                    vec![setting_row(
+                        "Active agents per thread",
+                        "At this limit, the thread waits for an agent to finish before delegating again.",
+                        select(
+                            "settings-max-agents",
+                            &format!("{} agents", st.max_active_children),
+                            t,
+                            |s: &mut State| {
+                                s.settings.max_active_children =
+                                    s.settings.max_active_children % 16 + 1;
+                                let n = s.settings.max_active_children;
+                                s.settings.patch("max_active_children", &n.to_string());
+                            },
+                        ),
                         t,
-                        |s: &mut State| {
-                            s.settings.max_active_children =
-                                s.settings.max_active_children % 16 + 1;
-                            let n = s.settings.max_active_children;
-                            s.settings.patch("max_active_children", &n.to_string());
-                        },
-                    ),
+                    )],
                     t,
-                )],
-                t,
-            ),
-            compaction_section(s, t),
-            section(
-                "Questions",
-                vec![switch_row(
-                    "Let agents answer for you after a deadline",
-                    "An agent may set a default and a wait. Koko shows the countdown and picks the default when it ends. Off, questions wait for you.",
-                    "ask_deadlines",
-                    st,
+                ),
+                compaction_section(s, t),
+                section(
+                    "Questions",
+                    vec![switch_row(
+                        "Let agents answer for you after a deadline",
+                        "An agent may set a default and a wait. Koko shows the countdown and picks the default when it ends. Off, questions wait for you.",
+                        "ask_deadlines",
+                        st,
+                        t,
+                    )],
                     t,
-                )],
-                t,
-            ),
-        ],
+                ),
+            ];
+            if let Some((at, menu)) = select_menu_view(st, t) {
+                sections.insert(at.min(sections.len()), menu);
+            }
+            sections
+        }
         // Coordinator defaults are not ported yet; say so
         // rather than painting controls that do nothing.
         3 => vec![section(
@@ -13483,12 +13820,15 @@ fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
             "Project",
             "",
             select("projects-select", &project.name, t, move |s: &mut State| {
-                s.settings.toggle_dynamic_select_menu(
+                s.settings.toggle_dynamic_select_menu_sized(
                     SelectMenu::ProjectPick,
                     options.clone(),
                     at,
                     String::new(),
                     project_center,
+                    190.0,
+                    0.0,
+                    "projects-select",
                 );
             })
             .w(190.0),
@@ -13533,12 +13873,15 @@ fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
                         .map(|(value, label)| ((*value).to_owned(), (*label).to_owned())),
                 )
                 .collect();
-                s.settings.toggle_dynamic_select_menu(
+                s.settings.toggle_dynamic_select_menu_sized(
                     SelectMenu::ProjectOlderAfter,
                     options,
                     selected,
                     pid.clone(),
                     older_center,
+                    190.0,
+                    0.0,
+                    "projects-older-after",
                 );
             })
             .w(190.0),
@@ -13568,12 +13911,15 @@ fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
                     .iter()
                     .map(|(value, label)| ((*value).to_owned(), (*label).to_owned()))
                     .collect();
-                s.settings.toggle_dynamic_select_menu(
+                s.settings.toggle_dynamic_select_menu_sized(
                     SelectMenu::ProjectSettleAfter,
                     options,
                     selected,
                     pid.clone(),
                     settle_center,
+                    190.0,
+                    0.0,
+                    "projects-settle-after",
                 );
             })
             .w(190.0),
@@ -24691,5 +25037,158 @@ mod tests {
         assert_eq!(st.omp_project, "/b");
         assert!(!st.omp_project_naming);
         assert_eq!(st.omp_project_name.text, "");
+    }
+
+    #[test]
+    fn compaction_and_quiet_select_popovers_pick_and_patch() {
+        let mut st = Settings::default();
+        st.apply_doc(serde_json::json!({}));
+        // Idle: opens on the saved choice, change-only
+        // patch of compaction.idle.
+        let idle_options: Vec<(String, String)> = COMPACTION_IDLE
+            .iter()
+            .map(|(v, l, _)| ((*v).to_owned(), (*l).to_owned()))
+            .collect();
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::CompactionIdle,
+            idle_options.clone(),
+            0,
+            String::new(),
+            0.0,
+            190.0,
+            0.0,
+            "settings-idle-compaction",
+        );
+        assert_eq!(st.select_active, 0);
+        st.pick_select(0);
+        assert!(st.patches.is_empty(), "current value: no patch");
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::CompactionIdle,
+            idle_options,
+            0,
+            String::new(),
+            0.0,
+            190.0,
+            0.0,
+            "settings-idle-compaction",
+        );
+        // Re-pressing the same trigger closes.
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::CompactionIdle,
+            Vec::new(),
+            0,
+            String::new(),
+            0.0,
+            190.0,
+            0.0,
+            "settings-idle-compaction",
+        );
+        assert_eq!(st.select_menu, None);
+        st.toggle_dynamic_select_menu(
+            SelectMenu::CompactionIdle,
+            COMPACTION_IDLE
+                .iter()
+                .map(|(v, l, _)| ((*v).to_owned(), (*l).to_owned()))
+                .collect(),
+            0,
+            String::new(),
+            0.0,
+        );
+        st.pick_select(2);
+        assert_eq!(st.compaction_idle, "never");
+        assert_eq!(st.doc.as_ref().unwrap()["compaction"]["idle"], "never");
+        // Threshold: per-agent target, Default clears
+        // the kind, a value sets it; another agent's
+        // row reopens instead of closing.
+        let choices: Vec<(String, String)> = COMPACTION_CHOICES
+            .iter()
+            .map(|c| (c.map_or_else(String::new, |n| n.to_string()), String::new()))
+            .collect();
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::CompactionThreshold,
+            choices.clone(),
+            0,
+            "codex".to_owned(),
+            0.0,
+            96.0,
+            137.0,
+            "settings-auto-compact-codex",
+        );
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::CompactionThreshold,
+            choices.clone(),
+            0,
+            "omp".to_owned(),
+            0.0,
+            96.0,
+            137.0,
+            "settings-auto-compact-omp",
+        );
+        assert_eq!(st.select_menu, Some(SelectMenu::CompactionThreshold));
+        assert_eq!(st.select_target, "omp");
+        st.pick_select(3); // 200K
+        assert_eq!(st.compaction_tokens, vec![("omp".to_owned(), 200_000)]);
+        st.toggle_dynamic_select_menu(
+            SelectMenu::CompactionThreshold,
+            choices,
+            3,
+            "omp".to_owned(),
+            0.0,
+        );
+        st.pick_select(0); // Default clears
+        assert!(st.compaction_tokens.is_empty());
+        // Start percent + quiet hours: change-only.
+        let starts: Vec<(String, String)> = COMPACTION_STARTS
+            .iter()
+            .map(|n| (n.to_string(), format!("{n}%")))
+            .collect();
+        st.toggle_dynamic_select_menu(SelectMenu::CompactionStart, starts, 3, String::new(), 0.0);
+        st.pick_select(3);
+        assert_eq!(st.compaction_start, 75);
+        st.toggle_dynamic_select_menu(
+            SelectMenu::CompactionStart,
+            COMPACTION_STARTS
+                .iter()
+                .map(|n| (n.to_string(), format!("{n}%")))
+                .collect(),
+            3,
+            String::new(),
+            0.0,
+        );
+        st.pick_select(6);
+        assert_eq!(st.compaction_start, 90);
+        let hours: Vec<(String, String)> = (0..24)
+            .map(|h| (h.to_string(), format!("{h:02}:00")))
+            .collect();
+        let from = usize::from(st.notify.quiet.start);
+        st.toggle_dynamic_select_menu(
+            SelectMenu::QuietFrom,
+            hours.clone(),
+            from,
+            String::new(),
+            0.0,
+        );
+        st.pick_select(from);
+        assert_eq!(usize::from(st.notify.quiet.start), from);
+        st.toggle_dynamic_select_menu(
+            SelectMenu::QuietUntil,
+            hours,
+            usize::from(st.notify.quiet.end),
+            String::new(),
+            0.0,
+        );
+        st.pick_select(8);
+        assert_eq!(st.notify.quiet.end, 8);
+        // Static labels seam (type-ahead): painted
+        // order, dynamic snapshot otherwise.
+        st.toggle_select_menu(SelectMenu::GlobalNotes);
+        assert_eq!(
+            st.select_labels(),
+            vec![
+                "Shared across environments".to_owned(),
+                "Separate per environment".to_owned()
+            ]
+        );
+        assert_eq!(st.select_trigger, "settings-global-notes");
     }
 }

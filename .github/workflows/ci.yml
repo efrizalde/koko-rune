@@ -82,6 +82,7 @@ jobs:
           cargo run -- --snap settings-general-dark.png --scene settings-general-dark --scale 1
           cargo run -- --snap settings-projects-select.png --scene settings-projects-select --scale 1
           cargo run -- --snap settings-omp-select.png --scene settings-omp-select --scale 1
+          cargo run -- --snap settings-compaction-select.png --scene settings-compaction-select --scale 1
           cargo run -- --snap settings-appearance.png --scene settings-appearance --scale 1
           cargo run -- --snap settings-appearance-dark.png --scene settings-appearance-dark --scale 1
           cargo run -- --snap settings-agents.png --scene settings-agents --scale 1
