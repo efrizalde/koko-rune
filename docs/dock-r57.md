@@ -50,8 +50,12 @@ thread queues (`running: true`), second press while
 in flight sends nothing, queued notice settles, idle
 thread sends (`running: false`, URL carried).
 
-Gate: see lane report (local cargo skipped under
-swarm memory pressure; CI is the record, as r51-r56).
+Gate: rustfmt clean locally (local cargo skipped,
+free <500Mi under the swarm); CI `52224816677` linux
+success (fmt, clippy `-D warnings`, test incl.
+`artifact_publish_queues_behind_a_busy_thread`,
+no-JS/TS/Python gate, snap capture), windows still
+running at record time.
 
 ## Owed still
 
