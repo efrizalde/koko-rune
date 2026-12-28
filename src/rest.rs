@@ -9064,15 +9064,19 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         // Select popover (v1 kit Select keyboard):
         // Escape/Tab close, arrows/Home/End move the
         // highlight clamped, Enter/Space pick,
-        // printable keys type-ahead (dynamic menus
-        // carry their labels in `select_options`; the
-        // static menus' labels live in settings.rs, so
-        // their type-ahead lands with that seam — the
-        // key is still the popover's, as in v1). The
-        // innermost overlay wins over settings keys.
+        // printable keys type-ahead over the painted
+        // labels (`select_labels`, static and dynamic
+        // alike), focus returns to the trigger on a
+        // keyboard close/pick (v1 `focusTrigger`).
+        // The innermost overlay wins over settings
+        // keys.
         match ev.key {
             Key::Escape | Key::Tab => {
                 s.settings.select_menu = None;
+                let trigger = s.settings.select_trigger.clone();
+                if !trigger.is_empty() {
+                    tx.focus(trigger, true);
+                }
                 return true;
             }
             Key::Down => {
@@ -9093,40 +9097,35 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             }
             Key::Enter => {
                 let active = s.settings.select_active;
-                s.settings.pick_select(active);
+                crate::settings::pick_select_in(s, active);
+                let trigger = s.settings.select_trigger.clone();
+                if !trigger.is_empty() {
+                    tx.focus(trigger, true);
+                }
                 return true;
             }
             Key::Text(ref text) if text == " " => {
                 let active = s.settings.select_active;
-                s.settings.pick_select(active);
+                crate::settings::pick_select_in(s, active);
+                let trigger = s.settings.select_trigger.clone();
+                if !trigger.is_empty() {
+                    tx.focus(trigger, true);
+                }
                 return true;
             }
             _ => {
                 if let Some(c) = typeahead_char(ev) {
-                    use crate::settings::SelectMenu;
-                    if matches!(
-                        s.settings.select_menu,
-                        Some(
-                            SelectMenu::ProjectPick
-                                | SelectMenu::ProjectOlderAfter
-                                | SelectMenu::ProjectSettleAfter
-                                | SelectMenu::OmpProfile
-                                | SelectMenu::OmpProject
-                                | SelectMenu::OmpProjectProfile
-                        )
-                    ) {
-                        let owner = format!("{:?}", s.settings.select_menu);
-                        let query = s.rest.typeahead_query(&owner, c, update_now_ms());
-                        let labels: Vec<&str> = s
-                            .settings
-                            .select_options
-                            .iter()
-                            .map(|(_, label)| label.as_str())
-                            .collect();
-                        if let Some(hit) = typeahead_hit(&labels, s.settings.select_active, &query)
-                        {
-                            s.settings.select_active = hit;
-                        }
+                    // Owner includes the trigger so two
+                    // rows of one menu (compaction
+                    // thresholds) start over, as v1's
+                    // per-Select `typed` does.
+                    let owner =
+                        format!("{:?}:{}", s.settings.select_menu, s.settings.select_trigger);
+                    let query = s.rest.typeahead_query(&owner, c, update_now_ms());
+                    let labels = s.settings.select_labels();
+                    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                    if let Some(hit) = typeahead_hit(&refs, s.settings.select_active, &query) {
+                        s.settings.select_active = hit;
                     }
                     return true;
                 }
@@ -20578,6 +20577,15 @@ mod tests {
         assert!(key(&mut s, &text("m", Mods::default()), &mut tx));
         assert_eq!(s.settings.memory.scope_active, 1);
         assert!(s.settings.memory.scope_menu_open, "still open");
+        // Static General popover type-aheads over its
+        // painted labels too (r58 labels seam).
+        s.settings.memory.scope_menu_open = false;
+        s.settings
+            .toggle_select_menu(crate::settings::SelectMenu::DefaultPermission);
+        s.settings.select_active = 0;
+        assert!(key(&mut s, &text("f", Mods::default()), &mut tx));
+        assert_eq!(s.settings.select_active, 3, "Full access");
+        assert!(s.settings.select_menu.is_some(), "never picks");
     }
 
     #[test]
