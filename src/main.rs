@@ -25047,19 +25047,20 @@ mod tests {
         rt.state.features.queue_hover = None;
         rt.state.features.queue_focus = None;
         rt.frame(3.5 / 60.0);
-        let (lone_rest_x, _) = rt.find("queued-edit-b").expect("edit mounted hidden");
-        let rest_steer = rt.find("queued-steer-b");
-        let rest_row = rt.find("queued-b");
+        // Hidden actions mount absolute at the revealed
+        // x (opacity 0), so edit x cannot probe reveal;
+        // the preview reclaiming/trading the right
+        // column can: at rest it runs under the actions,
+        // on focus it shrinks left of them.
+        let (lone_rest_x, _) = rt.find("queued-preview").expect("preview at rest");
         rt.state.features.queue_focus = Some("b".to_owned());
         rt.frame(4.0 / 60.0);
-        let (lone_focus_x, _) = rt.find("queued-edit-b").expect("edit reveals");
+        let (lone_focus_x, _) = rt.find("queued-preview").expect("preview on focus");
         assert!(
             lone_focus_x < lone_rest_x - 20.0,
-            "lone row reveals on focus only: {lone_rest_x} -> {lone_focus_x} hover={:?} focus={:?} rest_steer={rest_steer:?} focus_steer={:?} rest_row={rest_row:?} focus_row={:?}",
+            "lone row reveals on focus only: preview {lone_rest_x} -> {lone_focus_x} hover={:?} focus={:?}",
             rt.state.features.queue_hover,
-            rt.state.features.queue_focus,
-            rt.find("queued-steer-b"),
-            rt.find("queued-b")
+            rt.state.features.queue_focus
         );
         assert!(rt.find("queued-steer-b").is_some(), "lone row Steer pill");
     }
