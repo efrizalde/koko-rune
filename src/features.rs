@@ -2084,13 +2084,6 @@ impl UsageLimits {
             })
     }
 
-    /// v1 groups: per provider kind in first-seen order,
-    /// pooled account cards when present, else the global
-    /// entry; entries without windows never paint a card.
-    pub fn groups(&self) -> Vec<(String, Vec<LimitCard<'_>>)> {
-        self.groups_excluding(&[])
-    }
-
     /// v1 groups with untracked providers folded out
     /// (the tracked-providers menu): their cards, quota
     /// sources and forecast pools never paint.
@@ -10085,7 +10078,7 @@ mod tests {
         }))
         .expect("parses");
         assert_eq!(parse_limits(&json!({})), None);
-        let groups = limits.groups();
+        let groups = limits.groups_excluding(&[]);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].0, "codex", "provider order first-seen");
         assert_eq!(groups[1].1.len(), 1, "pooled account card");
@@ -10367,8 +10360,10 @@ mod tests {
 
     #[test]
     fn plan_cost_save_clear_and_assign() {
-        let mut f = Features::default();
-        f.plan_draft = TextEdit::new("$25.50/mo");
+        let mut f = Features {
+            plan_draft: TextEdit::new("$25.50/mo"),
+            ..Features::default()
+        };
         f.save_plan_cost("codex");
         assert_eq!(f.plan_price("codex"), Some(25.50));
         assert!(f.plan_edit.is_none());
