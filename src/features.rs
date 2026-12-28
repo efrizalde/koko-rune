@@ -4746,6 +4746,22 @@ pub struct QueueMergeConfirm {
     pub busy: bool,
 }
 
+/// First inline image's base64 data (v1
+/// `queuedPreview.images[0]`, the row thumbnail
+/// source). Image attachments carry no bytes here, so
+/// they yield `None` and the row paints v1's
+/// paperclip trailing instead.
+pub fn queued_thumb_data(message_json: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(message_json).ok()?;
+    value.get("parts")?.as_array()?.iter().find_map(|part| {
+        (part.get("type").and_then(Value::as_str) == Some("image"))
+            .then(|| part.get("data").and_then(Value::as_str))
+            .flatten()
+            .filter(|data| !data.is_empty())
+            .map(str::to_owned)
+    })
+}
+
 /// One attachment a queued edit seeds back into the
 /// composer (v1 `AttachmentSeed`, borrowed: the upload
 /// is the queued row's, removing the chip drops only
@@ -10108,6 +10124,20 @@ mod tests {
         assert_eq!(
             queued_preview(&rows[1].message),
             ("Image".to_owned(), None, 1, true)
+        );
+        // Thumbnail source: first inline image only;
+        // image attachments have no bytes to paint.
+        assert_eq!(queued_thumb_data(&rows[1].message).as_deref(), Some("x"));
+        assert_eq!(queued_thumb_data(&rows[0].message), None);
+        let attached = json!({ "parts": [
+            { "type": "attachment", "name": "shot.png",
+              "media_type": "image/png" },
+            { "type": "image", "media_type": "image/png", "data": "first" },
+            { "type": "image", "media_type": "image/png", "data": "second" },
+        ] });
+        assert_eq!(
+            queued_thumb_data(&attached.to_string()).as_deref(),
+            Some("first")
         );
         // Words keep their mention labels as the detail, in
         // prompt order (v1 d80a6a2 tray test).

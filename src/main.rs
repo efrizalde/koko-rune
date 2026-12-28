@@ -128,8 +128,8 @@ mod wt_merge;
 
 use rune::{
     App, AppSpec, ClipboardContent, Color, Cx, El, Family, FontSmoothing, Icon, Key, KeyEvent,
-    ScrollSpec, Span, TextEdit, TextStyle, Tx, auto_grow, col, el, icon, rich, row, text,
-    text_input,
+    Pixels, ScrollSpec, Span, SurfaceFit, TextEdit, TextStyle, Tx, auto_grow, col, el, icon, rich,
+    row, text, text_input,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -653,6 +653,8 @@ glyphs! {
     PAUSE_Q = r#"<path d="M9 5v14M15 5v14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#;
     PLAY_Q = r#"<path d="M8 5.5v13l11-6.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"#;
     STEER_Q = r#"<path d="M5 19v-6a4 4 0 0 1 4-4h9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="m13.5 4.5 4.5 4.5-4.5 4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    // v1 Line set attachment-01 (composer `paperclip`).
+    PAPERCLIP_Q = r#"<path d="M9.25 13.5 L17.25 5.5 A2.12 2.12 0 0 1 20.25 8.5 L10.25 18.5 A4.24 4.24 0 0 1 4.25 12.5 L12.25 4.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#;
     // Interaction modes (#111): v1 list-todo / bug-01.
     PLAN_MODE = r#"<path d="m3.5 6 1.8 1.8L9 4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 6.5H21M12.5 12H21M12.5 17.5H21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="m3.5 11.5 1.8 1.8L9 9.5M3.5 17l1.8 1.8L9 15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     DEBUG_MODE = r#"<path d="M8 8a4 4 0 0 1 8 0v7a4 4 0 0 1-8 0Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M12 8v11M8 12H4.5M20 12h-3.5M8.5 6 5.5 3.5M15.5 6l3-2.5M8 17.5l-3.5 2M16 17.5l3.5 2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
@@ -9851,6 +9853,42 @@ fn move_queued(s: &mut State, id: &str, dir: QueueDir) -> Option<usize> {
     Some(next)
 }
 
+/// Decoded first inline image for a queued row (v1
+/// `preview.images[0]`), cached by row id + message
+/// hash so a frame never re-decodes: an edited row
+/// hashes differently and re-reads. `None` (no inline
+/// image, or undecodable bytes) paints v1's
+/// paperclip/clock fallback. Cap 32, oldest out.
+fn queued_thumb(item: &features::QueuedItem) -> Option<Pixels> {
+    use std::collections::{HashMap, VecDeque};
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Mutex, OnceLock};
+    type Cache = Mutex<(
+        VecDeque<(String, u64)>,
+        HashMap<(String, u64), Option<Pixels>>,
+    )>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    item.message.hash(&mut hasher);
+    let key = (item.id.clone(), hasher.finish());
+    let cache = CACHE.get_or_init(|| Mutex::new((VecDeque::new(), HashMap::new())));
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = cache.1.get(&key) {
+        return hit.clone();
+    }
+    let decoded = features::queued_thumb_data(&item.message)
+        .and_then(|data| terminal::base64_decode(&data))
+        .and_then(|bytes| pals_portraits::decode_pixels(&bytes));
+    cache.0.push_back(key.clone());
+    cache.1.insert(key, decoded.clone());
+    while cache.0.len() > 32 {
+        if let Some(old) = cache.0.pop_front() {
+            cache.1.remove(&old);
+        }
+    }
+    decoded
+}
+
 /// One queued row; see `queued_tray` for the reveal rule.
 fn queued_row(
     s: &State,
@@ -10060,6 +10098,27 @@ fn queued_row(
                 .child(icon(&STEER_Q, 13.0).color(t.dim(0.7))),
         );
     }
+    // v1 QueuedRow glyph/trailing: an images-only row
+    // leads with its first inline image (16, radius 4,
+    // ink 0.1 rim) instead of the clock; a row with
+    // words trails the image count (see right column).
+    let thumb = if image_count > 0 {
+        queued_thumb(item)
+    } else {
+        None
+    };
+    let glyph_el = match (&thumb, images_only) {
+        (Some(pixels), true) => el()
+            .key(format!("queued-thumb-{id}"))
+            .size(16.0, 16.0)
+            .radius(4.0)
+            .border(1.0, t.wash(0.1))
+            .pixels_fit(pixels, SurfaceFit::Fill),
+        _ => el()
+            .size(16.0, 16.0)
+            .center()
+            .child(icon(&CLOCK_Q, 14.0).color(t.dim(0.5))),
+    };
     let hover_id = id.clone();
     let key_id = id.clone();
     let mut row_ = row()
@@ -10106,11 +10165,7 @@ fn queued_row(
                 s.features.queue_hover = None;
             }
         })
-        .child(
-            el().size(16.0, 16.0)
-                .center()
-                .child(icon(&CLOCK_Q, 14.0).color(t.dim(0.5))),
-        )
+        .child(glyph_el)
         .child(
             label(&text, 13.0, 400.0, t.dim(0.88))
                 .key("queued-preview")
@@ -10157,7 +10212,34 @@ fn queued_row(
             .pl(4.0)
             .pr(2.0);
         if image_count > 0 && !images_only {
-            right = right.child(label(&format!("+{image_count}"), 12.0, 400.0, t.dim(0.45)));
+            // v1 ImageCount: first inline image as a
+            // 14px thumb (radius 3, ink 0.1 rim), else
+            // the paperclip at 12/0.45; `+{count - 1}`
+            // only past the one shown. Gap 3.
+            let mut count_el = row()
+                .key(format!("queued-image-count-{id}"))
+                .items_center()
+                .gap(3.0)
+                .child(match &thumb {
+                    Some(pixels) => el()
+                        .key(format!("queued-thumb-{id}"))
+                        .size(14.0, 14.0)
+                        .radius(3.0)
+                        .border(1.0, t.wash(0.1))
+                        .pixels_fit(pixels, SurfaceFit::Fill),
+                    None => el()
+                        .key(format!("queued-paperclip-{id}"))
+                        .size(12.0, 12.0)
+                        .center()
+                        .child(icon(&PAPERCLIP_Q, 12.0).color(t.dim(0.45))),
+                });
+            if image_count > 1 {
+                count_el = count_el.child(
+                    label(&format!("+{}", image_count - 1), 12.0, 400.0, t.dim(0.45))
+                        .key(format!("queued-image-extra-{id}")),
+                );
+            }
+            right = right.child(count_el);
         }
         row_.child(
             right.child(
@@ -25937,6 +26019,70 @@ mod tests {
                 .as_ref()
                 .is_some_and(|confirm| confirm.busy),
             "busy until settle"
+        );
+    }
+
+    #[test]
+    fn queued_image_rows_paint_thumb_or_paperclip_trailing() {
+        // v1 QueuedRow/ImageCount: words + inline image
+        // trails its thumb; words + image attachments
+        // (no bytes) trails the paperclip with
+        // `+{count - 1}`; images-only leads with the
+        // thumb glyph and trails nothing.
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State::default();
+        seed_queued_tray(&mut state, Mode::Light);
+        let item = |id: &str, message: String| features::QueuedItem {
+            id: id.to_owned(),
+            thread_id: "seed-thread".to_owned(),
+            message,
+            paused: false,
+            blocked_reason: None,
+        };
+        state.features.queued = vec![
+            item(
+                "a",
+                format!(
+                    "{{\"parts\":[{{\"type\":\"text\",\"text\":\"look\"}},\
+                     {{\"type\":\"image\",\"media_type\":\"image/png\",\"data\":\"{PNG}\"}}]}}"
+                ),
+            ),
+            item(
+                "b",
+                "{\"parts\":[{\"type\":\"text\",\"text\":\"these\"},\
+                 {\"type\":\"attachment\",\"name\":\"one.png\",\"media_type\":\"image/png\"},\
+                 {\"type\":\"attachment\",\"name\":\"two.png\",\"media_type\":\"image/png\"}]}"
+                    .to_owned(),
+            ),
+            item(
+                "c",
+                format!(
+                    "{{\"parts\":[{{\"type\":\"image\",\"media_type\":\"image/png\",\"data\":\"{PNG}\"}}]}}"
+                ),
+            ),
+        ];
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("queued-image-count-a").is_some(), "trailing count");
+        assert!(rt.find("queued-thumb-a").is_some(), "inline thumb trails");
+        assert!(
+            rt.find("queued-image-extra-a").is_none(),
+            "one shown, no +N"
+        );
+        assert!(rt.find("queued-paperclip-b").is_some(), "attachments clip");
+        assert!(rt.find("queued-thumb-b").is_none());
+        assert!(
+            rt.find("queued-image-extra-b").is_some(),
+            "second attachment is +1"
+        );
+        assert!(rt.find("queued-thumb-c").is_some(), "images-only glyph");
+        assert!(
+            rt.find("queued-image-count-c").is_none(),
+            "images-only trails nothing"
         );
     }
 
