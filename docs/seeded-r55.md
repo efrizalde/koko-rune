@@ -75,9 +75,19 @@ requests/projects paint. No paint change made on a
 guess; seeded frames unchanged by this lane, so
 96.4077/96.0904 vs a29d4c6 stands.
 
+Eye-checking the new dark frames found a real bug
+the unseeded surface hid: the Usage page titlebar
+painted "Tasks" (the rail-page crumb fell through
+to a Tasks literal). Fixed to "Usage"; the seeded
+scene also seeds the daily-cost timeline so the
+chart paints instead of an empty axis.
+
 ## Gate
 
-CI on the lane head (fmt/clippy/test/snaps) is the
-gate of record; local build starved under the
-12-worker round. Not release-ready: unsigned, no
-device test.
+CI `52201714698` linux success on `f4fa3aa`
+(fmt/clippy/test/no-JS/check-bundle/snaps, 133
+snaps); projects/requests snaps byte-identical to
+merged-main `52189975954`. Local build OOM-killed
+under the 12-worker round, CI is the gate of
+record. Not release-ready: unsigned, no device
+test.

@@ -6697,7 +6697,10 @@ fn titlebar(s: &State, t: Tokens) -> El {
             // (62b5248 ref), not inside the content card.
             rest::tasks_title(s).to_owned()
         } else {
-            "Tasks".to_owned()
+            // Usage is the only other rail page; it
+            // painted the Tasks title until the seeded
+            // usage-profile scene showed it.
+            "Usage".to_owned()
         };
         // Settings drops the chrome buttons (v1 refs: wordmark
         // only, dim breadcrumb); rail pages keep them with a
@@ -20829,8 +20832,14 @@ fn seed_usage_profile(s: &mut State, mode: Mode) {
     };
     s.features.usage = Some(features::UsageSummary {
         rows: vec![
-            row("claude-code", 412, 9_800_000, 1_240_000, None),
-            row("codex", 268, 6_100_000, 820_000, None),
+            row(
+                "claude-code",
+                412,
+                9_800_000,
+                1_240_000,
+                Some("claude-code"),
+            ),
+            row("codex", 268, 6_100_000, 820_000, Some("codex")),
         ],
         total: row("", 680, 15_900_000, 2_060_000, None),
         unreadable_turns: 0,
@@ -20870,6 +20879,28 @@ fn seed_usage_profile(s: &mut State, mode: Mode) {
         ));
     }
     s.features.usage_profile_days = Some(days);
+    // Daily-cost chart timeline: last 7 days split by
+    // provider, ending the pinned capture day.
+    let mut timeline = Vec::new();
+    for i in 0..7_i64 {
+        let day = daemon::rfc3339_utc(s.features.usage_now - (6 - i) * 86_400);
+        let weight = u64::try_from(i + 2).unwrap_or(0);
+        timeline.push(row(
+            &day[..10],
+            18 + weight * 4,
+            420_000 + weight * 90_000,
+            54_000 + weight * 11_000,
+            Some("claude-code"),
+        ));
+        timeline.push(row(
+            &day[..10],
+            11 + weight * 3,
+            260_000 + weight * 60_000,
+            36_000 + weight * 8_000,
+            Some("codex"),
+        ));
+    }
+    s.features.usage_timeline = timeline;
 }
 
 fn main() {
