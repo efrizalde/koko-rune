@@ -4931,6 +4931,31 @@ impl Client<'_> {
                             .ok_or_else(|| "the daemon returned no pull request".to_owned())
                     })
             }
+            DockFetch::PullTimeline {
+                project_id,
+                number,
+                repo,
+                page,
+                cursor,
+            } => {
+                // v1 `useTimeline`: cursor/repo omitted when
+                // absent, never null; page rides beside it.
+                let mut params = json!({
+                    "project_id": project_id,
+                    "number": number,
+                    "kind": "timeline",
+                    "page": page,
+                });
+                if let Some(cursor) = cursor {
+                    params["cursor"] = json!(cursor);
+                }
+                if let Some(repo) = repo {
+                    params["repo"] = json!(repo);
+                }
+                self.call_rpc("github.pr.page", params)?.map(|result| {
+                    DockData::PullTimeline(crate::dock_rpc::parse_pr_timeline(&result))
+                })
+            }
             DockFetch::Artifacts {
                 thread_id,
                 before_seq,
