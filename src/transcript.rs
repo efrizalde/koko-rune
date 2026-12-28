@@ -4219,6 +4219,126 @@ fn preview_label(input: &serde_json::Value, tense: Tense, outcome: Outcome) -> S
     format!("{verb} preview \u{b7} {name}")
 }
 
+/// Koko's own tool name without its transport spelling
+/// (v1 `nativeName`): `mcp__koko__koko_git`, `mcp_koko_…`,
+/// `koko.koko_git` and bare `koko_git` all name `git`; anything
+/// else (digits, a lookalike prefix) names nothing.
+fn native_name(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let rest = ["mcp__koko__", "mcp_koko_", "koko.", "koko/"]
+        .iter()
+        .find_map(|prefix| lower.strip_prefix(prefix))
+        .unwrap_or(&lower);
+    let native = rest.strip_prefix("koko_")?;
+    let valid = !native.is_empty()
+        && native
+            .split('_')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase()));
+    valid.then(|| native.to_owned())
+}
+
+/// Tense-aware labels for Koko's own tools (v1
+/// `nativeActions`): (native name, live, settled). The
+/// secret-request entry is not ported: its copy could not
+/// be read verbatim this lane, so that row keeps the
+/// humanized fallback rather than a guessed label.
+const NATIVE_ACTIONS: &[(&str, &str, &str)] = &[
+    ("html_preview", "Previewing HTML", "Previewed HTML"),
+    ("html_publish", "Publishing visual", "Published visual"),
+    (
+        "workspace_diff",
+        "Checking workspace changes",
+        "Checked workspace changes",
+    ),
+    ("project_map", "Reading project map", "Read project map"),
+    ("list_terminals", "Listing terminals", "Listed terminals"),
+    (
+        "read_terminal",
+        "Reading terminal output",
+        "Read terminal output",
+    ),
+    (
+        "runtime_tasks",
+        "Checking background tasks",
+        "Checked background tasks",
+    ),
+    (
+        "thread_context",
+        "Reading thread context",
+        "Read thread context",
+    ),
+    ("thread_read", "Reading conversation", "Read conversation"),
+    ("threads_search", "Searching threads", "Searched threads"),
+    (
+        "thread_snooze",
+        "Updating thread reminder",
+        "Updated thread reminder",
+    ),
+    ("ask_user", "Asking a question", "Asked a question"),
+    (
+        "pending_questions",
+        "Checking agent questions",
+        "Checked agent questions",
+    ),
+    (
+        "answer_question",
+        "Responding to agent",
+        "Responded to agent",
+    ),
+    ("request_login", "Requesting sign-in", "Requested sign-in"),
+    (
+        "request_permission",
+        "Requesting permission",
+        "Requested permission",
+    ),
+    (
+        "request_pick",
+        "Requesting a selection",
+        "Requested a selection",
+    ),
+    (
+        "schedule_propose",
+        "Proposing schedule",
+        "Proposed schedule",
+    ),
+    (
+        "coordinator_propose_brief",
+        "Proposing project brief",
+        "Proposed project brief",
+    ),
+    (
+        "coordinator_propose_settings",
+        "Proposing project settings",
+        "Proposed project settings",
+    ),
+    (
+        "coordinator_propose_note_changes",
+        "Proposing note changes",
+        "Proposed note changes",
+    ),
+    ("git", "Running Git", "Ran Git"),
+    ("machines", "Checking machines", "Checked machines"),
+    (
+        "project_add_to_machine",
+        "Requesting project setup",
+        "Requested project setup",
+    ),
+    ("computer_note", "Saving an app note", "Saved an app note"),
+    ("computer_apps", "Checking windows", "Checked windows"),
+    ("computer_observe", "Reading app window", "Read app window"),
+    (
+        "computer_screenshot",
+        "Taking screenshot",
+        "Took screenshot",
+    ),
+    (
+        "computer_help",
+        "Reading computer use help",
+        "Read computer use help",
+    ),
+    ("computer_act", "Using computer", "Used computer"),
+];
+
 /// Whether a call drove the user's computer (v1
 /// `toolSurface` name arm + result `_meta` kind): the
 /// summary counts those apart.
@@ -4268,6 +4388,30 @@ fn tool_activity_state(call: &ToolCall, tense: Tense, outcome: Outcome) -> Activ
     }
     if koko_tool(&call.name, &["preview_open"]).is_some() {
         return Activity::labelled(ActivityKind::Other, preview_label(&input, tense, outcome));
+    }
+    // Koko's own remaining tools (v1 `nativeName` +
+    // `nativeActions`, same order): read/list keep their
+    // kinds, the rest are labelled rows naming their
+    // title/path/section/query/app detail when given.
+    if let Some(native) = native_name(&call.name) {
+        if native == "read_file" {
+            let path = input_string(&input, &["path"]).unwrap_or_default();
+            return read_activity(path.clone(), tense, &path);
+        }
+        if native == "list_files" {
+            let detail = input_string(&input, &["path"]).unwrap_or_else(|| ".".to_owned());
+            return Activity::new(ActivityKind::List, detail, tense);
+        }
+        if let Some((_, live, settled)) = NATIVE_ACTIONS.iter().find(|(name, _, _)| *name == native)
+        {
+            return Activity {
+                kind: ActivityKind::Other,
+                verb: if complete { *settled } else { *live },
+                detail: input_string(&input, &["title", "path", "section", "query", "app"])
+                    .unwrap_or_default(),
+                image: false,
+            };
+        }
     }
     let tool = normalized(&call.name);
     let leaf = tool_leaf(&call.name);
@@ -7653,6 +7797,61 @@ mod tests {
         assert_eq!(
             run_summary(&tools, RunWait::Settled).label,
             "Read 1 file \u{b7} read 2 images"
+        );
+    }
+
+    #[test]
+    fn native_koko_tool_labels_match_v1() {
+        // v1 nativeName + nativeActions: tense-aware
+        // labels under every transport spelling, detail
+        // from title/path/section/query/app.
+        let label = |call: &ToolCall| member_label(call);
+        assert_eq!(
+            label(&live_call("koko_computer_apps", json!({}))),
+            "Checking windows"
+        );
+        assert_eq!(
+            label(&settled_call("mcp__koko__koko_computer_observe", json!({}))),
+            "Read app window"
+        );
+        assert_eq!(
+            label(&settled_call(
+                "koko_html_preview",
+                json!({"title": "mockup.html", "path": "docs/mockup.html"})
+            )),
+            "Previewed HTML mockup.html"
+        );
+        assert_eq!(label(&live_call("koko.koko_git", json!({}))), "Running Git");
+        assert_eq!(
+            label(&settled_call(
+                "mcp_koko_koko_threads_search",
+                json!({"query": "scroll"})
+            )),
+            "Searched threads scroll"
+        );
+        // Native read/list keep their kinds and raw path;
+        // an unnamed list names "." like v1.
+        assert_eq!(
+            label(&settled_call(
+                "koko_read_file",
+                json!({"path": "/w/shots/a.png"})
+            )),
+            "Read image /w/shots/a.png"
+        );
+        assert_eq!(label(&live_call("koko_list_files", json!({}))), "Listing .");
+        // Lookalikes and unknown native names fall through
+        // to the humanized row, never a native label.
+        assert_ne!(
+            label(&settled_call("xkoko_computer_apps", json!({}))),
+            "Checked windows"
+        );
+        assert_ne!(
+            label(&settled_call("koko_computer_apps2", json!({}))),
+            "Checked windows"
+        );
+        assert_ne!(
+            label(&settled_call("koko_wobble", json!({}))),
+            "Checked windows"
         );
     }
 
