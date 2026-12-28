@@ -25033,9 +25033,14 @@ mod tests {
             ["b", "c"]
         );
         // A lone row hides at rest too (no pin): focus
-        // is what reveals it.
+        // is what reveals it. Move the pointer off the
+        // tray first: row b slides up under the Steer
+        // click point, so a resting pointer hover-
+        // reveals it before the at-rest read.
         rt.state.features.queued.retain(|q| q.id == "b");
+        rt.pointer_move(10.0, 10.0);
         rt.state.features.queue_hover = None;
+        rt.state.features.queue_focus = None;
         rt.frame(3.0 / 60.0);
         let (lone_rest_x, _) = rt.find("queued-edit-b").expect("edit mounted hidden");
         rt.state.features.queue_focus = Some("b".to_owned());
