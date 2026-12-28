@@ -5767,6 +5767,7 @@ fn parse_task(value: &Value, now: i64) -> Option<Task> {
         rank: value.get("rank").and_then(Value::as_f64).unwrap_or(0.0),
         created_at,
         updated_at: str_field(value, "updated_at").to_owned(),
+        status_changed_at: str_field(value, "status_changed_at").to_owned(),
         note_ids: value
             .get("note_ids")
             .and_then(Value::as_array)
