@@ -13402,8 +13402,12 @@ fn task_search_rank(task: &Task, q: &str) -> Option<u8> {
 /// v1 `compareTaskKeys`: prefix, then number (ADE-9
 /// before ADE-10); unparseable keys compare as text.
 fn compare_task_keys(a: &str, b: &str) -> std::cmp::Ordering {
-    fn split(key: &str) -> Option<(&str, u64)> {
-        let (prefix, number) = key.trim().rsplit_once('-')?;
+    fn split(key: &str) -> Option<(String, u64)> {
+        // v1 `splitTaskKey` trims and uppercases before
+        // the ^([A-Z][A-Z0-9]{1,4})-(\d+)$ match, so a
+        // lowercase key still parses as prefix + number.
+        let normalized = key.trim().to_uppercase();
+        let (prefix, number) = normalized.rsplit_once('-')?;
         let mut chars = prefix.chars();
         if !(2..=5).contains(&prefix.len())
             || !chars.next().is_some_and(|c| c.is_ascii_uppercase())
@@ -13413,11 +13417,17 @@ fn compare_task_keys(a: &str, b: &str) -> std::cmp::Ordering {
         {
             return None;
         }
-        Some((prefix, number.parse().ok()?))
+        Some((prefix.to_owned(), number.parse().ok()?))
     }
     match (split(a), split(b)) {
-        (Some((pa, na)), Some((pb, nb))) => pa.cmp(pb).then(na.cmp(&nb)),
-        _ => a.cmp(b),
+        (Some((pa, na)), Some((pb, nb))) => pa.cmp(&pb).then(na.cmp(&nb)),
+        // v1 fallback is `a.localeCompare(b)`: case-folded
+        // primary order, lowercase first on a case-only tie
+        // (reverse byte order for ASCII).
+        _ => a
+            .to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| b.cmp(a)),
     }
 }
 
@@ -19232,7 +19242,7 @@ mod tests {
         ];
         // No query: manual ordering, rank (all 0) then
         // key, prefix then number (v1 sortTasks).
-        assert_eq!(visible_tasks(&s), [2, 0, 1, 3, 5, 4]);
+        assert_eq!(visible_tasks(&s), [4, 2, 5, 3, 1, 0]);
         s.rest.task_query.text = "  Needle ".to_owned();
         // Exact key, key prefix, title prefix, title
         // substring, body substring; non-match drops out.
