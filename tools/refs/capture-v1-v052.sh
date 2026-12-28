@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Capture the v1 v0.5.2-surface reference snaps at
-# efrizalde/koko a29d4c6: worktree groups, Storage
+# efrizalde/koko 74e7be7: worktree groups, Storage
 # worktrees, Usage Profile, queued tray, skill
 # insert-as-text, startup-failed, light + dark at
 # 1280x820. These are the seeded Rune scenes the
@@ -11,7 +11,7 @@
 #   tools/refs/capture-v1-v052.sh [out-root]
 #
 # Out root gets the repo parity layout (v052/
-# reference-a29d4c6/ with PNGs + manifest.json) plus the
+# reference-74e7be7/ with PNGs + manifest.json) plus the
 # fakedaemon log. Default out root is the repo parity/ dir.
 #
 # Env: REFS_WORK, V1_REPO, SKIP_ADDON_BUILD as in the sidebar
@@ -19,7 +19,7 @@
 # the exact apt line instead of hanging in the app.
 set -euo pipefail
 
-V1_REV=a29d4c69c679027fd5a746fcc98b6c1097970745
+V1_REV=74e7be7a99174d0623fcc649bb1d56e2dfcc3be3
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-"$here/../../parity"}
 mkdir -p "$out"
