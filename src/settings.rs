@@ -14953,14 +14953,15 @@ fn machines_sections(s: &State, t: Tokens) -> Vec<El> {
         }
     }
     // Updates (v1 settings/Updates.tsx + Machines.tsx
-    // `Updates`): "Update all machines" queues
-    // `network.update_all`; summary is the refusal, else
-    // the last result, else behind-count / check line;
-    // rows are the result rows, else per-machine
-    // Offline / Ready to update / Check for updates.
-    // Follow switch disabled until `follow_updates`
-    // reports (v1 `following === undefined`).
-    // Update-run phases/retry/persist stay owed.
+    // `Updates` + updateRun.ts): "Update all machines"
+    // begins a checking row per member, then queues
+    // `network.update_all`; the run reconciles on every
+    // status fold, persists, and a failed row retries
+    // that machine alone. Summary is the refusal, else
+    // the run summary once a run stands, else the
+    // behind-count / check line. Follow switch disabled
+    // until `follow_updates` reports (v1
+    // `following === undefined`).
     let latest = s
         .rest
         .machines
@@ -14975,44 +14976,22 @@ fn machines_sections(s: &State, t: Tokens) -> Vec<El> {
             !m.local && crate::machines_rpc::is_behind(m.version.as_deref(), latest.as_deref())
         })
         .count();
+    let update_rows = s.rest.update_paint_rows();
+    let update_active = update_rows.iter().any(|row| row.phase.is_updating());
     let summary = if let Some(error) = &s.rest.update_error {
         error.clone()
-    } else if let Some(result) = &s.rest.update_result {
-        crate::machines_rpc::update_summary(result)
+    } else if s.rest.update_has_run() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+            });
+        crate::update_run::update_run_summary(&update_rows, now)
     } else if behind > 0 {
         format!("{behind} machines can update")
     } else {
         "Check for updates on your machines.".to_owned()
     };
-    let update_rows: Vec<crate::machines_rpc::UpdateRow> =
-        if let Some(result) = &s.rest.update_result {
-            let names: Vec<(&str, &str, Option<&str>)> = s
-                .rest
-                .machines
-                .iter()
-                .map(|m| (m.id.as_str(), m.name.as_str(), m.version.as_deref()))
-                .collect();
-            crate::machines_rpc::update_result_rows(result, &names)
-        } else {
-            s.rest
-                .machines
-                .iter()
-                .map(|m| crate::machines_rpc::UpdateRow {
-                    machine_id: m.id.clone(),
-                    name: m.name.clone(),
-                    text: if !m.online {
-                        "Offline".to_owned()
-                    } else if !m.local
-                        && crate::machines_rpc::is_behind(m.version.as_deref(), latest.as_deref())
-                    {
-                        "Ready to update".to_owned()
-                    } else {
-                        "Check for updates".to_owned()
-                    },
-                    version: m.version.clone(),
-                })
-                .collect()
-        };
     let follow_control = match st.follow_updates {
         Some(on) => switch(
             "machines-follow-updates",
@@ -15045,15 +15024,112 @@ fn machines_sections(s: &State, t: Tokens) -> Vec<El> {
                     .absolute(2.0, 2.0),
             ),
     };
+    // Announcer (v1 machine-updates-announcer): the
+    // summary/row lines are plain text, this polite
+    // live region is their single spoken source. It
+    // sits outside the section card so no divider
+    // paints for it.
+    sections.push(
+        el().key("machine-updates-announcer")
+            .role("status")
+            .live_region(LiveRegion::Polite)
+            .label(crate::update_run::machine_updates_spoken(
+                &update_rows,
+                &summary,
+            ))
+            .size(0.0, 0.0),
+    );
     let mut update_section_rows = vec![setting_row("", &summary, el(), t)];
-    for row in update_rows {
-        let version = row.version.clone().unwrap_or_default();
-        update_section_rows.push(setting_row(
-            &row.name,
-            &row.text,
-            label(&version, 13.0, 400.0, t.dim(0.62)),
-            t,
-        ));
+    for update_row in update_rows {
+        use crate::update_run::UpdatePhase;
+        let failed = update_row.phase == UpdatePhase::Failed;
+        let text = if failed {
+            format!("Failed: {}", update_row.text)
+        } else {
+            update_row.text.clone()
+        };
+        let mut text_col = col()
+            .grow(1.0)
+            .shrink()
+            .gap(3.0)
+            .child(
+                label(&update_row.name, 14.0, 500.0, t.text)
+                    .font(font(14.0, 500.0).lh(21.0))
+                    .truncate(),
+            )
+            .child(
+                label(&text, 13.0, 400.0, if failed { t.red } else { t.dim(0.57) })
+                    .font(font(13.0, 400.0).lh(20.0))
+                    .wrap(),
+            );
+        if update_row.phase == UpdatePhase::Downloading
+            && let Some(progress) = update_row.progress
+        {
+            text_col = text_col.child(
+                el().label(format!("Download {progress:.0}%"))
+                    .w(160.0)
+                    .h(3.0)
+                    .radius(2.0)
+                    .fill(t.wash(0.10))
+                    .child(
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "download percent clamped to 0-100 before scaling to the 160px bar"
+                        )]
+                        el().w((160.0 * progress.clamp(0.0, 100.0) / 100.0) as f32)
+                            .h(3.0)
+                            .radius(2.0)
+                            .fill(t.dim(0.57)),
+                    ),
+            );
+        }
+        let version = if update_row.phase.is_updating()
+            && let Some(target) = &update_row.target_version
+        {
+            format!("{} → {target}", update_row.current_version)
+        } else {
+            update_row.current_version.clone()
+        };
+        let mut painted = row()
+            .key(format!("update-result-{}", update_row.machine_id))
+            .items_center()
+            .gap(12.0)
+            .pl(19.0)
+            .pr(19.0)
+            .pt(10.0)
+            .pb(10.0)
+            .child(
+                el().w(12.0)
+                    .center()
+                    .child(if update_row.phase == UpdatePhase::Updated {
+                        icon(&CHECK, 12.0).color(t.green)
+                    } else {
+                        el().size(7.0, 7.0).radius(3.5).fill(if failed {
+                            t.red
+                        } else if update_row.phase.is_updating() {
+                            hue(0x00D9_8A2E)
+                        } else {
+                            t.dim(0.35)
+                        })
+                    }),
+            )
+            .child(text_col)
+            .child(label(&version, 13.0, 400.0, t.dim(0.62)));
+        if failed {
+            let machine_id = update_row.machine_id;
+            painted = painted.child(button(
+                &format!("update-retry-{machine_id}"),
+                "Retry",
+                t,
+                move |s: &mut State| {
+                    s.rest
+                        .queue_machine(crate::machines_rpc::MachineAction::RetryUpdate {
+                            machine_id: machine_id.clone(),
+                        });
+                },
+            ));
+        }
+        update_section_rows.push(painted);
     }
     update_section_rows.push(setting_row(
         "Keep all machines on the same version",
@@ -15063,7 +15139,7 @@ fn machines_sections(s: &State, t: Tokens) -> Vec<El> {
     ));
     sections.push(section_trailing(
         "Updates",
-        Some(if s.rest.update_busy {
+        Some(if s.rest.update_busy || update_active {
             disabled_button("machines-update-all", "Update all machines", t)
         } else {
             button(

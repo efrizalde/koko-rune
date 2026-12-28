@@ -121,6 +121,7 @@ mod syntax_palette;
 mod terminal;
 mod theme;
 mod transcript;
+mod update_run;
 mod whats_new;
 mod wt_merge;
 
@@ -18295,6 +18296,9 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // "Name your machines" dismissal (machine-names-hint.json)
     // loads live only; seeded scenes never paint the hint.
     s.rest.load_names_hint();
+    // Persisted update run (machine-updates.json) loads
+    // live only; seeded scenes keep no run.
+    s.rest.load_update_run();
     // Agent toasts: nothing predating this window announces.
     s.toasts.started_unix = daemon::now_unix();
     s.settings.load_question_drafts();
@@ -24051,6 +24055,8 @@ mod tests {
             local,
             paused: false,
             version: None,
+            update: None,
+            update_progress: false,
         };
         s.rest.machines = vec![machine("m-self", true), machine("m-studio", false)];
         let project = |id: &str, root: &str| daemon::ProjectRow {
