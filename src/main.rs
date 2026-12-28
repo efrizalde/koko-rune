@@ -6832,14 +6832,17 @@ fn titlebar(s: &State, t: Tokens) -> El {
     if s.dock.open {
         // Dock open: thread becomes a tab pill, Hand off gives
         // way to the window icon cluster (dock refs).
+        // Pill is 28 tall, radius 8 in the a29d4c6 dock
+        // refs (y9-36, corner insets 5/3/2/1/0); h30/r9
+        // painted both edge rows a step too far.
         let pill = row()
             .key("titlebar-tab")
-            .h(30.0)
+            .h(28.0)
             .items_center()
             .gap(6.0)
             .px(8.0)
             .ml(19.0)
-            .radius(9.0)
+            .radius(8.0)
             .fill(t.wash(0.05))
             .child(
                 pals_ui::thread_avatar(&s.pals_ui, &current_thread_id(s), 18.0, t)
@@ -18352,18 +18355,21 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.dock.open && s.dock.seeded {
         // Dock reference captures carry the title-tab hover
         // tooltip (62b5248 refs, all 14 dock frames); the
-        // seeded scene paints that hover state.
+        // seeded scene paints that hover state. Box is
+        // 27 tall at y41 in the a29d4c6 refs (border rows
+        // y41/y67, text ink y52-60); h25 at y42 sat both
+        // border rows one step inside.
         root = root.child(
             row()
                 .key("titlebar-tooltip")
-                .h(25.0)
+                .h(27.0)
                 .items_center()
                 .px(10.0)
                 .radius(8.0)
                 .fill(hue(if t.dark { 0x002E_2E2E } else { 0x00F2_F1EC }))
                 .border(1.0, t.wash(0.08))
                 .child(label(selected_title(s), 12.5, 400.0, t.text))
-                .absolute(248.0, 42.0),
+                .absolute(248.0, 41.0),
         );
     }
     if shield_card(s) == Some(false)
