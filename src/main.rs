@@ -1907,8 +1907,8 @@ fn skill_menu(s: &State) -> Option<(skill_text::Trigger, Vec<skill_text::Skill>,
 /// Queue a `skills.list` for the open trigger's
 /// context when the held catalog answers for
 /// another chat (v1 catalog effect); called
-/// from poll, seeded scenes never fetch (no
-/// client, and no seeded draft triggers).
+/// from poll; seeded scenes never fetch (no
+/// client, even when a seeded draft triggers).
 fn skill_list_tick(s: &mut State) {
     if s.client.is_none() || skill_menu(s).is_none() {
         return;
@@ -21184,6 +21184,48 @@ fn seed_usage_profile(s: &mut State, mode: Mode) {
     s.features.usage_timeline = timeline;
 }
 
+/// Seeded skill completion list (a29d4c6 #857):
+/// the `$` trigger stands open over the thread
+/// composer with a loaded catalog, so the rows,
+/// the highlighted "Insert as text" hint and an
+/// attached check all paint. No v1 ref yet — this
+/// scene is the capture target for the next refs
+/// round, like the r55 new-surface scenes.
+fn seed_skill_insert(s: &mut State, mode: Mode) {
+    seed_transcript(s, mode, transcript::Slice::Tail);
+    // $review already stands in the draft (attached
+    // check); the trailing bare $ lists everything.
+    s.draft = TextEdit::new("Review this with $review, then $");
+    s.draft.set_caret(s.draft.text.len());
+    let skill = |name: &str, description: &str, scope: &str, other_agent: bool| skill_text::Skill {
+        name: name.to_owned(),
+        display_name: None,
+        description: Some(description.to_owned()),
+        path: format!("/seed/skills/{name}"),
+        scope: scope.to_owned(),
+        enabled: true,
+        other_agent,
+        plugin: None,
+    };
+    s.skills.catalog = vec![
+        skill(
+            "changelog",
+            "Draft changelog entries from merged work",
+            "project",
+            false,
+        ),
+        skill("release-notes", "Draft release notes", "user", false),
+        skill("review", "Review code for regressions", "repo", false),
+        skill("run-tests", "Run the full test suite", "project", false),
+        // Another agent's folder lists after the
+        // agent's own skills on `$`.
+        skill("security-audit", "Audit for security issues", "user", true),
+    ];
+    // The catalog answers for this chat's context,
+    // so the list paints rows, not the loading word.
+    s.skills.catalog_key = skill_context(s).key;
+}
+
 fn main() {
     // Factory reset erase runs before anything opens our
     // root or claims single-instance (v1 factoryReset.ts
@@ -21831,6 +21873,12 @@ fn main() {
             ("composer-legacy-dark", |s: &mut State| {
                 seed_composer(s, Mode::Dark);
                 s.settings.composer_style = 2;
+            }),
+            ("composer-skill-insert", |s: &mut State| {
+                seed_skill_insert(s, Mode::Light)
+            }),
+            ("composer-skill-insert-dark", |s: &mut State| {
+                seed_skill_insert(s, Mode::Dark);
             }),
             ("picker-open", |s: &mut State| seed_picker(s, Mode::Light)),
             ("picker-open-dark", |s: &mut State| {
@@ -25647,7 +25695,8 @@ mod tests {
     fn seeded_new_surfaces_paint() {
         // a29d4c6 surfaces with no v1 ref yet: sidebar
         // worktree groups, Settings > Storage worktrees,
-        // Usage Profile. Scenes are the capture targets;
+        // Usage Profile, skill insert-as-text list.
+        // Scenes are the capture targets;
         // each must paint its surface, not a loading or
         // empty state.
         let env = Env {
@@ -25684,6 +25733,41 @@ mod tests {
         assert!(rt.find("usage-profile").is_some(), "profile paints");
         assert!(rt.find("usage-calendar").is_some(), "calendar paints");
         assert!(rt.find("usage-day-2026-12-28").is_some());
+
+        // Skill insert-as-text (#857): the seeded `$`
+        // list paints its rows (own skills sorted,
+        // other-agent last), the highlighted row's
+        // Shift+Enter hint, and the attached check
+        // for the $review already in the draft.
+        let mut state = State::default();
+        seed_skill_insert(&mut state, Mode::Light);
+        let (_, rows, index, loading) = skill_menu(&state).expect("seeded trigger lists");
+        assert!(!loading, "seeded catalog answers for the chat");
+        assert_eq!(index, 0);
+        assert_eq!(
+            rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            [
+                "changelog",
+                "release-notes",
+                "review",
+                "run-tests",
+                "security-audit"
+            ]
+        );
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("completion").is_some(), "skill list paints");
+        assert!(rt.find("completion-0").is_some());
+        assert!(rt.find("completion-4").is_some(), "other-agent row paints");
+        assert!(
+            rt.find("completion-insert-text").is_some(),
+            "insert-as-text hint paints"
+        );
+        assert!(
+            rt.find("completion-attached-2").is_some(),
+            "attached check paints"
+        );
+        assert!(rt.find("completion-empty").is_none());
     }
 
     #[test]
