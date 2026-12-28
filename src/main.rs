@@ -9970,7 +9970,6 @@ fn queued_row(
         ));
     }
     {
-        let message = item.message.clone();
         let qid = id.clone();
         actions = actions.child(btn(
             format!("queued-edit-{id}"),
@@ -9978,7 +9977,16 @@ fn queued_row(
             &PENCIL_Q,
             13.0,
             false,
-            Box::new(move |s: &mut State| edit_queued(s, &qid, &message)),
+            // Handlers read the live row at press time
+            // (v1 row props): a retained closure must
+            // not act on the message/paused/confirm
+            // state from the frame that built it.
+            Box::new(move |s: &mut State| {
+                if let Some(row) = s.features.queued.iter().find(|q| q.id == qid) {
+                    let message = row.message.clone();
+                    edit_queued(s, &qid, &message);
+                }
+            }),
         ));
     }
     // v1 canMerge: the pair must be mergeable
@@ -9991,12 +9999,7 @@ fn queued_row(
         && editing_id != Some(id.as_str())
         && editing_id != Some(f.queued[at - 1].id.as_str())
     {
-        let (tid, qid) = (thread_id.clone(), id.clone());
-        let into_id = f.queued[at - 1].id.clone();
-        // When an attachment would change paragraph,
-        // the order it will send in is confirmed first
-        // (v1 `mergeConfirmation` + dialog).
-        let confirm = features::merge_confirmation(&f.queued, &id).is_some();
+        let qid = id.clone();
         actions = actions.child(btn(
             format!("queued-merge-{id}"),
             "Merge with previous follow-up",
@@ -10004,23 +10007,32 @@ fn queued_row(
             13.0,
             false,
             Box::new(move |s: &mut State| {
-                if confirm {
+                // When an attachment would change
+                // paragraph, the order it will send in
+                // is confirmed first (v1
+                // `mergeConfirmation` + dialog), judged
+                // on the live queue at press time.
+                if features::merge_confirmation(&s.features.queued, &qid).is_some() {
                     s.features.queue_merge_confirm = Some(features::QueueMergeConfirm {
                         id: qid.clone(),
                         busy: false,
                     });
-                } else {
+                } else if let Some(at) = s.features.queued.iter().position(|q| q.id == qid)
+                    && at > 0
+                {
+                    let thread_id = s.features.queued[at].thread_id.clone();
+                    let into_id = s.features.queued[at - 1].id.clone();
                     s.features.outbox.push(features::Call::QueueMerge {
-                        thread_id: tid.clone(),
+                        thread_id,
                         id: qid.clone(),
-                        into_id: into_id.clone(),
+                        into_id,
                     });
                 }
             }),
         ));
     }
     if f.queue_pause_supported {
-        let (tid, qid, paused) = (thread_id.clone(), id.clone(), item.paused);
+        let (qid, paused) = (id.clone(), item.paused);
         actions = actions.child(btn(
             format!("queued-pause-{id}"),
             if paused {
@@ -10032,19 +10044,21 @@ fn queued_row(
             13.0,
             false,
             Box::new(move |s: &mut State| {
-                if let Some(row) = s.features.queued.iter_mut().find(|q| q.id == qid) {
-                    row.paused = !paused;
-                }
+                let Some(row) = s.features.queued.iter_mut().find(|q| q.id == qid) else {
+                    return;
+                };
+                row.paused = !row.paused;
+                let (thread_id, paused) = (row.thread_id.clone(), row.paused);
                 s.features.outbox.push(features::Call::QueueSetPaused {
-                    thread_id: tid.clone(),
+                    thread_id,
                     id: qid.clone(),
-                    paused: !paused,
+                    paused,
                 });
             }),
         ));
     }
     {
-        let (tid, qid) = (thread_id.clone(), id.clone());
+        let (tid, qid) = (thread_id, id.clone());
         actions = actions.child(btn(
             format!("queued-remove-{id}"),
             "Remove queued follow-up",
@@ -10066,7 +10080,7 @@ fn queued_row(
         // ink 0.05 light / 0.075 dark, hover 0.08 /
         // 0.105, marginLeft 2, padding 8/6, "Steer"
         // 12/500 beside the 13px glyph at 0.7.
-        let (tid, qid, message) = (thread_id, id.clone(), item.message.clone());
+        let qid = id.clone();
         let focus_id = id.clone();
         actions = actions.child(
             row()
@@ -10090,11 +10104,15 @@ fn queued_row(
                     }
                 })
                 .on_press(move |s: &mut State| {
+                    let Some(row) = s.features.queued.iter().find(|q| q.id == qid) else {
+                        return;
+                    };
+                    let (thread_id, message) = (row.thread_id.clone(), row.message.clone());
                     s.features.queued.retain(|q| q.id != qid);
                     s.features.outbox.push(features::Call::QueueSteer {
-                        thread_id: tid.clone(),
+                        thread_id,
                         id: qid.clone(),
-                        message: message.clone(),
+                        message,
                     });
                 })
                 .child(label("Steer", 12.0, 500.0, t.text))
@@ -18997,6 +19015,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(overlay) = settings::overlay(s, t) {
         root = root.child(overlay);
     }
+    if let Some(overlay) = pals_memory::scope_overlay(s, t) {
+        root = root.child(overlay);
+    }
     if let Some(overlay) = goal_overlay(s, t) {
         root = root.child(overlay);
     }
@@ -26025,7 +26046,11 @@ mod tests {
             "paused mismatch: no merge"
         );
         // Plain text pair b->a merges immediately.
-        rt.state.features.queue_hover = Some("b".to_owned());
+        // Hover row b like a pointer would: the
+        // actions reveal in flow (hidden actions sit
+        // past the tray edge, mouse-unreachable).
+        let (x, y) = rt.find("queued-b").expect("row b");
+        rt.pointer_move(x, y);
         rt.frame(1.0 / 60.0);
         let (x, y) = rt.find("queued-merge-b").expect("merge reveals");
         rt.pointer_down(x, y);
@@ -26042,21 +26067,16 @@ mod tests {
         rt.state.features.queued[1].message = "{\"parts\":[{\"type\":\"attachment\",\"name\":\"shot.png\",\"media_type\":\"image/png\"},{\"type\":\"text\",\"text\":\"and this\"}]}".to_owned();
         rt.frame(3.0 / 60.0);
         let calls = rt.state.features.outbox.len();
+        // Hover row b like a pointer would: the
+        // actions reveal in flow (hidden actions sit
+        // past the tray edge, mouse-unreachable).
+        let (x, y) = rt.find("queued-b").expect("row b");
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
         let (x, y) = rt.find("queued-merge-b").expect("merge reveals");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(4.0 / 60.0);
-        eprintln!(
-            "DIAG merge xy={x},{y} outbox={:?} confirm={:?} queued={:?}",
-            rt.state.features.outbox,
-            rt.state.features.queue_merge_confirm,
-            rt.state
-                .features
-                .queued
-                .iter()
-                .map(|q| q.id.clone())
-                .collect::<Vec<_>>()
-        );
         assert_eq!(rt.state.features.outbox.len(), calls, "confirm first");
         assert!(rt.find("queued-merge-confirm-b").is_some(), "dialog up");
         // Cancel closes without merging.
@@ -26067,6 +26087,12 @@ mod tests {
         assert!(rt.state.features.queue_merge_confirm.is_none());
         assert_eq!(rt.state.features.outbox.len(), calls);
         // Reopen and confirm: busy dialog, call leaves.
+        // Hover row b like a pointer would: the
+        // actions reveal in flow (hidden actions sit
+        // past the tray edge, mouse-unreachable).
+        let (x, y) = rt.find("queued-b").expect("row b");
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
         let (x, y) = rt.find("queued-merge-b").expect("merge reveals");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
@@ -26099,7 +26125,10 @@ mod tests {
         // (no bytes) trails the paperclip with
         // `+{count - 1}`; images-only leads with the
         // thumb glyph and trails nothing.
-        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+        // 1x1 transparent RGBA PNG, valid CRCs (the
+        // common gray+alpha fixture carries a bad
+        // IDAT CRC browsers tolerate and rune rejects).
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
         let env = Env {
             system_dark: false,
             scale: 1.0,
@@ -26138,12 +26167,6 @@ mod tests {
         let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
         rt.frame(0.0);
         assert!(rt.find("queued-image-count-a").is_some(), "trailing count");
-        eprintln!(
-            "DIAG thumb-a paperclip={:?} count={:?} thumbc={:?}",
-            rt.find("queued-paperclip-a"),
-            rt.find("queued-image-count-a"),
-            rt.find("queued-thumb-c")
-        );
         assert!(rt.find("queued-thumb-a").is_some(), "inline thumb trails");
         assert!(
             rt.find("queued-image-extra-a").is_none(),
@@ -26888,16 +26911,13 @@ mod tests {
         rt.pointer_down(8.0, 8.0);
         rt.pointer_up(8.0, 8.0);
         rt.frame(1.0 / 60.0);
-        eprintln!(
-            "DIAG scrim={:?} menu={:?} option={:?}",
-            rt.find("memory-scope-scrim"),
-            rt.find("memory-scope-menu"),
-            rt.find("memory-scope-option-pal:riri")
-        );
         assert!(!rt.state.settings.memory.scope_menu_open, "outside closes");
         assert_eq!(rt.state.settings.memory.chosen, "user", "no pick outside");
-        // Reopen and pick Riri through the scrim.
-        rt.state.settings.memory.toggle_scope_menu();
+        // Reopen through the trigger and pick Riri
+        // through the scrim.
+        let (x, y) = rt.find("memory-scope").expect("scope trigger");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
         let (x, y) = rt.find("memory-scope-option-pal:riri").expect("riri row");
         rt.pointer_down(x, y);

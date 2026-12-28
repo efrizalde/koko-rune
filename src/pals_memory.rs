@@ -530,6 +530,13 @@ pub struct MemoryState {
     /// (v1 kit Select `active`); seeded scenes open
     /// the menu directly with the current scope (0).
     pub scope_active: usize,
+    /// Window origin of the zero-height anchor under
+    /// the scope card, captured on layout; the root
+    /// overlay menu hangs off it (scroll/resize
+    /// follow). Default is the seeded 1280x820
+    /// geometry so the seeded scene paints in place
+    /// on its first frame.
+    pub scope_anchor: (f32, f32),
 }
 
 impl Default for MemoryState {
@@ -548,6 +555,7 @@ impl Default for MemoryState {
             notice: None,
             scope_menu_open: false,
             scope_active: 0,
+            scope_anchor: (449.5, 316.9),
         }
     }
 }
@@ -1202,9 +1210,20 @@ pub fn pane(s: &State, t: Tokens) -> Vec<El> {
         )],
         t,
     )];
-    if memory.scope_menu_open {
-        sections.push(scope_menu(memory, current, t));
-    }
+    // Zero-height anchor at the card's bottom edge,
+    // always mounted: its layout origin positions
+    // the root-overlay menu (see `scope_overlay`)
+    // and keeps the sections' identity stable as
+    // the menu opens and closes.
+    sections.push(el().key("memory-scope-anchor").h(0.0).on_layout(
+        |s: &mut State, rect: [f32; 4]| {
+            let origin = (rect[0], rect[1]);
+            let anchor = &mut s.settings.memory.scope_anchor;
+            if (anchor.0 - origin.0).abs() > 0.5 || (anchor.1 - origin.1).abs() > 0.5 {
+                *anchor = origin;
+            }
+        },
+    ));
     if let Some(notice) = &memory.notice {
         sections.push(label(notice, 13.0, 400.0, t.dim(0.75)).wrap().pb(12.0));
     }
@@ -1237,10 +1256,22 @@ fn scope_title(info: &ScopeInfo) -> String {
 /// Scope picker menu (v1 Select popover): every
 /// scope from `memory.scopes`, About you first, with
 /// its count (and memory-off note) and a check on
-/// the scope shown. Painted over the pane below the
-/// card, right-aligned with it; picking a row or
-/// pressing the trigger again closes it.
-fn scope_menu(memory: &MemoryState, current: &ScopeInfo, t: Tokens) -> El {
+/// the scope shown. Painted at root over the whole
+/// window, right-aligned with the card below it,
+/// hanging off the in-pane anchor's layout origin:
+/// v1 `onMouseDownOutside` is document-level, so
+/// the transparent scrim must cover the sidebar
+/// and titlebar too — an in-pane scrim is clipped
+/// to the settings pane and presses out there
+/// never land. Picking a row closes; any press
+/// off the menu (trigger included, which toggles
+/// shut anyway) closes without picking.
+pub fn scope_overlay(s: &State, t: Tokens) -> Option<El> {
+    let memory = &s.settings.memory;
+    if !memory.scope_menu_open {
+        return None;
+    }
+    let current = memory.current()?;
     let mut menu = col()
         .key("memory-scope-menu")
         .w(260.0)
@@ -1305,23 +1336,17 @@ fn scope_menu(memory: &MemoryState, current: &ScopeInfo, t: Tokens) -> El {
                 .child(label(&detail, 12.0, 400.0, t.dim(0.55))),
         );
     }
-    // Zero-height anchor at the card's bottom edge:
-    // the menu floats over what follows instead of
-    // pushing the saved list down. The transparent
-    // scrim under it is v1 Select
-    // `onMouseDownOutside`: any press off the menu
-    // (trigger included, which toggles shut anyway)
-    // closes without picking; rows paint above it.
-    el().h(0.0)
-        .child(
-            el().key("memory-scope-scrim")
-                .size(4000.0, 4000.0)
-                .on_press(|s: &mut State| {
-                    s.settings.memory.scope_menu_open = false;
-                })
-                .absolute(-2000.0, -2000.0),
-        )
-        .child(menu.absolute(680.0 - 260.0, -26.0))
+    let (anchor_x, anchor_y) = memory.scope_anchor;
+    Some(
+        el().key("memory-scope-scrim")
+            .w_full()
+            .h_full()
+            .on_press(|s: &mut State| {
+                s.settings.memory.scope_menu_open = false;
+            })
+            .child(menu.absolute(anchor_x + 680.0 - 260.0, anchor_y - 26.0))
+            .absolute(0.0, 0.0),
+    )
 }
 
 /// Pal settings drawer Memory page body (v1
