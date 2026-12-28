@@ -5,10 +5,11 @@
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, el, icon, row, text, text_input};
 
 use super::{
-    Candidate, Create, Filter, Menu, Sheet, View, all_tags, derive_name, folder_panel_failed,
-    picked_group_folder, picked_repository_folders, provider_label, roots_supported,
-    selection_helper, submit_create, submit_folders_review, submit_new_project, submit_sheet,
-    thread_agents, toggle_candidate,
+    Candidate, CloneCall, CloneStatus, Create, Filter, Menu, Sheet, View, all_tags,
+    clone_card_action, clone_status_line, derive_name, folder_panel_failed,
+    looks_like_repository_address, picked_group_folder, picked_repository_folders, provider_label,
+    roots_supported, selection_helper, submit_clone, submit_create, submit_folders_review,
+    submit_new_project, submit_sheet, thread_agents, toggle_candidate,
 };
 use crate::{CHECK, MARK, SEARCH, State, Tokens, font, glyph, label};
 
@@ -329,7 +330,14 @@ fn pick_folders(s: &mut State, tx: &mut rune::Tx, kind: Kind) {
 }
 
 /// Described add-menu row (v1 GROUP_COPY, icon on first line).
-fn add_item(key: &str, glyph: &'static Icon, name: &str, desc: &str, kind: Kind, t: Tokens) -> El {
+fn add_item(
+    key: &str,
+    glyph: &'static Icon,
+    name: &str,
+    desc: &str,
+    t: Tokens,
+    press: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
     row()
         .key(key.to_owned())
         .role("button")
@@ -344,7 +352,7 @@ fn add_item(key: &str, glyph: &'static Icon, name: &str, desc: &str, kind: Kind,
         .radius(8.0)
         .hover(t.wash(0.05))
         .press_fill(t.wash(0.08))
-        .on_press(move |s: &mut State, tx: &mut rune::Tx| pick_folders(s, tx, kind))
+        .on_press(press)
         // v1 MenuItem described: icon 16 ink 0.8, label
         // 14/20, desc 12/16 muted. Content sits 1px right
         // of px8 and the icon 2px up of mt2 in the
@@ -364,27 +372,39 @@ fn add_item(key: &str, glyph: &'static Icon, name: &str, desc: &str, kind: Kind,
         )
 }
 
-fn add_menu(t: Tokens, dy: f32) -> El {
-    menu_panel("projects-add-menu", 288.0, t)
+fn add_menu(s: &State, t: Tokens, dy: f32) -> El {
+    let mut menu = menu_panel("projects-add-menu", 288.0, t)
         .pt(7.0)
         .pb(4.0)
         .child(add_item(
             "add-repository",
             &FOLDER_FILLED,
-            "Repository…",
+            "Repository\u{2026}",
             "One folder, usually one git repository.",
-            Kind::Repository,
             t,
+            |s: &mut State, tx: &mut rune::Tx| pick_folders(s, tx, Kind::Repository),
         ))
         .child(add_item(
             "add-group",
             &FOLDERS_FILLED,
-            "Group of repositories…",
+            "Group of repositories\u{2026}",
             "A parent folder with several git repositories inside. Agents see all of them.",
-            Kind::Group,
             t,
-        ))
-        .absolute(276.0, 199.0 + dy)
+            |s: &mut State, tx: &mut rune::Tx| pick_folders(s, tx, Kind::Group),
+        ));
+    // v1 AddProjectButton: the clone row paints only when
+    // the daemon answers `projects.clone.*`.
+    if super::clone_supported(s) {
+        menu = menu.child(add_item(
+            "add-clone",
+            &BRANCH,
+            "Clone from address\u{2026}",
+            "Copy a repository onto this machine as a new project",
+            t,
+            |s: &mut State, _tx: &mut rune::Tx| super::open_clone(s),
+        ));
+    }
+    menu.absolute(276.0, 199.0 + dy)
 }
 
 fn field(
@@ -1050,6 +1070,8 @@ enum SheetButton {
     Secondary,
     PrimaryDisabled,
     SecondaryDisabled,
+    /// Plain text action (clone-card Dismiss).
+    Ghost,
 }
 
 fn sheet_button(
@@ -1223,6 +1245,332 @@ fn new_project_sheet(s: &State, t: Tokens) -> El {
             )),
     );
     sheet_scrim("new-project-scrim", panel)
+}
+
+/// v1 kit Button size="sm" for clone-card actions.
+fn clone_button(
+    key: String,
+    name: &str,
+    kind: SheetButton,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let primary = kind == SheetButton::Primary;
+    row()
+        .key(key)
+        .role("button")
+        .label(name.to_owned())
+        .h(28.0)
+        .px(10.0)
+        .items_center()
+        .radius(8.0)
+        .fill(if primary { t.text } else { Color::TRANSPARENT })
+        .border(
+            1.0,
+            if kind == SheetButton::Secondary {
+                t.wash(0.10)
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .hover(t.wash(0.05))
+        .on_press(on_press)
+        .child(label(
+            name,
+            13.0,
+            500.0,
+            if primary { t.composer } else { t.text },
+        ))
+}
+
+/// One mono clone field (v1 TextField mono): caption 12,
+/// invalid address rings red while typed.
+fn clone_field(
+    key: &str,
+    caption: &str,
+    edit: &TextEdit,
+    placeholder: &str,
+    invalid: bool,
+    submit: bool,
+    t: Tokens,
+    pick: fn(&mut State) -> &mut TextEdit,
+) -> El {
+    let mut input = text_input(edit, font(13.0, 400.0).mono())
+        .key(format!("{key}-input"))
+        .label(caption.to_owned())
+        .color(t.text)
+        .placeholder(placeholder.to_owned(), t.dim(0.4))
+        .on_edit(pick)
+        .grow(1.0)
+        .shrink();
+    if submit {
+        input = input.on_submit(|s: &mut State, _: &mut rune::Tx| submit_clone(s));
+    }
+    col()
+        .gap(6.0)
+        .child(label(caption, 12.0, 400.0, t.dim(0.62)))
+        .child(
+            row()
+                .key(key.to_owned())
+                .h(34.0)
+                .items_center()
+                .px(10.0)
+                .radius(8.0)
+                .fill(t.popover_field)
+                .border(1.0, if invalid { t.red } else { t.wash(0.08) })
+                .child(input),
+        )
+}
+
+/// The v1 "Clone a repository" sheet (500 wide): address,
+/// folder, shallow pick, one card per clone the daemon
+/// holds, Close / Clone. Closing leaves a running clone
+/// going; reopening shows it again.
+fn clone_sheet(s: &State, t: Tokens) -> El {
+    let Some(sheet) = &s.projects_ui.clone_sheet else {
+        return el();
+    };
+    let valid = looks_like_repository_address(&sheet.url.text);
+    let mut panel = col()
+        .key("clone-project")
+        .w(500.0)
+        .px(20.0)
+        .pt(20.0)
+        .pb(16.0)
+        .gap(14.0)
+        .radius(14.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(6.0, 32.0, Color::BLACK.alpha(0.18))
+        .child(label("Clone a repository", 17.0, 600.0, t.text))
+        .child(clone_field(
+            "clone-url",
+            "Repository address",
+            &sheet.url,
+            "https://github.com/org/repo",
+            !sheet.url.text.is_empty() && !valid,
+            true,
+            t,
+            |s: &mut State| {
+                &mut s
+                    .projects_ui
+                    .clone_sheet
+                    .get_or_insert_with(Default::default)
+                    .url
+            },
+        ))
+        .child(
+            col()
+                .gap(6.0)
+                .child(clone_field(
+                    "clone-folder",
+                    "Folder",
+                    &sheet.folder,
+                    "Beside your other projects",
+                    false,
+                    false,
+                    t,
+                    |s: &mut State| {
+                        &mut s
+                            .projects_ui
+                            .clone_sheet
+                            .get_or_insert_with(Default::default)
+                            .folder
+                    },
+                ))
+                .child(label(
+                    "Leave empty to use a folder named after the repository.",
+                    12.0,
+                    400.0,
+                    t.dim(0.45),
+                )),
+        )
+        .child(
+            row()
+                .key("clone-shallow")
+                .role("checkbox")
+                .label("Only the latest commit")
+                .a11y_selected(sheet.shallow)
+                .items_start()
+                .gap(8.0)
+                .on_press(|s: &mut State| {
+                    if let Some(sheet) = &mut s.projects_ui.clone_sheet {
+                        sheet.shallow = !sheet.shallow;
+                    }
+                })
+                .child(checkbox(
+                    if sheet.shallow {
+                        Check::On
+                    } else {
+                        Check::Off
+                    },
+                    t,
+                ))
+                .child(
+                    col()
+                        .gap(2.0)
+                        .child(label("Only the latest commit", 13.0, 400.0, t.text))
+                        .child(
+                            label(
+                                "Faster for a large repository. The full history can be fetched later with git.",
+                                12.0,
+                                400.0,
+                                t.dim(0.45),
+                            )
+                            .wrap(),
+                        ),
+                ),
+        );
+    for clone in &sheet.clones {
+        let id = clone.id.clone();
+        let mut actions = row().items_center().gap(8.0).child(el().grow(1.0));
+        match clone.status {
+            CloneStatus::Cloning => {
+                actions = actions.child(clone_button(
+                    format!("clone-cancel-{id}"),
+                    "Cancel clone",
+                    SheetButton::Secondary,
+                    t,
+                    move |s: &mut State| {
+                        clone_card_action(
+                            s,
+                            CloneCall::Cancel {
+                                clone_id: id.clone(),
+                            },
+                        );
+                    },
+                ));
+            }
+            CloneStatus::Failed => {
+                let dismiss_id = id.clone();
+                actions = actions.child(clone_button(
+                    format!("clone-dismiss-{id}"),
+                    "Dismiss",
+                    SheetButton::Ghost,
+                    t,
+                    move |s: &mut State| {
+                        clone_card_action(
+                            s,
+                            CloneCall::Dismiss {
+                                clone_id: dismiss_id.clone(),
+                            },
+                        );
+                    },
+                ));
+                if !clone.shallow {
+                    let shallow_id = id.clone();
+                    actions = actions.child(clone_button(
+                        format!("clone-shallow-{id}"),
+                        "Shallow clone",
+                        SheetButton::Secondary,
+                        t,
+                        move |s: &mut State| {
+                            clone_card_action(
+                                s,
+                                CloneCall::Retry {
+                                    clone_id: shallow_id.clone(),
+                                    shallow: true,
+                                },
+                            );
+                        },
+                    ));
+                }
+                let shallow = clone.shallow;
+                actions = actions.child(clone_button(
+                    format!("clone-retry-{id}"),
+                    "Try again",
+                    SheetButton::Primary,
+                    t,
+                    move |s: &mut State| {
+                        clone_card_action(
+                            s,
+                            CloneCall::Retry {
+                                clone_id: id.clone(),
+                                shallow,
+                            },
+                        );
+                    },
+                ));
+            }
+            CloneStatus::Done => {
+                actions = actions.child(clone_button(
+                    format!("clone-dismiss-{id}"),
+                    "Dismiss",
+                    SheetButton::Ghost,
+                    t,
+                    move |s: &mut State| {
+                        clone_card_action(
+                            s,
+                            CloneCall::Dismiss {
+                                clone_id: id.clone(),
+                            },
+                        );
+                    },
+                ));
+            }
+        }
+        panel = panel.child(
+            col()
+                .key(format!("clone-{}", clone.id))
+                .gap(6.0)
+                .padding(10.0)
+                .radius(8.0)
+                .border(1.0, t.wash(0.10))
+                .child(label(&clone.name, 13.0, 600.0, t.text).truncate())
+                .child(
+                    text(clone.path.clone())
+                        .font(font(12.0, 400.0).mono())
+                        .color(t.dim(0.45))
+                        .truncate(),
+                )
+                .child(
+                    label(
+                        &clone_status_line(clone),
+                        12.0,
+                        400.0,
+                        if clone.status == CloneStatus::Failed {
+                            t.red
+                        } else {
+                            t.dim(0.62)
+                        },
+                    )
+                    .wrap(),
+                )
+                .child(actions),
+        );
+    }
+    if let Some(error) = &sheet.error {
+        panel = panel.child(label(error, 12.0, 400.0, t.red).wrap());
+    }
+    panel = panel.child(
+        row()
+            .items_center()
+            .gap(8.0)
+            .child(el().grow(1.0))
+            .child(sheet_button(
+                "clone-close",
+                "Close",
+                SheetButton::Secondary,
+                t,
+                |s: &mut State| s.projects_ui.clone_sheet = None,
+            ))
+            .child(sheet_button(
+                "clone-start",
+                if sheet.busy {
+                    "Starting\u{2026}"
+                } else {
+                    "Clone"
+                },
+                if valid && !sheet.busy {
+                    SheetButton::Primary
+                } else {
+                    SheetButton::PrimaryDisabled
+                },
+                t,
+                submit_clone,
+            )),
+    );
+    sheet_scrim("clone-project-scrim", panel)
 }
 
 /// Folders review: main pinned first, extras removable,
@@ -1568,6 +1916,9 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
     if s.projects_ui.new_project.is_some() {
         return Some(new_project_sheet(s, t));
     }
+    if s.projects_ui.clone_sheet.is_some() {
+        return Some(clone_sheet(s, t));
+    }
     if s.projects_ui.create.is_some() {
         return Some(create_dialog(s, t));
     }
@@ -1579,6 +1930,6 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
         Menu::None => None,
         Menu::View => Some(view_menu(s, t, dy)),
         Menu::Filter => Some(filter_menu(s, t, dy)),
-        Menu::Add => Some(add_menu(t, dy)),
+        Menu::Add => Some(add_menu(s, t, dy)),
     }
 }

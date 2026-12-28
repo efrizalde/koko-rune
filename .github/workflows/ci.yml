@@ -70,6 +70,8 @@ jobs:
           cargo run -- --snap projects-create-dark.png --scene projects-create-dark --scale 1
           cargo run -- --snap projects-worktrees.png --scene projects-worktrees --scale 1
           cargo run -- --snap projects-worktrees-dark.png --scene projects-worktrees-dark --scale 1
+          cargo run -- --snap clone-project.png --scene clone-project --scale 1
+          cargo run -- --snap clone-project-dark.png --scene clone-project-dark --scale 1
           cargo run -- --snap settings.png --scene settings --scale 1
           cargo run -- --snap settings-dark.png --scene settings-dark --scale 1
           cargo run -- --snap requests.png --scene requests --scale 1

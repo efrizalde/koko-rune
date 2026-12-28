@@ -5635,6 +5635,9 @@ impl State {
             daemon::Event::RootsApplied { result } => {
                 projects::settle_roots(self, result);
             }
+            daemon::Event::ProjectClone { call, result } => {
+                projects::settle_clone(self, &call, result);
+            }
             daemon::Event::Palette { call, result } => {
                 // Space folds can move the active space
                 // (create/delete/list): the chat behind the
@@ -18300,6 +18303,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s.pals_ui.close_transfer();
                 return true;
             }
+            // Clone sheet: Escape closes it (v1 Dialog);
+            // a running clone keeps going daemon-side.
+            if ev.key == Key::Escape && s.projects_ui.clone_sheet.is_some() {
+                s.projects_ui.clone_sheet = None;
+                return true;
+            }
             // Thread actions menu / merge dialog: Escape
             // closes (v1 menu/Dialog), never while merging.
             if ev.key == Key::Escape && s.projects_ui.bell_menu.is_some() {
@@ -19396,6 +19405,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
         }
+    }
+    // Clone sheet: 1s re-read while a clone runs (v1
+    // CLONE_POLL_MS); the clock stays awake until it lands.
+    if projects::clone_tick(s, now) {
+        tx.request_poll();
     }
     // Skill completion: list for the open
     // trigger's context, then drain list/read
@@ -20994,6 +21008,60 @@ fn seed_projects_worktrees(s: &mut State, mode: Mode) {
         .toggle_worktree_fold("", "/seed/worktrees/offline-queue");
 }
 
+/// Seeded clone sheet (a29d4c6 `CloneProject`): a running
+/// clone with progress, a failed one with its hint and
+/// retry actions, a done one — every card state paints.
+/// Capture target only; no v1 ref exists yet.
+fn seed_clone_project(s: &mut State, mode: Mode) {
+    seed_pals_empty(s);
+    s.mode = mode;
+    s.selected = SELECTED;
+    s.conn = daemon::Conn::Connected;
+    s.features.local_features = vec!["projects.clone.v1".to_owned()];
+    let row = |id: &str,
+               name: &str,
+               status: projects::CloneStatus,
+               shallow: bool,
+               progress: Option<projects::CloneProgress>,
+               problem: Option<&str>| projects::CloneRow {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        path: format!("/home/grope/{name}"),
+        shallow,
+        status,
+        progress,
+        problem: problem.map(str::to_owned),
+    };
+    s.projects_ui.clone_sheet = Some(projects::CloneSheet {
+        url: TextEdit::new("https://github.com/acme/delta-api"),
+        clones: vec![
+            row(
+                "c1",
+                "delta-api",
+                projects::CloneStatus::Cloning,
+                false,
+                Some(projects::CloneProgress {
+                    phase: "fetching".to_owned(),
+                    percent: 42,
+                    bytes_done: Some(18_400_000),
+                    bytes_per_sec: Some(2_300_000),
+                }),
+                None,
+            ),
+            row(
+                "c2",
+                "legacy-monorepo",
+                projects::CloneStatus::Failed,
+                false,
+                None,
+                Some("The repository is too large to clone in full. Try a shallow clone."),
+            ),
+            row("c3", "notes", projects::CloneStatus::Done, true, None, None),
+        ],
+        ..projects::CloneSheet::default()
+    });
+}
+
 /// Seeded Settings > Storage with the a29d4c6 Worktrees
 /// section: two projects, safe/dirty/in-use rows, all
 /// measured so no "Measuring…" state paints.
@@ -21908,6 +21976,12 @@ fn main() {
             }),
             ("projects-worktrees-dark", |s: &mut State| {
                 seed_projects_worktrees(s, Mode::Dark)
+            }),
+            ("clone-project", |s: &mut State| {
+                seed_clone_project(s, Mode::Light)
+            }),
+            ("clone-project-dark", |s: &mut State| {
+                seed_clone_project(s, Mode::Dark)
             }),
             ("settings", |s: &mut State| seed_settings(s, Mode::Light)),
             ("settings-dark", |s: &mut State| {
@@ -25667,6 +25741,18 @@ mod tests {
         assert!(rt.find("usage-profile").is_some(), "profile paints");
         assert!(rt.find("usage-calendar").is_some(), "calendar paints");
         assert!(rt.find("usage-day-2026-12-28").is_some());
+
+        let mut state = State::default();
+        seed_clone_project(&mut state, Mode::Dark);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("clone-project").is_some(), "clone sheet paints");
+        assert!(rt.find("clone-c1").is_some(), "running card paints");
+        assert!(rt.find("clone-cancel-c1").is_some());
+        assert!(rt.find("clone-retry-c2").is_some(), "failed card retries");
+        assert!(rt.find("clone-shallow-c2").is_some());
+        assert!(rt.find("clone-dismiss-c3").is_some(), "done card dismisses");
+        assert!(rt.find("clone-start").is_some());
     }
 
     #[test]

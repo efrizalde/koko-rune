@@ -175,6 +175,190 @@ pub struct FoldersReview {
     pub error: Option<String>,
 }
 
+/// One background clone (v1 `ProjectClone`, a29d4c6
+/// `dialogs/CloneProject.tsx` + `projectClone.ts`): the
+/// daemon owns the clone, its folder checks and failure
+/// classes; the sheet only words what it reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloneStatus {
+    Cloning,
+    Failed,
+    Done,
+}
+
+/// Live clone progress (v1 `CloneProgress`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneProgress {
+    /// `fetching` or `checking-out`.
+    pub phase: String,
+    pub percent: i64,
+    pub bytes_done: Option<u64>,
+    pub bytes_per_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneRow {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub shallow: bool,
+    pub status: CloneStatus,
+    pub progress: Option<CloneProgress>,
+    /// Failure hint/title the daemon reported (v1
+    /// `problem.hint ?? problem.title`).
+    pub problem: Option<String>,
+}
+
+/// One `projects.clone.*` call. Mutations re-read the list
+/// before settling, exactly v1's `act()` (run, then load).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloneCall {
+    List,
+    Start {
+        url: String,
+        /// `None` = daemon picks beside the other projects.
+        folder: Option<String>,
+        shallow: bool,
+        space_id: Option<String>,
+    },
+    Cancel {
+        clone_id: String,
+    },
+    Retry {
+        clone_id: String,
+        shallow: bool,
+    },
+    Dismiss {
+        clone_id: String,
+    },
+}
+
+impl CloneCall {
+    /// v1 `act(run, action)` wording for a refused call.
+    pub fn action(&self) -> &'static str {
+        match self {
+            Self::List => "read the clones",
+            Self::Start { .. } => "start the clone",
+            Self::Cancel { .. } => "cancel the clone",
+            Self::Retry { .. } => "try the clone again",
+            Self::Dismiss { .. } => "dismiss the clone",
+        }
+    }
+}
+
+/// What a settled [`CloneCall`] carries back: the re-read
+/// list, plus the mutation's own refusal when it failed
+/// (v1 names it, then still loads).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneOutcome {
+    pub clones: Vec<CloneRow>,
+    pub error: Option<String>,
+}
+
+/// The v1 "Clone a repository" sheet (500 wide). Closing
+/// leaves a running clone going; reopening re-reads the
+/// list and shows it again.
+#[derive(Debug, Default)]
+pub struct CloneSheet {
+    pub url: TextEdit,
+    pub folder: TextEdit,
+    pub shallow: bool,
+    /// A `projects.clone.start` is out ("Starting…").
+    pub busy: bool,
+    pub error: Option<String>,
+    pub clones: Vec<CloneRow>,
+    /// A clone call is out; the 1s poll waits for it.
+    pub in_flight: bool,
+    /// Last poll send (poll-clock seconds).
+    pub last_poll: f64,
+}
+
+impl CloneSheet {
+    pub fn any_cloning(&self) -> bool {
+        self.clones.iter().any(|c| c.status == CloneStatus::Cloning)
+    }
+}
+
+/// Whether the daemon answers `projects.clone.*` (v1
+/// `supportsProjectClone`, feature `projects.clone.v1`);
+/// without it the clone menu entry stays hidden.
+pub fn clone_supported(s: &State) -> bool {
+    s.features
+        .local_features
+        .iter()
+        .any(|f| f == crate::protocol::PROJECTS_CLONE_FEATURE)
+}
+
+/// v1 `looksLikeRepositoryAddress`: a quick check before
+/// calling the daemon — something git takes as an address.
+pub fn looks_like_repository_address(text: &str) -> bool {
+    let value = text.trim();
+    if value.is_empty()
+        || value.chars().any(char::is_whitespace)
+        || value.starts_with('-')
+        || value.contains("::")
+    {
+        return false;
+    }
+    if ["https://", "http://", "ssh://", "git://", "file://"]
+        .iter()
+        .any(|scheme| value.starts_with(scheme))
+        || value.starts_with('/')
+    {
+        return true;
+    }
+    // Windows path `C:\…`.
+    let bytes = value.as_bytes();
+    if bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        return true;
+    }
+    // scp-like `git@host:org/repo`.
+    let word = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    };
+    match value.split_once('@') {
+        Some((user, rest)) => match rest.split_once(':') {
+            Some((host, _)) => word(user) && word(host),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// One line for a clone's state (v1 `cloneStatusLine` +
+/// `cloneProgressLabel`): live progress, its failure hint,
+/// or that it was added.
+pub fn clone_status_line(clone: &CloneRow) -> String {
+    match clone.status {
+        CloneStatus::Done => format!("Added {}", clone.name),
+        CloneStatus::Failed => clone
+            .problem
+            .clone()
+            .unwrap_or_else(|| "The clone failed.".to_owned()),
+        CloneStatus::Cloning => {
+            let Some(progress) = &clone.progress else {
+                return "Adding\u{2026}".to_owned();
+            };
+            let phase = if progress.phase == "checking-out" {
+                "Checking out"
+            } else {
+                "Cloning"
+            };
+            let mut parts = vec![format!("{phase} {}%", progress.percent)];
+            if let Some(bytes) = progress.bytes_done {
+                parts.push(crate::dock_rpc::format_bytes(bytes));
+            }
+            if let Some(rate) = progress.bytes_per_sec {
+                parts.push(format!("{}/s", crate::dock_rpc::format_bytes(rate)));
+            }
+            parts.join(" \u{b7} ")
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Create {
     pub group: bool,
@@ -244,6 +428,8 @@ pub struct Ui {
     pub new_project: Option<NewProject>,
     /// Extra folders awaiting review/Save after create.
     pub folders_review: Option<FoldersReview>,
+    /// The clone sheet (v1 `CloneProject` dialog).
+    pub clone_sheet: Option<CloneSheet>,
     /// The group checklist sheet, over the create dialog.
     pub sheet: Option<Sheet>,
     /// Queued repository `projects.add` requests; poll
@@ -906,6 +1092,120 @@ pub fn roots_supported(s: &State) -> bool {
         .local_features
         .iter()
         .any(|f| f == "projects.roots.v1")
+}
+
+/// Sends one clone call straight to the daemon client
+/// (v1 `client.call`); the settle returns as
+/// `daemon::Event::ProjectClone`. No client is a named
+/// error in the sheet, never a silent queue.
+fn send_clone(s: &mut State, call: CloneCall) {
+    let action = call.action();
+    let sent = s.client.as_ref().is_some_and(|client| {
+        client
+            .commands
+            .send(crate::daemon::Command::Clone(Box::new(call.clone())))
+            .is_ok()
+    });
+    if let Some(sheet) = &mut s.projects_ui.clone_sheet {
+        if sent {
+            sheet.in_flight = true;
+            sheet.error = None;
+        } else {
+            sheet.busy = false;
+            sheet.error = Some(format!("Couldn\u{2019}t {action}: Not connected to kokod."));
+        }
+    }
+    if !sent && s.client.is_some() {
+        s.client = None;
+        s.conn = crate::daemon::Conn::Unavailable {
+            reason: "daemon client stopped".to_owned(),
+        };
+    }
+}
+
+/// Add-menu "Clone from address…": opens the sheet and
+/// reads the clones already running (v1 mount `load()`).
+pub fn open_clone(s: &mut State) {
+    s.projects_ui.menu = Menu::None;
+    s.projects_ui.clone_sheet = Some(CloneSheet::default());
+    send_clone(s, CloneCall::List);
+}
+
+/// Clone button / Enter in the address field (v1 `start`):
+/// inert while busy or the address does not look like one.
+pub fn submit_clone(s: &mut State) {
+    let Some(sheet) = &s.projects_ui.clone_sheet else {
+        return;
+    };
+    if sheet.busy || !looks_like_repository_address(&sheet.url.text) {
+        return;
+    }
+    let call = CloneCall::Start {
+        url: sheet.url.text.trim().to_owned(),
+        folder: {
+            let folder = sheet.folder.text.trim();
+            (!folder.is_empty()).then(|| folder.to_owned())
+        },
+        shallow: sheet.shallow,
+        space_id: s.rest.active_space.clone(),
+    };
+    if let Some(sheet) = &mut s.projects_ui.clone_sheet {
+        sheet.busy = true;
+    }
+    send_clone(s, call);
+}
+
+/// Cancel / Dismiss / Try again / Shallow clone on a clone
+/// card (v1 `call` / `retry`).
+pub fn clone_card_action(s: &mut State, call: CloneCall) {
+    send_clone(s, call);
+}
+
+/// Folds a settled clone call: the re-read list replaces
+/// the cards, a refused mutation names itself, and a
+/// landed start clears the address/folder fields (v1).
+/// A sheet closed meanwhile drops the settle — the clone
+/// itself keeps running daemon-side.
+pub fn settle_clone(s: &mut State, call: &CloneCall, result: Result<CloneOutcome, String>) {
+    let Some(sheet) = &mut s.projects_ui.clone_sheet else {
+        return;
+    };
+    sheet.busy = false;
+    sheet.in_flight = false;
+    match result {
+        Ok(outcome) => {
+            sheet.clones = outcome.clones;
+            sheet.error = outcome
+                .error
+                .map(|reason| format!("Couldn\u{2019}t {}: {reason}", call.action()));
+            if matches!(call, CloneCall::Start { .. }) && sheet.error.is_none() {
+                sheet.url = TextEdit::default();
+                sheet.folder = TextEdit::default();
+            }
+        }
+        Err(reason) => {
+            sheet.error = Some(format!("Couldn\u{2019}t {}: {reason}", call.action()));
+        }
+    }
+}
+
+/// v1 `CLONE_POLL_MS`: while the sheet shows a running
+/// clone, re-read the list once a second. Returns whether
+/// polling should keep the frame clock awake.
+pub fn clone_tick(s: &mut State, now: f64) -> bool {
+    let Some(sheet) = &s.projects_ui.clone_sheet else {
+        return false;
+    };
+    if !sheet.any_cloning() {
+        return false;
+    }
+    if !sheet.in_flight && now - sheet.last_poll >= 1.0 {
+        if let Some(sheet) = &mut s.projects_ui.clone_sheet {
+            sheet.last_poll = now;
+        }
+        send_clone(s, CloneCall::List);
+    }
+    true
 }
 
 /// NewProject Create: adds Main; the rest ride the request
@@ -2193,5 +2493,245 @@ mod tests {
             Some("Couldn\u{2019}t look for repositories: Not connected to kokod.")
         );
         assert_eq!(s.projects.len(), 3, "no optimistic card before members");
+    }
+
+    /// v1 `looksLikeRepositoryAddress` cases.
+    #[test]
+    fn repository_address_check_matches_v1() {
+        for good in [
+            "https://github.com/org/repo",
+            "http://example.com/repo.git",
+            "ssh://git@example.com/org/repo",
+            "git://example.com/repo",
+            "file:///home/grope/repo",
+            "git@github.com:org/repo.git",
+            "/home/grope/repo",
+            r"C:\repos\api",
+            "  https://github.com/org/repo  ",
+        ] {
+            assert!(looks_like_repository_address(good), "{good}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "github.com/org/repo",
+            "org/repo",
+            "-https://github.com/org/repo",
+            "https://github.com/org/repo extra",
+            "ext::sh -c evil",
+            "git@github.com",
+            "@github.com:org/repo",
+        ] {
+            assert!(!looks_like_repository_address(bad), "{bad}");
+        }
+    }
+
+    /// v1 `cloneStatusLine` / `cloneProgressLabel` wording.
+    #[test]
+    fn clone_status_lines_match_v1() {
+        let row = |status, progress, problem: Option<&str>| CloneRow {
+            id: "c1".to_owned(),
+            name: "delta-api".to_owned(),
+            path: "/home/grope/delta-api".to_owned(),
+            shallow: false,
+            status,
+            progress,
+            problem: problem.map(str::to_owned),
+        };
+        assert_eq!(
+            clone_status_line(&row(CloneStatus::Cloning, None, None)),
+            "Adding\u{2026}"
+        );
+        assert_eq!(
+            clone_status_line(&row(
+                CloneStatus::Cloning,
+                Some(CloneProgress {
+                    phase: "fetching".to_owned(),
+                    percent: 42,
+                    bytes_done: Some(18_400_000),
+                    bytes_per_sec: Some(2_300_000),
+                }),
+                None,
+            )),
+            "Cloning 42% \u{b7} 18 MB \u{b7} 2.2 MB/s"
+        );
+        assert_eq!(
+            clone_status_line(&row(
+                CloneStatus::Cloning,
+                Some(CloneProgress {
+                    phase: "checking-out".to_owned(),
+                    percent: 90,
+                    bytes_done: None,
+                    bytes_per_sec: None,
+                }),
+                None,
+            )),
+            "Checking out 90%"
+        );
+        assert_eq!(
+            clone_status_line(&row(CloneStatus::Done, None, None)),
+            "Added delta-api"
+        );
+        assert_eq!(
+            clone_status_line(&row(CloneStatus::Failed, None, Some("No such repository."))),
+            "No such repository."
+        );
+        assert_eq!(
+            clone_status_line(&row(CloneStatus::Failed, None, None)),
+            "The clone failed."
+        );
+    }
+
+    /// Frame test, fake daemon handle: the clone menu row
+    /// paints only with `projects.clone.v1`, opening reads
+    /// the list, Clone sends start with folder/shallow/
+    /// space, the settle clears the fields and paints the
+    /// running card, the 1s tick re-reads, a refused retry
+    /// names itself over the re-read list.
+    #[test]
+    fn clone_sheet_menu_start_poll_and_refusal_frames() {
+        use rune::{Env, Runtime};
+        use std::sync::mpsc::channel;
+
+        let (events_tx, events_rx) = channel();
+        let (commands_tx, commands_rx) = channel();
+        let mut state = State {
+            client: Some(crate::daemon::Handle {
+                events: events_rx,
+                commands: commands_tx,
+            }),
+            ..State::default()
+        };
+        state.rest.active_space = Some("sp-work".to_owned());
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 820.0), env);
+        let mut tick = 0.0;
+        let mut click = |rt: &mut Runtime<State>, key: &str| {
+            tick += 0.5;
+            let (x, y) = rt.find(key).expect("click target present");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(tick);
+        };
+        rt.frame(0.0);
+        click(&mut rt, "add-project");
+        assert!(rt.find("add-clone").is_none(), "hidden without the feature");
+        rt.state.features.local_features = vec!["projects.clone.v1".to_owned()];
+        click(&mut rt, "add-project");
+        click(&mut rt, "add-project");
+        assert!(rt.find("add-clone").is_some(), "shown with the feature");
+        click(&mut rt, "add-clone");
+        assert!(rt.find("clone-project").is_some(), "sheet opens");
+        let sent = commands_rx.try_recv().expect("list command sent");
+        assert!(matches!(
+            sent,
+            crate::daemon::Command::Clone(call) if *call == CloneCall::List
+        ));
+        settle_clone(
+            &mut rt.state,
+            &CloneCall::List,
+            Ok(CloneOutcome {
+                clones: Vec::new(),
+                error: None,
+            }),
+        );
+        // Invalid address: Clone inert, nothing sent.
+        if let Some(sheet) = &mut rt.state.projects_ui.clone_sheet {
+            sheet.url = TextEdit::new("not an address");
+        }
+        submit_clone(&mut rt.state);
+        assert!(commands_rx.try_recv().is_err());
+        if let Some(sheet) = &mut rt.state.projects_ui.clone_sheet {
+            sheet.url = TextEdit::new("https://github.com/acme/delta-api");
+            sheet.folder = TextEdit::new("/home/grope/work/delta");
+            sheet.shallow = true;
+        }
+        submit_clone(&mut rt.state);
+        let sent = commands_rx.try_recv().expect("start command sent");
+        let crate::daemon::Command::Clone(start) = sent else {
+            unreachable!("expected Clone command");
+        };
+        assert_eq!(
+            *start,
+            CloneCall::Start {
+                url: "https://github.com/acme/delta-api".to_owned(),
+                folder: Some("/home/grope/work/delta".to_owned()),
+                shallow: true,
+                space_id: Some("sp-work".to_owned()),
+            }
+        );
+        let running = CloneRow {
+            id: "c1".to_owned(),
+            name: "delta".to_owned(),
+            path: "/home/grope/work/delta".to_owned(),
+            shallow: true,
+            status: CloneStatus::Cloning,
+            progress: None,
+            problem: None,
+        };
+        settle_clone(
+            &mut rt.state,
+            &start,
+            Ok(CloneOutcome {
+                clones: vec![running.clone()],
+                error: None,
+            }),
+        );
+        let sheet = rt.state.projects_ui.clone_sheet.as_ref().expect("sheet");
+        assert!(sheet.url.text.is_empty(), "landed start clears fields");
+        assert!(!sheet.busy && sheet.any_cloning());
+        click(&mut rt, "clone-shallow");
+        assert!(rt.find("clone-c1").is_some(), "running card paints");
+        assert!(rt.find("clone-cancel-c1").is_some());
+        // 1s poll re-reads while cloning, not before.
+        assert!(clone_tick(&mut rt.state, 10.0));
+        let sent = commands_rx.try_recv().expect("poll list sent");
+        assert!(matches!(
+            sent,
+            crate::daemon::Command::Clone(call) if *call == CloneCall::List
+        ));
+        settle_clone(
+            &mut rt.state,
+            &CloneCall::List,
+            Ok(CloneOutcome {
+                clones: vec![CloneRow {
+                    status: CloneStatus::Failed,
+                    problem: Some("Network unreachable.".to_owned()),
+                    ..running
+                }],
+                error: None,
+            }),
+        );
+        assert!(!clone_tick(&mut rt.state, 20.0), "no poll once settled");
+        // Retry keeps the clone's shallow pick; a refusal
+        // names itself and the re-read list still lands.
+        clone_card_action(
+            &mut rt.state,
+            CloneCall::Retry {
+                clone_id: "c1".to_owned(),
+                shallow: true,
+            },
+        );
+        let sent = commands_rx.try_recv().expect("retry command sent");
+        let crate::daemon::Command::Clone(retry) = sent else {
+            unreachable!("expected Clone command");
+        };
+        settle_clone(
+            &mut rt.state,
+            &retry,
+            Ok(CloneOutcome {
+                clones: Vec::new(),
+                error: Some("folder is not empty".to_owned()),
+            }),
+        );
+        let sheet = rt.state.projects_ui.clone_sheet.as_ref().expect("sheet");
+        assert_eq!(
+            sheet.error.as_deref(),
+            Some("Couldn\u{2019}t try the clone again: folder is not empty")
+        );
+        drop(events_tx);
     }
 }
