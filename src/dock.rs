@@ -3601,7 +3601,7 @@ impl Dock {
                         .any(|entry| entry.path == file.path)
                 {
                     self.diff_view.blobs.push(BlobEntry {
-                        path: file.path.clone(),
+                        path: file.path,
                         from: String::new(),
                         to: String::new(),
                         card: BlobCard::Markdown(BlobLoad::Unavailable),
@@ -3636,7 +3636,7 @@ impl Dock {
                     } else {
                         file.path.clone()
                     },
-                    repo: file.repo.clone(),
+                    repo: file.repo,
                 });
             } else {
                 let before = (file.status == "added").then_some(BlobSide::Missing);
@@ -3668,7 +3668,7 @@ impl Dock {
                         want: BlobWant::BinaryAfter,
                         rev: to,
                         blob_path: file.path.clone(),
-                        repo: file.repo.clone(),
+                        repo: file.repo,
                     });
                 }
             }
@@ -8698,7 +8698,7 @@ fn binary_diff_body(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
     let (Some(before), Some(after)) = (before, after) else {
         return loading_lines(&format!("dock-binary-loading-{}", file.path), t);
     };
-    fn meta<'a>(side: &'a BlobSide) -> Option<(&'a String, u64, &'a Option<String>, &'a String)> {
+    fn meta(side: &BlobSide) -> Option<(&String, u64, &Option<String>, &String)> {
         match side {
             BlobSide::Meta {
                 label,
@@ -8822,7 +8822,7 @@ fn binary_diff_body(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
             .padding(8.0)
             .radius(6.0)
             .border(1.0, t.wash(0.10))
-            .fill(t.wash(if t.dark { 0.02 } else { 0.02 }));
+            .fill(t.wash(0.02));
         if !before_bytes.is_empty() {
             panel = panel.child(hex_dump_block(
                 if after_bytes.is_empty() {

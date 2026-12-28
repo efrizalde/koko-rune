@@ -2169,6 +2169,13 @@ pub fn parse_diff(result: &Value) -> (Vec<ChangeRow>, Option<String>, Option<Dif
 /// Raster image path the native viewer decodes (v1
 /// `isImageFilePath`): image diffs still paint the meta
 /// view here; side-by-side/overlay compare is owed.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "image compare owed; exercised by tests, paints meta meanwhile"
+    )
+)]
 pub fn is_image_file_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif"]
