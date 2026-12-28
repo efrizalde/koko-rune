@@ -106,6 +106,11 @@ pub struct NetworkStatus {
     /// where the daemon does not report it (v1
     /// "checking").
     pub tailscale: Option<TailscaleState>,
+    /// Work waiting for away machines (v1
+    /// `NetworkStatus.outbox.queued`): the sidebar
+    /// footer's "· N waiting". Absent reads 0 (v1
+    /// `?? 0`).
+    pub outbox_queued: u64,
 }
 
 /// One machine's contribution to a merged (`machine: "all"`)
@@ -259,6 +264,33 @@ pub fn federation_footer(federation: &Federation, noun: &str) -> Option<String> 
         "their"
     };
     Some(format!("{list}; {pronoun} {noun} are not included."))
+}
+
+/// The sidebar footer line (v1 `footerText`,
+/// machines/format.ts): "4 machines · 1 offline ·
+/// 1 paused", plus "· 2 waiting" while the outbox
+/// holds work. A paused machine is on purpose, so it
+/// is not "offline". `rows` is (offline, paused) per
+/// machine; every row here is a network member, so
+/// v1's saved-only (`member: false`) exclusion has
+/// no row to exclude.
+pub fn machines_footer_text(rows: &[(bool, bool)], waiting: u64) -> String {
+    let paused = rows.iter().filter(|(_, paused)| *paused).count();
+    let offline = rows
+        .iter()
+        .filter(|(offline, paused)| *offline && !paused)
+        .count();
+    let mut parts = vec![format!("{} machines", rows.len())];
+    if offline > 0 {
+        parts.push(format!("{offline} offline"));
+    }
+    if paused > 0 {
+        parts.push(format!("{paused} paused"));
+    }
+    if waiting > 0 {
+        parts.push(format!("{waiting} waiting"));
+    }
+    parts.join(" · ")
 }
 
 /// One machines call the UI asks the daemon client to run.
@@ -1137,6 +1169,10 @@ pub fn parse_status(result: &Value) -> Result<NetworkStatus, String> {
         tailscale_note,
         tailscale_missing: matches!(tailscale, Some(ts) if !bool_field(ts, "installed")),
         follow_updates: follow_updates(result),
+        outbox_queued: result
+            .pointer("/outbox/queued")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
         tailscale: tailscale.filter(|ts| ts.is_object()).map(|ts| {
             let text = |key: &str| {
                 let value = str_field(ts, key).trim();
@@ -2497,5 +2533,44 @@ mod tests {
             parse_federation(&json!({"federation": {"skipped": []}})),
             None
         );
+    }
+
+    #[test]
+    fn machines_footer_text_counts_match_v1() {
+        // v1 format.test.ts footer cases, (offline, paused).
+        let on = (false, false);
+        let off = (true, false);
+        assert_eq!(
+            machines_footer_text(&[on, off, on, on], 0),
+            "4 machines · 1 offline"
+        );
+        assert_eq!(machines_footer_text(&[on, on], 0), "2 machines");
+        assert_eq!(
+            machines_footer_text(&[off, on], 2),
+            "2 machines · 1 offline · 2 waiting"
+        );
+        // Paused on purpose is not "offline".
+        assert_eq!(
+            machines_footer_text(&[on, (true, true), on, off], 0),
+            "4 machines · 1 offline · 1 paused"
+        );
+        assert_eq!(
+            machines_footer_text(&[on, (true, true)], 0),
+            "2 machines · 1 paused"
+        );
+        // Outbox queued rides network.status; absent is 0.
+        let status = parse_status(&json!({
+            "enabled": true,
+            "members": [{"machine_id": "m-self", "is_self": true, "status": "online"}],
+            "outbox": {"queued": 3, "failed": 1},
+        }))
+        .expect("status");
+        assert_eq!(status.outbox_queued, 3);
+        let status = parse_status(&json!({
+            "enabled": true,
+            "members": [{"machine_id": "m-self", "is_self": true, "status": "online"}],
+        }))
+        .expect("status");
+        assert_eq!(status.outbox_queued, 0);
     }
 }

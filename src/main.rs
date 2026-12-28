@@ -8387,6 +8387,87 @@ fn below_fold_pill<'a>(s: &'a State, t: Tokens) -> Option<El> {
     )
 }
 
+/// Seeded live status for the machines-footer scene:
+/// 4 machines, 1 offline, 1 paused, 2 waiting (v1
+/// footerText's own example counts).
+fn seed_machines_footer(s: &mut State) {
+    let machine = |id: &str, name: &str, status: &str, local: bool, paused: bool| rest::Machine {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        detail: String::new(),
+        status: status.to_owned(),
+        online: status == "Online",
+        local,
+        paused,
+        version: None,
+        update: None,
+        update_progress: false,
+    };
+    s.rest.machines = vec![
+        machine("m-self", "This computer", "Online", true, false),
+        machine("m-studio", "studio", "Online", false, false),
+        machine("m-laptop", "laptop", "Offline", false, false),
+        machine("m-vps", "vps", "Paused", false, true),
+    ];
+    s.rest.machines_live = true;
+    s.rest.machines_loaded = true;
+    s.rest.network_enabled = true;
+    s.rest.outbox_queued = 2;
+}
+
+/// v1 `MachinesFooter` (sidebar/MachineFilter.tsx):
+/// sidebar bottom line once a live status names 2+
+/// machines — status dot (warn while any unpaused
+/// machine is offline, else good) + `footerText`
+/// counts; press opens Settings → Machines. Seeded
+/// scenes have no live status, so no footer paints
+/// there (the machines-footer scene seeds one).
+fn machines_footer(s: &State, t: Tokens) -> Option<El> {
+    if !s.rest.machines_live || s.rest.machines.len() < 2 {
+        return None;
+    }
+    let rows: Vec<(bool, bool)> = s
+        .rest
+        .machines
+        .iter()
+        .map(|m| (m.status == "Offline", m.paused))
+        .collect();
+    let warn = rows.iter().any(|(offline, paused)| *offline && !paused);
+    let text = machines_rpc::machines_footer_text(&rows, s.rest.outbox_queued);
+    Some(
+        row()
+            .key("machines-footer")
+            .role("button")
+            .label("Open machines settings")
+            .h(28.0)
+            .mx(6.0)
+            .mb(6.0)
+            .items_center()
+            .gap(4.0)
+            .pl(8.0)
+            .pr(8.0)
+            .radius(8.0)
+            .hover(t.wash(0.037))
+            .on_press(|s: &mut State| {
+                s.record_nav();
+                rest::open_machines(s);
+            })
+            .child(
+                el().size(16.0, 16.0).center().child(
+                    el().key("machines-footer-dot")
+                        .size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(if warn {
+                            hue(0x00E8_A317)
+                        } else {
+                            hue(0x0000_BC7D)
+                        }),
+                ),
+            )
+            .child(label(&text, 12.0, 400.0, t.dim(0.72)).shrink().truncate()),
+    )
+}
+
 fn sidebar(s: &State, t: Tokens) -> El {
     // Notification bell (v1 `NotificationBell` at
     // 7d6028d): the dot is the strongest attention claim
@@ -8780,6 +8861,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
         })
         .child(list.scroll(ScrollSpec::default()).shrink().min_h(0.0))
         .child(below_fold_pill(s, t).unwrap_or_else(|| el().h(0.0)))
+        .child(machines_footer(s, t).unwrap_or_else(|| el().h(0.0)))
 }
 
 pub(crate) fn spinner(s: &State, t: Tokens, size: f32) -> El {
@@ -21638,6 +21720,18 @@ fn main() {
                 s.conn = daemon::Conn::Connected;
                 s.network_intro = network_intro::Intro::seeded();
             }),
+            ("machines-footer", |s: &mut State| {
+                seed_pals_empty(s);
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                seed_machines_footer(s);
+            }),
+            ("machines-footer-dark", |s: &mut State| {
+                seed_pals_empty(s);
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                seed_machines_footer(s);
+            }),
             ("startup-failed", |s: &mut State| {
                 s.mode = Mode::Light;
                 s.conn = daemon::Conn::Unavailable {
@@ -25226,6 +25320,38 @@ mod tests {
         let mut rt = Runtime::new(connected, view, (1280.0, 820.0), env);
         rt.frame(0.0);
         assert!(rt.find("startup-failed").is_none());
+    }
+
+    #[test]
+    fn machines_footer_paints_live_counts_and_opens_machines() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        // No live status: no footer (seeded scenes).
+        let state = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("machines-footer").is_none());
+        // Live 4-machine status: footer paints; press
+        // opens Settings on the Machines tab (v1).
+        let mut state = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
+        seed_machines_footer(&mut state);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        let (x, y) = rt.find("machines-footer").expect("footer paints");
+        assert!(rt.find("machines-footer-dot").is_some());
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.settings.open);
+        assert_eq!(rt.state.settings.tab, crate::settings::MACHINES_TAB);
     }
 
     #[test]

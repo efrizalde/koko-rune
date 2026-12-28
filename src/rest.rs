@@ -1907,6 +1907,9 @@ pub struct Rest {
     /// Live status has replaced the seeded/placeholder rows:
     /// live-only controls (self rename, pause) may paint.
     pub machines_live: bool,
+    /// Outbox work waiting for away machines (v1
+    /// `status.outbox.queued`): sidebar footer only.
+    pub outbox_queued: u64,
     /// Network on/off from the last status (seeded: off, so
     /// the turn-on card paints as before).
     pub network_enabled: bool,
@@ -2342,6 +2345,7 @@ impl Default for Rest {
             machines: Vec::new(),
             machines_loaded: false,
             machines_live: false,
+            outbox_queued: 0,
             network_enabled: false,
             machines_problem: None,
             found_machines: Vec::new(),
@@ -3671,6 +3675,7 @@ impl Rest {
         self.network_status_failed = false;
         self.network_unavailable = false;
         self.network_enabled = status.enabled;
+        self.outbox_queued = status.outbox_queued;
         self.machines_loaded = true;
         self.machines_live = true;
         self.machines_problem = None;
@@ -20993,6 +20998,7 @@ mod tests {
             tailscale_missing: false,
             follow_updates: Some(true),
             tailscale: None,
+            outbox_queued: 0,
         };
         let mut rest = Rest {
             machine_code: Some("KOKO-9876".into()),
@@ -21109,6 +21115,7 @@ mod tests {
                 tailscale_missing: false,
                 follow_updates: None,
                 tailscale: None,
+                outbox_queued: 0,
             }))),
         );
         assert!(rest.dialog.is_none() && rest.dialog_error.is_none());
@@ -21384,6 +21391,7 @@ mod tests {
                 tailscale_missing: false,
                 follow_updates: None,
                 tailscale: None,
+                outbox_queued: 0,
             }))),
         );
         assert!(rest.dialog.is_none() && rest.dialog_error.is_none());
