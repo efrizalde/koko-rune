@@ -28,16 +28,16 @@ use crate::diff_comments::{self, DiffComment, LineKind, Side};
 use crate::dock_rpc::{
     ArtifactRow, BASE_PAGE_SIZE, BlobOutcome, BlobSide, BlobWant, BranchRow, ChangeRow,
     ChangesData, CommitRow, DiffSettings, DiffSource, DockData, DockFetch, EntryRow, FIND_FILE_CAP,
-    FileData, FileVerb, FindLineKind, FindMatch, GitAction, GitFileStatus, GitRow, LinksData,
-    LinksKind, NoteDetail, NoteRow, PatchRow, ReasonTone, SelectionClick, Truncated, TurnRow,
-    base_matches, batch_verb_label, binary_status_label, commit_date, diff_file_open,
-    diff_range_for, discard_batch_warning, discard_warning, find_count_text,
+    FileData, FileVerb, FindLineKind, FindMatch, GitAction, GitFileStatus, GitRow, LINKED_SORTS,
+    LinkedSort, LinksData, LinksKind, NoteDetail, NoteRow, PatchRow, ReasonTone, SelectionClick,
+    Truncated, TurnRow, base_matches, batch_verb_label, binary_status_label, commit_date,
+    diff_file_open, diff_range_for, discard_batch_warning, discard_warning, find_count_text,
     find_in_visible_patches, format_byte_delta, format_bytes, format_hex_rows, git_write_blocker,
-    hide_whitespace_only, hunk_patch, hunk_stageable, next_file_selection, parse_hex,
-    parse_patch_rows, patch_copy_verdict, prune_file_selection, relative_time, repo_label,
-    save_conflicted, save_convert_encoding, selected_batch_paths, selection_blocker_line,
-    set_all_diff_files_open, staging_blocker, title_from_text, toggle_diff_file_open,
-    whitespace_hidden_label,
+    hide_whitespace_only, hunk_patch, hunk_stageable, issue_matches, next_file_selection,
+    parse_hex, parse_patch_rows, patch_copy_verdict, prune_file_selection, pull_matches,
+    relative_time, repo_label, save_conflicted, save_convert_encoding, selected_batch_paths,
+    selection_blocker_line, set_all_diff_files_open, sort_linked_pulls, staging_blocker,
+    title_from_text, toggle_diff_file_open, whitespace_hidden_label,
 };
 use crate::file_preview::{
     CellSelection, HtmlBlock, PreviewKind, SortDir, TABLE_PAGE_ROWS, parse_html_preview,
@@ -955,7 +955,8 @@ pub struct Dock {
     close_after_save: bool,
     links: Load<LinksData>,
     links_key: Option<(String, LinksKind, String)>,
-    links_sort: usize,
+    links_sort: LinkedSort,
+    links_sort_open: bool,
     artifacts: Load<Vec<ArtifactRow>>,
     artifacts_next: Option<i64>,
     artifacts_busy: bool,
@@ -1129,7 +1130,8 @@ impl Default for Dock {
             close_after_save: false,
             links: Load::Idle,
             links_key: None,
-            links_sort: 0,
+            links_sort: LinkedSort::Updated,
+            links_sort_open: false,
             artifacts: Load::Idle,
             artifacts_next: None,
             artifacts_busy: false,
@@ -4598,6 +4600,7 @@ impl Dock {
     }
 
     fn links_pick(&mut self, kind: Option<usize>, state: Option<usize>) {
+        self.links_sort_open = false;
         if let Some(kind) = kind {
             self.links_kind = kind;
         }
@@ -12726,20 +12729,16 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
                             .wrap(),
                     );
                 }
-                let mut pulls: Vec<_> = data
-                    .pulls
-                    .iter()
-                    .filter(|pull| query.is_empty() || pull.title.to_lowercase().contains(&query))
+                // v1: sort first (stack-aware), then search-match.
+                let pulls: Vec<_> = sort_linked_pulls(&data.pulls, dock.links_sort)
+                    .into_iter()
+                    .map(|i| &data.pulls[i])
+                    .filter(|pull| pull_matches(pull, &query))
                     .collect();
-                match dock.links_sort {
-                    1 => pulls.sort_by_key(|pull| std::cmp::Reverse(pull.number)),
-                    2 => pulls.sort_by_key(|pull| pull.title.to_lowercase()),
-                    _ => {}
-                }
                 let issues: Vec<_> = data
                     .issues
                     .iter()
-                    .filter(|issue| query.is_empty() || issue.title.to_lowercase().contains(&query))
+                    .filter(|issue| issue_matches(issue, &query))
                     .collect();
                 let empty = if dock.links_kind == 0 {
                     pulls.is_empty()
@@ -12826,7 +12825,66 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
             }
         }
     }
-    col()
+    // v1 LinkedItems header row 2: state segmented, Sort menu
+    // (pull requests only), search.
+    let mut state_row = row().items_center().gap(8.0).child(segmented(
+        "dock-links-state",
+        &["Open", "Closed", "All"],
+        dock.links_state,
+        // 9.35: ref track ends x890, ours x888 at pad 9.
+        9.35,
+        Tone::Neutral,
+        t,
+        |s: &mut State, i: usize| s.dock.links_pick(None, Some(i)),
+    ));
+    if dock.links_kind == 0 {
+        state_row = state_row.child(
+            row()
+                .key("dock-links-sort-trigger")
+                .role("button")
+                .label(format!("Sort: {}", dock.links_sort.label()))
+                .a11y_selected(dock.links_sort_open)
+                .h(24.0)
+                .items_center()
+                .gap(2.0)
+                .pl(8.0)
+                .pr(7.0)
+                .radius(8.0)
+                // Dark fill #262626: wash 0.05 painted #212121, a
+                // step darker than the ref Sort pill (04b022b pulls).
+                .fill(if t.dark {
+                    hue(0x0026_2626)
+                } else {
+                    t.wash(0.05)
+                })
+                .hover(t.wash(0.08))
+                .on_press(|s: &mut State| {
+                    s.dock.links_sort_open = !s.dock.links_sort_open;
+                })
+                .child(label("Sort", 12.0, 500.0, t.text))
+                .child(icon(&CHEV_D, 12.0).color(t.dim(0.62))),
+        );
+    }
+    let state_row = state_row.child(
+        search(
+            "dock-links-search",
+            &dock.links_search,
+            if dock.links_kind == 0 {
+                "Search pull requests"
+            } else {
+                "Search issues"
+            },
+            24.0,
+            t,
+            |s: &mut State| &mut s.dock.links_search,
+        )
+        // Ref Sort-to-search gap is ~2px, not the row's 8; ml-7
+        // puts the icon/placeholder ink on the ref columns
+        // (ml-6 sat both 1px right, 04b022b pulls). Issues have
+        // no Sort pill, so no pull-back there.
+        .ml(if dock.links_kind == 0 { -7.0 } else { 0.0 }),
+    );
+    let mut pane = col()
         .key("dock-links")
         .grow(1.0)
         .w_full()
@@ -12875,71 +12933,55 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
                             |s: &mut State| s.dock.queue_links(Refresh::Force),
                         )),
                 )
-                .child(
-                    row()
-                        .items_center()
-                        .gap(8.0)
-                        .child(segmented(
-                            "dock-links-state",
-                            &["Open", "Closed", "All"],
-                            dock.links_state,
-                            // 9.35: ref track ends x890,
-                            // ours x888 at pad 9.
-                            9.35,
-                            Tone::Neutral,
-                            t,
-                            |s: &mut State, i: usize| s.dock.links_pick(None, Some(i)),
-                        ))
-                        .child(
-                            row()
-                                .key("dock-links-sort")
-                                .role("button")
-                                .label("Sort")
-                                .h(24.0)
-                                .items_center()
-                                .gap(2.0)
-                                .pl(8.0)
-                                .pr(7.0)
-                                .radius(8.0)
-                                // Dark fill #262626: wash
-                                // 0.05 painted #212121, a
-                                // step darker than the ref
-                                // Sort pill (04b022b pulls).
-                                .fill(if t.dark {
-                                    hue(0x0026_2626)
-                                } else {
-                                    t.wash(0.05)
-                                })
-                                .hover(t.wash(0.08))
-                                .on_press(|s: &mut State| {
-                                    s.dock.links_sort = (s.dock.links_sort + 1) % 3;
-                                })
-                                .child(label("Sort", 12.0, 500.0, t.text))
-                                .child(icon(&CHEV_D, 12.0).color(t.dim(0.62))),
-                        )
-                        .child(
-                            search(
-                                "dock-links-search",
-                                &dock.links_search,
-                                if dock.links_kind == 0 {
-                                    "Search pull requests"
-                                } else {
-                                    "Search issues"
-                                },
-                                24.0,
-                                t,
-                                |s: &mut State| &mut s.dock.links_search,
-                            )
-                            // Ref Sort-to-search gap is ~2px,
-                            // not the row's 8; ml-7 puts the
-                            // icon/placeholder ink on the ref
-                            // columns (ml-6 sat both 1px right,
-                            // 04b022b pulls).
-                            .ml(-7.0),
-                        ),
-                ),
+                .child(state_row),
         )
-        .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+        .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
+    if dock.links_sort_open && dock.links_kind == 0 {
+        pane = pane.child(links_sort_menu(dock, t));
+    }
+    pane
+}
+
+/// v1 Sort menu (`Menu width={208} align="end"`): the four
+/// `LINKED_SORTS`, current checked, pick closes. Anchored under
+/// the header's second row, right edge at the Sort pill's.
+fn links_sort_menu(dock: &Dock, t: Tokens) -> El {
+    let mut menu = col()
+        .key("dock-links-sort")
+        .w(208.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    for sort in LINKED_SORTS {
+        let checked = dock.links_sort == sort;
+        menu = menu.child(
+            row()
+                .key(format!("dock-links-sort-{}", sort.value()))
+                .role("button")
+                .label(sort.label())
+                .a11y_selected(checked)
+                .h(28.0)
+                .items_center()
+                .gap(6.0)
+                .px(8.0)
+                .radius(6.0)
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| {
+                    s.dock.links_sort = sort;
+                    s.dock.links_sort_open = false;
+                })
+                .child(el().size(14.0, 14.0).center().child(if checked {
+                    icon(&CHECK, 12.0).color(t.text)
+                } else {
+                    el().size(12.0, 12.0)
+                }))
+                .child(label(sort.label(), 13.0, 400.0, t.text).grow(1.0)),
+        );
+    }
+    menu.absolute(12.0, 72.0)
 }
 
 // --- Artifacts ---------------------------------------------------
