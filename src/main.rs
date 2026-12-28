@@ -25075,7 +25075,7 @@ mod tests {
         rt.frame(4.0);
         rt.frame(5.0);
         let hover = probe(&rt);
-        panic!("lone geometry rest[{rest}] focus[{focus}] hover[{hover}]");
+        assert_eq!(rest, focus, "lone geometry hover[{hover}]");
         assert!(rt.find("queued-steer-b").is_some(), "lone row Steer pill");
     }
 
