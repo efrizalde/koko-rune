@@ -12916,6 +12916,11 @@ fn toast_stack(s: &State, t: Tokens) -> Option<El> {
             .fill(t.composer)
             .border(1.0, t.wash(0.10))
             .shadow(4.0, 12.0, Color::BLACK.alpha(0.10))
+            // v1 hoverStack: pointer on any card pauses
+            // every toast timer until it leaves.
+            .on_hover_change(|s: &mut State, hovered: bool, _tx: &mut Tx| {
+                s.toasts.hovered = hovered;
+            })
             .child(text)
             .child(
                 row()

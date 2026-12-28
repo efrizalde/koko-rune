@@ -524,6 +524,9 @@ pub struct Toasts {
     turn_start_seq: HashMap<String, i64>,
     pending: Vec<PendingDone>,
     pub visible: Vec<Toast>,
+    /// Pointer over a painted card (v1 `hovered`): the
+    /// whole stack's timers pause, remaining preserved.
+    pub hovered: bool,
 }
 
 impl Toasts {
@@ -575,6 +578,7 @@ impl Toasts {
                     !(t.thread_id == thread_id
                         && t.approval_id.as_deref() == Some(approval_id.as_str()))
                 });
+                self.clear_hover_if_empty();
                 Vec::new()
             }
             Raw::Notice {
@@ -687,6 +691,16 @@ impl Toasts {
 
     pub fn dismiss(&mut self, id: &str) {
         self.visible.retain(|t| t.id != id);
+        self.clear_hover_if_empty();
+    }
+
+    /// v1 `remove`: an empty stack is not hovered, so a
+    /// toast arriving under a still pointer ages until
+    /// its card reports the enter.
+    fn clear_hover_if_empty(&mut self) {
+        if self.visible.is_empty() {
+            self.hovered = false;
+        }
     }
 
     /// Reader opened the thread: its waiting toasts go
@@ -695,16 +709,19 @@ impl Toasts {
         let before = self.visible.len();
         self.visible
             .retain(|t| !(t.thread_id == thread_id && t.kind == Kind::Blocked));
+        self.clear_hover_if_empty();
         self.visible.len() != before
     }
 
     /// Advance timers by `dt` frame seconds; expired done
     /// waits deliver the generic body. Returns deliveries.
     /// Painted-toast timers run only for the newest
-    /// [`VISIBLE`] while the window is visible (v1
-    /// `reconcile`: paused while hidden, unshown toasts
-    /// keep their full duration); the done-quote wait is
-    /// not a painted toast and always runs.
+    /// [`VISIBLE`] while the window is visible and the
+    /// stack is not hovered (v1 `reconcile`:
+    /// `paused = hovered || hidden`, unshown toasts keep
+    /// their full duration, remaining preserved across
+    /// the pause); the done-quote wait is not a painted
+    /// toast and always runs.
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "v1-shaped flag parameter; an enum would only rename it"
@@ -713,7 +730,7 @@ impl Toasts {
         if dt <= 0.0 {
             return Vec::new();
         }
-        if window_visible {
+        if window_visible && !self.hovered {
             let shown_from = self.visible.len().saturating_sub(VISIBLE);
             for toast in &mut self.visible[shown_from..] {
                 if let Some(left) = &mut toast.remaining {
@@ -723,6 +740,7 @@ impl Toasts {
         }
         self.visible
             .retain(|t| t.remaining.is_none_or(|left| left > 0.0));
+        self.clear_hover_if_empty();
         let mut out = Vec::new();
         let mut keep = Vec::new();
         for mut pending in std::mem::take(&mut self.pending) {
@@ -1070,6 +1088,38 @@ mod tests {
         assert_eq!(toasts.visible[0].id, "terminal:term-1:1");
         toasts.tick(6.5, true);
         assert!(toasts.visible.is_empty());
+    }
+
+    #[test]
+    fn toast_timers_pause_while_stack_hovered() {
+        let mut toasts = Toasts::default();
+        let notice = crate::terminal::Notice {
+            terminal_id: "term-1".into(),
+            thread_id: Some("t1".into()),
+            title: "Terminal".into(),
+            body: "Command finished.".into(),
+        };
+        toasts.show_terminal(&notice, 1);
+        // Ages 4s, then the pointer lands: remaining is
+        // preserved however long the hover lasts (v1
+        // reconcile `paused = hovered || hidden`).
+        toasts.tick(4.0, true);
+        toasts.hovered = true;
+        toasts.tick(60.0, true);
+        assert_eq!(toasts.visible.len(), 1);
+        // Leaving resumes from the preserved 2s, not 6s.
+        toasts.hovered = false;
+        toasts.tick(1.5, true);
+        assert_eq!(toasts.visible.len(), 1);
+        toasts.tick(1.0, true);
+        assert!(toasts.visible.is_empty());
+        // An emptied stack drops the hover (v1 remove),
+        // so the next toast is not born paused.
+        toasts.show_terminal(&notice, 2);
+        toasts.hovered = true;
+        let id = toasts.visible[0].id.clone();
+        toasts.dismiss(&id);
+        assert!(!toasts.hovered);
     }
 
     #[test]
