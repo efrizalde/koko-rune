@@ -24339,15 +24339,17 @@ mod tests {
         let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
         rt.frame(0.0);
         assert!(rt.find("queued-steer-c").is_none(), "paused row: no Steer");
-        let (rest_x, _) = rt.find("queued-preview").expect("preview paints");
+        // At rest the actions sit mounted out of
+        // layout past the right edge; hover brings
+        // them into the right column.
+        let (rest_x, _) = rt.find("queued-edit-a").expect("edit mounted hidden");
         rt.state.features.queue_hover = Some("a".to_owned());
         rt.frame(1.0 / 60.0);
-        let (hover_x, _) = rt.find("queued-preview").expect("preview paints");
-        assert!(
-            hover_x < rest_x - 20.0,
-            "revealed actions take the right column: {rest_x} -> {hover_x}"
-        );
         let (edit_x, _) = rt.find("queued-edit-a").expect("edit reveals");
+        assert!(
+            edit_x < rest_x - 20.0,
+            "revealed actions take the right column: {rest_x} -> {edit_x}"
+        );
         let (remove_x, _) = rt.find("queued-remove-a").expect("remove reveals");
         let (steer_x, steer_y) = rt.find("queued-steer-a").expect("Steer pill reveals");
         assert!(
@@ -24375,10 +24377,10 @@ mod tests {
         rt.state.features.queued.retain(|q| q.id == "b");
         rt.state.features.queue_hover = None;
         rt.frame(3.0 / 60.0);
-        let (lone_rest_x, _) = rt.find("queued-preview").expect("preview paints");
+        let (lone_rest_x, _) = rt.find("queued-edit-b").expect("edit mounted hidden");
         rt.state.features.queue_focus = Some("b".to_owned());
         rt.frame(4.0 / 60.0);
-        let (lone_focus_x, _) = rt.find("queued-preview").expect("preview paints");
+        let (lone_focus_x, _) = rt.find("queued-edit-b").expect("edit reveals");
         assert!(
             lone_focus_x < lone_rest_x - 20.0,
             "lone row reveals on focus only: {lone_rest_x} -> {lone_focus_x}"
