@@ -429,6 +429,66 @@ pub fn merge_lists(
     }
 }
 
+/// Nest delegated remote children under the thread that
+/// started them (v1 `nav/remoteChildren.ts`
+/// `underParents` + `sidebar/model.ts` child rows): the
+/// child takes its parent's listed project row
+/// (`own_project_id` keeps its own), keeps its own
+/// machine, and lands directly after the parent in list
+/// order. Only a working child, or the one being viewed,
+/// is listed (v1 `visibleSubagentThreads`); a child
+/// whose parent is not listed, or whose id a listed row
+/// already carries (the local copy wins, v1
+/// `withRemoteChildren`), stays out. Deviations, named:
+/// working reads the thread's running status (the
+/// delegation clock is not parsed), so the
+/// settled-a-moment-ago hold and dismissal have no row
+/// to hold yet, and siblings keep merge order (newest
+/// first) instead of v1's started-at order.
+pub fn nest_children(
+    threads: Vec<ThreadRow>,
+    children: Vec<ThreadRow>,
+    selected_id: Option<&str>,
+) -> Vec<ThreadRow> {
+    let listed: HashSet<&str> = threads.iter().map(|row| row.id.as_str()).collect();
+    let mut by_parent: HashMap<String, Vec<ThreadRow>> = HashMap::new();
+    for mut child in children {
+        let Some(parent_id) = child.parent_thread_id.clone() else {
+            continue;
+        };
+        if !listed.contains(parent_id.as_str())
+            || listed.contains(child.id.as_str())
+            || !(child.running || selected_id == Some(child.id.as_str()))
+        {
+            continue;
+        }
+        let parent_project = threads
+            .iter()
+            .find(|row| row.id == parent_id)
+            .map(|row| row.project_id.clone())
+            .unwrap_or_default();
+        let own = child
+            .own_project_id
+            .clone()
+            .unwrap_or_else(|| child.project_id.clone());
+        child.own_project_id = (own != parent_project).then_some(own);
+        child.project_id = parent_project;
+        by_parent.entry(parent_id).or_default().push(child);
+    }
+    if by_parent.is_empty() {
+        return threads;
+    }
+    let mut out: Vec<ThreadRow> = Vec::with_capacity(threads.len());
+    for row in threads {
+        let nested = by_parent.remove(&row.id);
+        out.push(row);
+        if let Some(nested) = nested {
+            out.extend(nested);
+        }
+    }
+    out
+}
+
 // ---- the machine glyph (v1 machineMerge.ts) ----
 
 /// The glyph is for networks of more than one machine,
@@ -794,6 +854,48 @@ mod tests {
             Some("parent-1")
         );
         assert_eq!(lists.children[0].machine_id.as_deref(), Some("vps"));
+    }
+
+    // v1 underParents + visibleSubagentThreads: a
+    // working remote child nests after its parent in the
+    // parent's project row, own project kept; idle,
+    // parentless and already-listed children stay out;
+    // the viewed child stays listed while idle.
+    #[test]
+    fn nest_children_under_parent_project_row() {
+        let parent = thread("parent-1", "p-mac", "2026-10-03T00:00:00Z");
+        let after = thread("t-after", "p-mac", "2026-10-03T00:00:00Z");
+        let child = |id: &str, parent_id: &str, running: bool| {
+            let mut row = thread(id, "p-vps", "2026-10-03T00:00:00Z");
+            row.child = true;
+            row.delegation = true;
+            row.running = running;
+            row.parent_thread_id = Some(parent_id.to_owned());
+            row.machine_id = Some("vps".to_owned());
+            row
+        };
+        let nested = nest_children(
+            vec![parent.clone(), after.clone()],
+            vec![
+                child("c-run", "parent-1", true),
+                child("c-idle", "parent-1", false),
+                child("c-orphan", "gone", true),
+                child("t-after", "parent-1", true),
+            ],
+            None,
+        );
+        let ids: Vec<&str> = nested.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["parent-1", "c-run", "t-after"]);
+        assert_eq!(nested[1].project_id, "p-mac");
+        assert_eq!(nested[1].own_project_id.as_deref(), Some("p-vps"));
+        assert_eq!(nested[1].machine_id.as_deref(), Some("vps"));
+        let viewed = nest_children(
+            vec![parent, after],
+            vec![child("c-idle", "parent-1", false)],
+            Some("c-idle"),
+        );
+        assert_eq!(viewed.len(), 3);
+        assert_eq!(viewed[1].id, "c-idle");
     }
 
     // v1 machineMerge: remote-only identity joins the
