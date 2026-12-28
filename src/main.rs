@@ -25054,13 +25054,19 @@ mod tests {
         rt.state.features.queue_focus = None;
         rt.frame(1.0);
         let (lone_rest_x, _) = rt.find("queued-edit-b").expect("edit mounted hidden");
+        let (rest_remove_x, _) = rt.find("queued-remove-b").expect("remove mounted hidden");
+        let (rest_steer_x, _) = rt.find("queued-steer-b").expect("steer mounted hidden");
         rt.state.features.queue_focus = Some("b".to_owned());
         rt.frame(2.0);
         rt.frame(3.0);
         let (lone_focus_x, _) = rt.find("queued-edit-b").expect("edit reveals");
+        let (focus_remove_x, _) = rt.find("queued-remove-b").expect("remove reveals");
+        let (focus_steer_x, _) = rt.find("queued-steer-b").expect("steer reveals");
         assert!(
             lone_focus_x < lone_rest_x - 20.0,
-            "lone row reveals on focus only: {lone_rest_x} -> {lone_focus_x} hover={:?} focus={:?}",
+            "lone row reveals on focus only: edit {lone_rest_x} -> {lone_focus_x} \
+             remove {rest_remove_x} -> {focus_remove_x} steer {rest_steer_x} -> {focus_steer_x} \
+             hover={:?} focus={:?}",
             rt.state.features.queue_hover,
             rt.state.features.queue_focus
         );
