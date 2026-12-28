@@ -13425,6 +13425,10 @@ fn quota_edit(at: usize) -> fn(&mut State) -> &mut TextEdit {
 /// 382x256 in the sheet): styled PTY rows + cursor,
 /// click/autofocus keys and paste go to the program.
 /// Root chords yield while it holds focus.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "host reduced-motion flag from the view's Cx; an enum would only rename it"
+)]
 fn account_terminal_el(s: &State, t: Tokens, reduced_motion: bool) -> El {
     // Same v1 terminal metrics as the pane: 11.667px
     // weight 300, one glyph per 7px cell.
@@ -13693,6 +13697,10 @@ fn account_problem_details(detail: &str, open: settings::On, key: &str, t: Token
     col
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "host reduced-motion flag from the view's Cx; an enum would only rename it"
+)]
 fn account_sheet_overlay(s: &State, t: Tokens, reduced_motion: bool) -> Option<El> {
     let sheet = s.features.account_sheet.as_ref()?;
     let kind = sheet.kind.clone().unwrap_or_default();

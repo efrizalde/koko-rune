@@ -11602,6 +11602,10 @@ pub(crate) fn terminal_cursor_el(
 /// 36, mono 12/16.2 lines, live kokod PTY sessions
 /// (`crate::terminal`) — create/input/resize/close/output,
 /// seeded scene unchanged.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "host reduced-motion flag from the view's Cx; an enum would only rename it"
+)]
 pub fn terminal_view(s: &State, t: Tokens, reduced_motion: bool) -> El {
     let term = &s.rest.term;
     let mut strip = row()
