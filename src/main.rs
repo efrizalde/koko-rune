@@ -20887,16 +20887,16 @@ fn seed_usage_profile(s: &mut State, mode: Mode) {
         let weight = u64::try_from(i + 2).unwrap_or(0);
         timeline.push(row(
             &day[..10],
-            18 + weight * 4,
-            420_000 + weight * 90_000,
-            54_000 + weight * 11_000,
+            9 + weight * 2,
+            210_000 + weight * 45_000,
+            27_000 + weight * 5_500,
             Some("claude-code"),
         ));
         timeline.push(row(
             &day[..10],
-            11 + weight * 3,
-            260_000 + weight * 60_000,
-            36_000 + weight * 8_000,
+            6 + weight,
+            130_000 + weight * 30_000,
+            18_000 + weight * 4_000,
             Some("codex"),
         ));
     }
