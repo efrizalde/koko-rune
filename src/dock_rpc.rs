@@ -724,6 +724,65 @@ pub enum ReasonTone {
     Info,
 }
 
+/// Merge-readiness group (v1 `readinessGroup`); merged/closed
+/// pull requests have none and sort last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    /// Conflicts, failing checks, changes requested, behind.
+    NeedsAttention,
+    /// Waiting on reviewers.
+    AwaitingReview,
+    /// Approved, or clean with no decision required.
+    Approved,
+    /// Draft.
+    Draft,
+}
+
+/// How the linked pull requests are ordered (v1 `LinkedSort`);
+/// `Updated` is the daemon's order and the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LinkedSort {
+    /// Recently updated (daemon order, stacks pulled together).
+    #[default]
+    Updated,
+    /// Merge readiness.
+    Readiness,
+    /// Blocked on me.
+    Blocked,
+    /// Number, ascending.
+    Number,
+}
+
+/// v1 `LINKED_SORTS`, menu order.
+pub const LINKED_SORTS: [LinkedSort; 4] = [
+    LinkedSort::Updated,
+    LinkedSort::Readiness,
+    LinkedSort::Blocked,
+    LinkedSort::Number,
+];
+
+impl LinkedSort {
+    /// Menu label (v1 `LINKED_SORTS`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Updated => "Recently updated",
+            Self::Readiness => "Merge readiness",
+            Self::Blocked => "Blocked on me",
+            Self::Number => "Number",
+        }
+    }
+
+    /// Test-id suffix (v1 `dock-links-sort-{value}`).
+    pub fn value(self) -> &'static str {
+        match self {
+            Self::Updated => "updated",
+            Self::Readiness => "readiness",
+            Self::Blocked => "blocked",
+            Self::Number => "number",
+        }
+    }
+}
+
 /// One pull-request row, reason folded at parse time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRow {
@@ -733,10 +792,20 @@ pub struct PullRow {
     pub title: String,
     /// Web URL.
     pub url: String,
+    /// Group member path, when the project is a group.
+    pub repo: Option<String>,
+    /// Head branch (stack key, search).
+    pub head: String,
+    /// Base branch (stack key).
+    pub base: String,
+    /// Author login (search).
+    pub author: String,
     /// v1 `rowReason` label ("Needs review", "2 failing", …).
     pub reason: String,
     /// Reason tone for glyph/colour.
     pub tone: ReasonTone,
+    /// v1 `readinessGroup`, folded at parse time.
+    pub readiness: Option<Readiness>,
     /// Added lines, when reported.
     pub additions: Option<u64>,
     /// Deleted lines, when reported.
@@ -750,6 +819,10 @@ pub struct IssueRow {
     pub number: u64,
     /// Title.
     pub title: String,
+    /// Group member path, when the project is a group.
+    pub repo: Option<String>,
+    /// Author login (search).
+    pub author: String,
     /// Label names (first two paint).
     pub labels: Vec<String>,
     /// PR numbers that close it.
@@ -2661,6 +2734,184 @@ pub fn pull_reason(pr: &Value) -> (String, ReasonTone) {
     ("Open".into(), ReasonTone::Neutral)
 }
 
+/// v1 `readinessGroup` (pullRequests.ts): merged/closed none,
+/// draft, danger reason or Behind needs attention, approved or
+/// clean-with-no-decision approved, else awaiting review.
+pub fn readiness_group(pr: &Value) -> Option<Readiness> {
+    let state = str_field(pr, "state").to_uppercase();
+    if state == "MERGED" || state == "CLOSED" {
+        return None;
+    }
+    if bool_field(pr, "is_draft") {
+        return Some(Readiness::Draft);
+    }
+    let (label, tone) = pull_reason(pr);
+    if tone == ReasonTone::Danger || label == "Behind" {
+        return Some(Readiness::NeedsAttention);
+    }
+    let decision = str_field(pr, "review_decision").to_uppercase();
+    let mss = str_field(pr, "merge_state_status").to_uppercase();
+    if decision == "APPROVED"
+        || (decision.is_empty() && matches!(mss.as_str(), "CLEAN" | "HAS_HOOKS"))
+    {
+        return Some(Readiness::Approved);
+    }
+    Some(Readiness::AwaitingReview)
+}
+
+/// v1 `sortLinkedPulls` (linkedItemsModel.ts): a stack (one pull
+/// request based on another's head branch, same repository)
+/// moves as one block in every order, base first inside the
+/// block; a block takes its most urgent member's place, or its
+/// lowest number under `Number`. `Updated` keeps the given
+/// order apart from pulling a scattered stack back together at
+/// its first member. Returns indices into `pulls`.
+pub fn sort_linked_pulls(pulls: &[PullRow], sort: LinkedSort) -> Vec<usize> {
+    use std::collections::{HashMap, HashSet};
+    let mut parent: Vec<usize> = (0..pulls.len()).collect();
+    fn find(parent: &mut [usize], i: usize) -> usize {
+        if parent[i] == i {
+            i
+        } else {
+            parent[i] = find(parent, parent[i]);
+            parent[i]
+        }
+    }
+    let stack_key =
+        |repo: &Option<String>, branch: &str| format!("{}:{branch}", repo.as_deref().unwrap_or(""));
+    let mut by_head: HashMap<String, usize> = HashMap::new();
+    for (i, pull) in pulls.iter().enumerate() {
+        by_head
+            .entry(stack_key(&pull.repo, &pull.head))
+            .or_insert(i);
+    }
+    let below = |i: usize| {
+        by_head
+            .get(&stack_key(&pulls[i].repo, &pulls[i].base))
+            .copied()
+            .filter(|&b| b != i)
+    };
+    for i in 0..pulls.len() {
+        if let Some(b) = below(i) {
+            let (ri, rb) = (find(&mut parent, i), find(&mut parent, b));
+            parent[ri] = rb;
+        }
+    }
+    // Depth in the stack; a cycle stops at the revisit.
+    let depth: Vec<usize> = (0..pulls.len())
+        .map(|i| {
+            let (mut d, mut at) = (0, i);
+            let mut seen = HashSet::from([i]);
+            while let Some(b) = below(at) {
+                if !seen.insert(b) {
+                    break;
+                }
+                at = b;
+                d += 1;
+            }
+            d
+        })
+        .collect();
+    let mut blocks: Vec<Vec<usize>> = Vec::new();
+    let mut block_of: HashMap<usize, usize> = HashMap::new();
+    for i in 0..pulls.len() {
+        let root = find(&mut parent, i);
+        match block_of.get(&root) {
+            Some(&at) => blocks[at].push(i),
+            None => {
+                block_of.insert(root, blocks.len());
+                blocks.push(vec![i]);
+            }
+        }
+    }
+    for block in &mut blocks {
+        block.sort_by_key(|&i| (depth[i], i));
+    }
+    // Readiness: needs attention, awaiting, approved, draft.
+    // Blocked: fix first, then merge what is ready, then what
+    // waits on others. Merged/closed last either way.
+    let rank = |pull: &PullRow| -> usize {
+        match (sort, pull.readiness) {
+            (_, None) => 4,
+            (_, Some(Readiness::NeedsAttention)) => 0,
+            (LinkedSort::Blocked, Some(Readiness::Approved)) => 1,
+            (LinkedSort::Blocked, Some(Readiness::AwaitingReview)) => 2,
+            (_, Some(Readiness::AwaitingReview)) => 1,
+            (_, Some(Readiness::Approved)) => 2,
+            (_, Some(Readiness::Draft)) => 3,
+        }
+    };
+    let key = |block: &[usize]| -> (usize, usize) {
+        let first = block.iter().copied().min().unwrap_or(0);
+        match sort {
+            LinkedSort::Number => (
+                block
+                    .iter()
+                    .map(|&i| usize::try_from(pulls[i].number).unwrap_or(usize::MAX))
+                    .min()
+                    .unwrap_or(0),
+                first,
+            ),
+            LinkedSort::Updated => (first, 0),
+            _ => (
+                block.iter().map(|&i| rank(&pulls[i])).min().unwrap_or(4),
+                first,
+            ),
+        }
+    };
+    let mut keyed: Vec<((usize, usize), Vec<usize>)> = blocks
+        .into_iter()
+        .map(|block| (key(&block), block))
+        .collect();
+    keyed.sort_by_key(|(k, _)| *k);
+    keyed.into_iter().flat_map(|(_, block)| block).collect()
+}
+
+/// v1 `matchingLinkedItems` for one pull request; `query` is
+/// trimmed and lowercased. `#12`/`!12` match the number exactly;
+/// otherwise title, number, author, or head branch. (v1 also
+/// matches the group member's display name; the dock does not
+/// carry member names yet.)
+pub fn pull_matches(pull: &PullRow, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if let Some(number) = exact_ref(query) {
+        return pull.number == number;
+    }
+    pull.title.to_lowercase().contains(query)
+        || pull.number.to_string().contains(query)
+        || pull.author.to_lowercase().contains(query)
+        || pull.head.to_lowercase().contains(query)
+}
+
+/// v1 `matchingLinkedItems` for one issue: as pulls, with label
+/// names in place of the head branch.
+pub fn issue_matches(issue: &IssueRow, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if let Some(number) = exact_ref(query) {
+        return issue.number == number;
+    }
+    issue.title.to_lowercase().contains(query)
+        || issue.number.to_string().contains(query)
+        || issue.author.to_lowercase().contains(query)
+        || issue
+            .labels
+            .iter()
+            .any(|label| label.to_lowercase().contains(query))
+}
+
+/// v1 `/^[#!]\d+$/` exact-reference query.
+fn exact_ref(query: &str) -> Option<u64> {
+    let digits = query.strip_prefix(['#', '!'])?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 fn parse_failures(result: &Value) -> Vec<String> {
     result
         .get("repos")
@@ -2692,8 +2943,13 @@ pub fn parse_pulls(result: &Value) -> LinksData {
                         number,
                         title: str_field(row, "title").to_owned(),
                         url: str_field(row, "url").to_owned(),
+                        repo: opt_str(row, "repo"),
+                        head: str_field(row, "head").to_owned(),
+                        base: str_field(row, "base").to_owned(),
+                        author: str_field(row, "author").to_owned(),
                         reason,
                         tone,
+                        readiness: readiness_group(row),
                         additions: row.get("additions").and_then(Value::as_u64),
                         deletions: row.get("deletions").and_then(Value::as_u64),
                     })
@@ -2736,6 +2992,8 @@ pub fn parse_issues(result: &Value) -> LinksData {
                     Some(IssueRow {
                         number,
                         title: str_field(row, "title").to_owned(),
+                        repo: opt_str(row, "repo"),
+                        author: str_field(row, "author").to_owned(),
                         labels,
                         linked,
                     })
@@ -3453,6 +3711,109 @@ mod tests {
         }));
         assert_eq!(links.pulls[0].additions, Some(193));
         assert_eq!(links.failures, ["api: gh failed"], "skipped repos quiet");
+    }
+
+    /// Mirrors v1 `linkedItemsModel.test.ts` sort/search cases
+    /// (a29d4c6): mixed states with #12 stacked on #11.
+    #[test]
+    fn linked_sort_and_search_match_v1() {
+        let pr = |number: u64, over: Value| {
+            let mut row = json!({"number": number, "title": format!("Pull {number}"),
+                "url": "", "state": "OPEN", "author": "ada",
+                "head": format!("feat/{number}"), "base": "main", "is_draft": false});
+            for (key, value) in over.as_object().unwrap() {
+                row[key] = value.clone();
+            }
+            row
+        };
+        let pulls = parse_pulls(&json!({"pull_requests": [
+            pr(10, json!({"review_decision": "REVIEW_REQUIRED",
+                          "merge_state_status": "BLOCKED"})),
+            pr(11, json!({"review_decision": "APPROVED",
+                          "merge_state_status": "CLEAN"})),
+            pr(13, json!({"is_draft": true, "merge_state_status": "DRAFT"})),
+            pr(12, json!({"base": "feat/11", "checks_summary":
+                          {"total": 3, "passed": 1, "failed": 2,
+                           "pending": 0, "skipped": 0}})),
+            pr(14, json!({"state": "MERGED"})),
+            pr(9, json!({"mergeable": "CONFLICTING",
+                         "merge_state_status": "DIRTY"})),
+        ]}))
+        .pulls;
+        let numbers = |sort| {
+            sort_linked_pulls(&pulls, sort)
+                .iter()
+                .map(|&i| pulls[i].number)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(numbers(LinkedSort::Updated), [10, 11, 12, 13, 14, 9]);
+        // The stack takes its most urgent member's place (#12),
+        // so #11 rides with it ahead of awaiting review.
+        assert_eq!(numbers(LinkedSort::Readiness), [11, 12, 9, 10, 13, 14]);
+        assert_eq!(numbers(LinkedSort::Blocked), [11, 12, 9, 10, 13, 14]);
+        assert_eq!(numbers(LinkedSort::Number), [9, 10, 11, 12, 13, 14]);
+
+        let pair = parse_pulls(&json!({"pull_requests": [
+            pr(20, json!({"review_decision": "REVIEW_REQUIRED",
+                          "merge_state_status": "BLOCKED"})),
+            pr(21, json!({"review_decision": "APPROVED",
+                          "merge_state_status": "CLEAN"})),
+        ]}))
+        .pulls;
+        let pair_numbers = |sort| {
+            sort_linked_pulls(&pair, sort)
+                .iter()
+                .map(|&i| pair[i].number)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pair_numbers(LinkedSort::Readiness), [20, 21]);
+        assert_eq!(pair_numbers(LinkedSort::Blocked), [21, 20]);
+
+        // A scattered stack stays together in stack order under
+        // every sort; the same head name in another repository
+        // is not a stack.
+        let scattered = parse_pulls(&json!({"pull_requests": [
+            pr(31, json!({"base": "feat/30"})),
+            pr(40, json!({"is_draft": true})),
+            pr(30, json!({})),
+            pr(32, json!({"base": "feat/31"})),
+        ]}))
+        .pulls;
+        for sort in LINKED_SORTS {
+            let out: Vec<u64> = sort_linked_pulls(&scattered, sort)
+                .iter()
+                .map(|&i| scattered[i].number)
+                .collect();
+            let stack: Vec<u64> = out.iter().copied().filter(|n| *n != 40).collect();
+            assert_eq!(stack, [30, 31, 32], "{sort:?}");
+        }
+        let cross = parse_pulls(&json!({"pull_requests": [
+            pr(50, json!({"repo": "api", "head": "feat/x"})),
+            pr(51, json!({"repo": "ui", "base": "feat/x"})),
+            pr(52, json!({"repo": "api", "is_draft": true})),
+        ]}))
+        .pulls;
+        let cross_numbers: Vec<u64> = sort_linked_pulls(&cross, LinkedSort::Readiness)
+            .iter()
+            .map(|&i| cross[i].number)
+            .collect();
+        assert_eq!(cross_numbers, [50, 51, 52]);
+
+        // Search: exact refs, branch, author; issue labels.
+        let pull = &pulls[1];
+        assert!(pull_matches(pull, "#11"));
+        assert!(!pull_matches(pull, "#1"), "exact ref, not substring");
+        assert!(pull_matches(pull, "feat/11"));
+        assert!(pull_matches(pull, "ada"));
+        assert!(!pull_matches(pull, "feat/12"));
+        let issues = parse_issues(&json!({"issues": [
+            {"number": 7, "repo": "api", "title": "Login hangs",
+             "author": "ada", "labels": [{"name": "bug"}]},
+        ]}))
+        .issues;
+        assert!(issue_matches(&issues[0], "!7"));
+        assert!(issue_matches(&issues[0], "bug"));
+        assert!(!issue_matches(&issues[0], "#8"));
     }
 
     #[test]
