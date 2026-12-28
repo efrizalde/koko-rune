@@ -4523,19 +4523,186 @@ pub fn queue_hold_label(reason: &str) -> &'static str {
     }
 }
 
-/// Row preview (v1 `queuedPreview`, prompt arm): words
-/// with mention labels as the detail (d80a6a2), else part
-/// labels, else Image/N images, else the generic line.
-/// Returns (text, detail, image_count, images_only).
-/// Structured update/result messages paint their text
-/// parts here; the structured summary is owed.
-pub fn queued_preview(message_json: &str) -> (String, Option<String>, usize, bool) {
+/// One plain line of markdown (v1 `plainLine`): first
+/// non-fence line, links/images read as their text,
+/// leading markers and emphasis stripped, capped at
+/// `limit` chars (v1 counts graphemes; identical for
+/// the BMP text a queue body carries) at a word edge
+/// past 65% of the cap.
+fn plain_line(text: &str, limit: usize) -> String {
+    let source: String = text.chars().take(2048).collect();
+    let first = source
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("```"))
+        .unwrap_or("");
+    // `![alt](url)` / `[text](url)` read as their text.
+    let mut linked = String::new();
+    let mut rest = first;
+    loop {
+        let Some(open) = rest.find('[') else {
+            linked.push_str(rest);
+            break;
+        };
+        let Some(close) = rest[open..].find("](") else {
+            linked.push_str(rest);
+            break;
+        };
+        let after = &rest[open + close + 2..];
+        let Some(end) = after.find(')') else {
+            linked.push_str(rest);
+            break;
+        };
+        linked.push_str(rest[..open].trim_end_matches('!'));
+        linked.push_str(&rest[open + 1..open + close]);
+        rest = &after[end + 1..];
+    }
+    let stripped = linked.trim_start_matches(['#', '>', '-', '*', '+', ' ']);
+    let plain = stripped
+        .replace(['*', '`', '~'], "")
+        .split_whitespace()
+        .map(|word| word.trim_matches('_'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if plain.chars().count() <= limit {
+        return plain;
+    }
+    let prefix: String = plain.chars().take(limit).collect();
+    let cut = match prefix.rfind(' ') {
+        Some(space) if prefix[..space].chars().count() as f64 > limit as f64 * 0.65 => {
+            &prefix[..space]
+        }
+        _ => prefix.as_str(),
+    };
+    format!("{}\u{2026}", cut.trim_end())
+}
+
+/// A file path for a one-line row (v1 `fileLabel`):
+/// short paths read whole; a long one keeps its folder
+/// and file name, since end truncation would cut the
+/// name that tells rows apart.
+fn queued_file_label(path: &str) -> String {
+    if path.chars().count() <= 32 {
+        return format!("@{path}");
+    }
+    let segments: Vec<&str> = path.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return format!("@\u{2026}/{path}");
+    }
+    let tail = segments[segments.len().saturating_sub(2)..].join("/");
+    if tail.chars().count() <= 30 {
+        format!("@\u{2026}/{tail}")
+    } else {
+        format!("@\u{2026}/{}", segments.last().copied().unwrap_or(path))
+    }
+}
+
+/// Row preview (v1 `queuedPreview`): a structured
+/// update (relayed thread message, delegated-results
+/// batch, Koko's own system row) reads from its parts
+/// (`Question from Review sign-in`, `Results from 2
+/// agents`); a prompt shows its words with mention
+/// labels as the detail, else part labels, else
+/// Image/N images, else the generic line. Returns
+/// (text, detail, image_count, images_only, update).
+pub fn queued_preview(message_json: &str) -> (String, Option<String>, usize, bool, bool) {
     let value: Value = serde_json::from_str(message_json).unwrap_or(Value::Null);
     let parts = value
         .get("parts")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let image_count = parts
+        .iter()
+        .filter(|part| match part.get("type").and_then(Value::as_str) {
+            Some("image") => true,
+            Some("attachment") => part
+                .get("media_type")
+                .and_then(Value::as_str)
+                .is_some_and(|media| media.starts_with("image/")),
+            _ => false,
+        })
+        .count();
+    // Structured arm first (v1 `structuredMessageSummary`
+    // + detail): the row names who/what it is, never the
+    // raw body words the message also carries.
+    let part_of = |kind: &str| {
+        parts
+            .iter()
+            .find(|part| part.get("type").and_then(Value::as_str) == Some(kind))
+    };
+    if let Some(inbound) = part_of("thread_message") {
+        let purpose = match inbound.get("purpose").and_then(Value::as_str) {
+            Some("task") => "Task",
+            Some("question") => "Question",
+            Some("reply") => "Reply",
+            Some("warning") => "Warning",
+            _ => "Message",
+        };
+        // `from_thread_id` absent: Koko itself sent it.
+        let sender = match inbound.get("from_thread_id").and_then(Value::as_str) {
+            None | Some("") => "Koko".to_owned(),
+            Some(_) => {
+                let title = inbound
+                    .get("from_title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if title.is_empty() {
+                    "Another thread".to_owned()
+                } else {
+                    title.to_owned()
+                }
+            }
+        };
+        let detail = plain_line(
+            inbound.get("body").and_then(Value::as_str).unwrap_or(""),
+            200,
+        );
+        return (
+            format!("{purpose} from {sender}"),
+            (!detail.is_empty()).then_some(detail),
+            image_count,
+            false,
+            true,
+        );
+    }
+    if let Some(results) = part_of("agent_results") {
+        let items = results
+            .get("items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let detail = items
+            .iter()
+            .map(|item| item.get("title").and_then(Value::as_str).unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return (
+            if items.len() == 1 {
+                "Result from 1 agent".to_owned()
+            } else {
+                format!("Results from {} agents", items.len())
+            },
+            (!detail.is_empty()).then_some(detail),
+            image_count,
+            false,
+            true,
+        );
+    }
+    if let Some(system) = part_of("system_row") {
+        return (
+            system
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            None,
+            image_count,
+            false,
+            true,
+        );
+    }
     let mut images = 0_usize;
     let mut words: Vec<&str> = Vec::new();
     let mut labels: Vec<String> = Vec::new();
@@ -4557,7 +4724,7 @@ pub fn queued_preview(message_json: &str) -> (String, Option<String>, usize, boo
             }
             "file_mention" => {
                 if let Some(path) = part.get("path").and_then(Value::as_str) {
-                    labels.push(format!("@{path}"));
+                    labels.push(queued_file_label(path));
                 }
             }
             "skill" => {
@@ -4591,10 +4758,10 @@ pub fn queued_preview(message_json: &str) -> (String, Option<String>, usize, boo
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if !text.is_empty() {
         let detail = (!labels.is_empty()).then(|| labels.join(" "));
-        return (text, detail, images, false);
+        return (text, detail, images, false, false);
     }
     if !labels.is_empty() {
-        return (labels.join(" "), None, images, false);
+        return (labels.join(" "), None, images, false, false);
     }
     if images > 0 {
         return (
@@ -4606,9 +4773,10 @@ pub fn queued_preview(message_json: &str) -> (String, Option<String>, usize, boo
             None,
             images,
             true,
+            false,
         );
     }
-    ("Queued follow-up".to_owned(), None, 0, false)
+    ("Queued follow-up".to_owned(), None, 0, false, false)
 }
 
 /// Parts of a queued message JSON (empty when the
@@ -8773,14 +8941,29 @@ impl Features {
                 self.queue_requested = false;
                 None
             }
-            (
-                Call::QueueRemove { .. }
-                | Call::QueueSetPaused { .. }
-                | Call::QueueResume { .. }
-                | Call::QueueUpdate { .. },
-                Err(reason),
-            ) => {
-                self.queue_error = Some(format!("Queue update failed. {reason}"));
+            // Each refusal names its own action (v1
+            // `reportError` per handler in QueuedRow /
+            // the hold row), never a generic queue line.
+            (Call::QueueRemove { .. }, Err(reason)) => {
+                self.queue_error = Some(format!("Unable to remove follow-up. {reason}"));
+                self.queue_requested = false;
+                None
+            }
+            (Call::QueueSetPaused { paused, .. }, Err(reason)) => {
+                self.queue_error = Some(format!(
+                    "Unable to {} follow-up. {reason}",
+                    if *paused { "pause" } else { "resume" }
+                ));
+                self.queue_requested = false;
+                None
+            }
+            (Call::QueueResume { .. }, Err(reason)) => {
+                self.queue_error = Some(format!("Unable to resume the queued messages. {reason}"));
+                self.queue_requested = false;
+                None
+            }
+            (Call::QueueUpdate { .. }, Err(reason)) => {
+                self.queue_error = Some(format!("Unable to edit follow-up. {reason}"));
                 self.queue_requested = false;
                 None
             }
@@ -10121,11 +10304,11 @@ mod tests {
         assert_eq!(queue_hold_label("stopped"), "Paused \u{b7} turn stopped");
         assert_eq!(
             queued_preview(&rows[0].message),
-            ("first follow-up".to_owned(), None, 0, false)
+            ("first follow-up".to_owned(), None, 0, false, false)
         );
         assert_eq!(
             queued_preview(&rows[1].message),
-            ("Image".to_owned(), None, 1, true)
+            ("Image".to_owned(), None, 1, true, false)
         );
         // Thumbnail source: first inline image only;
         // image attachments have no bytes to paint.
@@ -10157,9 +10340,114 @@ mod tests {
                 "review this".to_owned(),
                 Some("@Claude Opus $review @src/a.ts @Sign-in fix #42 Tray labels".to_owned()),
                 0,
+                false,
                 false
             )
         );
+        // Structured updates read from their parts, never
+        // the raw words riding along (v1 queuedPreview):
+        // relayed question, results batch, system row,
+        // Koko-sent and untitled senders.
+        let inbound = json!({ "parts": [
+            { "type": "text", "text": "raw body words" },
+            { "type": "thread_message", "purpose": "question",
+              "from_thread_id": "t9", "from_title": "Review sign-in",
+              "body": "\n# **Can** [this](https://x) wait?\nsecond line" },
+        ] });
+        assert_eq!(
+            queued_preview(&inbound.to_string()),
+            (
+                "Question from Review sign-in".to_owned(),
+                Some("Can this wait?".to_owned()),
+                0,
+                false,
+                true
+            )
+        );
+        let koko_sent = json!({ "parts": [
+            { "type": "thread_message", "purpose": "warning", "body": "heads_up" },
+        ] });
+        assert_eq!(
+            queued_preview(&koko_sent.to_string()).0,
+            "Warning from Koko"
+        );
+        assert_eq!(
+            queued_preview(&koko_sent.to_string()).1.as_deref(),
+            Some("heads_up")
+        );
+        let results = json!({ "parts": [
+            { "type": "agent_results", "items": [
+                { "title": "Audit" }, { "title": "Fix" } ] },
+            { "type": "image", "media_type": "image/png", "data": "x" },
+        ] });
+        assert_eq!(
+            queued_preview(&results.to_string()),
+            (
+                "Results from 2 agents".to_owned(),
+                Some("Audit, Fix".to_owned()),
+                1,
+                false,
+                true
+            )
+        );
+        let one = json!({ "parts": [
+            { "type": "agent_results", "items": [{ "title": "Audit" }] },
+        ] });
+        assert_eq!(queued_preview(&one.to_string()).0, "Result from 1 agent");
+        let system = json!({ "parts": [
+            { "type": "system_row", "text": "Setup started" },
+        ] });
+        assert_eq!(
+            queued_preview(&system.to_string()),
+            ("Setup started".to_owned(), None, 0, false, true)
+        );
+        // Long file mentions keep folder + name (fileLabel).
+        let long_path = json!({ "parts": [
+            { "type": "text", "text": "see" },
+            { "type": "file_mention",
+              "path": "apps/gpuix/src/requests/ComposerTray.tsx" },
+        ] });
+        assert_eq!(
+            queued_preview(&long_path.to_string()).1.as_deref(),
+            Some("@\u{2026}/requests/ComposerTray.tsx")
+        );
+        // Refusals name their own action (v1 reportError).
+        let mut f = Features::default();
+        for (call, words) in [
+            (
+                Call::QueueRemove {
+                    thread_id: "t1".to_owned(),
+                    id: "a".to_owned(),
+                },
+                "Unable to remove follow-up. no",
+            ),
+            (
+                Call::QueueSetPaused {
+                    thread_id: "t1".to_owned(),
+                    id: "a".to_owned(),
+                    paused: true,
+                },
+                "Unable to pause follow-up. no",
+            ),
+            (
+                Call::QueueSetPaused {
+                    thread_id: "t1".to_owned(),
+                    id: "a".to_owned(),
+                    paused: false,
+                },
+                "Unable to resume follow-up. no",
+            ),
+            (
+                Call::QueueResume {
+                    thread_id: "t1".to_owned(),
+                    turn_id: "turn9".to_owned(),
+                },
+                "Unable to resume the queued messages. no",
+            ),
+        ] {
+            f.apply(&call, Err("no".to_owned()), &NotifyPrefs::default());
+            assert_eq!(f.queue_error.as_deref(), Some(words));
+        }
         assert_eq!(
             queued_draft(&rows[0].message).map(|d| d.text).as_deref(),
             Some("first  follow-up")

@@ -655,6 +655,9 @@ glyphs! {
     STEER_Q = r#"<path d="M5 19v-6a4 4 0 0 1 4-4h9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="m13.5 4.5 4.5 4.5-4.5 4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#;
     // v1 Line set attachment-01 (composer `paperclip`).
     PAPERCLIP_Q = r#"<path d="M9.25 13.5 L17.25 5.5 A2.12 2.12 0 0 1 20.25 8.5 L10.25 18.5 A4.24 4.24 0 0 1 4.25 12.5 L12.25 4.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    // v1 Line set compass (composer `workflow`): a
+    // structured update row's glyph, not the clock.
+    WORKFLOW_Q = r#"<path d="M21.5 12 A9.5 9.5 0 1 1 2.5 12 A9.5 9.5 0 1 1 21.5 12 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 8 L14 14 L8 16 L10 10 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#;
     // Interaction modes (#111): v1 list-todo / bug-01.
     PLAN_MODE = r#"<path d="m3.5 6 1.8 1.8L9 4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 6.5H21M12.5 12H21M12.5 17.5H21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="m3.5 11.5 1.8 1.8L9 9.5M3.5 17l1.8 1.8L9 15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     DEBUG_MODE = r#"<path d="M8 8a4 4 0 0 1 8 0v7a4 4 0 0 1-8 0Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M12 8v11M8 12H4.5M20 12h-3.5M8.5 6 5.5 3.5M15.5 6l3-2.5M8 17.5l-3.5 2M16 17.5l3.5 2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
@@ -9903,6 +9906,26 @@ fn queued_thumb(item: &features::QueuedItem) -> Option<Pixels> {
     decoded
 }
 
+/// A queued action's tip line (v1 `Tip`): the label,
+/// plus the command's chord caps when this is the row
+/// that chord acts on (edit-newest on the last row,
+/// send-oldest on the first) and a chord is bound.
+/// Rune help is plain text, so caps ride the line
+/// after a middot instead of v1's key-cap chips.
+fn queued_tip(s: &State, label_text: &str, command_id: &str, on_row: bool) -> String {
+    if !on_row {
+        return label_text.to_owned();
+    }
+    let chord = keybindings::COMMANDS
+        .iter()
+        .find(|command| command.id == command_id)
+        .and_then(|command| s.settings.keybindings.chord(command));
+    match chord {
+        Some(chord) => format!("{label_text} \u{b7} {}", chord.label()),
+        None => label_text.to_owned(),
+    }
+}
+
 /// One queued row; see `queued_tray` for the reveal rule.
 fn queued_row(
     s: &State,
@@ -9915,7 +9938,7 @@ fn queued_row(
 ) -> El {
     let steerable = steerable == Steer::Yes;
     let f = &s.features;
-    let (text, detail, image_count, images_only) = features::queued_preview(&item.message);
+    let (text, detail, image_count, images_only, update) = features::queued_preview(&item.message);
     let can_up = at > 0;
     let can_down = at + 1 < count;
     let row_steer = steerable && !item.paused;
@@ -9927,6 +9950,7 @@ fn queued_row(
     let id = item.id.clone();
     let btn = |key: String,
                label_text: &str,
+               tip: String,
                glyph: &'static Icon,
                glyph_size: f32,
                disabled: bool,
@@ -9937,6 +9961,12 @@ fn queued_row(
             .key(key)
             .role("button")
             .label(label_text.to_owned())
+            // v1 QueueButton wraps every action in a Tip
+            // (label, or the Steer wording; shortcut caps
+            // on the row the chord acts on). Rune help is
+            // one plain line, so caps ride the line.
+            .help(tip)
+            .help_side(rune::Side::Top)
             .size(24.0, 24.0)
             // v1 kit IconButton sm: 24px, RADIUS.sm 8.
             .radius(8.0)
@@ -9961,6 +9991,7 @@ fn queued_row(
         actions = actions.child(btn(
             format!("queued-move-up-{id}"),
             "Move follow-up up",
+            "Move follow-up up".to_owned(),
             &CHEV_U,
             12.0,
             !can_up,
@@ -9972,6 +10003,7 @@ fn queued_row(
         actions = actions.child(btn(
             format!("queued-move-down-{id}"),
             "Move follow-up down",
+            "Move follow-up down".to_owned(),
             &CHEV_D,
             12.0,
             !can_down,
@@ -9985,6 +10017,7 @@ fn queued_row(
         actions = actions.child(btn(
             format!("queued-edit-{id}"),
             "Edit queued message",
+            queued_tip(s, "Edit queued message", "edit-newest-queued", !can_down),
             &PENCIL_Q,
             13.0,
             false,
@@ -10014,6 +10047,7 @@ fn queued_row(
         actions = actions.child(btn(
             format!("queued-merge-{id}"),
             "Merge with previous follow-up",
+            "Merge with previous follow-up".to_owned(),
             &BRANCH,
             13.0,
             false,
@@ -10051,6 +10085,11 @@ fn queued_row(
             } else {
                 "Pause follow-up"
             },
+            if paused {
+                "Resume follow-up".to_owned()
+            } else {
+                "Pause follow-up".to_owned()
+            },
             if paused { &PLAY_Q } else { &PAUSE_Q },
             13.0,
             false,
@@ -10073,6 +10112,7 @@ fn queued_row(
         actions = actions.child(btn(
             format!("queued-remove-{id}"),
             "Remove queued follow-up",
+            "Remove queued follow-up".to_owned(),
             &X,
             12.0,
             false,
@@ -10098,6 +10138,13 @@ fn queued_row(
                 .key(format!("queued-steer-{id}"))
                 .role("button")
                 .label("Steer now".to_owned())
+                .help(queued_tip(
+                    s,
+                    "Send to the running turn",
+                    "send-oldest-queued",
+                    !can_up,
+                ))
+                .help_side(rune::Side::Top)
                 .h(24.0)
                 .items_center()
                 .gap(4.0)
@@ -10149,7 +10196,7 @@ fn queued_row(
         _ => el()
             .size(16.0, 16.0)
             .center()
-            .child(icon(&CLOCK_Q, 14.0).color(t.dim(0.5))),
+            .child(icon(if update { &WORKFLOW_Q } else { &CLOCK_Q }, 14.0).color(t.dim(0.5))),
     };
     let hover_id = id.clone();
     let key_id = id.clone();
@@ -10208,7 +10255,15 @@ fn queued_row(
     // Mention labels hold their place so the words truncate
     // first; pause/blocked state is its own meta (d80a6a2).
     if let Some(detail) = &detail {
-        row_ = row_.child(label(detail, 13.0, 400.0, t.dim(0.55)).shrink().truncate());
+        // v1 Meta ink 0.42: a prompt's mention labels
+        // hold their place (words truncate first); an
+        // update's detail, or one beside pause/blocked
+        // state, always gives way.
+        let mut meta = label(detail, 13.0, 400.0, t.dim(0.42)).truncate();
+        if update || item.paused || item.blocked_reason.is_some() {
+            meta = meta.shrink();
+        }
+        row_ = row_.child(meta);
     }
     if item.paused {
         row_ = row_.child(label("Paused", 13.0, 400.0, Color::srgb(0x00B7_791F)));
@@ -10220,7 +10275,7 @@ fn queued_row(
         );
     } else if let Some(note) = pal_note {
         // Why this Pal message waits instead of joining.
-        row_ = row_.child(label(note, 13.0, 400.0, t.dim(0.55)).shrink().truncate());
+        row_ = row_.child(label(note, 13.0, 400.0, t.dim(0.42)).shrink().truncate());
     }
     // v1 Row right column: minWidth 52, padding 4/2;
     // the visible side sizes it — the trailing value
@@ -25990,6 +26045,32 @@ mod tests {
         assert_eq!(move_queued(&mut s, "b", QueueDir::Down), None);
         assert_eq!(move_queued(&mut s, "gone", QueueDir::Up), None);
         assert_eq!(s.features.outbox.len(), calls);
+    }
+
+    #[test]
+    fn queued_tip_caps_only_on_the_chords_row() {
+        // v1 Tip shortcut caps: edit-newest caps ride
+        // the last row's edit tip, send-oldest the
+        // first row's Steer tip; other rows plain.
+        let s = State::default();
+        let edit = queued_tip(&s, "Edit queued message", "edit-newest-queued", true);
+        assert!(
+            edit.starts_with("Edit queued message \u{b7} "),
+            "newest row carries caps: {edit}"
+        );
+        assert_eq!(
+            queued_tip(&s, "Edit queued message", "edit-newest-queued", false),
+            "Edit queued message"
+        );
+        let steer = queued_tip(&s, "Send to the running turn", "send-oldest-queued", true);
+        assert!(
+            steer.starts_with("Send to the running turn \u{b7} "),
+            "oldest row carries caps: {steer}"
+        );
+        assert_eq!(
+            queued_tip(&s, "Send to the running turn", "send-oldest-queued", false),
+            "Send to the running turn"
+        );
     }
 
     #[test]
