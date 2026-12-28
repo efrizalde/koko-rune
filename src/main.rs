@@ -9827,9 +9827,22 @@ fn queued_row(
             Box::new(move |s: &mut State| edit_queued(s, &qid, &message)),
         ));
     }
-    if at > 0 && f.queued_editing.as_ref().is_none_or(|edit| edit.id != *id) {
+    // v1 canMerge: the pair must be mergeable
+    // (`canMergeQueued` — same paused state, no
+    // relayed/results/system parts) and neither row
+    // is the one being edited.
+    let editing_id = f.queued_editing.as_ref().map(|edit| edit.id.as_str());
+    if at > 0
+        && features::can_merge_queued(&f.queued, id)
+        && editing_id != Some(id.as_str())
+        && editing_id != Some(f.queued[at - 1].id.as_str())
+    {
         let (tid, qid) = (thread_id.clone(), id.clone());
         let into_id = f.queued[at - 1].id.clone();
+        // When an attachment would change paragraph,
+        // the order it will send in is confirmed first
+        // (v1 `mergeConfirmation` + dialog).
+        let confirm = features::merge_confirmation(&f.queued, id).is_some();
         actions = actions.child(btn(
             format!("queued-merge-{id}"),
             "Merge with previous follow-up",
@@ -9837,11 +9850,18 @@ fn queued_row(
             13.0,
             false,
             Box::new(move |s: &mut State| {
-                s.features.outbox.push(features::Call::QueueMerge {
-                    thread_id: tid.clone(),
-                    id: qid.clone(),
-                    into_id: into_id.clone(),
-                });
+                if confirm {
+                    s.features.queue_merge_confirm = Some(features::QueueMergeConfirm {
+                        id: qid.clone(),
+                        busy: false,
+                    });
+                } else {
+                    s.features.outbox.push(features::Call::QueueMerge {
+                        thread_id: tid.clone(),
+                        id: qid.clone(),
+                        into_id: into_id.clone(),
+                    });
+                }
             }),
         ));
     }
@@ -10032,6 +10052,108 @@ fn queued_row(
             ),
         )
     }
+}
+
+/// Merge-confirmation dialog (v1 QueuedRow
+/// `queued-merge-confirm`): 430 wide, the send order
+/// numbered, Cancel beside a primary Merge; busy
+/// holds both (and Escape) while `queue.merge` is in
+/// flight, a refusal keeps it up with the tray error
+/// line naming why. The order re-reads the live queue
+/// each frame, so a row that left takes the dialog
+/// with it.
+fn queue_merge_overlay(s: &State, t: Tokens) -> Option<El> {
+    let f = &s.features;
+    let confirm = f.queue_merge_confirm.as_ref()?;
+    let order = features::merge_confirmation(&f.queued, &confirm.id)?;
+    let at = f.queued.iter().position(|q| q.id == confirm.id)?;
+    let (tid, qid, into_id) = (
+        f.queued[at].thread_id.clone(),
+        confirm.id.clone(),
+        f.queued[at - 1].id.clone(),
+    );
+    let busy = confirm.busy;
+    let mut lines = col().gap(4.0).px(16.0).py(4.0);
+    for (index, line) in order.iter().enumerate() {
+        lines = lines.child(
+            row()
+                .gap(8.0)
+                .child(label(&format!("{}.", index + 1), 13.0, 400.0, t.dim(0.42)))
+                .child(
+                    label(line, 13.0, 400.0, t.dim(0.85))
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                ),
+        );
+    }
+    let body = col()
+        .key(format!("queued-merge-confirm-{qid}"))
+        .w(430.0)
+        .radius(14.0)
+        .fill(t.content)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.18))
+        .child(
+            col()
+                .gap(4.0)
+                .px(16.0)
+                .pt(16.0)
+                .child(label("Merge these follow-ups?", 15.0, 600.0, t.text))
+                .child(
+                    label(
+                        "Editing the merged message would move an attachment to another paragraph. It will send in this order:",
+                        13.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .font(font(13.0, 400.0).lh(18.0))
+                    .wrap(),
+                ),
+        )
+        .child(lines)
+        .child(
+            row()
+                .justify_end()
+                .gap(8.0)
+                .padding(12.0)
+                .child(dialog_button(
+                    "queued-merge-cancel",
+                    "Cancel",
+                    DialogButton::Secondary,
+                    (!busy).into(),
+                    t,
+                    |s: &mut State| s.features.queue_merge_confirm = None,
+                ))
+                .child(dialog_button(
+                    &format!("queued-merge-confirm-merge-{qid}"),
+                    if busy { "Merging\u{2026}" } else { "Merge" },
+                    DialogButton::Primary,
+                    (!busy).into(),
+                    t,
+                    move |s: &mut State| {
+                        if let Some(confirm) = &mut s.features.queue_merge_confirm {
+                            confirm.busy = true;
+                        }
+                        s.features.outbox.push(features::Call::QueueMerge {
+                            thread_id: tid.clone(),
+                            id: qid.clone(),
+                            into_id: into_id.clone(),
+                        });
+                    },
+                )),
+        );
+    Some(
+        col()
+            .key("queued-merge-overlay")
+            .w_full()
+            .h_full()
+            .center()
+            .items_center()
+            .fill(Color::BLACK.alpha(0.32))
+            .child(body)
+            .absolute(0.0, 0.0),
+    )
 }
 
 /// Stop the open thread's running turn
@@ -18310,6 +18432,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s.features.thread_menu_open = false;
                 return true;
             }
+            // Merge confirmation: Escape closes (v1
+            // Dialog onClose), never while merging.
+            if ev.key == Key::Escape
+                && s.features
+                    .queue_merge_confirm
+                    .as_ref()
+                    .is_some_and(|confirm| !confirm.busy)
+            {
+                s.features.queue_merge_confirm = None;
+                return true;
+            }
             if ev.key == Key::Escape
                 && s.features
                     .wt_merge
@@ -18406,6 +18539,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(overlay);
     }
     if let Some(overlay) = goal_overlay(s, t) {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = queue_merge_overlay(s, t) {
         root = root.child(overlay);
     }
     if let Some(overlay) = migrate_overlay(s, t) {
@@ -25046,6 +25182,83 @@ mod tests {
             "lone row reveals on focus only: {lone_rest_x} -> {lone_focus_x}"
         );
         assert!(rt.find("queued-steer-b").is_some(), "lone row Steer pill");
+    }
+
+    #[test]
+    fn queued_merge_confirms_attachment_order_before_merging() {
+        // v1 QueuedRow merge: a plain pair merges at
+        // once, a pair whose attachment would change
+        // paragraph opens the confirmation first, and
+        // a paused-mismatched row offers no merge.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State::default();
+        seed_queued_tray(&mut state, Mode::Light);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        // Seeded c is paused against unpaused b: no
+        // merge button even mounted hidden.
+        assert!(
+            rt.find("queued-merge-c").is_none(),
+            "paused mismatch: no merge"
+        );
+        // Plain text pair b->a merges immediately.
+        rt.state.features.queue_hover = Some("b".to_owned());
+        rt.frame(1.0 / 60.0);
+        let (x, y) = rt.find("queued-merge-b").expect("merge reveals");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(2.0 / 60.0);
+        assert!(matches!(
+            rt.state.features.outbox.last(),
+            Some(features::Call::QueueMerge { id, into_id, .. })
+                if id == "b" && into_id == "a"
+        ));
+        assert!(rt.state.features.queue_merge_confirm.is_none());
+        // b now opens with an attachment: merge asks
+        // first, no call leaves until confirmed.
+        rt.state.features.queued[1].message = "{\"parts\":[{\"type\":\"attachment\",\"name\":\"shot.png\",\"media_type\":\"image/png\"},{\"type\":\"text\",\"text\":\"and this\"}]}".to_owned();
+        rt.frame(3.0 / 60.0);
+        let calls = rt.state.features.outbox.len();
+        let (x, y) = rt.find("queued-merge-b").expect("merge reveals");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(4.0 / 60.0);
+        assert_eq!(rt.state.features.outbox.len(), calls, "confirm first");
+        assert!(rt.find("queued-merge-confirm-b").is_some(), "dialog up");
+        // Cancel closes without merging.
+        let (x, y) = rt.find("queued-merge-cancel").expect("cancel");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(5.0 / 60.0);
+        assert!(rt.state.features.queue_merge_confirm.is_none());
+        assert_eq!(rt.state.features.outbox.len(), calls);
+        // Reopen and confirm: busy dialog, call leaves.
+        let (x, y) = rt.find("queued-merge-b").expect("merge reveals");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(6.0 / 60.0);
+        let (x, y) = rt
+            .find("queued-merge-confirm-merge-b")
+            .expect("confirm merge");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(7.0 / 60.0);
+        assert!(matches!(
+            rt.state.features.outbox.last(),
+            Some(features::Call::QueueMerge { id, into_id, .. })
+                if id == "b" && into_id == "a"
+        ));
+        assert!(
+            rt.state
+                .features
+                .queue_merge_confirm
+                .as_ref()
+                .is_some_and(|confirm| confirm.busy),
+            "busy until settle"
+        );
     }
 
     #[test]

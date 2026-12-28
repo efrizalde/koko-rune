@@ -4508,6 +4508,141 @@ pub fn queued_preview(message_json: &str) -> (String, Option<String>, usize, boo
     ("Queued follow-up".to_owned(), None, 0, false)
 }
 
+/// Parts of a queued message JSON (empty when the
+/// shape is not a message, as the preview reads it).
+fn queued_parts(message_json: &str) -> Vec<Value> {
+    let value: Value = serde_json::from_str(message_json).unwrap_or(Value::Null);
+    value
+        .get("parts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Whether a queued row may fold into a neighbor (v1
+/// `isMergeableQueued`): a relayed thread message, a
+/// delegated-results batch, or a Koko-added row carries
+/// delivery semantics of its own; the daemon refuses
+/// the same sources.
+fn is_mergeable_queued(item: &QueuedItem) -> bool {
+    !queued_parts(&item.message).iter().any(|part| {
+        matches!(
+            part.get("type").and_then(Value::as_str),
+            Some("thread_message" | "agent_results" | "system_row")
+        )
+    })
+}
+
+/// Whether `id` can merge into the follow-up before it
+/// (v1 `canMergeQueued`): rows whose paused states
+/// differ never merge — a merge must not unpause a
+/// paused follow-up or pause an unpaused one.
+pub fn can_merge_queued(items: &[QueuedItem], id: &str) -> bool {
+    let Some(at) = items.iter().position(|item| item.id == id) else {
+        return false;
+    };
+    at > 0
+        && items[at - 1].paused == items[at].paused
+        && is_mergeable_queued(&items[at - 1])
+        && is_mergeable_queued(&items[at])
+}
+
+/// One line naming a part in a confirmed merge order
+/// (v1 `partLabel`).
+fn merge_part_label(part: &Value) -> Option<String> {
+    match part.get("type").and_then(Value::as_str)? {
+        "text" => {
+            let line = part.get("text")?.as_str()?.trim().lines().next()?.trim();
+            if line.is_empty() {
+                return None;
+            }
+            // v1 truncates at 60 chars: 57 + ellipsis.
+            let shown: String = if line.chars().count() > 60 {
+                format!("{}\u{2026}", line.chars().take(57).collect::<String>())
+            } else {
+                line.to_owned()
+            };
+            Some(format!("Text: {shown}"))
+        }
+        "attachment" => {
+            let name = part.get("name").and_then(Value::as_str).unwrap_or("");
+            let media = part.get("media_type").and_then(Value::as_str).unwrap_or("");
+            Some(if media.starts_with("image/") {
+                format!("Image: {name}")
+            } else {
+                format!("File: {name}")
+            })
+        }
+        "image" | "media" => Some("Image".to_owned()),
+        "file_mention" => Some(format!(
+            "File: {}",
+            part.get("path").and_then(Value::as_str).unwrap_or("")
+        )),
+        _ => None,
+    }
+}
+
+/// The order a merge will send in, when the person must
+/// confirm it first (v1 `mergeConfirmation`): editing
+/// the merged message would change which paragraph an
+/// attachment belongs to — an attachment sits before
+/// text in its own message, or the later message opens
+/// with an attachment over the first message's text.
+/// `None` when attachments keep their paragraph either
+/// way. Labels name body, images, and files in the
+/// exact order the daemon will keep.
+pub fn merge_confirmation(items: &[QueuedItem], id: &str) -> Option<Vec<String>> {
+    let at = items.iter().position(|item| item.id == id)?;
+    if at == 0 {
+        return None;
+    }
+    let first = queued_parts(&items[at - 1].message);
+    let second = queued_parts(&items[at].message);
+    let is_attachment = |part: &Value| {
+        matches!(
+            part.get("type").and_then(Value::as_str),
+            Some("attachment" | "image" | "media")
+        )
+    };
+    let has_text = |parts: &[Value]| {
+        parts.iter().any(|part| {
+            part.get("type").and_then(Value::as_str) == Some("text")
+                && part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.trim().is_empty())
+        })
+    };
+    let interleaved = |parts: &[Value]| {
+        parts
+            .iter()
+            .enumerate()
+            .any(|(index, part)| is_attachment(part) && has_text(&parts[index + 1..]))
+    };
+    let opens_with_attachment = second.first().is_some_and(is_attachment) && has_text(&first);
+    if !interleaved(&first) && !interleaved(&second) && !opens_with_attachment {
+        return None;
+    }
+    let order: Vec<String> = first
+        .iter()
+        .chain(second.iter())
+        .filter_map(merge_part_label)
+        .collect();
+    (!order.is_empty()).then_some(order)
+}
+
+/// Open merge-confirmation dialog (v1 QueuedRow
+/// `confirming`/`merging`): the row asking to fold
+/// into the one before it, busy while `queue.merge`
+/// is in flight (Cancel/Escape held, as v1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueMergeConfirm {
+    /// Row that would fold into its predecessor.
+    pub id: String,
+    /// Merge call in flight.
+    pub busy: bool,
+}
+
 /// One attachment a queued edit seeds back into the
 /// composer (v1 `AttachmentSeed`, borrowed: the upload
 /// is the queued row's, removing the chip drops only
@@ -5856,6 +5991,8 @@ pub struct Features {
     pub queue_hover: Option<String>,
     /// Keyboard-focused queued row (actions reveal).
     pub queue_focus: Option<String>,
+    /// Merge-confirmation dialog, when one is up.
+    pub queue_merge_confirm: Option<QueueMergeConfirm>,
     /// Queued follow-up being edited in the
     /// composer, with its parts fingerprint (v1
     /// `queuedEdit.ts`); persisted with the draft.
@@ -5993,6 +6130,7 @@ impl Default for Features {
             tray_open: None,
             queue_hover: None,
             queue_focus: None,
+            queue_merge_confirm: None,
             queued_editing: None,
             queue_pause_supported: false,
             pal_queue_join_supported: false,
@@ -8300,10 +8438,17 @@ impl Features {
                 // catch): rows stay as painted, no error line.
                 None
             }
+            (Call::QueueMerge { .. }, Ok(_)) => {
+                self.queue_error = None;
+                // v1 mergeQueued then: the confirmation
+                // closes once the daemon took the merge.
+                self.queue_merge_confirm = None;
+                self.queue_requested = false;
+                None
+            }
             (
                 Call::QueueRemove { .. }
                 | Call::QueueMove { .. }
-                | Call::QueueMerge { .. }
                 | Call::QueueSetPaused { .. }
                 | Call::QueueResume { .. }
                 | Call::QueueUpdate { .. }
@@ -8313,6 +8458,19 @@ impl Features {
                 self.queue_error = None;
                 // Re-read either way: the tray shows the
                 // daemon's truth, never the optimistic guess.
+                self.queue_requested = false;
+                None
+            }
+            (Call::QueueMerge { .. }, Err(reason)) => {
+                // v1 mergeQueued catch: "Unable to merge
+                // follow-ups"; the confirmation stays up
+                // (busy cleared) so the order can be
+                // re-read or cancelled, and the re-read
+                // restores the daemon's queue.
+                self.queue_error = Some(format!("Unable to merge follow-ups. {reason}"));
+                if let Some(confirm) = &mut self.queue_merge_confirm {
+                    confirm.busy = false;
+                }
                 self.queue_requested = false;
                 None
             }
@@ -8334,7 +8492,6 @@ impl Features {
             }
             (
                 Call::QueueRemove { .. }
-                | Call::QueueMerge { .. }
                 | Call::QueueSetPaused { .. }
                 | Call::QueueResume { .. }
                 | Call::QueueUpdate { .. },
@@ -9461,6 +9618,136 @@ mod tests {
             last.state,
             AsideState::Answered { running: true, .. }
         ));
+    }
+
+    #[test]
+    fn queued_merge_gate_and_confirmation_follow_v1() {
+        // v1 queueMerge.ts: paused mismatch or a
+        // relayed/results/system part on either row
+        // never merges; confirmation only when an
+        // attachment would change paragraph.
+        let row = |id: &str, paused: bool, parts: &str| QueuedItem {
+            id: id.to_owned(),
+            thread_id: "t1".to_owned(),
+            message: format!("{{\"parts\":{parts}}}"),
+            paused,
+            blocked_reason: None,
+        };
+        let text = |words: &str| format!(r#"[{{"type":"text","text":"{words}"}}]"#);
+        let plain = vec![
+            row("a", false, &text("first")),
+            row("b", false, &text("second")),
+        ];
+        assert!(can_merge_queued(&plain, "b"));
+        assert!(
+            !can_merge_queued(&plain, "a"),
+            "first row has no predecessor"
+        );
+        assert!(!can_merge_queued(&plain, "gone"));
+        assert_eq!(
+            merge_confirmation(&plain, "b"),
+            None,
+            "text keeps its paragraph"
+        );
+        let paused = vec![
+            row("a", false, &text("first")),
+            row("b", true, &text("second")),
+        ];
+        assert!(
+            !can_merge_queued(&paused, "b"),
+            "paused mismatch never merges"
+        );
+        for kind in ["thread_message", "agent_results", "system_row"] {
+            let relayed = vec![
+                row("a", false, &text("first")),
+                row("b", false, &format!(r#"[{{"type":"{kind}"}}]"#)),
+            ];
+            assert!(!can_merge_queued(&relayed, "b"), "{kind} never folds");
+        }
+        // Later message opens with an attachment over
+        // the first message's text: confirm, in order.
+        let opens = vec![
+            row("a", false, &text("look at this")),
+            row(
+                "b",
+                false,
+                r#"[{"type":"attachment","name":"shot.png","media_type":"image/png"},{"type":"text","text":"and this"}]"#,
+            ),
+        ];
+        assert_eq!(
+            merge_confirmation(&opens, "b"),
+            Some(vec![
+                "Text: look at this".to_owned(),
+                "Image: shot.png".to_owned(),
+                "Text: and this".to_owned(),
+            ])
+        );
+        // Attachment before text inside one message is
+        // interleaved; trailing attachments are not.
+        let interleaved = vec![
+            row(
+                "a",
+                false,
+                r#"[{"type":"image"},{"type":"text","text":"caption"}]"#,
+            ),
+            row("b", false, &text("next")),
+        ];
+        assert_eq!(
+            merge_confirmation(&interleaved, "b"),
+            Some(vec![
+                "Image".to_owned(),
+                "Text: caption".to_owned(),
+                "Text: next".to_owned(),
+            ])
+        );
+        let trailing = vec![
+            row(
+                "a",
+                false,
+                r#"[{"type":"text","text":"see attached"},{"type":"attachment","name":"notes.txt","media_type":"text/plain"}]"#,
+            ),
+            row("b", false, &text("next")),
+        ];
+        assert_eq!(merge_confirmation(&trailing, "b"), None);
+        // Long first lines truncate at 57 + ellipsis.
+        let long = vec![
+            row("a", false, &text(&"x".repeat(70))),
+            row("b", false, r#"[{"type":"media"}]"#),
+        ];
+        assert_eq!(
+            merge_confirmation(&long, "b"),
+            Some(vec![
+                format!("Text: {}\u{2026}", "x".repeat(57)),
+                "Image".to_owned()
+            ])
+        );
+        // Settle: success closes the confirmation, a
+        // refusal keeps it up unbusied with v1 words.
+        let mut f = Features::default();
+        f.queue_merge_confirm = Some(QueueMergeConfirm {
+            id: "b".to_owned(),
+            busy: true,
+        });
+        let call = Call::QueueMerge {
+            thread_id: "t1".to_owned(),
+            id: "b".to_owned(),
+            into_id: "a".to_owned(),
+        };
+        f.apply(&call, Err("rows moved".to_owned()), &NotifyPrefs::default());
+        assert_eq!(
+            f.queue_error.as_deref(),
+            Some("Unable to merge follow-ups. rows moved")
+        );
+        assert_eq!(
+            f.queue_merge_confirm,
+            Some(QueueMergeConfirm {
+                id: "b".to_owned(),
+                busy: false,
+            })
+        );
+        f.apply(&call, Ok(json!({})), &NotifyPrefs::default());
+        assert!(f.queue_merge_confirm.is_none());
+        assert!(f.queue_error.is_none());
     }
 
     #[test]
