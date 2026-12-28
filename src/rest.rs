@@ -1745,6 +1745,15 @@ pub struct Rest {
     /// scroll while the bar is closed: (thread, offset,
     /// at tail). Frozen into `find_restore` on open.
     find_reader: Option<(String, f32, bool)>,
+    /// Turn reading seqs intersecting the transcript
+    /// viewport right now, for `find_visible_thread`
+    /// (v1 `setFindReadingPosition` readIndex): the
+    /// smallest is where the reader is, so a first
+    /// find jump goes forward from there. Live-only
+    /// intersection reports feed it; seeded scenes
+    /// never report and keep the tail default.
+    find_visible_thread: String,
+    find_visible: std::collections::BTreeSet<i64>,
     /// Where the reader was when the bar opened (v1
     /// `useFindJump` saved anchor, as offset + tail —
     /// the transcript is not a virtual list, so no row
@@ -2202,6 +2211,8 @@ impl Default for Rest {
             find_jump: None,
             find_reveal: false,
             find_reader: None,
+            find_visible_thread: String::new(),
+            find_visible: std::collections::BTreeSet::new(),
             find_restore: None,
             find_moved: false,
             transcript_viewport_h: 0.0,
@@ -2507,6 +2518,42 @@ impl Rest {
         } else {
             let tail = pos.offset[1] >= pos.max[1] - 1.0;
             self.find_reader = Some((thread_id.to_owned(), pos.offset[1], tail));
+        }
+    }
+
+    /// A turn entered/left the transcript viewport
+    /// (live intersection report): track the visible
+    /// reading seqs for this thread only — a report
+    /// for another thread starts its set fresh, so a
+    /// stale set never aims a jump on this thread.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    pub fn note_turn_visible(&mut self, thread_id: &str, seq: i64, intersecting: bool) {
+        if seq <= 0 {
+            return;
+        }
+        if self.find_visible_thread != thread_id {
+            self.find_visible_thread = thread_id.to_owned();
+            self.find_visible.clear();
+        }
+        if intersecting {
+            self.find_visible.insert(seq);
+        } else {
+            self.find_visible.remove(&seq);
+        }
+    }
+
+    /// Where the reader is on `thread_id` (v1
+    /// reading seq): the topmost visible turn's seq,
+    /// or `None` before any report — the tail
+    /// default in `first_index_from`.
+    fn reading_seq(&self, thread_id: &str) -> Option<i64> {
+        if self.find_visible_thread == thread_id {
+            self.find_visible.iter().next().copied()
+        } else {
+            None
         }
     }
 
@@ -3041,11 +3088,12 @@ impl Rest {
                     self.find_reveal = self.find_target.is_some();
                 } else if *offset == 0 && self.find_hits_offset == 0 {
                     // First jump lands at/after the reading
-                    // row; no reading row is tracked here, so
-                    // the tail default applies (v1
-                    // `firstIndexFrom` with no position).
+                    // row (v1 `firstIndexFrom` over the
+                    // reading seq); before any viewport
+                    // report the tail default applies.
                     self.find_hits_offset = 0;
-                    self.find_index = first_index_from(&page.hits, None).unwrap_or(0);
+                    let reading = self.reading_seq(thread_id);
+                    self.find_index = first_index_from(&page.hits, reading).unwrap_or(0);
                     self.find_searched.clone_from(query);
                     self.find = Load::Ready(page);
                     self.publish_find_target();
@@ -11554,7 +11602,7 @@ pub(crate) fn terminal_cursor_el(
 /// 36, mono 12/16.2 lines, live kokod PTY sessions
 /// (`crate::terminal`) — create/input/resize/close/output,
 /// seeded scene unchanged.
-pub fn terminal_view(s: &State, t: Tokens) -> El {
+pub fn terminal_view(s: &State, t: Tokens, reduced_motion: bool) -> El {
     let term = &s.rest.term;
     let mut strip = row()
         .key("terminal-tabs")
@@ -11874,7 +11922,8 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         .pt(14.0)
         // Pane resize (v1 observeElementBounds -> fit):
         // window/dock resizes refit the PTY grid.
-        .on_layout(|s: &mut State, rect: [f32; 4]| {
+        .on_layout(move |s: &mut State, rect: [f32; 4]| {
+            s.rest.term.set_reduced_motion(reduced_motion);
             s.rest.term.resize_pane(rect[2], rect[3]);
         });
     if let Some(error) = &term.error {
@@ -11898,7 +11947,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             // Styled grid rows (v1 vt.ts runs): SGR pens
             // paint as rich spans over the mono base ink;
             // seeded scenes are plain runs, unchanged.
-            let cursor = session.cursor_paint(s.rest.term_focused);
+            let cursor = session.cursor_paint(s.rest.term_focused, reduced_motion);
             // Paint window over a long scrollback (v1
             // virtual-list): mount one window of rows,
             // spacers keep the scroll height exact; short
@@ -18819,6 +18868,48 @@ mod tests {
         assert!(rest.find_open);
         rest.tick(1.0, Link::Online, "t2");
         assert!(rest.find_open);
+    }
+
+    #[test]
+    fn find_first_jump_goes_forward_from_reading_row() {
+        // v1 firstIndexFrom over the reading seq: the
+        // first settle lands on the first hit at/after
+        // the topmost visible turn, not the tail.
+        let mut rest = Rest::default();
+        rest.note_turn_visible("t1", 10, true);
+        rest.note_turn_visible("t1", 20, true);
+        rest.note_turn_visible("t1", 30, true);
+        rest.note_turn_visible("t1", 10, false);
+        assert_eq!(rest.reading_seq("t1"), Some(20), "topmost visible wins");
+        assert_eq!(rest.reading_seq("t2"), None, "another thread: no position");
+        rest.open_find("t1");
+        rest.find_query = TextEdit::new("swap");
+        rest.tick(0.0, Link::Online, "t1");
+        assert!(rest.tick(0.13, Link::Online, "t1"));
+        let pending = rest.take_pending();
+        let hit = |seq: i64| FindHit {
+            seq,
+            item_id: None,
+            part: "message".to_owned(),
+            snippet: "swap".to_owned(),
+            role: Some("user".to_owned()),
+            at: None,
+        };
+        rest.apply(
+            &pending[0],
+            Ok(SearchData::Find(FindPage {
+                hits: vec![hit(5), hit(15), hit(25), hit(35)],
+                truncated: false,
+                total: Some(4),
+            })),
+        );
+        assert_eq!(rest.find_index, 2, "first hit at/after reading seq 20");
+        assert_eq!(rest.find_target.as_ref().map(|t| t.seq), Some(25));
+        // A report for another thread resets the set:
+        // its stale seqs never aim this thread's jump.
+        rest.note_turn_visible("t2", 99, true);
+        assert_eq!(rest.reading_seq("t1"), None);
+        assert_eq!(rest.reading_seq("t2"), Some(99));
     }
 
     #[test]
