@@ -106,6 +106,13 @@ pub struct Guard {
     child: Option<Child>,
 }
 
+impl Guard {
+    /// How this launch's daemon was obtained.
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+}
+
 impl Drop for Guard {
     fn drop(&mut self) {
         if let Some(child) = &mut self.child {
