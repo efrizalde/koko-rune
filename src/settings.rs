@@ -3630,6 +3630,11 @@ pub enum SelectMenu {
     QuietFrom,
     /// Notifications > Pull requests > Quiet until.
     QuietUntil,
+    /// Accounts > Compact idle threads (target =
+    /// agent kind).
+    AccountIdle,
+    /// Storage > Worktrees project filter.
+    StorageProject,
 }
 
 impl SelectMenu {
@@ -3656,7 +3661,9 @@ impl SelectMenu {
             | Self::CompactionThreshold
             | Self::CompactionStart
             | Self::QuietFrom
-            | Self::QuietUntil => 0,
+            | Self::QuietUntil
+            | Self::AccountIdle
+            | Self::StorageProject => 0,
         }
     }
 
@@ -3674,6 +3681,8 @@ impl SelectMenu {
                 | Self::CompactionStart
                 | Self::QuietFrom
                 | Self::QuietUntil
+                | Self::AccountIdle
+                | Self::StorageProject
         )
     }
 
@@ -4032,6 +4041,25 @@ impl Settings {
                 }
                 save_notify(self);
             }
+            SelectMenu::AccountIdle if index != self.select_selected => {
+                let kind = self.select_target.clone();
+                let value = self.select_options[index].0.clone();
+                // Empty value = Use default: deletes the
+                // instance key (v1 setAccountIdleCompaction
+                // null leg).
+                self.account_set_idle(&kind, (!value.is_empty()).then_some(value.as_str()));
+            }
+            SelectMenu::StorageProject => {
+                let value = self.select_options[index].0.clone();
+                let next = (!value.is_empty()).then_some(value);
+                // Value-compare, not index: a stored
+                // project that left the list highlights
+                // All projects, and picking it must clear.
+                if next != self.wt_project {
+                    self.wt_project = next;
+                    self.wt_outcome = None;
+                }
+            }
             _ => {}
         }
     }
@@ -4182,11 +4210,11 @@ impl Settings {
         true
     }
 
-    /// Cycle the account's idle-compaction choice (v1
-    /// AccountIdleCompactionSelect menu, house select
-    /// cycle): Use default -> the three modes -> default.
-    /// Default deletes the instance key (v1
-    /// setAccountIdleCompaction null leg).
+    /// Cycle the account's idle-compaction choice (kept
+    /// for the seeded/unit path; the row opens the r59
+    /// popover): Use default -> the three modes ->
+    /// default, through the same set.
+    #[cfg(test)]
     pub(crate) fn account_cycle_idle(&mut self, kind: &str) {
         let next = match account_idle(self.doc.as_ref(), kind).as_deref() {
             None => Some("when_you_return"),
@@ -4194,6 +4222,15 @@ impl Settings {
             Some("before_cache_expires") => Some("never"),
             _ => None,
         };
+        self.account_set_idle(kind, next);
+    }
+
+    /// Set the account's idle-compaction choice (v1
+    /// AccountIdleCompactionSelect `onChange`): a mode
+    /// writes `idle_compaction[instance]`, Use default
+    /// (`None`) deletes the instance key (v1
+    /// setAccountIdleCompaction null leg).
+    pub(crate) fn account_set_idle(&mut self, kind: &str, next: Option<&str>) {
         self.edit_provider(
             kind,
             &format!("account_idle:{kind}={}", next.unwrap_or("default")),
@@ -8836,6 +8873,11 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
                 | SelectMenu::CompactionThreshold
                 | SelectMenu::CompactionStart => 2,
                 SelectMenu::QuietFrom | SelectMenu::QuietUntil => 3,
+                // Accounts anchors after the master-detail
+                // card; Storage after the Worktrees
+                // section (Storage sizes, Worktrees).
+                SelectMenu::AccountIdle => 1,
+                SelectMenu::StorageProject => 2,
                 _ => 1,
             },
             st.select_center,
@@ -13271,75 +13313,112 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
             ),
     );
     if signed_in {
-        right = right
-            .child(
-                col()
-                    .gap(6.0)
-                    .child(label("Machines", 13.0, 600.0, t.dim(0.62)).ml(3.0))
-                    .child(
-                        row()
-                            .items_center()
-                            .gap(8.0)
-                            .h(44.0)
-                            .pl(16.0)
-                            .pr(14.0)
-                            .radius(10.0)
-                            .border(1.0, t.wash(0.09))
-                            .child(label("This computer", 13.5, 500.0, t.text))
-                            .child(label("This computer", 13.0, 400.0, t.dim(0.45)).grow(1.0))
-                            .child(el().size(7.0, 7.0).radius(4.0).fill(hue(0x0022_C55E)))
-                            .child(label("Signed in", 13.0, 400.0, t.dim(0.62)))
-                            .child(icon(&DOTS_S, 14.0).color(t.dim(0.55))),
-                    ),
-            )
-            .child(
-                col()
-                    .mt(-2.0)
-                    // Card bottom border paints 1px above
-                    // the ref line (447 vs 448).
-                    .pb(1.0)
-                    .radius(12.0)
-                    .border(1.0, t.wash(0.09))
-                    .clip_rounded(12.0)
-                    .child(compact_row(
-                        &format!("Default for {provider}"),
-                        switch(
-                            "account-default",
-                            account_is_default(st.doc.as_ref(), kinds[sel]).into(),
-                            t,
-                            move |s: &mut State| {
-                                // v1: turning on makes it the
-                                // default; turning the default
-                                // off does nothing.
-                                s.settings.account_make_default(kinds[sel]);
-                            },
+        right =
+            right
+                .child(
+                    col()
+                        .gap(6.0)
+                        .child(label("Machines", 13.0, 600.0, t.dim(0.62)).ml(3.0))
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(8.0)
+                                .h(44.0)
+                                .pl(16.0)
+                                .pr(14.0)
+                                .radius(10.0)
+                                .border(1.0, t.wash(0.09))
+                                .child(label("This computer", 13.5, 500.0, t.text))
+                                .child(label("This computer", 13.0, 400.0, t.dim(0.45)).grow(1.0))
+                                .child(el().size(7.0, 7.0).radius(4.0).fill(hue(0x0022_C55E)))
+                                .child(label("Signed in", 13.0, 400.0, t.dim(0.62)))
+                                .child(icon(&DOTS_S, 14.0).color(t.dim(0.55))),
                         ),
-                        t,
-                    ))
-                    .child(el().h(1.0).mb(-1.0).fill(t.wash(0.07)))
-                    .child(compact_row(
-                        "Projects",
-                        button("account-projects", "Choose…", t, move |s: &mut State| {
-                            s.settings.account_open_projects(kinds[sel]);
-                        }),
-                        t,
-                    ))
-                    .child(el().h(1.0).mb(-1.0).fill(t.wash(0.07)))
-                    .child(compact_row(
-                        "Compact idle threads",
-                        select(
-                            "account-compact",
-                            account_idle_label(
-                                account_idle(st.doc.as_ref(), kinds[sel]).as_deref(),
+                )
+                .child(
+                    col()
+                        .mt(-2.0)
+                        // Card bottom border paints 1px above
+                        // the ref line (447 vs 448).
+                        .pb(1.0)
+                        .radius(12.0)
+                        .border(1.0, t.wash(0.09))
+                        .clip_rounded(12.0)
+                        .child(compact_row(
+                            &format!("Default for {provider}"),
+                            switch(
+                                "account-default",
+                                account_is_default(st.doc.as_ref(), kinds[sel]).into(),
+                                t,
+                                move |s: &mut State| {
+                                    // v1: turning on makes it the
+                                    // default; turning the default
+                                    // off does nothing.
+                                    s.settings.account_make_default(kinds[sel]);
+                                },
                             ),
                             t,
-                            move |s: &mut State| {
-                                s.settings.account_cycle_idle(kinds[sel]);
-                            },
-                        ),
-                        t,
-                    )),
-            );
+                        ))
+                        .child(el().h(1.0).mb(-1.0).fill(t.wash(0.07)))
+                        .child(compact_row(
+                            "Projects",
+                            button("account-projects", "Choose…", t, move |s: &mut State| {
+                                s.settings.account_open_projects(kinds[sel]);
+                            }),
+                            t,
+                        ))
+                        .child(el().h(1.0).mb(-1.0).fill(t.wash(0.07)))
+                        .child(compact_row(
+                            "Compact idle threads",
+                            select(
+                                "account-compact",
+                                account_idle_label(
+                                    account_idle(st.doc.as_ref(), kinds[sel]).as_deref(),
+                                ),
+                                t,
+                                move |s: &mut State| {
+                                    // v1 AccountIdleCompactionSelect:
+                                    // Use default + the three modes;
+                                    // popover (r59), no cycle.
+                                    let current = account_idle(s.settings.doc.as_ref(), kinds[sel]);
+                                    let selected = current
+                                        .as_deref()
+                                        .and_then(|mode| {
+                                            COMPACTION_IDLE.iter().position(|(v, _, _)| *v == mode)
+                                        })
+                                        .map_or(0, |i| i + 1);
+                                    let options =
+                                        std::iter::once((String::new(), "Use default".to_owned()))
+                                            .chain(COMPACTION_IDLE.iter().map(|(v, l, _)| {
+                                                ((*v).to_owned(), (*l).to_owned())
+                                            }))
+                                            .collect();
+                                    s.settings.toggle_dynamic_select_menu_sized(
+                                        SelectMenu::AccountIdle,
+                                        options,
+                                        selected,
+                                        kinds[sel].to_owned(),
+                                        // Anchor after the 420
+                                        // master-detail card; idle
+                                        // row centre 284.5 from its
+                                        // top (settings card
+                                        // y313-448, idle row third
+                                        // at 45 pitch, refs).
+                                        -135.5,
+                                        190.0,
+                                        // Trigger right inset 35
+                                        // (card border + right px
+                                        // 22 + row pr 12) vs the
+                                        // seam's 19: extra 16.
+                                        16.0,
+                                        "account-compact",
+                                    );
+                                },
+                            )
+                            .w(190.0),
+                            t,
+                        )),
+                );
     } else {
         let kind = kinds[sel].to_owned();
         right = right
@@ -13428,6 +13507,11 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
                 .collect();
             panes.push(section("Set up on your machines", rows, t));
         }
+    }
+    // Select popover floats over the pane (zero-height
+    // anchor after the master-detail card, r59).
+    if let Some((at, menu)) = select_menu_view(st, t) {
+        panes.insert(at.min(panes.len()), menu);
     }
     panes
 }
@@ -14799,9 +14883,8 @@ fn start_factory_reset(s: &mut State) {
 /// in the current view behind a confirm dialog; the
 /// daemon decides what is safe and re-checks each just
 /// before removal. Paints only when the daemon lists
-/// `storage.worktrees.v1`. Project filter cycles on
-/// press (house select seam; popover owed with the
-/// other cycle selects); loading paints its label
+/// `storage.worktrees.v1`. Project filter opens the
+/// r59 select popover; loading paints its label
 /// where v1 paints a skeleton bar (skeletons owed).
 fn worktrees_section(s: &State, t: Tokens) -> Option<El> {
     use crate::storage_rpc::{WorktreeHealth, format_bytes, free_up_label, group_worktrees};
@@ -14828,12 +14911,29 @@ fn worktrees_section(s: &State, t: Tokens) -> Option<El> {
             _ => true,
         })
         .collect();
+    let visible_owned: Vec<crate::storage_rpc::Worktree> =
+        visible.iter().map(|row| (*row).clone()).collect();
+    let total_desc = if st.worktrees_error {
+        "Koko could not read the worktrees. Reopen this page to try again.".to_owned()
+    } else if st.worktrees.is_none() {
+        "Loading worktrees".to_owned()
+    } else {
+        format!(
+            "{}. Sizes are estimates.",
+            crate::storage_rpc::worktrees_total_line(&in_project)
+        )
+    };
     // Filters accessory (v1: only once rows exist).
     let filters = if rows.is_empty() {
         None
     } else {
         let mut bar = row().items_center().gap(8.0);
         let groups = group_worktrees(rows);
+        let options = [
+            format!("All {}", in_project.len()),
+            format!("Can be freed {}", safe.len()),
+            format!("Kept {}", in_project.len() - safe.len()),
+        ];
         if groups.len() > 1 {
             let current = st.wt_project.as_ref().map_or_else(
                 || "All projects".to_owned(),
@@ -14844,28 +14944,93 @@ fn worktrees_section(s: &State, t: Tokens) -> Option<El> {
                         .map_or_else(|| "All projects".to_owned(), |group| group.1.clone())
                 },
             );
-            let cycle: Vec<Option<String>> = std::iter::once(None)
-                .chain(groups.iter().map(|group| Some(group.0.clone())))
-                .collect();
-            bar = bar.child(button(
-                "storage-worktrees-project",
-                &current,
-                t,
-                move |s: &mut State| {
-                    let at = cycle
-                        .iter()
-                        .position(|choice| choice == &s.settings.wt_project)
-                        .unwrap_or(0);
-                    s.settings.wt_project = cycle[(at + 1) % cycle.len()].clone();
-                    s.settings.wt_outcome = None;
-                },
-            ));
+            let selected = st
+                .wt_project
+                .as_ref()
+                .and_then(|project| groups.iter().position(|group| &group.0 == project))
+                .map_or(0, |i| i + 1);
+            let choices: Vec<(String, String)> =
+                std::iter::once((String::new(), "All projects".to_owned()))
+                    .chain(
+                        groups
+                            .iter()
+                            .map(|group| (group.0.clone(), group.1.clone())),
+                    )
+                    .collect();
+            // Popover anchor sits after this section;
+            // the trigger centres in the 36 header
+            // (13 from the section top, pb 10 folded),
+            // so the centre is the painted card height
+            // plus header/pad back up. Row pitches:
+            // storage row 17+15 pad, title 21, gap 4,
+            // desc lines 22.4 at ~62 chars in 451;
+            // worktree rows add the 18 path line;
+            // group headers 53 (+26.4 measuring);
+            // 1px dividers. Estimated, like the
+            // segmented track width beside the trigger
+            // (13/500 labels, 25 pad per segment).
+            let lines = |text: &str| {
+                #[expect(clippy::cast_precision_loss, reason = "label length is small")]
+                let n = text.chars().count() as f32;
+                (n / 62.0).ceil().max(1.0)
+            };
+            let mut card = 57.0 + 22.4 * lines(&total_desc);
+            if let Some(outcome) = &st.wt_outcome {
+                card += 2.0 + 21.7 * lines(outcome);
+            }
+            let mut painted_rows = 1.0;
+            for group in group_worktrees(&visible_owned) {
+                if st.wt_project.is_none() {
+                    card += 53.0 + if group.4 > 0 { 26.4 } else { 0.0 };
+                    painted_rows += 1.0;
+                }
+                for &at in &group.2 {
+                    card += 77.4 + 22.4 * lines(&visible_owned[at].detail());
+                    painted_rows += 1.0;
+                }
+            }
+            card += painted_rows - 1.0;
+            let center = -(53.0 + card);
+            let seg_text = |text: &str| {
+                text.chars()
+                    .map(|c| match c {
+                        ' ' => 3.5,
+                        '0'..='9' => 7.2,
+                        'A'..='Z' => 8.5,
+                        'i' | 'l' | 'f' | 't' | 'r' => 4.0,
+                        _ => 6.8,
+                    })
+                    .sum::<f32>()
+            };
+            let track_w = 8.0
+                + options
+                    .iter()
+                    .map(|name| 25.0 + seg_text(name))
+                    .sum::<f32>();
+            bar = bar.child(
+                select(
+                    "storage-worktrees-project",
+                    &current,
+                    t,
+                    move |s: &mut State| {
+                        s.settings.toggle_dynamic_select_menu_sized(
+                            SelectMenu::StorageProject,
+                            choices.clone(),
+                            selected,
+                            String::new(),
+                            center,
+                            190.0,
+                            // Trigger right edge sits
+                            // track + 8 gap in from the
+                            // column edge; seam pad is 19.
+                            track_w + 8.0 - 19.0,
+                            "storage-worktrees-project",
+                        );
+                    },
+                )
+                .w(190.0),
+            );
         }
-        let options = [
-            format!("All {}", in_project.len()),
-            format!("Can be freed {}", safe.len()),
-            format!("Kept {}", in_project.len() - safe.len()),
-        ];
         let mut track = row()
             .key("storage-worktrees-show")
             .h(28.0)
@@ -14903,16 +15068,6 @@ fn worktrees_section(s: &State, t: Tokens) -> Option<El> {
         }
         Some(bar.child(track))
     };
-    let total_desc = if st.worktrees_error {
-        "Koko could not read the worktrees. Reopen this page to try again.".to_owned()
-    } else if st.worktrees.is_none() {
-        "Loading worktrees".to_owned()
-    } else {
-        format!(
-            "{}. Sizes are estimates.",
-            crate::storage_rpc::worktrees_total_line(&in_project)
-        )
-    };
     let mut desc = col().gap(2.0).child(storage_desc(&total_desc, t));
     if let Some(outcome) = &st.wt_outcome {
         desc = desc.child(
@@ -14944,8 +15099,6 @@ fn worktrees_section(s: &State, t: Tokens) -> Option<El> {
     };
     let mut painted = vec![storage_row(&title, desc, control, t)];
     // Group headers only in the all-projects view (v1).
-    let visible_owned: Vec<crate::storage_rpc::Worktree> =
-        visible.iter().map(|row| (*row).clone()).collect();
     for group in group_worktrees(&visible_owned) {
         if st.wt_project.is_none() {
             painted.push(setting_row(
@@ -15170,6 +15323,11 @@ fn storage_pane(s: &State, t: Tokens) -> Vec<El> {
     ));
     if crate::bundle::can_factory_reset() {
         sections.push(reset_section(t));
+    }
+    // Select popover floats over the pane (zero-height
+    // anchor after the Worktrees section, r59).
+    if let Some((at, menu)) = select_menu_view(st, t) {
+        sections.insert(at.min(sections.len()), menu);
     }
     sections
 }
@@ -25234,5 +25392,98 @@ mod tests {
             ]
         );
         assert_eq!(st.select_trigger, "settings-global-notes");
+    }
+
+    #[test]
+    fn account_idle_and_storage_project_select_popovers_pick() {
+        let mut st = Settings::default();
+        st.apply_doc(serde_json::json!({
+            "providers": {"codex": {"idle_compaction": {"default": "never", "work": "never"}}}
+        }));
+        // Account idle: opens on the saved mode,
+        // change-only pick writes the instance key,
+        // Use default deletes it, sibling survives.
+        let options: Vec<(String, String)> =
+            std::iter::once((String::new(), "Use default".to_owned()))
+                .chain(
+                    COMPACTION_IDLE
+                        .iter()
+                        .map(|(v, l, _)| ((*v).to_owned(), (*l).to_owned())),
+                )
+                .collect();
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::AccountIdle,
+            options.clone(),
+            3,
+            "codex".to_owned(),
+            0.0,
+            190.0,
+            16.0,
+            "account-compact",
+        );
+        assert_eq!(st.select_active, 3);
+        st.pick_select(3);
+        assert!(st.patches.is_empty(), "current mode: no patch");
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::AccountIdle,
+            options,
+            3,
+            "codex".to_owned(),
+            0.0,
+            190.0,
+            16.0,
+            "account-compact",
+        );
+        // Re-pressing the same trigger closes.
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::AccountIdle,
+            Vec::new(),
+            0,
+            "codex".to_owned(),
+            0.0,
+            190.0,
+            16.0,
+            "account-compact",
+        );
+        assert_eq!(st.select_menu, None);
+        st.toggle_dynamic_select_menu(
+            SelectMenu::AccountIdle,
+            vec![
+                (String::new(), "Use default".to_owned()),
+                ("when_you_return".to_owned(), "When you return".to_owned()),
+            ],
+            3,
+            "codex".to_owned(),
+            0.0,
+        );
+        st.pick_select(0);
+        assert_eq!(account_idle(st.doc.as_ref(), "codex"), None);
+        assert_eq!(
+            st.doc.as_ref().unwrap()["providers"]["codex"]["idle_compaction"]["work"],
+            "never"
+        );
+        // Storage project filter: pick sets the filter
+        // and clears the outcome; All projects clears
+        // even a stored project that left the list.
+        let projects = vec![
+            (String::new(), "All projects".to_owned()),
+            ("p1".to_owned(), "One".to_owned()),
+            ("p2".to_owned(), "Two".to_owned()),
+        ];
+        st.wt_outcome = Some("Freed".to_owned());
+        st.toggle_dynamic_select_menu(
+            SelectMenu::StorageProject,
+            projects.clone(),
+            0,
+            String::new(),
+            0.0,
+        );
+        st.pick_select(2);
+        assert_eq!(st.wt_project.as_deref(), Some("p2"));
+        assert_eq!(st.wt_outcome, None);
+        st.wt_project = Some("gone".to_owned());
+        st.toggle_dynamic_select_menu(SelectMenu::StorageProject, projects, 0, String::new(), 0.0);
+        st.pick_select(0);
+        assert_eq!(st.wt_project, None);
     }
 }
