@@ -893,6 +893,16 @@ pub enum Event {
         /// Daemon project id or scan result, or the failure.
         result: Result<crate::projects::Outcome, String>,
     },
+    /// A `projects.clone.*` call settled; `call` echoes
+    /// the request, the outcome carries the re-read list
+    /// (v1 `act()` loads after every mutation).
+    ProjectClone {
+        /// The clone call that settled.
+        call: Box<crate::projects::CloneCall>,
+        /// Re-read clones (+ mutation refusal), or the
+        /// list read's failure.
+        result: Result<crate::projects::CloneOutcome, String>,
+    },
     /// A `projects.roots.apply` settled (folders review).
     RootsApplied {
         /// Ok, or the daemon's error line.
@@ -1095,6 +1105,8 @@ pub enum Command {
     /// Add one project (`projects.add`), or scan a group
     /// folder for the checklist (`projects.scan_repos`).
     AddProject(Box<crate::projects::AddRequest>),
+    /// Run one `projects.clone.*` call (clone sheet).
+    Clone(Box<crate::projects::CloneCall>),
     /// `projects.roots.apply` for a just-created project's
     /// extra folders (revision 0, read-only access).
     ApplyRoots {
@@ -1696,6 +1708,54 @@ fn parse_scan(value: &Value) -> Result<crate::projects::Scan, String> {
         candidates,
         existing_project_id: opt_field(value, "existing_project_id"),
     })
+}
+
+/// A `projects.clone.list` answer (v1 `ProjectClone[]`):
+/// daemon order kept; rows without an id name no clone
+/// and drop, an unknown status reads as still cloning
+/// (never faked done/failed).
+fn parse_clones(value: &Value) -> Result<Vec<crate::projects::CloneRow>, String> {
+    use crate::projects::{CloneProgress, CloneRow, CloneStatus};
+    let Some(rows) = value.get("clones").and_then(Value::as_array) else {
+        return Err("projects.clone.list answered without clones".to_owned());
+    };
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            let id = str_field(row, "id").trim();
+            if id.is_empty() {
+                return None;
+            }
+            let progress = row.get("progress").and_then(|p| {
+                p.is_object().then(|| CloneProgress {
+                    phase: str_field(p, "phase").to_owned(),
+                    percent: p.get("percent").and_then(Value::as_i64).unwrap_or(0),
+                    bytes_done: p.get("bytes_done").and_then(Value::as_u64),
+                    bytes_per_sec: p.get("bytes_per_sec").and_then(Value::as_u64),
+                })
+            });
+            let problem = row.get("problem").and_then(|p| {
+                ["hint", "title"]
+                    .iter()
+                    .map(|key| str_field(p, key).trim())
+                    .find(|text| !text.is_empty())
+                    .map(str::to_owned)
+            });
+            Some(CloneRow {
+                id: id.to_owned(),
+                name: str_field(row, "name").to_owned(),
+                path: str_field(row, "path").to_owned(),
+                shallow: row.get("shallow").and_then(Value::as_bool).unwrap_or(false),
+                status: match str_field(row, "status") {
+                    "failed" => CloneStatus::Failed,
+                    "done" => CloneStatus::Done,
+                    _ => CloneStatus::Cloning,
+                },
+                progress,
+                problem,
+            })
+        })
+        .collect())
 }
 
 /// The RPC a palette call becomes (v1 shapes).
@@ -2649,6 +2709,10 @@ struct Client<'a> {
     /// settles it connection-lost (card removed / sheet
     /// error, named).
     project_in_flight: Option<crate::projects::AddRequest>,
+    /// A `projects.clone.*` call is out; session end
+    /// settles it connection-lost (sheet unbusies, named;
+    /// a started clone keeps running daemon-side).
+    clone_in_flight: Option<crate::projects::CloneCall>,
     /// A `projects.roots.apply` is out; session end settles
     /// it connection-lost (review draft stays, named).
     roots_in_flight: bool,
@@ -4147,6 +4211,77 @@ impl Client<'_> {
                     request: req,
                     result,
                 })
+            }
+            Command::Clone(call) => {
+                use crate::projects::CloneCall;
+                self.clone_in_flight = Some((*call).clone());
+                // v1 `act()`: run the mutation, name its
+                // refusal, then re-read the list either way.
+                let mutation = match &*call {
+                    CloneCall::List => None,
+                    CloneCall::Start {
+                        url,
+                        folder,
+                        shallow,
+                        space_id,
+                    } => Some((
+                        "projects.clone.start",
+                        crate::protocol::ProjectsCloneStart {
+                            url: url.clone(),
+                            path: folder.clone(),
+                            name: None,
+                            space_id: space_id.clone(),
+                            shallow: *shallow,
+                        }
+                        .params(),
+                    )),
+                    CloneCall::Cancel { clone_id } => Some((
+                        "projects.clone.cancel",
+                        crate::protocol::projects_clone_ref_params(clone_id),
+                    )),
+                    CloneCall::Retry { clone_id, shallow } => Some((
+                        "projects.clone.retry",
+                        crate::protocol::projects_clone_retry_params(
+                            clone_id,
+                            if *shallow {
+                                crate::protocol::CloneDepth::Shallow
+                            } else {
+                                crate::protocol::CloneDepth::Full
+                            },
+                        ),
+                    )),
+                    CloneCall::Dismiss { clone_id } => Some((
+                        "projects.clone.dismiss",
+                        crate::protocol::projects_clone_ref_params(clone_id),
+                    )),
+                };
+                let mut error = None;
+                if let Some((method, params)) = mutation {
+                    match self.call_rpc(method, params) {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(reason)) => error = Some(reason),
+                        Err(end) => return Err(end),
+                    }
+                }
+                let listed = self.call_rpc("projects.clone.list", json!({}));
+                self.clone_in_flight = None;
+                let result = listed?.and_then(|value| {
+                    parse_clones(&value)
+                        .map(|clones| crate::projects::CloneOutcome { clones, error })
+                });
+                if result.as_ref().is_ok_and(|outcome| {
+                    outcome
+                        .clones
+                        .iter()
+                        .any(|c| c.status == crate::projects::CloneStatus::Done)
+                }) {
+                    // A finished clone added a project (v1
+                    // refreshLists on the done transition);
+                    // the poll stops once none is cloning,
+                    // so this cannot spin.
+                    self.lists_dirty = true;
+                }
+                self.post(Event::ProjectClone { call, result })
             }
             Command::ApplyRoots { project_id, paths } => {
                 self.roots_in_flight = true;
@@ -5982,6 +6117,7 @@ fn session(
         term_in_flight: None,
         machines_in_flight: None,
         project_in_flight: None,
+        clone_in_flight: None,
         roots_in_flight: false,
         palette_in_flight: None,
         feature_in_flight: None,
@@ -6075,6 +6211,19 @@ fn session(
             Event::ProjectAdded {
                 request: Box::new(request),
                 result: Err(reason),
+            },
+        );
+    }
+    if let Some(call) = client.clone_in_flight.take() {
+        let _ = emit(
+            events,
+            waker,
+            Event::ProjectClone {
+                call: Box::new(call),
+                result: Err(
+                    "connection lost while talking to kokod \u{2014} the clone may still be running"
+                        .to_owned(),
+                ),
             },
         );
     }
@@ -6301,6 +6450,36 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
 
 #[cfg(test)]
 mod tests {
+    /// `projects.clone.list` parse: daemon order, progress
+    /// and problem hint kept, id-less rows dropped, unknown
+    /// status reads as cloning, missing list is an error.
+    #[test]
+    fn parse_clones_keeps_rows_progress_and_hint() {
+        let clones = super::parse_clones(&serde_json::json!({"clones": [
+            {"id": "c1", "name": "delta", "path": "/home/grope/delta",
+             "shallow": true, "status": "cloning",
+             "progress": {"phase": "fetching", "percent": 42,
+                          "bytes_done": 18400000, "bytes_per_sec": null}},
+            {"id": "", "name": "ghost", "status": "done"},
+            {"id": "c2", "name": "legacy", "path": "/home/grope/legacy",
+             "status": "failed",
+             "problem": {"title": "Clone failed", "hint": "Too large."}},
+            {"id": "c3", "name": "odd", "status": "from_the_future"},
+        ]}))
+        .expect("list parses");
+        assert_eq!(clones.len(), 3);
+        assert_eq!(clones[0].status, crate::projects::CloneStatus::Cloning);
+        assert!(clones[0].shallow);
+        assert_eq!(clones[0].progress.as_ref().map(|p| p.percent), Some(42));
+        assert_eq!(
+            clones[0].progress.as_ref().and_then(|p| p.bytes_per_sec),
+            None
+        );
+        assert_eq!(clones[1].problem.as_deref(), Some("Too large."));
+        assert_eq!(clones[2].status, crate::projects::CloneStatus::Cloning);
+        assert!(super::parse_clones(&serde_json::json!({})).is_err());
+    }
+
     use super::*;
 
     #[test]
