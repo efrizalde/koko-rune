@@ -14643,7 +14643,7 @@ struct TaskSendResolved {
 /// supported modes are not held here); worktree is on for
 /// a git project unless the pick turned it off. `Err` is
 /// v1's guard copy, in v1's order (provider, project).
-fn resolve_task_send(s: &State, needs_project: bool) -> Result<TaskSendResolved, &'static str> {
+fn resolve_task_send(s: &State, picked: &[Task]) -> Result<TaskSendResolved, &'static str> {
     let choices = &s.rest.task_send_choices;
     let available = |kind: &str| {
         s.catalog
@@ -14659,7 +14659,7 @@ fn resolve_task_send(s: &State, needs_project: bool) -> Result<TaskSendResolved,
             None => return Err("Install a coding agent, then try again."),
         },
     };
-    if needs_project && s.rest.task_send_project.is_empty() {
+    if picked.iter().any(|task| task.project_id.is_empty()) && s.rest.task_send_project.is_empty() {
         return Err("Choose a project to run these tasks in.");
     }
     let permission_mode = if provider_kind == "antigravity" {
@@ -14713,7 +14713,7 @@ fn cycle_task_send_provider(s: &mut State) {
     if kinds.is_empty() {
         return;
     }
-    let current = resolve_task_send(s, false)
+    let current = resolve_task_send(s, &[])
         .ok()
         .map(|resolved| resolved.provider_kind);
     let at = current
@@ -14729,7 +14729,7 @@ fn cycle_task_send_provider(s: &mut State) {
 /// provider's catalog models in order, wrapping; a model
 /// pick takes its default effort (v1 `onModelChange`).
 fn cycle_task_send_model(s: &mut State) {
-    let Ok(resolved) = resolve_task_send(s, false) else {
+    let Ok(resolved) = resolve_task_send(s, &[]) else {
         return;
     };
     let Some(row) = s
@@ -14767,7 +14767,7 @@ fn cycle_task_send_model(s: &mut State) {
 /// Permission chip press: cycle the four modes in v1
 /// order; antigravity stays locked to full-access.
 fn cycle_task_send_permission(s: &mut State) {
-    let Ok(resolved) = resolve_task_send(s, false) else {
+    let Ok(resolved) = resolve_task_send(s, &[]) else {
         return;
     };
     if resolved.provider_kind == "antigravity" {
@@ -14845,7 +14845,7 @@ fn submit_task_run(s: &mut State, i: usize) {
         s.rest.task_outbox.push(call);
         return;
     }
-    let resolved = match resolve_task_send(s, task.project_id.is_empty()) {
+    let resolved = match resolve_task_send(s, std::slice::from_ref(&task)) {
         Ok(resolved) => resolved,
         Err(problem) => {
             s.rest.task_problem = Some(problem.to_owned());
@@ -15008,8 +15008,7 @@ fn submit_task_batch(s: &mut State) {
         s.rest.task_problem = Some("Seeded scene tasks can’t be sent to an agent.".to_owned());
         return;
     }
-    let resolved = match resolve_task_send(s, picked.iter().any(|task| task.project_id.is_empty()))
-    {
+    let resolved = match resolve_task_send(s, &picked) {
         Ok(resolved) => resolved,
         Err(problem) => {
             s.rest.task_problem = Some(problem.to_owned());
@@ -16113,8 +16112,8 @@ fn task_detail(s: &State, i: usize, t: Tokens) -> El {
 /// the worktree chip for a git project. Press cycles, the
 /// inline stand-in for v1's popover menus (owed); picks
 /// feed the send and persist per project on settle.
-fn task_tray(s: &State, needs_project: bool, t: Tokens) -> El {
-    let resolved = resolve_task_send(s, false).ok();
+fn task_tray(s: &State, picked: &[Task], t: Tokens) -> El {
+    let resolved = resolve_task_send(s, &[]).ok();
     let provider = resolved.as_ref().map_or_else(
         || "No agent".to_owned(),
         |resolved| {
@@ -16172,7 +16171,7 @@ fn task_tray(s: &State, needs_project: bool, t: Tokens) -> El {
                 cycle_task_send_permission(s);
             },
         ));
-    if needs_project {
+    if picked.iter().any(|task| task.project_id.is_empty()) {
         let name = send_project(s).map_or_else(|| "Project".to_owned(), |p| p.name.clone());
         tray = tray.child(button("task-tray-project", &name, t, |s: &mut State| {
             cycle_task_send_project(s);
@@ -16267,7 +16266,7 @@ fn task_run_composer(s: &State, i: usize, t: Tokens) -> El {
         ));
     }
     if !followup {
-        panel = panel.child(task_tray(s, task.project_id.is_empty(), t));
+        panel = panel.child(task_tray(s, std::slice::from_ref(task), t));
     }
     panel.child(
         row()
@@ -16412,8 +16411,7 @@ fn task_batch_composer(s: &State, t: Tokens) -> El {
             t.dim(0.55),
         ));
     }
-    let needs_project = picked.iter().any(|task| task.project_id.is_empty());
-    panel = panel.child(task_tray(s, needs_project, t));
+    panel = panel.child(task_tray(s, &picked, t));
     col().px(12.0).pb(12.0).child(
         panel.child(
             row()
@@ -21802,7 +21800,7 @@ mod tests {
         // defaults this test resolves against.
         s.rest.task_send_choices = TaskSendPrefs::default();
         // Defaults: fallback provider, worktree on (git).
-        let resolved = resolve_task_send(&s, false).unwrap();
+        let resolved = resolve_task_send(&s, &[]).unwrap();
         assert_eq!(resolved.provider_kind, "codex");
         assert!(resolved.use_worktree);
         assert_eq!(resolved.prefs_key, "p1");
@@ -21819,17 +21817,22 @@ mod tests {
         toggle_task_send_worktree(&mut s);
         s.rest.task_run_draft = TextEdit::new("go");
         submit_task_run(&mut s, 0);
-        let TaskCall::Send {
-            provider_kind,
-            permission_mode,
-            use_worktree,
-            prefs,
-            ..
-        } = &s.rest.task_outbox[0]
-        else {
-            panic!("send queued");
+        let (provider_kind, permission_mode, use_worktree, prefs) = match &s.rest.task_outbox[0] {
+            TaskCall::Send {
+                provider_kind,
+                permission_mode,
+                use_worktree,
+                prefs,
+                ..
+            } => (
+                provider_kind.clone(),
+                permission_mode.clone(),
+                *use_worktree,
+                prefs.clone(),
+            ),
+            _ => (String::new(), String::new(), true, TaskSendPrefs::default()),
         };
-        assert_eq!(provider_kind, "codex");
+        assert_eq!(provider_kind, "codex", "send queued");
         assert_eq!(permission_mode, "accept-edits");
         assert!(!use_worktree);
         assert_eq!(prefs.permission.as_deref(), Some("accept-edits"));
@@ -21848,24 +21851,27 @@ mod tests {
             s.rest.task_send_choices.provider.as_ref().unwrap().0,
             "antigravity"
         );
-        let resolved = resolve_task_send(&s, false).unwrap();
+        let resolved = resolve_task_send(&s, &[]).unwrap();
         assert_eq!(resolved.permission_mode, "full-access");
         cycle_task_send_permission(&mut s);
         assert_eq!(
-            resolve_task_send(&s, false).unwrap().permission_mode,
+            resolve_task_send(&s, &[]).unwrap().permission_mode,
             "full-access"
         );
         s.rest.task_send_choices.provider = Some(("gone".to_owned(), "default".to_owned()));
         assert_eq!(
-            resolve_task_send(&s, false).unwrap().provider_kind,
+            resolve_task_send(&s, &[]).unwrap().provider_kind,
             "codex",
             "unavailable saved kind falls back"
         );
         // Global task with no tray project refuses in v1's
         // words; project cycle moves the pick + choices key.
         s.rest.task_send_project = String::new();
+        let mut global = s.rest.tasks[0].clone();
+        global.project_id = String::new();
+        let global = [global];
         assert_eq!(
-            resolve_task_send(&s, true).err(),
+            resolve_task_send(&s, &global).err(),
             Some("Choose a project to run these tasks in.")
         );
         cycle_task_send_project(&mut s);
@@ -21873,7 +21879,7 @@ mod tests {
         cycle_task_send_project(&mut s);
         assert_eq!(s.rest.task_send_project, "p2");
         assert!(
-            !resolve_task_send(&s, true).unwrap().use_worktree,
+            !resolve_task_send(&s, &global).unwrap().use_worktree,
             "non-git project never worktrees"
         );
     }
