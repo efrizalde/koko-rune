@@ -14715,7 +14715,7 @@ pub fn view(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El {
         .min_h(0.0)
         .fill(t.content)
         .corners([0.0, 12.0, 12.0, 0.0])
-        .border_sides([0.6, 0.6, 0.6, 0.0], t.dim(0.10))
+        .border_sides([0.6, 0.6, 0.6, 0.0], t.card_edge())
         .clip_rounded(12.0)
         .child(tab_strip(dock, t))
         .child(pane);
