@@ -9971,6 +9971,29 @@ enum TipRow {
     Other,
 }
 
+/// Whether a queued row's actions are revealed
+/// (hover/focus) or at rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueuedReveal {
+    Shown,
+    Hidden,
+}
+
+/// v1 `revealTransform` (motion/kit.tsx): shown is
+/// opacity 1 at rest over `DURATION.quick` (150ms);
+/// hidden is opacity 0 slid `DISTANCE.micro` (4px)
+/// right over 100ms, both on `EASE.out`
+/// cubic-bezier(0.23, 1, 0.32, 1). Reduce Motion is
+/// opacity only in v1; Rune's `offset` lands at once
+/// under Reduce Motion, so the same values serve.
+/// Returns (opacity, slide_x, seconds).
+fn queued_reveal_motion(reveal: QueuedReveal) -> (f32, f32, f32) {
+    match reveal {
+        QueuedReveal::Shown => (1.0, 0.0, 0.15),
+        QueuedReveal::Hidden => (0.0, 4.0, 0.10),
+    }
+}
+
 fn queued_tip(s: &State, label_text: &str, command_id: &str, row: TipRow) -> String {
     if row == TipRow::Other {
         return label_text.to_owned();
@@ -10345,6 +10368,28 @@ fn queued_row(
         // Why this Pal message waits instead of joining.
         row_ = row_.child(label(note, 13.0, 400.0, t.dim(0.42)).shrink().truncate());
     }
+    // v1 revealTransform on the actions cluster: fade
+    // + 4px slide in from the right on reveal (see
+    // `queued_reveal_motion`). The key keeps one node
+    // across the rest/reveal branches below so the
+    // presented opacity/offset retarget instead of
+    // remounting. Exit still swaps instantly: the
+    // hidden branch parks the cluster past the right
+    // column under an opacity-0 wrapper, so v1's
+    // 100ms out-fade in place (and the trailing
+    // count's counter-fade) stay owed.
+    let (reveal_opacity, reveal_slide, reveal_secs) = queued_reveal_motion(if reveal {
+        QueuedReveal::Shown
+    } else {
+        QueuedReveal::Hidden
+    });
+    let reveal_curve = rune::Curve::tween(reveal_secs, rune::Easing::cubic(0.23, 1.0, 0.32, 1.0));
+    let actions = actions
+        .key(format!("queued-actions-{id}"))
+        .opacity(reveal_opacity)
+        .opacity_motion(reveal_curve)
+        .offset(reveal_slide, 0.0)
+        .offset_motion(reveal_curve);
     // v1 Row right column: minWidth 52, padding 4/2;
     // the visible side sizes it — the trailing value
     // (image count) at rest, the actions on reveal.
@@ -26325,6 +26370,15 @@ mod tests {
             ),
             "Send to the running turn"
         );
+    }
+
+    #[test]
+    fn queued_reveal_motion_matches_v1_reveal_transform() {
+        // v1 motion/kit.tsx revealTransform + tokens:
+        // in opacity 0->1, 4px slide from the right,
+        // 150ms; out opacity back to 0 over 100ms.
+        assert_eq!(queued_reveal_motion(QueuedReveal::Shown), (1.0, 0.0, 0.15));
+        assert_eq!(queued_reveal_motion(QueuedReveal::Hidden), (0.0, 4.0, 0.10));
     }
 
     #[test]
