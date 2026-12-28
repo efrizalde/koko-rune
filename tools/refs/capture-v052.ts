@@ -180,9 +180,15 @@ async function capture(theme: 'light' | 'dark') {
 
     // Queued tray: the fixture thread's three seeded
     // follow-ups (last paused) above its composer.
+    // Queued-only tray with no hold is unlabelled in v1
+    // (ComposerTray.tsx `unlabelled`), so
+    // composer-tray-label-queued never paints here; probe
+    // the section + the three seeded queued rows instead
+    // (refs-v052 52402485876 debug shot: tray painted,
+    // label absent).
     const tray = async () =>
-      (await count(app, 'composer-tray')) > 0 &&
-      (await count(app, 'composer-tray-label-queued')) > 0
+      (await count(app, 'composer-tray-section-queued')) > 0 &&
+      (await count(app, 'queued-preview')) >= 3
     await selectThread(app, theme, THREAD_ID, tray)
     await until(app, theme, 'queued-tray', tray, 20_000)
     await shot(app, theme, 'queued-tray')
