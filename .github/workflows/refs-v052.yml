@@ -2,7 +2,7 @@ name: refs-v052
 # Capture v1 v0.5.2-surface reference snaps (worktree
 # groups, Storage worktrees, Usage Profile, queued tray,
 # skill insert-as-text, startup-failed) at efrizalde/koko
-# 74e7be7 (docs/seed052-r58.md). Manual + on harness
+# 52d4680 (docs/seed052-r58.md). Manual + on harness
 # changes on main; PNGs land in the repo from a reviewed
 # artifact download, not straight from CI, and the parity
 # denominator grows only when they do.
@@ -42,7 +42,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
-          key: refs-addon-74e7be7-v1
+          key: refs-addon-52d4680-v1
       - name: Capture seeded v052 refs (light + dark)
         run: bash tools/refs/capture-v1-v052.sh "$GITHUB_WORKSPACE/refs-out"
       # actions/cache's post-save is skipped on job failure;
@@ -52,9 +52,9 @@ jobs:
         if: always()
         with:
           path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
-          key: refs-addon-74e7be7-v1
+          key: refs-addon-52d4680-v1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: v052-refs-74e7be7
+          name: v052-refs-52d4680
           path: refs-out/

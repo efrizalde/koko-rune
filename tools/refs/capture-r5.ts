@@ -155,7 +155,7 @@ async function shot(
   // corner instead: its dot grid lights around the pointer.
   await app.mouse.move(park)
   await sleep(1500)
-  const dir = path.join(out, 'r5', 'reference-74e7be7')
+  const dir = path.join(out, 'r5', 'reference-52d4680')
   mkdirSync(dir, { recursive: true })
   const file = path.join(dir, `${scene}-${theme}-1280x820.png`)
   await app.screenshot({ path: file })
