@@ -545,6 +545,127 @@ impl TaskRun {
     }
 }
 
+/// Per-project send choices (v1 `RunComposer` `SendPrefs`,
+/// persisted under `koko.tasks.send:local` keyed by project
+/// id, `global` when none): tray picks ride the composer
+/// and are saved only when a send settles, with the
+/// resolved provider/permission written back (v1 `save`
+/// after the daemon answers). `None` = unset, v1's absent
+/// field; junk in the stored file reads as unset.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskSendPrefs {
+    /// `(kind, instance)` provider pick.
+    pub provider: Option<(String, String)>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Permission wire word (`permissionMode`).
+    pub permission: Option<String>,
+    pub use_worktree: Option<bool>,
+    pub base_branch: Option<String>,
+}
+
+impl TaskSendPrefs {
+    /// Stored shape (v1 field names); unset fields omitted,
+    /// as v1's JSON drops `undefined`.
+    fn to_value(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        if let Some((kind, instance)) = &self.provider {
+            map.insert(
+                "provider".into(),
+                serde_json::json!({ "kind": kind, "instance": instance }),
+            );
+        }
+        if let Some(model) = &self.model {
+            map.insert("model".into(), serde_json::json!(model));
+        }
+        if let Some(effort) = &self.effort {
+            map.insert("effort".into(), serde_json::json!(effort));
+        }
+        if let Some(permission) = &self.permission {
+            map.insert("permissionMode".into(), serde_json::json!(permission));
+        }
+        if let Some(worktree) = self.use_worktree {
+            map.insert("useWorktree".into(), serde_json::json!(worktree));
+        }
+        if let Some(branch) = &self.base_branch {
+            map.insert("baseBranch".into(), serde_json::json!(branch));
+        }
+        serde_json::Value::Object(map)
+    }
+
+    /// Tolerant read: wrong types/empty strings are unset,
+    /// an unknown permission word is unset (never sent).
+    fn from_value(value: &serde_json::Value) -> Self {
+        let text = |key: &str| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|word| !word.is_empty())
+                .map(str::to_owned)
+        };
+        let provider = value.get("provider").and_then(|provider| {
+            let kind = provider
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|word| !word.is_empty())?;
+            let instance = provider
+                .get("instance")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|word| !word.is_empty())
+                .unwrap_or("default");
+            Some((kind.to_owned(), instance.to_owned()))
+        });
+        Self {
+            provider,
+            model: text("model"),
+            effort: text("effort"),
+            permission: text("permissionMode")
+                .filter(|word| crate::PERMISSION_WIRE.contains(&word.as_str())),
+            use_worktree: value
+                .get("useWorktree")
+                .and_then(serde_json::Value::as_bool),
+            base_branch: text("baseBranch"),
+        }
+    }
+}
+
+/// Saved send choices for one project key from
+/// `task-send-prefs.json` under `root` (v1
+/// `load(SEND_KEY, {})[key] ?? {}`): missing/unreadable/
+/// junk is empty choices, never an error surface.
+fn load_task_send_prefs(root: &std::path::Path, key: &str) -> TaskSendPrefs {
+    let Ok(text) = std::fs::read_to_string(root.join("task-send-prefs.json")) else {
+        return TaskSendPrefs::default();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return TaskSendPrefs::default();
+    };
+    value
+        .get(key)
+        .map_or_else(TaskSendPrefs::default, TaskSendPrefs::from_value)
+}
+
+/// Save one project's choices, keeping every other
+/// project's entry (v1 spreads the loaded record).
+fn save_task_send_prefs(
+    root: &std::path::Path,
+    key: &str,
+    prefs: &TaskSendPrefs,
+) -> std::io::Result<()> {
+    let path = root.join("task-send-prefs.json");
+    let mut record = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    record.insert(key.to_owned(), prefs.to_value());
+    std::fs::create_dir_all(root)?;
+    std::fs::write(path, serde_json::Value::Object(record).to_string())
+}
+
 /// One live tasks call queued for the daemon client
 /// (`task_outbox`, drained in `poll` like the settings
 /// outbox). Each settles as a daemon event; nothing paints
@@ -597,12 +718,14 @@ pub enum TaskCall {
     /// `tasks.items.restore { id }` (delete Undo).
     Restore { id: String },
     /// `tasks.items.send` (v1 `RunComposer.send`, single
-    /// task): provider/model/effort/permission are the app
-    /// composer's current picks (v1 keeps per-project send
-    /// prefs + tray pickers; owed), `prompt` is the typed
-    /// instruction, notes ride as `note_ids`. The daemon
-    /// adds the task mention + saved follow-up itself.
-    /// `key` only names the settle notice ("{key} started").
+    /// task): provider/model/effort/permission/worktree are
+    /// the tray picks resolved against the per-project send
+    /// prefs, `prompt` is the typed instruction, notes ride
+    /// as `note_ids`. The daemon adds the task mention +
+    /// saved follow-up itself. `key` only names the settle
+    /// notice ("{key} started"); `prefs_key`/`prefs` are the
+    /// choices snapshot saved on settle (v1 saves after the
+    /// daemon answers, never on pick or failure).
     Send {
         id: String,
         key: String,
@@ -611,9 +734,13 @@ pub enum TaskCall {
         model: Option<String>,
         effort: Option<String>,
         permission_mode: String,
+        use_worktree: bool,
+        base_branch: Option<String>,
         project_id: Option<String>,
         prompt: String,
         note_ids: Vec<String>,
+        prefs_key: String,
+        prefs: TaskSendPrefs,
     },
     /// `tasks.items.followup { id, text }` (v1 follow-up
     /// kind): queued/sent to the latest run, or saved for
@@ -642,9 +769,13 @@ pub enum TaskCall {
         model: Option<String>,
         effort: Option<String>,
         permission_mode: String,
+        use_worktree: bool,
+        base_branch: Option<String>,
         project_id: Option<String>,
         prompt: String,
         note_ids: Vec<String>,
+        prefs_key: String,
+        prefs: TaskSendPrefs,
     },
 }
 
@@ -2198,6 +2329,15 @@ pub struct Rest {
     /// leave one and it stays a batch, never a follow-up).
     /// Empty = closed. Shares the draft/busy below.
     pub task_run_batch: Vec<String>,
+    /// Tray project pick (v1 `projectId`): the single
+    /// task's project, else the first project; empty = no
+    /// project anywhere. Seeded at composer open, cycled
+    /// by the project chip when a picked task is global.
+    pub task_send_project: String,
+    /// Tray choices for `task_send_project` (v1 `choices`):
+    /// loaded from the per-project send prefs at open,
+    /// mutated by the tray chips, saved on send settle.
+    pub task_send_choices: TaskSendPrefs,
     /// List-row drag in flight (v1 `tasks/drag.tsx`).
     pub task_drag: Option<TaskDrag>,
     /// Identity whose release press a finished drag eats
@@ -2496,6 +2636,8 @@ impl Default for Rest {
             task_federation_footer: None,
             task_run_open: None,
             task_run_batch: Vec::new(),
+            task_send_project: String::new(),
+            task_send_choices: TaskSendPrefs::default(),
             task_drag: None,
             task_drag_suppress: None,
             task_run_combined: false,
@@ -4589,6 +4731,19 @@ impl Rest {
         }
     }
 
+    /// A send settled: persist its choices snapshot under
+    /// its project key (v1 `save(SEND_KEY, …)` after the
+    /// answer). Seeded scenes never write; a failed write
+    /// names itself instead of pretending it stuck.
+    fn save_send_prefs(&mut self, key: &str, prefs: &TaskSendPrefs) {
+        if self.tasks_seeded {
+            return;
+        }
+        if let Err(err) = save_task_send_prefs(&crate::bundle::app_root(), key, prefs) {
+            self.task_problem = Some(format!("Couldn’t save the send choices: {err}"));
+        }
+    }
+
     /// The open task's id, so a replace/upsert keeps the
     /// detail on the same task across reordering.
     fn open_task_id(&self) -> Option<String> {
@@ -4813,7 +4968,12 @@ impl Rest {
                 }
                 self.task_problem = None;
             }
-            TaskCall::Send { key, .. } => {
+            TaskCall::Send {
+                key,
+                prefs_key,
+                prefs,
+                ..
+            } => {
                 // v1: upsert, toast "{key} started" (its Open
                 // action is owed — no toast surface here),
                 // composer closes, draft clears.
@@ -4824,9 +4984,14 @@ impl Rest {
                 self.task_run_open = None;
                 self.task_run_draft = TextEdit::default();
                 self.task_problem = None;
+                // After the clear, so a failed save names
+                // itself instead of being wiped by settle.
+                self.save_send_prefs(prefs_key, prefs);
                 self.notice = Some(format!("{key} started"));
             }
-            TaskCall::SendBatch { .. } => {
+            TaskCall::SendBatch {
+                prefs_key, prefs, ..
+            } => {
                 // v1: upsert each started row, toast
                 // "{n} tasks started" with the skipped
                 // reasons as its description, selection
@@ -4858,6 +5023,7 @@ impl Rest {
                 self.task_run_combined = false;
                 self.task_run_draft = TextEdit::default();
                 self.task_problem = None;
+                self.save_send_prefs(prefs_key, prefs);
                 self.notice = Some(if skipped.is_empty() {
                     format!("{started} tasks started")
                 } else {
@@ -14396,7 +14562,7 @@ fn toggle_criterion_at(s: &mut State, i: usize, ci: usize) {
 /// per task across close/reopen (v1 draft key); opening a
 /// different task starts a fresh draft.
 fn open_task_run(s: &mut State, i: usize) {
-    let Some(task) = s.rest.tasks.get(i) else {
+    let Some(task) = s.rest.tasks.get(i).cloned() else {
         return;
     };
     let id = if task.id.is_empty() {
@@ -14406,18 +14572,252 @@ fn open_task_run(s: &mut State, i: usize) {
     };
     if s.rest.task_run_open.as_deref() != Some(id.as_str()) {
         s.rest.task_run_draft = TextEdit::default();
+        seed_task_send(s, Some(&task));
     }
     s.rest.task_run_open = Some(id);
     s.rest.task_problem = None;
 }
 
+/// Seed the tray at composer open (v1 `useState`
+/// initializers): project is the single task's own, else
+/// the first project; choices are that project's saved
+/// send prefs. Seeded scenes keep empty choices and never
+/// read the file.
+fn seed_task_send(s: &mut State, single: Option<&Task>) {
+    let own = single.map_or("", |task| task.project_id.as_str());
+    s.rest.task_send_project = if own.is_empty() {
+        s.projects
+            .iter()
+            .find(|project| !project.id.is_empty())
+            .map_or_else(String::new, |project| project.id.clone())
+    } else {
+        own.to_owned()
+    };
+    s.rest.task_send_choices = if s.rest.tasks_seeded {
+        TaskSendPrefs::default()
+    } else {
+        load_task_send_prefs(&crate::bundle::app_root(), send_prefs_key(s))
+    };
+}
+
+/// Prefs record key for the tray project (v1
+/// `projectId || 'global'`).
+fn send_prefs_key(s: &State) -> &str {
+    if s.rest.task_send_project.is_empty() {
+        "global"
+    } else {
+        &s.rest.task_send_project
+    }
+}
+
+/// Tray project row, when the pick still resolves.
+fn send_project(s: &State) -> Option<&crate::Project> {
+    s.projects
+        .iter()
+        .find(|project| project.id == s.rest.task_send_project && !project.id.is_empty())
+}
+
+/// Resolved tray picks for one send (v1 `common` plus the
+/// prefs snapshot saved on settle).
+struct TaskSendResolved {
+    provider_kind: String,
+    provider_instance: String,
+    model: Option<String>,
+    effort: Option<String>,
+    permission_mode: String,
+    use_worktree: bool,
+    base_branch: Option<String>,
+    project_id: Option<String>,
+    prefs_key: String,
+    prefs: TaskSendPrefs,
+}
+
+/// Resolve the tray against the catalog and project (v1
+/// `RunComposer` derivations): a saved provider pick wins
+/// while its kind is available, else the fallback (the app
+/// composer's pick, else first available; an empty catalog
+/// sends the seeded-rail pick as the main composer does);
+/// permission is the saved pick else the composer's mode
+/// (v1 settings default stand-in), locked to full-access
+/// for antigravity (v1 `onlyFullAccess` kind leg; reported
+/// supported modes are not held here); worktree is on for
+/// a git project unless the pick turned it off. `Err` is
+/// v1's guard copy, in v1's order (provider, project).
+fn resolve_task_send(s: &State, picked: &[Task]) -> Result<TaskSendResolved, &'static str> {
+    let choices = &s.rest.task_send_choices;
+    let available = |kind: &str| {
+        s.catalog
+            .iter()
+            .any(|row| row.available && row.kind == kind)
+    };
+    let (provider_kind, provider_instance) = match &choices.provider {
+        Some((kind, instance)) if s.catalog.is_empty() || available(kind) => {
+            (kind.clone(), instance.clone())
+        }
+        _ => match task_provider_pick(s) {
+            Some((kind, instance)) => (kind, instance),
+            None => return Err("Install a coding agent, then try again."),
+        },
+    };
+    if picked.iter().any(|task| task.project_id.is_empty()) && s.rest.task_send_project.is_empty() {
+        return Err("Choose a project to run these tasks in.");
+    }
+    let permission_mode = if provider_kind == "antigravity" {
+        "full-access".to_owned()
+    } else {
+        choices
+            .permission
+            .clone()
+            .unwrap_or_else(|| crate::PERMISSION_WIRE[s.permission.min(3)].to_owned())
+    };
+    let is_git = send_project(s).is_some_and(|project| project.is_git);
+    let use_worktree = is_git && choices.use_worktree.unwrap_or(true);
+    let mut prefs = choices.clone();
+    prefs.provider = Some((provider_kind.clone(), provider_instance.clone()));
+    prefs.permission = Some(permission_mode.clone());
+    Ok(TaskSendResolved {
+        provider_kind,
+        provider_instance,
+        model: choices.model.clone(),
+        effort: choices.effort.clone(),
+        permission_mode,
+        use_worktree,
+        base_branch: use_worktree.then(|| choices.base_branch.clone()).flatten(),
+        project_id: (!s.rest.task_send_project.is_empty())
+            .then(|| s.rest.task_send_project.clone()),
+        prefs_key: send_prefs_key(s).to_owned(),
+        prefs,
+    })
+}
+
+/// Provider chip press: cycle the available catalog rows
+/// (v1 provider picker, inline-cycle stand-in); picking a
+/// provider clears model/effort (v1 `onProviderChange`
+/// takes the new provider's choice, none here). An empty
+/// catalog has nothing to cycle.
+fn cycle_task_send_provider(s: &mut State) {
+    let kinds: Vec<(String, String)> = s
+        .catalog
+        .iter()
+        .filter(|row| row.available)
+        .map(|row| {
+            (
+                row.kind.clone(),
+                row.instances
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "default".to_owned()),
+            )
+        })
+        .collect();
+    if kinds.is_empty() {
+        return;
+    }
+    let current = resolve_task_send(s, &[])
+        .ok()
+        .map(|resolved| resolved.provider_kind);
+    let at = current
+        .as_ref()
+        .and_then(|kind| kinds.iter().position(|(row, _)| row == kind))
+        .map_or(0, |at| (at + 1) % kinds.len());
+    s.rest.task_send_choices.provider = Some(kinds[at].clone());
+    s.rest.task_send_choices.model = None;
+    s.rest.task_send_choices.effort = None;
+}
+
+/// Model chip press: Default, then the resolved
+/// provider's catalog models in order, wrapping; a model
+/// pick takes its default effort (v1 `onModelChange`).
+fn cycle_task_send_model(s: &mut State) {
+    let Ok(resolved) = resolve_task_send(s, &[]) else {
+        return;
+    };
+    let Some(row) = s
+        .catalog
+        .iter()
+        .find(|row| row.kind == resolved.provider_kind)
+    else {
+        return;
+    };
+    let at = s
+        .rest
+        .task_send_choices
+        .model
+        .as_ref()
+        .and_then(|model| row.models.iter().position(|choice| &choice.id == model));
+    match at {
+        None => {
+            if let Some(first) = row.models.first() {
+                s.rest.task_send_choices.model = Some(first.id.clone());
+                s.rest.task_send_choices.effort = first.default_effort.clone();
+            }
+        }
+        Some(at) if at + 1 < row.models.len() => {
+            let next = &row.models[at + 1];
+            s.rest.task_send_choices.model = Some(next.id.clone());
+            s.rest.task_send_choices.effort = next.default_effort.clone();
+        }
+        Some(_) => {
+            s.rest.task_send_choices.model = None;
+            s.rest.task_send_choices.effort = None;
+        }
+    }
+}
+
+/// Permission chip press: cycle the four modes in v1
+/// order; antigravity stays locked to full-access.
+fn cycle_task_send_permission(s: &mut State) {
+    let Ok(resolved) = resolve_task_send(s, &[]) else {
+        return;
+    };
+    if resolved.provider_kind == "antigravity" {
+        return;
+    }
+    let at = crate::PERMISSION_WIRE
+        .iter()
+        .position(|wire| *wire == resolved.permission_mode)
+        .unwrap_or(0);
+    s.rest.task_send_choices.permission =
+        Some(crate::PERMISSION_WIRE[(at + 1) % crate::PERMISSION_WIRE.len()].to_owned());
+}
+
+/// Project chip press (v1 `ProjectPickChip`): cycle the
+/// projects; the new project's saved choices load in
+/// place of the old one's (v1 `onPick`).
+fn cycle_task_send_project(s: &mut State) {
+    let ids: Vec<String> = s
+        .projects
+        .iter()
+        .filter(|project| !project.id.is_empty())
+        .map(|project| project.id.clone())
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let at = ids
+        .iter()
+        .position(|id| id == &s.rest.task_send_project)
+        .map_or(0, |at| (at + 1) % ids.len());
+    s.rest.task_send_project = ids[at].clone();
+    s.rest.task_send_choices = if s.rest.tasks_seeded {
+        TaskSendPrefs::default()
+    } else {
+        load_task_send_prefs(&crate::bundle::app_root(), send_prefs_key(s))
+    };
+}
+
+/// Worktree chip press (v1 `WorkspaceTrayChip`): flip the
+/// pick against its git-project default of on.
+fn toggle_task_send_worktree(s: &mut State) {
+    let current = s.rest.task_send_choices.use_worktree.unwrap_or(true);
+    s.rest.task_send_choices.use_worktree = Some(!current);
+}
+
 /// Run composer submit (v1 `RunComposer.send`, single
 /// task): follow-up kind when the latest run is live /
-/// needs review, else a new run with the app composer's
-/// current provider/model/effort/permission picks (v1 tray
-/// pickers + per-project send prefs owed). Nothing paints
-/// as sent before the daemon settle; failure keeps the
-/// draft in the open composer.
+/// needs review, else a new run with the tray picks.
+/// Nothing paints as sent before the daemon settle;
+/// failure keeps the draft in the open composer.
 fn submit_task_run(s: &mut State, i: usize) {
     let Some(task) = s.rest.tasks.get(i).cloned() else {
         return;
@@ -14445,56 +14845,47 @@ fn submit_task_run(s: &mut State, i: usize) {
         s.rest.task_outbox.push(call);
         return;
     }
-    let Some((provider_kind, provider_instance, picked)) = task_provider_pick(s) else {
-        s.rest.task_problem = Some("Install a coding agent, then try again.".to_owned());
-        return;
-    };
-    // Project: the task's own, else the first project (v1
-    // composer default; its project picker is owed). A
-    // global task with no project anywhere cannot run.
-    let project_id = if task.project_id.is_empty() {
-        match s.projects.iter().find(|project| !project.id.is_empty()) {
-            Some(project) => Some(project.id.clone()),
-            None => {
-                s.rest.task_problem = Some("Choose a project to run these tasks in.".to_owned());
-                return;
-            }
+    let resolved = match resolve_task_send(s, std::slice::from_ref(&task)) {
+        Ok(resolved) => resolved,
+        Err(problem) => {
+            s.rest.task_problem = Some(problem.to_owned());
+            return;
         }
-    } else {
-        Some(task.project_id.clone())
     };
     let call = TaskCall::Send {
         id: task.id.clone(),
         key: task.key.clone(),
-        provider_kind,
-        provider_instance,
-        model: picked.then(|| s.model_id.clone()).flatten(),
-        effort: picked.then(|| s.effort.clone()).flatten(),
-        permission_mode: crate::PERMISSION_WIRE[s.permission.min(3)].to_owned(),
-        project_id,
+        provider_kind: resolved.provider_kind,
+        provider_instance: resolved.provider_instance,
+        model: resolved.model,
+        effort: resolved.effort,
+        permission_mode: resolved.permission_mode,
+        use_worktree: resolved.use_worktree,
+        base_branch: resolved.base_branch,
+        project_id: resolved.project_id,
         prompt,
         note_ids: task.run_note_ids(),
+        prefs_key: resolved.prefs_key,
+        prefs: resolved.prefs,
     };
     s.rest.task_run_busy = true;
     s.rest.task_problem = None;
     s.rest.task_outbox.push(call);
 }
 
-/// Provider for a task run: the composer's pick when
-/// usable, else the first available catalog row (v1
-/// fallback), else `None` (v1's install-an-agent error).
-/// An empty catalog (not loaded yet) sends the
-/// seeded-rail pick, as the main composer send does.
-/// The flag says the pick was the composer's own, so its
-/// model/effort ride along.
-fn task_provider_pick(s: &State) -> Option<(String, String, bool)> {
+/// Fallback provider for a task run when no saved pick
+/// resolves: the app composer's pick when usable, else
+/// the first available catalog row, else `None` (v1's
+/// install-an-agent error). An empty catalog (not loaded
+/// yet) sends the seeded-rail pick, as the main composer
+/// send does.
+fn task_provider_pick(s: &State) -> Option<(String, String)> {
     if s.catalog.is_empty() {
         Some((
             crate::agent_kind(s, s.agent).to_owned(),
             s.instance
                 .clone()
                 .unwrap_or_else(|| crate::agent_instance(s, s.agent)),
-            true,
         ))
     } else if let Some(row) = s.catalog.get(s.agent).filter(|row| row.available) {
         Some((
@@ -14503,7 +14894,6 @@ fn task_provider_pick(s: &State) -> Option<(String, String, bool)> {
                 .clone()
                 .or_else(|| row.instances.first().cloned())
                 .unwrap_or_else(|| "default".to_owned()),
-            true,
         ))
     } else {
         s.catalog.iter().find(|row| row.available).map(|row| {
@@ -14513,7 +14903,6 @@ fn task_provider_pick(s: &State) -> Option<(String, String, bool)> {
                     .first()
                     .cloned()
                     .unwrap_or_else(|| "default".to_owned()),
-                false,
             )
         })
     }
@@ -14548,6 +14937,7 @@ fn open_task_composer(s: &mut State, ids: Vec<String>) {
     if s.rest.task_run_batch != ids {
         s.rest.task_run_draft = TextEdit::default();
         s.rest.task_run_combined = false;
+        seed_task_send(s, None);
     }
     s.rest.task_run_batch = ids;
     s.rest.task_run_open = None;
@@ -14581,19 +14971,13 @@ fn task_batch_picked(s: &State) -> Vec<Task> {
 }
 
 /// v1 `incompatible`: combined mode over tasks whose
-/// effective projects (own, else the composer project)
-/// differ. The composer project here is the first
-/// project, as the single send's default (its picker is
-/// owed).
+/// effective projects (own, else the tray project pick)
+/// differ.
 fn task_batch_incompatible(s: &State, picked: &[Task]) -> bool {
     if !s.rest.task_run_combined {
         return false;
     }
-    let fallback = s
-        .projects
-        .iter()
-        .find(|project| !project.id.is_empty())
-        .map_or("", |project| project.id.as_str());
+    let fallback = s.rest.task_send_project.as_str();
     let mut seen: Vec<&str> = Vec::new();
     for task in picked {
         let project = if task.project_id.is_empty() {
@@ -14609,11 +14993,11 @@ fn task_batch_incompatible(s: &State, picked: &[Task]) -> bool {
 }
 
 /// Batch composer submit (v1 `RunComposer.send`, batch
-/// arm): `tasks.items.send_batch` with the app composer's
-/// picks, the union of linked notes, and v1's guards in
-/// v1's order (provider, project, combined-projects).
-/// Nothing paints as sent before the settle; failure
-/// keeps the draft in the open composer.
+/// arm): `tasks.items.send_batch` with the tray picks,
+/// the union of linked notes, and v1's guards in v1's
+/// order (provider, project, combined-projects). Nothing
+/// paints as sent before the settle; failure keeps the
+/// draft in the open composer.
 fn submit_task_batch(s: &mut State) {
     let picked = task_batch_picked(s);
     let prompt = s.rest.task_run_draft.text.trim().to_owned();
@@ -14624,19 +15008,13 @@ fn submit_task_batch(s: &mut State) {
         s.rest.task_problem = Some("Seeded scene tasks can’t be sent to an agent.".to_owned());
         return;
     }
-    let Some((provider_kind, provider_instance, picked_provider)) = task_provider_pick(s) else {
-        s.rest.task_problem = Some("Install a coding agent, then try again.".to_owned());
-        return;
+    let resolved = match resolve_task_send(s, &picked) {
+        Ok(resolved) => resolved,
+        Err(problem) => {
+            s.rest.task_problem = Some(problem.to_owned());
+            return;
+        }
     };
-    let project_id = s
-        .projects
-        .iter()
-        .find(|project| !project.id.is_empty())
-        .map(|project| project.id.clone());
-    if picked.iter().any(|task| task.project_id.is_empty()) && project_id.is_none() {
-        s.rest.task_problem = Some("Choose a project to run these tasks in.".to_owned());
-        return;
-    }
     if task_batch_incompatible(s, &picked) {
         s.rest.task_problem = Some(
             "Combined tasks must belong to the same project. Choose separate runs.".to_owned(),
@@ -14654,14 +15032,18 @@ fn submit_task_batch(s: &mut State) {
     let call = TaskCall::SendBatch {
         ids: picked.iter().map(|task| task.id.clone()).collect(),
         combined: s.rest.task_run_combined,
-        provider_kind,
-        provider_instance,
-        model: picked_provider.then(|| s.model_id.clone()).flatten(),
-        effort: picked_provider.then(|| s.effort.clone()).flatten(),
-        permission_mode: crate::PERMISSION_WIRE[s.permission.min(3)].to_owned(),
-        project_id,
+        provider_kind: resolved.provider_kind,
+        provider_instance: resolved.provider_instance,
+        model: resolved.model,
+        effort: resolved.effort,
+        permission_mode: resolved.permission_mode,
+        use_worktree: resolved.use_worktree,
+        base_branch: resolved.base_branch,
+        project_id: resolved.project_id,
         prompt,
         note_ids,
+        prefs_key: resolved.prefs_key,
+        prefs: resolved.prefs,
     };
     s.rest.task_run_busy = true;
     s.rest.task_problem = None;
@@ -15724,11 +16106,95 @@ fn task_detail(s: &State, i: usize, t: Tokens) -> El {
         .child(column.scroll(ScrollSpec::default()).shrink().min_h(0.0))
 }
 
+/// Tray picker row (v1 `RunComposer` tray + shared
+/// composer pickers): provider/model/permission chips,
+/// the project chip while a picked task is global, and
+/// the worktree chip for a git project. Press cycles, the
+/// inline stand-in for v1's popover menus (owed); picks
+/// feed the send and persist per project on settle.
+fn task_tray(s: &State, picked: &[Task], t: Tokens) -> El {
+    let resolved = resolve_task_send(s, &[]).ok();
+    let provider = resolved.as_ref().map_or_else(
+        || "No agent".to_owned(),
+        |resolved| {
+            s.catalog
+                .iter()
+                .find(|row| row.kind == resolved.provider_kind)
+                .map_or_else(
+                    || resolved.provider_kind.clone(),
+                    |row| row.display_name.clone(),
+                )
+        },
+    );
+    let model = s.rest.task_send_choices.model.as_ref().map_or_else(
+        || "Default model".to_owned(),
+        |model| {
+            s.catalog
+                .iter()
+                .flat_map(|row| &row.models)
+                .find(|choice| &choice.id == model)
+                .map_or_else(|| model.clone(), |choice| choice.display_name.clone())
+        },
+    );
+    let permission = resolved.as_ref().map_or_else(
+        || "Ask".to_owned(),
+        |resolved| {
+            crate::PERMISSION_WIRE
+                .iter()
+                .position(|wire| *wire == resolved.permission_mode)
+                .map_or_else(
+                    || resolved.permission_mode.clone(),
+                    |at| crate::PERMISSION_MODES[at].0.to_owned(),
+                )
+        },
+    );
+    let mut tray = row()
+        .key("task-tray")
+        .items_center()
+        .gap(8.0)
+        .child(button(
+            "task-tray-provider",
+            &provider,
+            t,
+            |s: &mut State| {
+                cycle_task_send_provider(s);
+            },
+        ))
+        .child(button("task-tray-model", &model, t, |s: &mut State| {
+            cycle_task_send_model(s);
+        }))
+        .child(button(
+            "task-tray-permission",
+            &permission,
+            t,
+            |s: &mut State| {
+                cycle_task_send_permission(s);
+            },
+        ));
+    if picked.iter().any(|task| task.project_id.is_empty()) {
+        let name = send_project(s).map_or_else(|| "Project".to_owned(), |p| p.name.clone());
+        tray = tray.child(button("task-tray-project", &name, t, |s: &mut State| {
+            cycle_task_send_project(s);
+        }));
+    }
+    if send_project(s).is_some_and(|project| project.is_git) {
+        let worktree = s.rest.task_send_choices.use_worktree.unwrap_or(true);
+        tray = tray.child(button(
+            "task-tray-worktree",
+            if worktree { "New worktree" } else { "Checkout" },
+            t,
+            |s: &mut State| {
+                toggle_task_send_worktree(s);
+            },
+        ));
+    }
+    tray
+}
+
 /// Run composer (v1 `RunComposer` subset): tray line naming
 /// the task (and the run, when following up), saved
-/// follow-up / linked-notes lines, prompt field, Send.
-/// Provider/model/permission tray pickers are owed; the
-/// send carries the app composer's current picks.
+/// follow-up / linked-notes lines, tray pickers, prompt
+/// field, Send.
 fn task_run_composer(s: &State, i: usize, t: Tokens) -> El {
     let task = &s.rest.tasks[i];
     let followup = task.followup_default();
@@ -15799,6 +16265,9 @@ fn task_run_composer(s: &State, i: usize, t: Tokens) -> El {
             t.dim(0.55),
         ));
     }
+    if !followup {
+        panel = panel.child(task_tray(s, std::slice::from_ref(task), t));
+    }
     panel.child(
         row()
             .items_center()
@@ -15842,8 +16311,7 @@ fn task_run_composer(s: &State, i: usize, t: Tokens) -> El {
 /// repo-wide select substitute — v1's chip menus are
 /// owed), one row per task with its remove control
 /// (v1's TasksChip menu, inline here), incompatible /
-/// linked-notes lines, prompt field, Send. Provider /
-/// model / permission tray pickers owed as single send.
+/// linked-notes lines, tray pickers, prompt field, Send.
 fn task_batch_composer(s: &State, t: Tokens) -> El {
     let picked = task_batch_picked(s);
     let n = picked.len();
@@ -15943,6 +16411,7 @@ fn task_batch_composer(s: &State, t: Tokens) -> El {
             t.dim(0.55),
         ));
     }
+    panel = panel.child(task_tray(s, &picked, t));
     col().px(12.0).pb(12.0).child(
         panel.child(
             row()
@@ -19564,9 +20033,13 @@ mod tests {
                 model: None,
                 effort: None,
                 permission_mode: "supervised".to_owned(),
+                use_worktree: false,
+                base_branch: None,
                 project_id: Some("p1".to_owned()),
                 prompt: "do it".to_owned(),
                 note_ids: vec!["n1".to_owned()],
+                prefs_key: "p1".to_owned(),
+                prefs: TaskSendPrefs::default(),
             },
             Some(started),
             None,
@@ -21227,9 +21700,13 @@ mod tests {
                 model: None,
                 effort: None,
                 permission_mode: "supervised".to_owned(),
+                use_worktree: false,
+                base_branch: None,
                 project_id: None,
                 prompt: "retry".to_owned(),
                 note_ids: Vec::new(),
+                prefs_key: "global".to_owned(),
+                prefs: TaskSendPrefs::default(),
             },
             "No tasks started.".into(),
         );
@@ -21242,6 +21719,168 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("send the tasks to an agent")
+        );
+    }
+
+    #[test]
+    fn task_tray_picks_resolve_and_send_prefs_persist() {
+        use crate::daemon::{ModelRow, ProviderRow};
+        // Prefs file: per-project entries coexist, junk
+        // fields read as unset (v1 load/save record).
+        let root =
+            std::env::temp_dir().join(format!("koko-rune-send-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let saved = TaskSendPrefs {
+            provider: Some(("codex".to_owned(), "work".to_owned())),
+            model: Some("gpt-x".to_owned()),
+            effort: Some("high".to_owned()),
+            permission: Some("auto".to_owned()),
+            use_worktree: Some(false),
+            base_branch: Some("main".to_owned()),
+        };
+        save_task_send_prefs(&root, "p1", &saved).unwrap();
+        save_task_send_prefs(&root, "global", &TaskSendPrefs::default()).unwrap();
+        assert_eq!(load_task_send_prefs(&root, "p1"), saved);
+        assert_eq!(
+            load_task_send_prefs(&root, "missing"),
+            TaskSendPrefs::default()
+        );
+        std::fs::write(
+            root.join("task-send-prefs.json"),
+            "{\"p1\":{\"provider\":{\"kind\":\" codex \"},\"model\":7,\"permissionMode\":\"bogus\",\"useWorktree\":\"yes\"}}",
+        )
+        .unwrap();
+        let junk = load_task_send_prefs(&root, "p1");
+        assert_eq!(
+            junk.provider,
+            Some(("codex".to_owned(), "default".to_owned()))
+        );
+        assert_eq!(junk.model, None);
+        assert_eq!(junk.permission, None);
+        assert_eq!(junk.use_worktree, None);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Tray resolution against a catalog + git project.
+        let mut s = State::default();
+        s.rest.page = Page::Tasks;
+        s.projects[0].id = "p1".to_owned();
+        s.projects[0].is_git = true;
+        s.projects[1].id = "p2".to_owned();
+        let provider = |kind: &str, models: Vec<ModelRow>| ProviderRow {
+            kind: kind.to_owned(),
+            display_name: kind.to_owned(),
+            available: true,
+            unavailable_reason: None,
+            version: None,
+            binary_path: None,
+            supported_efforts: Vec::new(),
+            models,
+            instances: vec!["default".to_owned()],
+        };
+        let model = |id: &str| ModelRow {
+            id: id.to_owned(),
+            display_name: id.to_owned(),
+            description: String::new(),
+            efforts: Vec::new(),
+            provider: None,
+            default_effort: Some("high".to_owned()),
+            is_default: false,
+        };
+        s.catalog = vec![
+            provider("codex", vec![model("gpt-x"), model("gpt-y")]),
+            provider("antigravity", Vec::new()),
+        ];
+        s.agent = 0;
+        let mut task = live_task("k1", 1, "2026-12-09T10:00:00Z");
+        task.project_id = "p1".to_owned();
+        s.rest.apply_task_list(vec![task], None);
+        open_task_run(&mut s, 0);
+        assert_eq!(s.rest.task_send_project, "p1", "own project seeds tray");
+        // Open loaded any real saved prefs; pin the
+        // defaults this test resolves against.
+        s.rest.task_send_choices = TaskSendPrefs::default();
+        // Defaults: fallback provider, worktree on (git).
+        let resolved = resolve_task_send(&s, &[]).unwrap();
+        assert_eq!(resolved.provider_kind, "codex");
+        assert!(resolved.use_worktree);
+        assert_eq!(resolved.prefs_key, "p1");
+        // Model cycle: Default -> gpt-x (effort rides) -> gpt-y -> Default.
+        cycle_task_send_model(&mut s);
+        assert_eq!(s.rest.task_send_choices.model.as_deref(), Some("gpt-x"));
+        assert_eq!(s.rest.task_send_choices.effort.as_deref(), Some("high"));
+        cycle_task_send_model(&mut s);
+        assert_eq!(s.rest.task_send_choices.model.as_deref(), Some("gpt-y"));
+        cycle_task_send_model(&mut s);
+        assert_eq!(s.rest.task_send_choices.model, None);
+        // Permission cycle + worktree toggle feed the send.
+        cycle_task_send_permission(&mut s);
+        toggle_task_send_worktree(&mut s);
+        s.rest.task_run_draft = TextEdit::new("go");
+        submit_task_run(&mut s, 0);
+        let (provider_kind, permission_mode, use_worktree, prefs) = match &s.rest.task_outbox[0] {
+            TaskCall::Send {
+                provider_kind,
+                permission_mode,
+                use_worktree,
+                prefs,
+                ..
+            } => (
+                provider_kind.clone(),
+                permission_mode.clone(),
+                *use_worktree,
+                prefs.clone(),
+            ),
+            _ => (String::new(), String::new(), true, TaskSendPrefs::default()),
+        };
+        assert_eq!(provider_kind, "codex", "send queued");
+        assert_eq!(permission_mode, "accept-edits");
+        assert!(!use_worktree);
+        assert_eq!(prefs.permission.as_deref(), Some("accept-edits"));
+        assert_eq!(
+            prefs.provider,
+            Some(("codex".to_owned(), "default".to_owned())),
+            "snapshot carries resolved provider (v1 save)"
+        );
+        // Antigravity locks permission to full-access and
+        // its chip is inert; a saved-but-unavailable kind
+        // falls back instead of sending a dead provider.
+        s.rest.task_outbox.clear();
+        s.rest.task_run_busy = false;
+        cycle_task_send_provider(&mut s);
+        assert_eq!(
+            s.rest.task_send_choices.provider.as_ref().unwrap().0,
+            "antigravity"
+        );
+        let resolved = resolve_task_send(&s, &[]).unwrap();
+        assert_eq!(resolved.permission_mode, "full-access");
+        cycle_task_send_permission(&mut s);
+        assert_eq!(
+            resolve_task_send(&s, &[]).unwrap().permission_mode,
+            "full-access"
+        );
+        s.rest.task_send_choices.provider = Some(("gone".to_owned(), "default".to_owned()));
+        assert_eq!(
+            resolve_task_send(&s, &[]).unwrap().provider_kind,
+            "codex",
+            "unavailable saved kind falls back"
+        );
+        // Global task with no tray project refuses in v1's
+        // words; project cycle moves the pick + choices key.
+        s.rest.task_send_project = String::new();
+        let mut global = s.rest.tasks[0].clone();
+        global.project_id = String::new();
+        let global = [global];
+        assert_eq!(
+            resolve_task_send(&s, &global).err(),
+            Some("Choose a project to run these tasks in.")
+        );
+        cycle_task_send_project(&mut s);
+        assert_eq!(s.rest.task_send_project, "p1");
+        cycle_task_send_project(&mut s);
+        assert_eq!(s.rest.task_send_project, "p2");
+        assert!(
+            !resolve_task_send(&s, &global).unwrap().use_worktree,
+            "non-git project never worktrees"
         );
     }
 

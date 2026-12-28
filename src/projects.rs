@@ -1037,6 +1037,7 @@ pub fn submit_create(s: &mut State) {
         collapsed: false,
         settled_open: false,
         group,
+        is_git: false,
         checkout_machines: Some(Vec::new()),
         space_id: s.rest.active_space.clone(),
     });
@@ -1245,6 +1246,7 @@ fn add_repository(s: &mut State, path: String, extra_folders: Vec<String>) {
         collapsed: false,
         settled_open: false,
         group: false,
+        is_git: false,
         checkout_machines: Some(Vec::new()),
         space_id: s.rest.active_space.clone(),
     });
@@ -1398,6 +1400,7 @@ pub fn submit_sheet(s: &mut State) {
         collapsed: false,
         settled_open: false,
         group: true,
+        is_git: false,
         checkout_machines: Some(Vec::new()),
         space_id: s.rest.active_space.clone(),
     });
@@ -1898,6 +1901,7 @@ mod tests {
             collapsed: false,
             settled_open: false,
             group: false,
+            is_git: false,
             checkout_machines: Some(Vec::new()),
             space_id: None,
         };
@@ -2031,6 +2035,7 @@ mod tests {
             collapsed: false,
             settled_open: false,
             group: false,
+            is_git: false,
             checkout_machines: Some(Vec::new()),
             space_id: None,
         });
