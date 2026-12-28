@@ -4147,6 +4147,7 @@ impl Settings {
     /// Cycle one OMP profile source (kept for the
     /// seeded/unit path): inherit -> OMP default ->
     /// named -> inherit, through the same pick.
+    #[cfg(test)]
     pub(crate) fn cycle_omp_profile(&mut self, project: Option<&str>) {
         let value = omp_profile(self.doc.as_ref(), project);
         let naming = if project.is_some() {
@@ -12158,6 +12159,10 @@ fn omp_profile_field(
 /// project row 96 (134 named: 28 picker + 8 gap +
 /// profile field), 1px dividers, section pad 30.
 /// Frame-tested alignment.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1 OmpProfiles row-presence flags"
+)]
 pub(crate) fn omp_select_centers(
     has_projects: bool,
     overrides_open: bool,
@@ -12247,7 +12252,7 @@ fn omp_pane(s: &State, t: Tokens) -> Vec<El> {
         );
         if open {
             let (path, name) = projects[at].clone();
-            let options = projects.clone();
+            let options = projects;
             let control = col()
                 .gap(8.0)
                 .child(

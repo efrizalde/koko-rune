@@ -530,10 +530,6 @@ pub struct MemoryState {
     /// (v1 kit Select `active`); seeded scenes open
     /// the menu directly with the current scope (0).
     pub scope_active: usize,
-    /// Type-ahead prefix + last key time (v1 kit
-    /// Select `typed`: keys within 500ms extend it).
-    scope_typed: String,
-    scope_typed_at: i64,
 }
 
 impl Default for MemoryState {
@@ -552,8 +548,6 @@ impl Default for MemoryState {
             notice: None,
             scope_menu_open: false,
             scope_active: 0,
-            scope_typed: String::new(),
-            scope_typed_at: 0,
         }
     }
 }
@@ -654,43 +648,7 @@ impl MemoryState {
                     .position(|info| info.scope == current.scope)
             })
             .unwrap_or(0);
-        self.scope_typed.clear();
         self.scope_menu_open = true;
-    }
-
-    /// Type-ahead in the open scope popover (v1 kit
-    /// Select `typeahead`): keys within 500ms extend
-    /// the prefix, a lone key jumps to the next label
-    /// starting with it (wrapping past the highlight),
-    /// a longer prefix matches from the highlight on.
-    /// True when a row matched (highlight moved).
-    pub fn type_scope(&mut self, ch: char, now_ms: i64) -> bool {
-        if !self.scope_menu_open || self.scopes.is_empty() {
-            return false;
-        }
-        if now_ms - self.scope_typed_at < 500 {
-            self.scope_typed.push(ch);
-        } else {
-            self.scope_typed = ch.to_string();
-        }
-        self.scope_typed_at = now_ms;
-        let query = self.scope_typed.to_lowercase();
-        let start = self.scope_active.min(self.scopes.len() - 1);
-        let skip = usize::from(query.chars().count() == 1);
-        let order = (start + skip..self.scopes.len()).chain(0..start + skip);
-        for index in order {
-            let info = &self.scopes[index];
-            let title = if info.scope == Scope::User {
-                "About you"
-            } else {
-                &info.label
-            };
-            if title.to_lowercase().starts_with(&query) {
-                self.scope_active = index;
-                return true;
-            }
-        }
-        false
     }
 
     /// Scope row titles in menu order (v1 Select
@@ -2292,36 +2250,6 @@ mod tests {
         assert!(state.scope_menu_open && state.scope_active == 0);
         state.toggle_scope_menu();
         assert!(!state.scope_menu_open);
-    }
-
-    #[test]
-    fn scope_typeahead_jumps_wraps_and_extends() {
-        let mut state = MemoryState::default();
-        state.seed();
-        // Closed menu: inert.
-        assert!(!state.type_scope('r', 1_000));
-        state.toggle_scope_menu();
-        assert_eq!(state.scope_active, 0, "About you shown");
-        // Lone key jumps past the highlight to Riri.
-        assert!(state.type_scope('r', 1_000));
-        assert_eq!(state.scope_active, 1);
-        // Same key after the window wraps to... only
-        // Riri starts with r, so it lands back on her.
-        assert!(state.type_scope('r', 2_000));
-        assert_eq!(state.scope_active, 1);
-        // 'a' wraps around to About you.
-        assert!(state.type_scope('a', 3_000));
-        assert_eq!(state.scope_active, 0);
-        // Keys inside 500ms extend: "ab" still About
-        // you, matched from the highlight on.
-        assert!(state.type_scope('b', 3_200));
-        assert_eq!(state.scope_active, 0);
-        // No label starts with the extended prefix.
-        assert!(!state.type_scope('z', 3_300));
-        assert_eq!(state.scope_active, 0, "miss keeps highlight");
-        // Fresh prefix after the window jumps again.
-        assert!(state.type_scope('R', 5_000));
-        assert_eq!(state.scope_active, 1, "case-insensitive");
     }
 
     #[test]

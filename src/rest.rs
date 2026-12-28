@@ -4358,7 +4358,7 @@ impl Rest {
         // Seeded ranks keep the painted order under manual
         // ordering (rank, then key): BET-7 before BET-6.
         for (i, task) in self.tasks.iter_mut().enumerate() {
-            task.rank = (i as f64 + 1.0) * 1024.0;
+            task.rank = (f64::from(u32::try_from(i).unwrap_or(u32::MAX)) + 1.0) * 1024.0;
         }
         self.machines = vec![
             Machine {

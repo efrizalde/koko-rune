@@ -10009,11 +10009,13 @@ mod tests {
         );
         // Settle: success closes the confirmation, a
         // refusal keeps it up unbusied with v1 words.
-        let mut f = Features::default();
-        f.queue_merge_confirm = Some(QueueMergeConfirm {
-            id: "b".to_owned(),
-            busy: true,
-        });
+        let mut f = Features {
+            queue_merge_confirm: Some(QueueMergeConfirm {
+                id: "b".to_owned(),
+                busy: true,
+            }),
+            ..Features::default()
+        };
         let call = Call::QueueMerge {
             thread_id: "t1".to_owned(),
             id: "b".to_owned(),

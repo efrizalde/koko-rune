@@ -1285,6 +1285,11 @@ fn clone_button(
 
 /// One mono clone field (v1 TextField mono): caption 12,
 /// invalid address rings red while typed.
+#[expect(clippy::too_many_arguments, reason = "v1 TextField mono field props")]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1 invalid/submit field flags"
+)]
 fn clone_field(
     key: &str,
     caption: &str,
