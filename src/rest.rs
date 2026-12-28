@@ -3456,13 +3456,56 @@ impl Rest {
         None
     }
 
-    /// Step the find index (v1 `stepFind`): criteria not
-    /// searched yet search now; past the loaded page the
-    /// next hit loads with its page instead of wrapping.
-    /// Seeded (no live page) steps the local fold by
-    /// `local_hits`.
-    pub fn step_find(&mut self, step: Step, local_hits: usize) {
+    /// Step the find index (v1 `stepFind`): no criteria
+    /// steps nothing; criteria not searched yet (or a
+    /// failed search) search now instead of stepping the
+    /// stale page a refresh/failure kept painted; past
+    /// the loaded page the next hit loads with its page
+    /// instead of wrapping. Seeded (no thread) steps the
+    /// local fold by `local_hits`. Returns whether a new
+    /// match landed and owes the transcript a reveal —
+    /// a queued search/page reveals on its settle, never
+    /// by re-scrolling the previous target.
+    pub fn step_find(&mut self, step: Step, local_hits: usize) -> bool {
         let backwards = step == Step::Prev;
+        let Some((query, from, to)) = self.find_criteria() else {
+            return false;
+        };
+        let searched_current =
+            self.find_key.as_ref() == Some(&(self.find_thread.clone(), query, from, to));
+        if !searched_current || self.find.error().is_some() {
+            if self.find_thread.is_empty() {
+                // Seeded scene: no daemon to search, the
+                // local fold is the result set.
+                if local_hits == 0 {
+                    return false;
+                }
+                self.find_index = step_index(
+                    Some(self.find_index),
+                    local_hits,
+                    if backwards {
+                        FindStep::Prev
+                    } else {
+                        FindStep::Next
+                    },
+                )
+                .unwrap_or(0);
+                self.find_target = None;
+                return true;
+            }
+            // Search now, past the debounce (v1 clears its
+            // timer); a failed search retries even though
+            // its criteria already settled once.
+            self.find_key = None;
+            self.queue_find(0);
+            return false;
+        }
+        if self.find.loading() {
+            // These criteria are already searching; the
+            // settle publishes the first jump. Stepping
+            // would walk the previous page kept painted.
+            return false;
+        }
         let Some(page) = self.find.data() else {
             if local_hits > 0 {
                 self.find_index = step_index(
@@ -3476,25 +3519,22 @@ impl Rest {
                 )
                 .unwrap_or(0);
                 self.find_target = None;
-            } else {
-                self.queue_find(0);
+                return true;
             }
-            return;
+            self.queue_find(0);
+            return false;
         };
         let hits = page.hits.len();
+        let truncated = page.truncated;
         if hits == 0 {
-            if self.find.error().is_some() {
-                self.find_key = None;
-                self.queue_find(0);
-            }
-            return;
+            return false;
         }
-        if !backwards && self.find_index >= hits - 1 && page.truncated && !self.find_paging {
+        if !backwards && self.find_index >= hits - 1 && truncated && !self.find_paging {
             let offset = self.find_hits_offset + u64::try_from(hits).unwrap_or(u64::MAX);
             self.find_select_next = true;
             self.queue_find(offset);
             self.find_index = hits - 1;
-            return;
+            return false;
         }
         // Before a jump window, the previous hit comes in
         // with its page (v1 `selectPrev`).
@@ -3504,18 +3544,18 @@ impl Rest {
                 self.find_hits_offset.saturating_sub(FIND_LIMIT),
                 FindPageMode::Page,
             );
-            return;
+            return false;
         }
         // Wrapping forward from a jump window's end goes
         // to the first match overall (v1 `replace`).
         if !backwards
             && self.find_index >= hits - 1
-            && !page.truncated
+            && !truncated
             && self.find_hits_offset > 0
             && !self.find_paging
         {
             self.queue_find_page(0, FindPageMode::Replace);
-            return;
+            return false;
         }
         self.find_index = step_index(
             Some(self.find_index),
@@ -3528,6 +3568,7 @@ impl Rest {
         )
         .unwrap_or(0);
         self.publish_find_target();
+        true
     }
     /// Queues one machines call for the daemon client.
     /// Mutations are single-flight: a second press while one
@@ -5208,17 +5249,23 @@ fn icon_btn(
 
 /// Find-bar icon button (v1 kit IconButton md): 28 square,
 /// radius 9, glyph 16, ghost hover/press ink washes.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1 IconButton disabled flag; an enum would only rename it"
+)]
 fn find_btn(
     key: &str,
     glyph: &'static Icon,
     name: &str,
     t: Tokens,
     color: Color,
+    disabled: bool,
     on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
 ) -> El {
     el().key(key.to_owned())
         .role("button")
         .label(name.to_owned())
+        .disabled(disabled)
         .size(28.0, 28.0)
         .radius(9.0)
         .center()
@@ -9018,15 +9065,16 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         && !s.rest.term_focused
     {
         let local = find_hits(s).len();
-        s.rest.step_find(
+        if s.rest.step_find(
             if ev.mods.shift {
                 Step::Prev
             } else {
                 Step::Next
             },
             local,
-        );
-        reveal_find(s, tx);
+        ) {
+            reveal_find(s, tx);
+        }
         return true;
     }
     // Open dialog: Escape closes it as Cancel does (v1
@@ -10010,6 +10058,14 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         .color(t.text)
                         .placeholder("YYYY-MM-DD", t.dim(0.42))
                         .on_edit(pick)
+                        .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
+                            if ev.key == Key::Escape {
+                                s.rest.close_find(tx);
+                                true
+                            } else {
+                                false
+                            }
+                        })
                         .grow(1.0)
                         .shrink(),
                 )
@@ -10057,8 +10113,9 @@ fn find_bar(s: &State, t: Tokens) -> El {
                                 .on_edit(|s: &mut State| &mut s.rest.find_query)
                                 .on_submit(|s: &mut State, tx: &mut rune::Tx| {
                                     let local = find_hits(s).len();
-                                    s.rest.step_find(Step::Next, local);
-                                    reveal_find(s, tx);
+                                    if s.rest.step_find(Step::Next, local) {
+                                        reveal_find(s, tx);
+                                    }
                                 })
                                 // ⇧Enter steps back (v1 FindBar
                                 // onSubmit shift); Rune's submit
@@ -10073,8 +10130,9 @@ fn find_bar(s: &State, t: Tokens) -> El {
                                             && !ev.mods.alt
                                         {
                                             let local = find_hits(s).len();
-                                            s.rest.step_find(Step::Prev, local);
-                                            reveal_find(s, tx);
+                                            if s.rest.step_find(Step::Prev, local) {
+                                                reveal_find(s, tx);
+                                            }
                                             true
                                         } else {
                                             false
@@ -10128,10 +10186,12 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     "Previous match",
                     t,
                     t.dim(if rows.is_empty() { 0.34 } else { 0.55 }),
+                    rows.is_empty(),
                     |s: &mut State, tx: &mut rune::Tx| {
                         let local = find_hits(s).len();
-                        s.rest.step_find(Step::Prev, local);
-                        reveal_find(s, tx);
+                        if s.rest.step_find(Step::Prev, local) {
+                            reveal_find(s, tx);
+                        }
                     },
                 ))
                 .child(find_btn(
@@ -10140,10 +10200,12 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     "Next match",
                     t,
                     t.dim(if rows.is_empty() { 0.34 } else { 0.55 }),
+                    rows.is_empty(),
                     |s: &mut State, tx: &mut rune::Tx| {
                         let local = find_hits(s).len();
-                        s.rest.step_find(Step::Next, local);
-                        reveal_find(s, tx);
+                        if s.rest.step_find(Step::Next, local) {
+                            reveal_find(s, tx);
+                        }
                     },
                 ))
                 .child(find_btn(
@@ -10152,6 +10214,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     "Close find",
                     t,
                     t.dim(0.55),
+                    false,
                     |s: &mut State, tx: &mut rune::Tx| s.rest.close_find(tx),
                 )),
         )
@@ -19548,6 +19611,72 @@ mod tests {
         assert!(rest.find_open);
         rest.tick(1.0, Link::Online, "t2");
         assert!(rest.find_open);
+    }
+
+    #[test]
+    fn find_step_searches_unsearched_criteria_instead_of_stale_page() {
+        // v1 stepFind: criteria not searched yet (or a
+        // failed search) search now; the stale page a
+        // refresh/failure kept painted never steps, and
+        // no criteria steps nothing.
+        let mut rest = Rest::default();
+        rest.open_find("t1");
+        rest.find_query = TextEdit::new("swap");
+        rest.tick(0.0, Link::Online, "t1");
+        assert!(rest.tick(0.13, Link::Online, "t1"));
+        let pending = rest.take_pending();
+        let hit = |seq: i64| FindHit {
+            seq,
+            item_id: None,
+            part: "message".to_owned(),
+            snippet: "swap".to_owned(),
+            role: Some("user".to_owned()),
+            at: None,
+        };
+        rest.apply(
+            &pending[0],
+            Ok(SearchData::Find(FindPage {
+                hits: vec![hit(1), hit(2)],
+                truncated: false,
+                total: Some(2),
+            })),
+        );
+        assert_eq!(rest.find_index, 1, "tail-default first jump");
+        // Typing a new query then Enter inside the
+        // debounce: search the new criteria now, index
+        // and target stay on the old page until settle.
+        rest.find_query = TextEdit::new("other");
+        assert!(!rest.step_find(Step::Next, 0), "no reveal owed");
+        assert_eq!(rest.find_index, 1, "stale page not stepped");
+        let pending = rest.take_pending();
+        assert_eq!(
+            pending,
+            [SearchFetch::Find {
+                thread_id: "t1".to_owned(),
+                query: "other".to_owned(),
+                from: String::new(),
+                to: String::new(),
+                offset: 0,
+            }],
+            "unsearched criteria search now"
+        );
+        // While that search is in flight, stepping waits
+        // for its settle instead of walking the old page.
+        assert!(!rest.step_find(Step::Next, 0));
+        assert!(rest.take_pending().is_empty(), "no duplicate search");
+        assert_eq!(rest.find_index, 1);
+        // A failed search keeps its page painted, but a
+        // step retries the search (v1 status failed).
+        rest.apply(&pending[0], Err("boom".to_owned()));
+        assert!(rest.find.error().is_some());
+        assert!(!rest.step_find(Step::Next, 0));
+        assert_eq!(rest.take_pending().len(), 1, "failed search retries");
+        assert_eq!(rest.find_index, 1, "failed page not stepped");
+        // No criteria: nothing steps, nothing queues.
+        let _ = rest.take_pending();
+        rest.find_query = TextEdit::default();
+        assert!(!rest.step_find(Step::Next, 0));
+        assert!(rest.take_pending().is_empty());
     }
 
     #[test]
