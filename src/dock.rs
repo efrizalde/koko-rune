@@ -29,15 +29,16 @@ use crate::dock_rpc::{
     ArtifactRow, ArtifactStatus, BASE_PAGE_SIZE, BlobOutcome, BlobSide, BlobWant, BranchRow,
     ChangeRow, ChangesData, CommitRow, DiffSettings, DiffSource, DockData, DockFetch, EntryRow,
     FIND_FILE_CAP, FileData, FileVerb, FindLineKind, FindMatch, GitAction, GitFileStatus, GitRow,
-    LINKED_SORTS, LinkedSort, LinksData, LinksKind, NoteDetail, NoteRow, PatchRow, ReasonTone,
-    SelectionClick, Truncated, TurnRow, base_matches, batch_verb_label, binary_status_label,
-    commit_date, diff_file_open, diff_range_for, discard_batch_warning, discard_warning,
-    find_count_text, find_in_visible_patches, format_byte_delta, format_bytes, format_hex_rows,
-    git_write_blocker, hide_whitespace_only, hunk_patch, hunk_stageable, issue_matches,
-    next_file_selection, parse_hex, parse_patch_rows, patch_copy_verdict, prune_file_selection,
-    pull_matches, relative_time, repo_label, save_conflicted, save_convert_encoding,
-    selected_batch_paths, selection_blocker_line, set_all_diff_files_open, sort_linked_pulls,
-    staging_blocker, title_from_text, toggle_diff_file_open, whitespace_hidden_label,
+    LINKED_SORTS, LinkedSort, LinksData, LinksKind, NoteDetail, NoteRow, PatchRow, PrDetail,
+    ReasonTone, SelectionClick, Truncated, TurnRow, append_issues_page, base_matches,
+    batch_verb_label, binary_status_label, commit_date, diff_file_open, diff_range_for,
+    discard_batch_warning, discard_warning, find_count_text, find_in_visible_patches,
+    format_byte_delta, format_bytes, format_hex_rows, git_write_blocker, hide_whitespace_only,
+    hunk_patch, hunk_stageable, issue_matches, next_file_selection, parse_hex, parse_patch_rows,
+    patch_copy_verdict, prune_file_selection, pull_matches, relative_time, repo_label,
+    save_conflicted, save_convert_encoding, selected_batch_paths, selection_blocker_line,
+    set_all_diff_files_open, sort_linked_pulls, staging_blocker, title_from_text,
+    toggle_diff_file_open, whitespace_hidden_label,
 };
 use crate::file_preview::{
     CellSelection, HtmlBlock, PreviewKind, SortDir, TABLE_PAGE_ROWS, parse_html_preview,
@@ -381,6 +382,8 @@ enum Retry {
     File,
     FileSave,
     Links,
+    LinksMore,
+    PullDetail,
     Artifacts,
     Notes,
 }
@@ -797,6 +800,29 @@ enum BlobLoad {
     Unavailable,
 }
 
+/// Open PR/issue detail snapshot (the pressed row):
+/// paints at once; a pull request then reads
+/// `github.pr.detail` for state/checks/comments. An
+/// issue has no detail RPC in the recorded wire, so its
+/// detail is the row's own fields, named as such in
+/// docs/dockpr-r58.md — never a faked fetch.
+#[derive(Clone, PartialEq, Eq)]
+struct LinkDetail {
+    issue: bool,
+    number: u64,
+    title: String,
+    url: String,
+    repo: Option<String>,
+    author: String,
+    head: String,
+    base: String,
+    reason: String,
+    additions: Option<u64>,
+    deletions: Option<u64>,
+    labels: Vec<String>,
+    linked: Vec<u64>,
+}
+
 pub struct Dock {
     pub open: bool,
     tabs: Vec<Tab>,
@@ -957,6 +983,12 @@ pub struct Dock {
     links_key: Option<(String, LinksKind, String)>,
     links_sort: LinkedSort,
     links_sort_open: bool,
+    /// Open PR/issue detail (row press); `None` = list.
+    /// The snapshot paints instantly, the PR detail read
+    /// fills checks/state in behind it.
+    links_detail: Option<LinkDetail>,
+    /// `github.pr.detail` read for the open pull request.
+    pr_detail: Load<PrDetail>,
     artifacts: Load<Vec<ArtifactRow>>,
     artifacts_next: Option<i64>,
     artifacts_busy: bool,
@@ -1138,6 +1170,8 @@ impl Default for Dock {
             links_key: None,
             links_sort: LinkedSort::Updated,
             links_sort_open: false,
+            links_detail: None,
+            pr_detail: Load::Idle,
             artifacts: Load::Idle,
             artifacts_next: None,
             artifacts_busy: false,
@@ -2028,6 +2062,8 @@ impl Dock {
         self.close(Tab::File);
         self.links = Load::Idle;
         self.links_key = None;
+        self.links_detail = None;
+        self.pr_detail = Load::Idle;
         self.artifacts = Load::Idle;
         self.artifacts_next = None;
         self.artifacts_busy = false;
@@ -2521,7 +2557,63 @@ impl Dock {
             project_id: self.project_id.clone(),
             kind,
             state: state.to_owned(),
+            offset: 0,
         });
+    }
+
+    /// v1 "Show more issues": next page at the loaded
+    /// count, appended on settle. No-op without a
+    /// `has_more` page or while a page is in flight.
+    fn queue_links_more(&mut self) {
+        let Some(data) = self.links.data() else {
+            return;
+        };
+        if self.links_kind != 1 || !data.has_more || self.links.loading() {
+            return;
+        }
+        let offset = data.issues.len() as u64;
+        let (_, state) = self.links_kind_state();
+        self.links.begin();
+        self.queue(DockFetch::Links {
+            project_id: self.project_id.clone(),
+            kind: LinksKind::Issues,
+            state: state.to_owned(),
+            offset,
+        });
+    }
+
+    /// Row press: open the detail view. A live pull
+    /// request reads `github.pr.detail`; seeded rows and
+    /// issues paint the snapshot only.
+    fn open_link_detail(&mut self, detail: LinkDetail) {
+        self.links_sort_open = false;
+        let fetch = !detail.issue && !self.seeded && !self.project_id.is_empty();
+        self.links_detail = Some(detail);
+        self.pr_detail = Load::Idle;
+        if fetch {
+            self.queue_pr_detail();
+        }
+    }
+
+    fn queue_pr_detail(&mut self) {
+        let Some(detail) = &self.links_detail else {
+            return;
+        };
+        if detail.issue || self.project_id.is_empty() {
+            return;
+        }
+        let fetch = DockFetch::PullDetail {
+            project_id: self.project_id.clone(),
+            number: detail.number,
+            repo: detail.repo.clone(),
+        };
+        self.pr_detail.begin();
+        self.queue(fetch);
+    }
+
+    fn close_link_detail(&mut self) {
+        self.links_detail = None;
+        self.pr_detail = Load::Idle;
     }
 
     fn queue_artifacts(&mut self, refresh: Refresh) {
@@ -3177,9 +3269,20 @@ impl Dock {
                     project_id,
                     kind,
                     state,
+                    offset,
                 },
                 Ok(DockData::Links(data)),
             ) if self.links_key.as_ref() == Some(&(project_id.clone(), *kind, state.clone())) => {
+                // A later issues page appends (deduped);
+                // the first page replaces.
+                let data = if *offset > 0 {
+                    match self.links.data().cloned() {
+                        Some(loaded) => append_issues_page(loaded, data),
+                        None => data,
+                    }
+                } else {
+                    data
+                };
                 self.links = Load::Ready(data);
             }
             (
@@ -3187,10 +3290,37 @@ impl Dock {
                     project_id,
                     kind,
                     state,
+                    ..
                 },
                 Err(reason),
             ) if self.links_key.as_ref() == Some(&(project_id.clone(), *kind, state.clone())) => {
                 self.links.fail(reason);
+            }
+            (
+                DockFetch::PullDetail {
+                    project_id, number, ..
+                },
+                Ok(DockData::PullDetail(detail)),
+            ) if *project_id == self.project_id
+                && self
+                    .links_detail
+                    .as_ref()
+                    .is_some_and(|open| !open.issue && open.number == *number) =>
+            {
+                self.pr_detail = Load::Ready(detail);
+            }
+            (
+                DockFetch::PullDetail {
+                    project_id, number, ..
+                },
+                Err(reason),
+            ) if *project_id == self.project_id
+                && self
+                    .links_detail
+                    .as_ref()
+                    .is_some_and(|open| !open.issue && open.number == *number) =>
+            {
+                self.pr_detail.fail(reason);
             }
             (
                 DockFetch::Artifacts {
@@ -4609,6 +4739,7 @@ impl Dock {
 
     fn links_pick(&mut self, kind: Option<usize>, state: Option<usize>) {
         self.links_sort_open = false;
+        self.close_link_detail();
         if let Some(kind) = kind {
             self.links_kind = kind;
         }
@@ -4671,6 +4802,8 @@ impl Dock {
             Retry::File => self.queue_file(Refresh::Force),
             Retry::FileSave => self.save_file(On::No),
             Retry::Links => self.queue_links(Refresh::Force),
+            Retry::LinksMore => self.queue_links_more(),
+            Retry::PullDetail => self.queue_pr_detail(),
             Retry::Artifacts => self.queue_artifacts(Refresh::Force),
             Retry::Notes => self.queue_notes(Refresh::Force),
         }
@@ -12485,6 +12618,7 @@ fn pull_row(
     deletions: Option<u64>,
     project: &str,
     follow: Option<(bool, String, String)>,
+    detail: LinkDetail,
     t: Tokens,
 ) -> El {
     let (glyph, color) = reason_style(reason, tone, t);
@@ -12524,6 +12658,7 @@ fn pull_row(
         .gap(8.0)
         .radius(9.0)
         .hover(t.wash(0.05))
+        .on_press(move |s: &mut State| s.dock.open_link_detail(detail.clone()))
         .child(
             col()
                 .grow(1.0)
@@ -12600,6 +12735,7 @@ fn issue_row(
     labels: &[String],
     linked: &[u64],
     project: &str,
+    detail: LinkDetail,
     t: Tokens,
 ) -> El {
     let mut meta = row().items_center().gap(6.0).child(
@@ -12654,6 +12790,7 @@ fn issue_row(
         .gap(8.0)
         .radius(9.0)
         .hover(t.wash(0.05))
+        .on_press(move |s: &mut State| s.dock.open_link_detail(detail.clone()))
         .child(
             col()
                 .grow(1.0)
@@ -12665,7 +12802,220 @@ fn issue_row(
         .child(label(&format!("#{number}"), 12.0, 400.0, t.dim(0.34)))
 }
 
+/// PR/issue detail (row press): back to the list, the
+/// row snapshot at once, then `github.pr.detail` state /
+/// review / checks / comments for a live pull request.
+/// Follow + Open-in-browser ride here (v1 detail menu
+/// verbs); the full v1 pulls surface (timeline, diff,
+/// merge actions) stays owed, named in docs/dockpr-r58.md.
+fn link_detail_pane(
+    dock: &Dock,
+    detail: &LinkDetail,
+    follow: &crate::pull_follow::Follow,
+    t: Tokens,
+) -> El {
+    let fetched = dock.pr_detail.data();
+    let title = fetched
+        .map(|fetched| fetched.title.as_str())
+        .filter(|title| !title.is_empty())
+        .unwrap_or(&detail.title);
+    let url = fetched
+        .map(|fetched| fetched.url.as_str())
+        .filter(|url| !url.is_empty())
+        .unwrap_or(&detail.url)
+        .to_owned();
+    let mut meta: Vec<String> = Vec::new();
+    if detail.issue {
+        meta.push(format!("Issue #{}", detail.number));
+    } else if let Some(fetched) = fetched {
+        let state = if fetched.draft && fetched.state.eq_ignore_ascii_case("OPEN") {
+            "Draft".to_owned()
+        } else if fetched.state.is_empty() {
+            format!("Pull request #{}", detail.number)
+        } else {
+            let mut word = fetched.state.to_lowercase();
+            if let Some(first) = word.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            word
+        };
+        meta.push(format!("{state} \u{b7} #{}", detail.number));
+        if !fetched.review.is_empty() {
+            meta.push(fetched.review.to_lowercase().replace('_', " "));
+        }
+        if fetched.mergeable.eq_ignore_ascii_case("CONFLICTING") {
+            meta.push("conflicts".to_owned());
+        }
+    } else {
+        meta.push(format!("Pull request #{}", detail.number));
+        if !detail.reason.is_empty() {
+            meta.push(detail.reason.clone());
+        }
+    }
+    if !detail.author.is_empty() {
+        meta.push(format!("@{}", detail.author));
+    }
+    if !detail.head.is_empty() {
+        if detail.base.is_empty() {
+            meta.push(detail.head.clone());
+        } else {
+            meta.push(format!("{} \u{2192} {}", detail.head, detail.base));
+        }
+    }
+    if let (Some(additions), Some(deletions)) = (detail.additions, detail.deletions) {
+        meta.push(format!("+{additions} \u{2212}{deletions}"));
+    }
+    let mut body = col()
+        .key("dock-link-detail")
+        .grow(1.0)
+        .w_full()
+        .min_h(0.0)
+        .px(16.0)
+        .pt(12.0)
+        .gap(10.0)
+        .child(row().child(button(
+            "dock-link-detail-back",
+            "\u{2190} Back",
+            t,
+            ButtonKind::Ghost,
+            |s: &mut State| s.dock.close_link_detail(),
+        )))
+        .child(label(title, 16.0, 600.0, t.text).wrap())
+        .child(label(&meta.join(" \u{b7} "), 12.0, 400.0, t.dim(0.62)).wrap());
+    if !detail.labels.is_empty() {
+        body = body.child(label(&detail.labels.join(" \u{b7} "), 12.0, 400.0, t.dim(0.62)).wrap());
+    }
+    if !detail.linked.is_empty() {
+        let linked: Vec<String> = detail
+            .linked
+            .iter()
+            .map(|number| format!("#{number}"))
+            .collect();
+        body = body.child(label(
+            &format!("Linked pull requests: {}", linked.join(", ")),
+            12.0,
+            400.0,
+            t.dim(0.62),
+        ));
+    }
+    let mut actions = row().gap(8.0);
+    if !detail.issue && !dock.seeded && !dock.project_id.is_empty() {
+        let target = crate::pull_follow::Target {
+            project_id: dock.project_id.clone(),
+            number: detail.number,
+            repo: detail.repo.clone(),
+        };
+        let following = follow.is_following(&target);
+        let (number, title, url) = (detail.number, title.to_owned(), url.clone());
+        let project_id = dock.project_id.clone();
+        let repo = detail.repo.clone();
+        actions = actions.child(button(
+            "dock-link-detail-follow",
+            if following { "Following" } else { "Follow" },
+            t,
+            if following {
+                ButtonKind::Secondary
+            } else {
+                ButtonKind::Ghost
+            },
+            move |s: &mut State| {
+                let target = crate::pull_follow::Target {
+                    project_id: project_id.clone(),
+                    number,
+                    repo: repo.clone(),
+                };
+                if s.features.follow.is_following(&target) {
+                    s.features.follow.unfollow(&target);
+                } else {
+                    s.features.follow.follow(target, title.clone(), url.clone());
+                }
+            },
+        ));
+    }
+    if !url.is_empty() {
+        actions = actions.child(button(
+            "dock-link-detail-open",
+            "Open in browser",
+            t,
+            ButtonKind::Secondary,
+            move |s: &mut State| {
+                if !s.dock.seeded {
+                    s.dock.open_url_pending = Some(url.clone());
+                }
+            },
+        ));
+    }
+    body = body.child(actions);
+    if !detail.issue && !dock.seeded {
+        if let Some(reason) = dock.pr_detail.error() {
+            body = body.child(error_line(
+                "dock-link-detail-problem",
+                "load the pull request",
+                reason,
+                Retry::PullDetail,
+                t,
+            ));
+        } else if dock.pr_detail.loading() && fetched.is_none() {
+            body = body.child(label(
+                "Loading pull request\u{2026}",
+                12.0,
+                400.0,
+                t.dim(0.62),
+            ));
+        }
+        if let Some(fetched) = fetched {
+            if let Some(comments) = fetched.comment_count {
+                body = body.child(label(
+                    &if comments == 1 {
+                        "1 comment".to_owned()
+                    } else {
+                        format!("{comments} comments")
+                    },
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                ));
+            }
+            if !fetched.head_sha.is_empty() {
+                let short: String = fetched.head_sha.chars().take(7).collect();
+                body = body.child(label(&format!("Head {short}"), 12.0, 400.0, t.dim(0.62)));
+            }
+            if !fetched.checks.is_empty() {
+                let failing = fetched.failing_checks();
+                body = body.child(label(
+                    &if failing == 0 {
+                        "Checks".to_owned()
+                    } else {
+                        format!("Checks \u{b7} {failing} failing")
+                    },
+                    13.0,
+                    500.0,
+                    t.text,
+                ));
+                for check in &fetched.checks {
+                    let word = if check.conclusion.is_empty() {
+                        check.status.to_lowercase()
+                    } else {
+                        check.conclusion.to_lowercase()
+                    };
+                    body = body.child(
+                        row()
+                            .items_center()
+                            .gap(6.0)
+                            .child(label(&check.name, 12.0, 400.0, t.text).grow(1.0).truncate())
+                            .child(label(&word, 12.0, 400.0, t.dim(0.62))),
+                    );
+                }
+            }
+        }
+    }
+    body.scroll(ScrollSpec::default())
+}
+
 fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El {
+    if let Some(detail) = &dock.links_detail {
+        return link_detail_pane(dock, detail, follow, t);
+    }
     let project = &dock.project_name;
     let noun = if dock.links_kind == 0 {
         "pull requests"
@@ -12698,6 +13048,21 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
                 Some(u64::from(pull.deletions)),
                 project,
                 None,
+                LinkDetail {
+                    issue: false,
+                    number: u64::from(pull.number),
+                    title: pull.title.to_owned(),
+                    url: String::new(),
+                    repo: None,
+                    author: String::new(),
+                    head: String::new(),
+                    base: String::new(),
+                    reason: pull.reason.to_owned(),
+                    additions: Some(u64::from(pull.additions)),
+                    deletions: Some(u64::from(pull.deletions)),
+                    labels: Vec::new(),
+                    linked: Vec::new(),
+                },
                 t,
             ));
         }
@@ -12723,7 +13088,14 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
                 "dock-links-problem",
                 &format!("load the {noun}"),
                 reason,
-                Retry::Links,
+                // A failed later page retries the page,
+                // keeping loaded issues; a failed first
+                // page retries the list.
+                if dock.links_kind == 1 && dock.links.data().is_some_and(|data| data.has_more) {
+                    Retry::LinksMore
+                } else {
+                    Retry::Links
+                },
                 t,
             ));
         }
@@ -12799,6 +13171,21 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
                                 dock.project_id.clone(),
                                 pull.url.clone(),
                             )),
+                            LinkDetail {
+                                issue: false,
+                                number: pull.number,
+                                title: pull.title.clone(),
+                                url: pull.url.clone(),
+                                repo: pull.repo.clone(),
+                                author: pull.author.clone(),
+                                head: pull.head.clone(),
+                                base: pull.base.clone(),
+                                reason: pull.reason.clone(),
+                                additions: pull.additions,
+                                deletions: pull.deletions,
+                                labels: Vec::new(),
+                                linked: Vec::new(),
+                            },
                             t,
                         ));
                     }
@@ -12810,8 +13197,41 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
                             &issue.labels,
                             &issue.linked,
                             project,
+                            LinkDetail {
+                                issue: true,
+                                number: issue.number,
+                                title: issue.title.clone(),
+                                url: issue.url.clone(),
+                                repo: issue.repo.clone(),
+                                author: issue.author.clone(),
+                                head: String::new(),
+                                base: String::new(),
+                                reason: String::new(),
+                                additions: None,
+                                deletions: None,
+                                labels: issue.labels.clone(),
+                                linked: issue.linked.clone(),
+                            },
                             t,
                         ));
+                    }
+                    if data.has_more && query.is_empty() {
+                        let busy = dock.links.loading();
+                        list = list.child(row().px(16.0).pt(8.0).pb(12.0).child(button(
+                            "dock-links-more",
+                            if busy {
+                                "Loading\u{2026}"
+                            } else {
+                                "Show more issues"
+                            },
+                            t,
+                            if busy {
+                                ButtonKind::Disabled
+                            } else {
+                                ButtonKind::Secondary
+                            },
+                            |s: &mut State| s.dock.queue_links_more(),
+                        )));
                     }
                 }
             }
@@ -14422,6 +14842,112 @@ mod tests {
         dock.set_context("t1", "p1", "Live", "/work/app", Link::Online);
         dock.toggle();
         dock
+    }
+
+    #[test]
+    fn link_row_press_opens_detail_and_issues_page() {
+        let mut dock = live_dock();
+        dock.take_pending();
+        let snapshot = LinkDetail {
+            issue: false,
+            number: 7,
+            title: "Retry".into(),
+            url: "https://x/pull/7".into(),
+            repo: Some("member".into()),
+            author: "ana".into(),
+            head: "feat".into(),
+            base: "main".into(),
+            reason: "Needs review".into(),
+            additions: Some(3),
+            deletions: Some(1),
+            labels: Vec::new(),
+            linked: Vec::new(),
+        };
+        dock.open_link_detail(snapshot.clone());
+        let fetch = DockFetch::PullDetail {
+            project_id: "p1".into(),
+            number: 7,
+            repo: Some("member".into()),
+        };
+        assert_eq!(dock.take_pending(), vec![fetch.clone()]);
+        assert!(dock.pr_detail.loading());
+        // A settle for another PR never paints here.
+        dock.apply(
+            &DockFetch::PullDetail {
+                project_id: "p1".into(),
+                number: 8,
+                repo: None,
+            },
+            Ok(DockData::PullDetail(PrDetail {
+                title: "Other".into(),
+                ..PrDetail::default()
+            })),
+        );
+        assert!(dock.pr_detail.data().is_none());
+        dock.apply(
+            &fetch,
+            Ok(DockData::PullDetail(PrDetail {
+                title: "Retry".into(),
+                state: "OPEN".into(),
+                ..PrDetail::default()
+            })),
+        );
+        assert_eq!(
+            dock.pr_detail.data().map(|d| d.state.as_str()),
+            Some("OPEN")
+        );
+        // Kind/state pick closes the detail; an issue
+        // detail fetches nothing (no recorded RPC).
+        dock.links_pick(Some(1), None);
+        assert!(dock.links_detail.is_none());
+        dock.take_pending();
+        dock.open_link_detail(LinkDetail {
+            issue: true,
+            ..snapshot
+        });
+        assert!(dock.take_pending().is_empty());
+        dock.close_link_detail();
+        // Issues paging: Show more asks at the loaded
+        // count and appends; no has_more, no fetch.
+        dock.links_kind = 1;
+        dock.links_key = Some(("p1".into(), LinksKind::Issues, "open".into()));
+        let issue = |number: u64| crate::dock_rpc::IssueRow {
+            number,
+            title: format!("i{number}"),
+            url: String::new(),
+            repo: None,
+            author: String::new(),
+            labels: Vec::new(),
+            linked: Vec::new(),
+        };
+        dock.links = Load::Ready(LinksData {
+            issues: vec![issue(1), issue(2)],
+            has_more: true,
+            ..LinksData::default()
+        });
+        dock.queue_links_more();
+        let page = DockFetch::Links {
+            project_id: "p1".into(),
+            kind: LinksKind::Issues,
+            state: "open".into(),
+            offset: 2,
+        };
+        assert_eq!(dock.take_pending(), vec![page.clone()]);
+        dock.apply(
+            &page,
+            Ok(DockData::Links(LinksData {
+                issues: vec![issue(2), issue(3)],
+                has_more: false,
+                ..LinksData::default()
+            })),
+        );
+        let loaded = dock.links.data().expect("issues loaded");
+        assert_eq!(
+            loaded.issues.iter().map(|i| i.number).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        dock.queue_links_more();
+        assert!(dock.take_pending().is_empty());
     }
 
     #[test]
