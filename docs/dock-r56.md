@@ -48,8 +48,15 @@ approved/awaiting flip, scattered stack under every sort,
 cross-repo head name is not a stack, exact-ref/branch/author/
 label search.
 
-Gate: see lane report (fmt/clippy/test; CI is the record
-under the 12-lane swarm, as r51-r55).
+Gate: fmt clean locally; CI linux `52213343293` fmt +
+clippy `--workspace --all-targets -D warnings` green,
+`linked_sort_and_search_match_v1` ok, 812 passed / 1 failed —
+the failure is r55 composer's
+`queued_actions_hide_at_rest_and_steer_pill_reveals_on_hover`
+(main.rs lone-row focus), untouched by this lane. Local
+cargo test starved under the 12-lane swarm and was killed;
+CI is the record, as r51-r55. ohmyrust CLI not on PATH in
+this lane.
 
 ## Owed still
 
