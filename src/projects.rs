@@ -407,12 +407,15 @@ pub struct Ui {
     /// pin + archive/settle/wake actions.
     pub hover_thread: Option<usize>,
     /// Activity sections folded shut (v1 nav
-    /// `activityCollapsed`); Settled is the inverse
-    /// flag below, closed until opened.
+    /// `activityCollapsed`), persisted in sidebar
+    /// prefs; Settled is the inverse flag below,
+    /// closed until opened and never persisted.
     pub activity_collapsed: std::collections::BTreeSet<&'static str>,
     /// Settled section open (v1 `activityCollapsed
     /// .settled === false`); picking the Projects
-    /// view forgets it (`rememberedActivitySections`).
+    /// view forgets it (`rememberedActivitySections`),
+    /// and prefs never carry it, so a relaunch also
+    /// starts Settled closed.
     pub activity_settled_open: bool,
     /// Group each project's threads by worktree (v1
     /// nav `groupByWorktree`, a29d4c6 #267): main-checkout
@@ -574,9 +577,9 @@ pub fn move_project_order(
 
 /// Sidebar prefs file (`sidebar-prefs.json`
 /// beside `space-prefs.json`, own KokoRune root):
-/// v1 persists `projectOrder` + `filter` in its
-/// shell persist; the key spellings are ours,
-/// the behaviour v1's.
+/// v1 persists `projectOrder` + `filter` +
+/// `activityCollapsed` in its shell persist; the
+/// key spellings are ours, the behaviour v1's.
 fn prefs_path() -> Option<std::path::PathBuf> {
     crate::bundle::data_dir()
         .parent()
@@ -603,6 +606,14 @@ pub fn prefs_json(ui: &Ui) -> serde_json::Value {
             .worktree_folded
             .iter()
             .map(|key| (key.clone(), serde_json::json!(true)))
+            .collect::<serde_json::Map<String, serde_json::Value>>(),
+        // v1 `rememberedActivitySections`: every folded
+        // section but Settled, which is never remembered.
+        "activity-collapsed": ui
+            .activity_collapsed
+            .iter()
+            .filter(|section| **section != "settled")
+            .map(|section| ((*section).to_owned(), serde_json::json!(true)))
             .collect::<serde_json::Map<String, serde_json::Value>>(),
     })
 }
@@ -671,6 +682,27 @@ pub fn prefs_parse(ui: &mut Ui, value: &serde_json::Value) {
             .filter(|(_, kept)| kept.as_bool() == Some(true))
             .map(|(key, _)| key.clone())
             .collect();
+    }
+    // v1 `activityCollapsed` through
+    // `rememberedActivitySections`: known sections
+    // only, only `true` folds, and Settled is dropped
+    // so it always starts closed.
+    if let Some(collapsed) = value
+        .get("activity-collapsed")
+        .and_then(serde_json::Value::as_object)
+    {
+        ui.activity_collapsed = collapsed
+            .iter()
+            .filter(|(_, kept)| kept.as_bool() == Some(true))
+            .filter_map(|(key, _)| match key.as_str() {
+                "pinned" => Some("pinned"),
+                "active" => Some("active"),
+                "working" => Some("working"),
+                "snoozed" => Some("snoozed"),
+                _ => None,
+            })
+            .collect();
+        ui.activity_settled_open = false;
     }
 }
 
@@ -2096,6 +2128,50 @@ mod tests {
         th.snoozed = true;
         assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Wake);
         assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Wake);
+    }
+
+    #[test]
+    fn activity_fold_prefs_remember_all_but_settled() {
+        // v1 nav `activityCollapsed` persists through
+        // `rememberedActivitySections`: folded sections
+        // survive a relaunch, Settled never does.
+        let mut ui = Ui {
+            activity_settled_open: true,
+            ..Ui::default()
+        };
+        ui.activity_collapsed.insert("pinned");
+        ui.activity_collapsed.insert("snoozed");
+        let doc = prefs_json(&ui);
+        assert_eq!(doc["activity-collapsed"]["pinned"], true);
+        assert_eq!(doc["activity-collapsed"]["snoozed"], true);
+        assert!(doc["activity-collapsed"].get("settled").is_none());
+        let mut back = Ui {
+            activity_settled_open: true,
+            ..Ui::default()
+        };
+        prefs_parse(&mut back, &doc);
+        assert_eq!(
+            back.activity_collapsed.iter().copied().collect::<Vec<_>>(),
+            ["pinned", "snoozed"]
+        );
+        assert!(!back.activity_settled_open, "settled starts closed");
+        // Junk reads back as open: unknown sections,
+        // non-true values, and a hand-written settled
+        // entry all drop.
+        let mut bad = Ui::default();
+        prefs_parse(
+            &mut bad,
+            &serde_json::json!({
+                "activity-collapsed": {
+                    "active": false,
+                    "working": "yes",
+                    "settled": true,
+                    "bogus": true,
+                },
+            }),
+        );
+        assert!(bad.activity_collapsed.is_empty());
+        assert!(!bad.activity_settled_open);
     }
 
     #[test]
