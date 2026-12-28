@@ -4935,7 +4935,7 @@ mod tests {
         );
         assert_eq!(
             channel_refusal("remove the connection", "connection lost"),
-            "Can\u{2019}t reach Koko to remove the connection. Check the connection. Koko keeps trying."
+            "Can't reach Koko to remove the connection. Check the connection. Koko keeps trying."
         );
     }
 }
