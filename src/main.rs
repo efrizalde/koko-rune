@@ -7320,30 +7320,50 @@ pub(crate) fn live_draft(s: &State, idx: usize) -> Option<&str> {
     (idx == s.selected && !s.new_chat).then_some(s.draft.text.as_str())
 }
 
+/// The name a remote thread row paints for its machine
+/// (v1 `connectedRemoteNames` feeding
+/// `SidebarMachines`): only a connected remote machine
+/// is named — local rows, a machine gone from the set,
+/// and an offline machine's cached rows paint no badge
+/// or name (the row itself dims instead, v1 rows.tsx
+/// `remote.offline` opacity). The merged row's own
+/// offline flag gates too, so a paused machine's cached
+/// copy stays unnamed while its card still reads
+/// present.
+pub(crate) fn remote_machine_name(s: &State, th: &Thread) -> Option<String> {
+    if th.machine_offline {
+        return None;
+    }
+    let machine_id = th.machine_id.as_deref()?;
+    s.rest
+        .machines
+        .iter()
+        .find(|machine| machine.id == machine_id && !machine.local && machine.online)
+        .map(|machine| machine.name.clone())
+}
+
 /// Machine glyph badge for a remote thread row (v1
 /// sidebar/MachineBadge.tsx): 14px square, radius 4,
 /// monogram letter tinted `oklch` from the machine id,
-/// full name as the accessible label (v1 also tooltips
-/// it; no tooltip host on rows yet). Letters are
-/// assigned over the current machine set (v1 persists
-/// assignments across renames; that store is owed).
-/// `None` for local rows and lone-machine networks
-/// (v1 `showMachineGlyph`).
+/// full name as the accessible label and the tooltip
+/// (v1 `Tip`, top side; two machines can share a
+/// letter). Letters are assigned over the current
+/// machine set (v1 persists assignments across
+/// renames; that store is owed). `None` for local and
+/// offline rows and lone-machine networks (v1
+/// `showMachineGlyph` + `connectedRemoteNames`).
 fn machine_badge(s: &State, th: &Thread, t: Tokens) -> Option<El> {
     let machine_id = th.machine_id.as_deref()?;
     if !merged::show_machine_glyph(s.rest.machines.len(), machine_id, s.local_machine()) {
         return None;
     }
+    let name = remote_machine_name(s, th)?;
     let machines: Vec<(&str, &str)> = s
         .rest
         .machines
         .iter()
         .map(|machine| (machine.id.as_str(), machine.name.as_str()))
         .collect();
-    let name = machines
-        .iter()
-        .find(|(id, _)| *id == machine_id)
-        .map(|(_, name)| (*name).to_owned())?;
     let (glyphs, _) = merged::machine_glyphs(&machines, &std::collections::HashMap::new());
     let glyph = glyphs.get(machine_id)?;
     let hue = f64::from(glyph.hue);
@@ -7355,7 +7375,9 @@ fn machine_badge(s: &State, th: &Thread, t: Tokens) -> Option<El> {
     };
     Some(
         el().key(format!("machine-{}", th.id))
-            .label(name)
+            .label(name.clone())
+            .help(name)
+            .help_side(rune::Side::Top)
             .size(14.0, 14.0)
             .radius(4.0)
             .center()
@@ -7382,6 +7404,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
     if s.rest.tag_thread == Some(idx) {
         return row()
             .key(format!("thread-tags-{idx}"))
+            .opacity(if th.machine_offline { 0.5 } else { 1.0 })
             .h(28.0)
             .w_full()
             .mx(6.0)
@@ -7447,6 +7470,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
     if s.rest.rename_thread == Some(idx) {
         return row()
             .key(format!("thread-rename-{idx}"))
+            .opacity(if th.machine_offline { 0.5 } else { 1.0 })
             .h(28.0)
             .w_full()
             .mx(6.0)
@@ -7541,6 +7565,9 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
     };
     let mut row_ = row()
         .key(format!("thread-{idx}"))
+        // An offline machine's cached rows dim whole
+        // (v1 rows.tsx `remote.offline` opacity 0.5).
+        .opacity(if th.machine_offline { 0.5 } else { 1.0 })
         .role("button")
         .label({
             // Title, then compare label, then status
@@ -24443,6 +24470,79 @@ mod tests {
             s.rest.notice
         );
         assert!(s.pending_open.is_none());
+    }
+
+    #[test]
+    fn remote_machine_paint_names_only_connected_remote_rows() {
+        // v1 connectedRemoteNames + rows.tsx: a connected
+        // remote row wears the glyph badge (Projects) /
+        // server-name chip (Activity); offline, local,
+        // and unknown-machine rows paint neither.
+        let machine = |id: &str, local: bool, online: bool| rest::Machine {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            detail: String::new(),
+            status: if online { "Online" } else { "Offline" }.to_owned(),
+            online,
+            local,
+            paused: false,
+            version: None,
+            update: None,
+            update_progress: false,
+        };
+        let mut state = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
+        state.rest.machines = vec![
+            machine("m-self", true, true),
+            machine("m-studio", false, true),
+        ];
+        let th = &mut state.projects[0].threads[0];
+        th.id = "t-remote".to_owned();
+        th.machine_id = Some("m-studio".to_owned());
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.find("machine-t-remote").is_some(),
+            "badge paints on the connected remote row"
+        );
+        rt.state.projects_ui.view = projects::View::Activity;
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find("machine-t-remote").is_some(),
+            "server-name chip paints in Activity"
+        );
+        // Offline: the cached row keeps its place, dimmed
+        // whole, but no badge or name paints (v1 names
+        // map excludes offline machines).
+        rt.state.rest.machines[1].online = false;
+        rt.state.projects[0].threads[0].machine_offline = true;
+        rt.frame(2.0 / 60.0);
+        assert!(
+            rt.find("machine-t-remote").is_none(),
+            "offline row paints no machine name in Activity"
+        );
+        rt.state.projects_ui.view = projects::View::Projects;
+        rt.frame(3.0 / 60.0);
+        assert!(
+            rt.find("machine-t-remote").is_none(),
+            "offline row paints no badge in Projects"
+        );
+        // Local and unknown machines never name a row.
+        let th = rt.state.projects[0].threads[0].clone();
+        let mut local = th.clone();
+        local.machine_id = Some("m-self".to_owned());
+        local.machine_offline = false;
+        assert_eq!(remote_machine_name(&rt.state, &local), None);
+        let mut unknown = th;
+        unknown.machine_id = Some("m-gone".to_owned());
+        unknown.machine_offline = false;
+        assert_eq!(remote_machine_name(&rt.state, &unknown), None);
     }
 
     #[test]
