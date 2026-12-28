@@ -6255,14 +6255,10 @@ fn group_settings_sheet(ui: &PalsUi, form: &GroupSettingsForm, t: Tokens) -> Opt
                 .radius(10.0)
                 .center()
                 .hover(t.wash(0.06))
+                // v1 IconButton onClick={onClose}: closes
+                // even while a save is in flight.
                 .on_press(|s: &mut State| {
-                    if s.pals_ui
-                        .group_settings
-                        .as_ref()
-                        .is_some_and(|form| !form.busy)
-                    {
-                        s.pals_ui.group_settings = None;
-                    }
+                    s.pals_ui.group_settings = None;
                 })
                 .child(icon(&CLOSE, 16.0).color(t.dim(0.72))),
         );

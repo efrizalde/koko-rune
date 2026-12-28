@@ -644,7 +644,7 @@ pub fn stage(s: &State, t: Tokens) -> El {
         .child(if !ui.timeline_loading && ui.timeline.is_empty() {
             empty_hero(ui, group, t)
         } else {
-            timeline(ui, group, column_w, t)
+            timeline(s, ui, group, column_w, t)
         })
         .child(floating_header(ui, group, t))
         .child(
@@ -1160,7 +1160,7 @@ fn empty_hero(ui: &PalsUi, group: &Group, t: Tokens) -> El {
 /// 118 top / 132 bottom clearance for the floating
 /// header + composer, older-page button, planning /
 /// round status rows with Stop, Continue discussion.
-fn timeline(ui: &PalsUi, group: &Group, column_w: f32, t: Tokens) -> El {
+fn timeline(s: &State, ui: &PalsUi, group: &Group, column_w: f32, t: Tokens) -> El {
     let mut column = col()
         .key("group-chat-column")
         .w(column_w)
@@ -1168,28 +1168,55 @@ fn timeline(ui: &PalsUi, group: &Group, column_w: f32, t: Tokens) -> El {
         .pt(118.0)
         .pb(132.0);
     if ui.timeline_has_more {
+        // v1 kit Button ghost sm, busy={timeline.loading}:
+        // tabIndex 0 + Enter/Space at rest; busy keeps the
+        // label, leads with a 12px spinner, drops out of
+        // the tab order and never reacts (kit/Button.tsx).
+        let busy = ui.timeline_loading;
+        let mut older = row()
+            .key("group-chat-older")
+            .role("button")
+            .label("Show earlier messages")
+            .h(24.0)
+            .items_center()
+            .gap(4.0)
+            .radius(8.0);
+        if busy {
+            older = older
+                .pl(6.0)
+                .pr(8.0)
+                .child(crate::spinner(s, t, 12.0).key("group-chat-older-busy"));
+        } else {
+            older = older
+                .px(8.0)
+                .focusable(true)
+                .hover(t.wash(0.06))
+                .on_press(|s: &mut State| s.pals_ui.load_older_group())
+                .on_key(|s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| {
+                    if member_key_opens(&ev.key) {
+                        s.pals_ui.load_older_group();
+                        return true;
+                    }
+                    false
+                });
+        }
         column = column.child(
             row().justify_center().child(
-                row()
-                    .key("group-chat-older")
-                    .role("button")
-                    .label("Show earlier messages")
-                    .h(28.0)
-                    .items_center()
-                    .px(10.0)
-                    .radius(7.0)
-                    .hover(t.wash(0.05))
-                    .on_press(|s: &mut State| s.pals_ui.load_older_group())
-                    .child(label(
-                        if ui.timeline_loading {
-                            "Loading\u{2026}"
-                        } else {
-                            "Show earlier messages"
-                        },
-                        12.5,
+                older.child(
+                    label(
+                        "Show earlier messages",
+                        12.0,
                         500.0,
-                        t.dim(0.8),
-                    )),
+                        if busy {
+                            t.dim(0.45)
+                        } else if t.dark {
+                            t.dim(0.70)
+                        } else {
+                            t.dim(0.68)
+                        },
+                    )
+                    .font(font(12.0, 500.0).lh(16.0)),
+                ),
             ),
         );
     }
@@ -1955,6 +1982,27 @@ mod tests {
         assert_eq!(s.pals_ui.selected_pal.as_deref(), Some("rhea"));
         assert_eq!(s.pals_ui.selected_group, None);
         assert_eq!(s.pals_ui.intent, Some(Intent::OpenPal("rhea".into())));
+    }
+
+    #[test]
+    fn older_trigger_busy_never_requeues() {
+        // v1 kit Button busy={timeline.loading}: the
+        // trigger is disabled while a page is in flight,
+        // so a second Enter/Space/press queues nothing.
+        assert!(member_key_opens(&Key::Enter));
+        assert!(member_key_opens(&Key::Text(" ".into())));
+        let mut ui = PalsUi::seeded_group_chat();
+        ui.timeline_has_more = true;
+        ui.outbox.clear();
+        ui.load_older_group();
+        assert!(ui.timeline_loading);
+        assert_eq!(ui.outbox.len(), 1);
+        assert_eq!(
+            ui.outbox[0].params(),
+            serde_json::json!({ "group_id": "group-release", "before_seq": 1 })
+        );
+        ui.load_older_group();
+        assert_eq!(ui.outbox.len(), 1);
     }
 
     #[test]
