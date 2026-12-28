@@ -345,6 +345,16 @@ impl Tokens {
         self.dim((if self.dark { 0.58 } else { 0.598 }) * f)
     }
 
+    /// Outer card edge (sidebar/content/dock shells):
+    /// white 20/255 dark, black 26/255 light, measured
+    /// off the a29d4c6 refs (#272727 dark / #d8d8d2
+    /// light on the content surface). The dock shell
+    /// painted `dim(0.10)` instead until r59 — a step
+    /// brighter (#2c2c2c / #dad9d4) on all three sides.
+    pub(crate) fn card_edge(self) -> Color {
+        self.card_edge
+    }
+
     /// v1 `borderLight` hairline (dock left edge, section
     /// dividers): ink at ~6% light / ~4% dark over the
     /// content surface, measured off the 62b5248 refs
@@ -23369,6 +23379,19 @@ mod tests {
         assert_eq!(light.muted(0.58), light.dim(0.598 * 0.58));
         assert_eq!(dark.muted(0.48), dark.dim(0.58 * 0.48));
         assert_eq!(light.muted(1.0), light.dim(0.598));
+    }
+
+    #[test]
+    fn card_edge_is_the_measured_shell_edge_not_dim_ten() {
+        // a29d4c6 dock refs: shell edge #272727 dark /
+        // #d8d8d2 light; dim(0.10) painted #2c2c2c /
+        // #dad9d4 on the dock until r59.
+        let light = Tokens::of(Mode::Light);
+        let dark = Tokens::of(Mode::Dark);
+        assert_eq!(dark.card_edge(), Color::WHITE.alpha(20.0 / 255.0));
+        assert_eq!(light.card_edge(), Color::BLACK.alpha(26.0 / 255.0));
+        assert_ne!(dark.card_edge(), dark.dim(0.10));
+        assert_ne!(light.card_edge(), light.dim(0.10));
     }
 
     #[test]
