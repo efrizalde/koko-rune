@@ -324,6 +324,22 @@ pub enum DockFetch {
         /// Group member path, when the row named one.
         repo: Option<String>,
     },
+    /// One timeline page (`github.pr.page
+    /// {project_id, number, kind: "timeline", page,
+    /// cursor?, repo?}`, v1 `useTimeline`): row press in
+    /// PRs & issues, then Load more at the cursor.
+    PullTimeline {
+        /// Owning project.
+        project_id: String,
+        /// Pull-request number.
+        number: u64,
+        /// Group member path, when the row named one.
+        repo: Option<String>,
+        /// 1-based page (v1 sends it beside the cursor).
+        page: u64,
+        /// Previous page's `next_cursor`; `None` = first.
+        cursor: Option<String>,
+    },
     /// Artifacts list page (`threads.artifacts.list`).
     Artifacts {
         /// Thread whose artifact receipts are read.
@@ -896,8 +912,105 @@ pub struct PrDetail {
     pub head_sha: String,
     /// Comment count, when reported.
     pub comment_count: Option<u64>,
+    /// Description body (v1 `PrDetailResult.body`).
+    pub body: String,
+    /// Requested reviewers (`reviewers[]` logins).
+    pub reviewers: Vec<String>,
+    /// Files changed, when reported.
+    pub changed_files: Option<u64>,
     /// Checks, daemon order.
     pub checks: Vec<CheckRow>,
+}
+
+/// One timeline event (`github.pr.page` kind `timeline`,
+/// v1 `PrTimelineEvent`): comment / review / commit /
+/// force-push / state change, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TimelineEvent {
+    /// GitHub node id (the row key; page merge dedupes).
+    pub id: String,
+    /// `comment|review|commit|force_push|review_requested|
+    /// ready_for_review|converted_to_draft|merged|closed|
+    /// reopened`.
+    pub kind: String,
+    /// Author login; empty when the account is gone.
+    pub author: String,
+    /// Comment/review text, or a commit's first line.
+    pub body: String,
+    /// Review state word, for `review` events.
+    pub state: String,
+    /// Commit / new head sha, when reported.
+    pub sha: String,
+    /// Replaced head sha, for `force_push`.
+    pub before_sha: String,
+    /// Who a review was requested from, when named.
+    pub target: String,
+    /// Inline comments on a review, when counted.
+    pub inline_count: Option<u64>,
+}
+
+impl TimelineEvent {
+    /// Headline after the author's name (v1 Timeline
+    /// `describe` + `reviewVerb`, requestName "pull
+    /// request"); unknown kinds paint their own word.
+    pub fn headline(&self) -> String {
+        match self.kind.as_str() {
+            "comment" => "commented".to_owned(),
+            "review" => match self.state.to_ascii_uppercase().as_str() {
+                "APPROVED" => "approved these changes".to_owned(),
+                "CHANGES_REQUESTED" => "requested changes".to_owned(),
+                "DISMISSED" => "had a review dismissed".to_owned(),
+                "PENDING" => "has a pending review".to_owned(),
+                _ => "reviewed".to_owned(),
+            },
+            "commit" => "pushed a commit".to_owned(),
+            "force_push" => "force-pushed".to_owned(),
+            "review_requested" if self.target.is_empty() => "requested a review".to_owned(),
+            "review_requested" => format!("requested a review from {}", self.target),
+            "ready_for_review" => "marked this pull request as ready for review".to_owned(),
+            "converted_to_draft" => "converted this pull request to a draft".to_owned(),
+            "merged" => "merged this pull request".to_owned(),
+            "closed" => "closed this pull request".to_owned(),
+            "reopened" => "reopened this pull request".to_owned(),
+            other => other.replace('_', " "),
+        }
+    }
+}
+
+/// Timeline pages held for the open pull request (v1
+/// `useTimeline` state): events oldest first, the cursor
+/// for the next page, and whether Load more shows.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PrTimeline {
+    /// Events held, oldest first (cap `TIMELINE_LIMIT`).
+    pub events: Vec<TimelineEvent>,
+    /// Cursor for the following page, while `has_more`.
+    pub next_cursor: Option<String>,
+    /// More pages exist (v1: `has_more && next_cursor`).
+    pub has_more: bool,
+    /// Pages read so far (next fetch is `page + 1`).
+    pub page: u64,
+}
+
+/// Most timeline events kept (v1 `TIMELINE_LIMIT`, 10
+/// pages); past it the pane ends at GitHub.
+pub const TIMELINE_LIMIT: usize = 300;
+
+/// Append one timeline page (v1 `mergeTimeline`): an
+/// event already held is replaced in place, never
+/// duplicated; the held list caps at `TIMELINE_LIMIT`.
+pub fn append_timeline_page(mut held: PrTimeline, page: PrTimeline) -> PrTimeline {
+    for event in page.events {
+        match held.events.iter_mut().find(|kept| kept.id == event.id) {
+            Some(kept) => *kept = event,
+            None => held.events.push(event),
+        }
+    }
+    held.events.truncate(TIMELINE_LIMIT);
+    held.next_cursor = page.next_cursor;
+    held.has_more = page.has_more;
+    held.page = page.page;
+    held
 }
 
 impl PrDetail {
@@ -1099,6 +1212,8 @@ pub enum DockData {
     Links(LinksData),
     /// One pull request's detail (`github.pr.detail`).
     PullDetail(PrDetail),
+    /// One timeline page (`github.pr.page` timeline).
+    PullTimeline(PrTimeline),
     /// Artifacts page + next cursor.
     Artifacts {
         /// Cards, newest first.
@@ -3141,8 +3256,55 @@ pub fn parse_pr_detail(result: &Value) -> Option<PrDetail> {
             .to_owned(),
         head_sha: str_field(result, "head_sha").to_owned(),
         comment_count: result.get("comment_count").and_then(Value::as_u64),
+        body: str_field(result, "body").to_owned(),
+        reviewers: result
+            .get("reviewers")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|login| !login.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        changed_files: result.get("changed_files").and_then(Value::as_u64),
         checks,
     })
+}
+
+/// Parses one `github.pr.page` timeline answer (v1
+/// `PrPageResult.timeline`): id-less events drop (no row
+/// key to merge on), `has_more` needs its cursor (v1
+/// `useTimeline`), the page number echoes the daemon's.
+pub fn parse_pr_timeline(result: &Value) -> PrTimeline {
+    let events = result
+        .get("timeline")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|event| TimelineEvent {
+                    id: str_field(event, "id").to_owned(),
+                    kind: str_field(event, "kind").to_owned(),
+                    author: str_field(event, "author").to_owned(),
+                    body: str_field(event, "body").to_owned(),
+                    state: str_field(event, "state").to_owned(),
+                    sha: str_field(event, "sha").to_owned(),
+                    before_sha: str_field(event, "before_sha").to_owned(),
+                    target: str_field(event, "target").to_owned(),
+                    inline_count: event.get("inline_count").and_then(Value::as_u64),
+                })
+                .filter(|event| !event.id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let next_cursor = opt_str(result, "next_cursor").filter(|cursor| !cursor.is_empty());
+    PrTimeline {
+        events,
+        has_more: bool_field(result, "has_more") && next_cursor.is_some(),
+        next_cursor,
+        page: result.get("page").and_then(Value::as_u64).unwrap_or(1),
+    }
 }
 
 /// A claude.ai artifact URL, exactly as v1 `claudeArtifactUrl`
@@ -3859,7 +4021,8 @@ mod tests {
                 "review_decision": "CHANGES_REQUESTED",
                 "mergeable": "CONFLICTING"},
             "merge_state_status": "DIRTY", "head_sha": "abc1234def",
-            "comment_count": 3,
+            "comment_count": 3, "body": "Why.\n\nHow.",
+            "reviewers": ["bo", "", "cy"], "changed_files": 4,
             "checks": [
                 {"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE"},
                 {"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
@@ -3869,6 +4032,9 @@ mod tests {
         .expect("detail shape");
         assert!(detail.draft && detail.merge_state == "DIRTY");
         assert_eq!(detail.comment_count, Some(3));
+        assert_eq!(detail.body, "Why.\n\nHow.");
+        assert_eq!(detail.reviewers, ["bo", "cy"]);
+        assert_eq!(detail.changed_files, Some(4));
         assert_eq!(detail.checks.len(), 3);
         assert_eq!(detail.failing_checks(), 1);
         assert!(parse_pr_detail(&json!({"checks": []})).is_none());
@@ -3889,6 +4055,51 @@ mod tests {
         );
         assert!(!loaded.has_more);
         assert_eq!(loaded.issues[0].url, "https://x/issues/1");
+    }
+
+    #[test]
+    fn pr_timeline_parse_merge_and_headlines() {
+        let first = parse_pr_timeline(&json!({
+            "files": [], "entries": [], "page": 1, "has_more": true,
+            "next_cursor": "page-2",
+            "timeline": [
+                {"id": "a", "kind": "comment", "author": "bo",
+                 "body": "looks good", "created_at": "2026-12-28T00:00:00Z"},
+                {"id": "", "kind": "comment", "author": "ghost"},
+                {"id": "b", "kind": "review", "author": "cy",
+                 "state": "CHANGES_REQUESTED", "inline_count": 2},
+                {"id": "c", "kind": "review_requested",
+                 "author": "ana", "target": "bo"}]
+        }));
+        assert_eq!(first.events.len(), 3, "id-less event dropped");
+        assert!(first.has_more && first.page == 1);
+        assert_eq!(first.events[0].headline(), "commented");
+        assert_eq!(first.events[1].headline(), "requested changes");
+        assert_eq!(first.events[1].inline_count, Some(2));
+        assert_eq!(first.events[2].headline(), "requested a review from bo");
+        // has_more without its cursor is not more (v1).
+        let stranded = parse_pr_timeline(&json!({
+            "page": 2, "has_more": true, "timeline": []}));
+        assert!(!stranded.has_more);
+        // Page 2 replaces a held event in place, appends
+        // the rest, and its cursor state wins.
+        let second = parse_pr_timeline(&json!({
+            "page": 2, "has_more": false,
+            "timeline": [
+                {"id": "b", "kind": "review", "author": "cy",
+                 "state": "APPROVED"},
+                {"id": "d", "kind": "merged", "author": "ana"}]}));
+        let held = append_timeline_page(first, second);
+        assert_eq!(
+            held.events
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c", "d"]
+        );
+        assert_eq!(held.events[1].headline(), "approved these changes");
+        assert_eq!(held.events[3].headline(), "merged this pull request");
+        assert!(!held.has_more && held.page == 2);
     }
 
     #[test]

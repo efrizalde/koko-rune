@@ -30,15 +30,15 @@ use crate::dock_rpc::{
     ChangeRow, ChangesData, CommitRow, DiffSettings, DiffSource, DockData, DockFetch, EntryRow,
     FIND_FILE_CAP, FileData, FileVerb, FindLineKind, FindMatch, GitAction, GitFileStatus, GitRow,
     LINKED_SORTS, LinkedSort, LinksData, LinksKind, NoteDetail, NoteRow, PatchRow, PrDetail,
-    ReasonTone, SelectionClick, Truncated, TurnRow, append_issues_page, base_matches,
-    batch_verb_label, binary_status_label, commit_date, diff_file_open, diff_range_for,
-    discard_batch_warning, discard_warning, find_count_text, find_in_visible_patches,
-    format_byte_delta, format_bytes, format_hex_rows, git_write_blocker, hide_whitespace_only,
-    hunk_patch, hunk_stageable, issue_matches, next_file_selection, parse_hex, parse_patch_rows,
-    patch_copy_verdict, prune_file_selection, pull_matches, relative_time, repo_label,
-    save_conflicted, save_convert_encoding, selected_batch_paths, selection_blocker_line,
-    set_all_diff_files_open, sort_linked_pulls, staging_blocker, title_from_text,
-    toggle_diff_file_open, whitespace_hidden_label,
+    PrTimeline, ReasonTone, SelectionClick, TIMELINE_LIMIT, Truncated, TurnRow, append_issues_page,
+    append_timeline_page, base_matches, batch_verb_label, binary_status_label, commit_date,
+    diff_file_open, diff_range_for, discard_batch_warning, discard_warning, find_count_text,
+    find_in_visible_patches, format_byte_delta, format_bytes, format_hex_rows, git_write_blocker,
+    hide_whitespace_only, hunk_patch, hunk_stageable, issue_matches, next_file_selection,
+    parse_hex, parse_patch_rows, patch_copy_verdict, prune_file_selection, pull_matches,
+    relative_time, repo_label, save_conflicted, save_convert_encoding, selected_batch_paths,
+    selection_blocker_line, set_all_diff_files_open, sort_linked_pulls, staging_blocker,
+    title_from_text, toggle_diff_file_open, whitespace_hidden_label,
 };
 use crate::file_preview::{
     CellSelection, HtmlBlock, PreviewKind, SortDir, TABLE_PAGE_ROWS, parse_html_preview,
@@ -384,6 +384,7 @@ enum Retry {
     Links,
     LinksMore,
     PullDetail,
+    PullTimeline,
     Artifacts,
     Notes,
 }
@@ -802,10 +803,10 @@ enum BlobLoad {
 
 /// Open PR/issue detail snapshot (the pressed row):
 /// paints at once; a pull request then reads
-/// `github.pr.detail` for state/checks/comments. An
-/// issue has no detail RPC in the recorded wire, so its
-/// detail is the row's own fields, named as such in
-/// docs/dockpr-r58.md — never a faked fetch.
+/// `github.pr.detail` for state/checks/body and
+/// `github.pr.page` for its timeline. An issue detail
+/// is the row's own fields for now (the recorded
+/// `github.issue.detail` is owed, docs/dockpr-r59.md).
 #[derive(Clone, PartialEq, Eq)]
 struct LinkDetail {
     issue: bool,
@@ -989,6 +990,8 @@ pub struct Dock {
     links_detail: Option<LinkDetail>,
     /// `github.pr.detail` read for the open pull request.
     pr_detail: Load<PrDetail>,
+    /// `github.pr.page` timeline for the open pull request.
+    pr_timeline: Load<PrTimeline>,
     artifacts: Load<Vec<ArtifactRow>>,
     artifacts_next: Option<i64>,
     artifacts_busy: bool,
@@ -1172,6 +1175,7 @@ impl Default for Dock {
             links_sort_open: false,
             links_detail: None,
             pr_detail: Load::Idle,
+            pr_timeline: Load::Idle,
             artifacts: Load::Idle,
             artifacts_next: None,
             artifacts_busy: false,
@@ -2064,6 +2068,7 @@ impl Dock {
         self.links_key = None;
         self.links_detail = None;
         self.pr_detail = Load::Idle;
+        self.pr_timeline = Load::Idle;
         self.artifacts = Load::Idle;
         self.artifacts_next = None;
         self.artifacts_busy = false;
@@ -2583,15 +2588,17 @@ impl Dock {
     }
 
     /// Row press: open the detail view. A live pull
-    /// request reads `github.pr.detail`; seeded rows and
-    /// issues paint the snapshot only.
+    /// request reads `github.pr.detail` + its timeline;
+    /// seeded rows and issues paint the snapshot only.
     fn open_link_detail(&mut self, detail: LinkDetail) {
         self.links_sort_open = false;
         let fetch = !detail.issue && !self.seeded && !self.project_id.is_empty();
         self.links_detail = Some(detail);
         self.pr_detail = Load::Idle;
+        self.pr_timeline = Load::Idle;
         if fetch {
             self.queue_pr_detail();
+            self.queue_pr_timeline(1, None);
         }
     }
 
@@ -2611,9 +2618,42 @@ impl Dock {
         self.queue(fetch);
     }
 
+    fn queue_pr_timeline(&mut self, page: u64, cursor: Option<String>) {
+        let Some(detail) = &self.links_detail else {
+            return;
+        };
+        if detail.issue || self.project_id.is_empty() {
+            return;
+        }
+        let fetch = DockFetch::PullTimeline {
+            project_id: self.project_id.clone(),
+            number: detail.number,
+            repo: detail.repo.clone(),
+            page,
+            cursor,
+        };
+        self.pr_timeline.begin();
+        self.queue(fetch);
+    }
+
+    /// v1 timeline Load more: next cursor page, appended
+    /// on settle. No-op without `has_more`, while a page
+    /// is in flight, or at the held-events cap.
+    fn queue_pr_timeline_more(&mut self) {
+        let Some(held) = self.pr_timeline.data() else {
+            return;
+        };
+        if !held.has_more || self.pr_timeline.loading() || held.events.len() >= TIMELINE_LIMIT {
+            return;
+        }
+        let (page, cursor) = (held.page + 1, held.next_cursor.clone());
+        self.queue_pr_timeline(page, cursor);
+    }
+
     fn close_link_detail(&mut self) {
         self.links_detail = None;
         self.pr_detail = Load::Idle;
+        self.pr_timeline = Load::Idle;
     }
 
     fn queue_artifacts(&mut self, refresh: Refresh) {
@@ -3321,6 +3361,45 @@ impl Dock {
                     .is_some_and(|open| !open.issue && open.number == *number) =>
             {
                 self.pr_detail.fail(reason);
+            }
+            (
+                DockFetch::PullTimeline {
+                    project_id,
+                    number,
+                    page,
+                    ..
+                },
+                Ok(DockData::PullTimeline(timeline)),
+            ) if *project_id == self.project_id
+                && self
+                    .links_detail
+                    .as_ref()
+                    .is_some_and(|open| !open.issue && open.number == *number) =>
+            {
+                // Later pages append (deduped by id); the
+                // first page replaces (v1 `mergeTimeline`).
+                let timeline = if *page > 1 {
+                    match self.pr_timeline.data().cloned() {
+                        Some(held) => append_timeline_page(held, timeline),
+                        None => timeline,
+                    }
+                } else {
+                    timeline
+                };
+                self.pr_timeline = Load::Ready(timeline);
+            }
+            (
+                DockFetch::PullTimeline {
+                    project_id, number, ..
+                },
+                Err(reason),
+            ) if *project_id == self.project_id
+                && self
+                    .links_detail
+                    .as_ref()
+                    .is_some_and(|open| !open.issue && open.number == *number) =>
+            {
+                self.pr_timeline.fail(reason);
             }
             (
                 DockFetch::Artifacts {
@@ -4804,6 +4883,13 @@ impl Dock {
             Retry::Links => self.queue_links(Refresh::Force),
             Retry::LinksMore => self.queue_links_more(),
             Retry::PullDetail => self.queue_pr_detail(),
+            Retry::PullTimeline => {
+                if self.pr_timeline.data().is_some() {
+                    self.queue_pr_timeline_more();
+                } else {
+                    self.queue_pr_timeline(1, None);
+                }
+            }
             Retry::Artifacts => self.queue_artifacts(Refresh::Force),
             Retry::Notes => self.queue_notes(Refresh::Force),
         }
@@ -12804,10 +12890,11 @@ fn issue_row(
 
 /// PR/issue detail (row press): back to the list, the
 /// row snapshot at once, then `github.pr.detail` state /
-/// review / checks / comments for a live pull request.
-/// Follow + Open-in-browser ride here (v1 detail menu
-/// verbs); the full v1 pulls surface (timeline, diff,
-/// merge actions) stays owed, named in docs/dockpr-r58.md.
+/// body / checks and the `github.pr.page` timeline for
+/// a live pull request. Follow + Open-in-browser ride
+/// here (v1 detail menu verbs); diff/files, merge /
+/// review actions and rename stay owed
+/// (docs/dockpr-r59.md).
 fn link_detail_pane(
     dock: &Dock,
     detail: &LinkDetail,
@@ -12964,6 +13051,37 @@ fn link_detail_pane(
             ));
         }
         if let Some(fetched) = fetched {
+            if !fetched.body.trim().is_empty() {
+                body = body.child(label(fetched.body.trim(), 13.0, 400.0, t.text).wrap());
+            }
+            if !fetched.reviewers.is_empty() {
+                let reviewers: Vec<String> = fetched
+                    .reviewers
+                    .iter()
+                    .map(|login| format!("@{login}"))
+                    .collect();
+                body = body.child(
+                    label(
+                        &format!("Reviewers: {}", reviewers.join(", ")),
+                        12.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .wrap(),
+                );
+            }
+            if let Some(files) = fetched.changed_files {
+                body = body.child(label(
+                    &if files == 1 {
+                        "1 file changed".to_owned()
+                    } else {
+                        format!("{files} files changed")
+                    },
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                ));
+            }
             if let Some(comments) = fetched.comment_count {
                 body = body.child(label(
                     &if comments == 1 {
@@ -13007,6 +13125,82 @@ fn link_detail_pane(
                     );
                 }
             }
+        }
+        // Timeline (v1 Timeline tab, dock-sized): events
+        // oldest first, Load more at the cursor.
+        body = body.child(label("Timeline", 13.0, 500.0, t.text));
+        if let Some(reason) = dock.pr_timeline.error() {
+            body = body.child(error_line(
+                "dock-link-timeline-problem",
+                "load the timeline",
+                reason,
+                Retry::PullTimeline,
+                t,
+            ));
+        }
+        match dock.pr_timeline.data() {
+            None if dock.pr_timeline.loading() => {
+                body = body.child(label("Loading timeline\u{2026}", 12.0, 400.0, t.dim(0.62)));
+            }
+            Some(timeline) if timeline.events.is_empty() && !dock.pr_timeline.loading() => {
+                body = body.child(
+                    label(
+                        "Nothing has happened on this pull request yet.",
+                        12.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .wrap(),
+                );
+            }
+            Some(timeline) => {
+                for event in &timeline.events {
+                    let author = if event.author.is_empty() {
+                        "Someone"
+                    } else {
+                        &event.author
+                    };
+                    let mut headline = format!("{author} {}", event.headline());
+                    if event.kind == "force_push" && !event.before_sha.is_empty() {
+                        let before: String = event.before_sha.chars().take(7).collect();
+                        let after: String = event.sha.chars().take(7).collect();
+                        headline = format!("{headline} {before} \u{2192} {after}");
+                    }
+                    body = body.child(label(&headline, 12.0, 500.0, t.text).wrap());
+                    if !event.body.trim().is_empty() {
+                        let text = if event.kind == "commit" && !event.sha.is_empty() {
+                            let short: String = event.sha.chars().take(7).collect();
+                            format!("{short} {}", event.body.trim())
+                        } else {
+                            event.body.trim().to_owned()
+                        };
+                        body = body.child(label(&text, 12.0, 400.0, t.dim(0.62)).wrap());
+                    }
+                    if let Some(inline) = event.inline_count.filter(|count| *count > 0) {
+                        body = body.child(label(
+                            &if inline == 1 {
+                                "1 inline comment".to_owned()
+                            } else {
+                                format!("{inline} inline comments")
+                            },
+                            12.0,
+                            400.0,
+                            t.dim(0.62),
+                        ));
+                    }
+                }
+                if timeline.has_more {
+                    let busy = dock.pr_timeline.loading();
+                    body = body.child(row().child(button(
+                        "dock-link-timeline-more",
+                        if busy { "Loading\u{2026}" } else { "Load more" },
+                        t,
+                        ButtonKind::Ghost,
+                        |s: &mut State| s.dock.queue_pr_timeline_more(),
+                    )));
+                }
+            }
+            None => {}
         }
     }
     body.scroll(ScrollSpec::default())
@@ -14869,8 +15063,16 @@ mod tests {
             number: 7,
             repo: Some("member".into()),
         };
-        assert_eq!(dock.take_pending(), vec![fetch.clone()]);
+        let timeline = DockFetch::PullTimeline {
+            project_id: "p1".into(),
+            number: 7,
+            repo: Some("member".into()),
+            page: 1,
+            cursor: None,
+        };
+        assert_eq!(dock.take_pending(), vec![fetch.clone(), timeline]);
         assert!(dock.pr_detail.loading());
+        assert!(dock.pr_timeline.loading());
         // A settle for another PR never paints here.
         dock.apply(
             &DockFetch::PullDetail {
@@ -14897,7 +15099,7 @@ mod tests {
             Some("OPEN")
         );
         // Kind/state pick closes the detail; an issue
-        // detail fetches nothing (no recorded RPC).
+        // detail fetches nothing yet (issue.detail owed).
         dock.links_pick(Some(1), None);
         assert!(dock.links_detail.is_none());
         dock.take_pending();
@@ -14948,6 +15150,101 @@ mod tests {
         );
         dock.queue_links_more();
         assert!(dock.take_pending().is_empty());
+    }
+
+    #[test]
+    fn pr_timeline_pages_at_cursor_and_drops_stale() {
+        use crate::dock_rpc::TimelineEvent;
+        let mut dock = live_dock();
+        dock.take_pending();
+        dock.open_link_detail(LinkDetail {
+            issue: false,
+            number: 7,
+            title: "Retry".into(),
+            url: String::new(),
+            repo: None,
+            author: "ana".into(),
+            head: String::new(),
+            base: String::new(),
+            reason: String::new(),
+            additions: None,
+            deletions: None,
+            labels: Vec::new(),
+            linked: Vec::new(),
+        });
+        dock.take_pending();
+        let event = |id: &str| TimelineEvent {
+            id: id.into(),
+            kind: "comment".into(),
+            author: "bo".into(),
+            ..TimelineEvent::default()
+        };
+        let first = DockFetch::PullTimeline {
+            project_id: "p1".into(),
+            number: 7,
+            repo: None,
+            page: 1,
+            cursor: None,
+        };
+        // A settle for another PR never paints here.
+        dock.apply(
+            &DockFetch::PullTimeline {
+                project_id: "p1".into(),
+                number: 8,
+                repo: None,
+                page: 1,
+                cursor: None,
+            },
+            Ok(DockData::PullTimeline(PrTimeline {
+                events: vec![event("x")],
+                page: 1,
+                ..PrTimeline::default()
+            })),
+        );
+        assert!(dock.pr_timeline.data().is_none());
+        dock.apply(
+            &first,
+            Ok(DockData::PullTimeline(PrTimeline {
+                events: vec![event("a"), event("b")],
+                next_cursor: Some("page-2".into()),
+                has_more: true,
+                page: 1,
+            })),
+        );
+        dock.queue_pr_timeline_more();
+        let second = DockFetch::PullTimeline {
+            project_id: "p1".into(),
+            number: 7,
+            repo: None,
+            page: 2,
+            cursor: Some("page-2".into()),
+        };
+        assert_eq!(dock.take_pending(), vec![second.clone()]);
+        // In flight: Load more sends nothing twice.
+        dock.queue_pr_timeline_more();
+        assert!(dock.take_pending().is_empty());
+        dock.apply(
+            &second,
+            Ok(DockData::PullTimeline(PrTimeline {
+                events: vec![event("b"), event("c")],
+                next_cursor: None,
+                has_more: false,
+                page: 2,
+            })),
+        );
+        let held = dock.pr_timeline.data().expect("timeline held");
+        assert_eq!(
+            held.events
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+        assert!(!held.has_more);
+        dock.queue_pr_timeline_more();
+        assert!(dock.take_pending().is_empty());
+        dock.close_link_detail();
+        assert!(dock.pr_timeline.data().is_none());
     }
 
     #[test]
