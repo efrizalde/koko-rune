@@ -161,6 +161,8 @@ jobs:
           cargo run -- --snap whats-new-dark.png --scene whats-new-dark --scale 1
           cargo run -- --snap network-intro.png --scene network-intro --scale 1
           cargo run -- --snap network-intro-dark.png --scene network-intro-dark --scale 1
+          cargo run -- --snap startup-failed.png --scene startup-failed --scale 1
+          cargo run -- --snap startup-failed-dark.png --scene startup-failed-dark --scale 1
           cargo run -- --snap pal-export-dark.png --scene pal-export-dark --scale 1
           ls -la *.png
       - uses: actions/upload-artifact@v4

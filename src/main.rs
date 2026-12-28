@@ -115,6 +115,7 @@ mod skill_text;
     )
 )]
 mod spoken;
+mod startup_recovery;
 mod stash;
 mod storage_rpc;
 mod syntax_palette;
@@ -4725,6 +4726,16 @@ struct State {
     /// Machine-network intro dialog
     /// (src/network_intro.rs).
     network_intro: network_intro::Intro,
+    /// Failed bundled-kokod start (v1 StartupFailed,
+    /// src/startup_recovery.rs); paints over the
+    /// connecting/unavailable surface until connected.
+    startup_failure: Option<startup_recovery::Failure>,
+    /// Show-details open on the startup card.
+    startup_details: bool,
+    /// Copy-diagnostics landed (button reads Copied).
+    startup_copied: bool,
+    /// A Try-again ensure is in flight.
+    startup_retrying: bool,
 }
 
 impl Default for State {
@@ -4843,6 +4854,10 @@ impl Default for State {
             toast_clock: 0.0,
             whats_new: whats_new::WhatsNew::default(),
             network_intro: network_intro::Intro::default(),
+            startup_failure: startup_recovery::current(),
+            startup_details: false,
+            startup_copied: false,
+            startup_retrying: false,
         }
     }
 }
@@ -8948,6 +8963,184 @@ fn unavailable(t: Tokens, reason: &str) -> El {
         .child(reconnect_button(t))
 }
 
+/// Startup-failed card (v1 `Connection.tsx`
+/// `StartupFailed`, 480 wide): plain words, the
+/// older-started line, technical text behind Show
+/// details, Quit / Copy diagnostics / Try again.
+/// Update + Get-older stay owed (no updater or release
+/// page of this app's own, src/startup_recovery.rs).
+fn startup_failed(s: &State, t: Tokens, failure: &startup_recovery::Failure) -> El {
+    let mut card = col()
+        .key("startup-failed")
+        .role("status")
+        .label(failure.spoken())
+        .w(480.0)
+        .gap(10.0)
+        .px(20.0)
+        .py(18.0)
+        .radius(12.0)
+        .fill(t.composer)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+        .child(label(&failure.title(), 15.0, 600.0, t.text))
+        .child(
+            label(failure.body(), 13.0, 400.0, t.dim(0.62))
+                .font(font(13.0, 400.0).lh(19.0))
+                .wrap(),
+        );
+    if let Some(older) = failure.older_line() {
+        card = card.child(
+            label(&older, 13.0, 400.0, t.dim(0.62))
+                .font(font(13.0, 400.0).lh(19.0))
+                .wrap(),
+        );
+    }
+    card = card.child(
+        row().child(
+            el().key("startup-details")
+                .role("button")
+                .label(if s.startup_details {
+                    "Hide details"
+                } else {
+                    "Show details"
+                })
+                .px(8.0)
+                .py(4.0)
+                .radius(6.0)
+                .hover(t.wash(0.05))
+                .on_press(|s: &mut State| s.startup_details = !s.startup_details)
+                .child(label(
+                    if s.startup_details {
+                        "Hide details"
+                    } else {
+                        "Show details"
+                    },
+                    12.5,
+                    500.0,
+                    t.dim(0.62),
+                )),
+        ),
+    );
+    if s.startup_details {
+        card = card.child(
+            col()
+                .key("startup-details-box")
+                .px(12.0)
+                .py(10.0)
+                .radius(8.0)
+                .fill(t.wash(if t.dark { 0.05 } else { 0.03 }))
+                .child(
+                    label(&failure.error, 12.0, 400.0, t.dim(0.72))
+                        .font(font(12.0, 400.0).lh(17.0))
+                        .wrap(),
+                ),
+        );
+    }
+    let retrying = s.startup_retrying;
+    card = card.child(
+        row()
+            .items_center()
+            .justify_end()
+            .gap(8.0)
+            .pt(4.0)
+            .child(dialog_button(
+                "startup-quit",
+                "Quit",
+                DialogButton::Secondary,
+                settings::On::Yes,
+                t,
+                // No daemon was spawned by the failed
+                // ensure (its child is killed there), so
+                // exiting skips no guard cleanup.
+                |_: &mut State| std::process::exit(0),
+            ))
+            .child(dialog_button(
+                "startup-copy",
+                if s.startup_copied {
+                    "Copied"
+                } else {
+                    "Copy diagnostics"
+                },
+                DialogButton::Secondary,
+                settings::On::Yes,
+                t,
+                |s: &mut State| {
+                    if let Some(failure) = &s.startup_failure {
+                        let text =
+                            startup_recovery::diagnostics(failure, &startup_recovery::platform());
+                        s.startup_copied = copy_file::write_clipboard_text(&text).is_ok();
+                    }
+                },
+            ))
+            .child(dialog_button(
+                "startup-retry",
+                if retrying {
+                    "Trying again\u{2026}"
+                } else {
+                    "Try again"
+                },
+                DialogButton::Primary,
+                if retrying {
+                    settings::On::No
+                } else {
+                    settings::On::Yes
+                },
+                t,
+                startup_retry,
+            )),
+    );
+    col()
+        .key("conn-startup-failed")
+        .grow(1.0)
+        .h_full()
+        .items_center()
+        .center()
+        .px(24.0)
+        .child(icon(&MARK, 40.0).color(CLAUDE))
+        .child(el().h(16.0))
+        .child(card)
+}
+
+/// Try again (v1 `reconnect` on the startup card):
+/// re-run the bundled-kokod ensure off-thread; success
+/// clears the failure and cuts the client backoff,
+/// failure refreshes the card's error. The spawned
+/// daemon's guard is held in startup_recovery.
+fn startup_retry(s: &mut State) {
+    if s.startup_retrying {
+        return;
+    }
+    s.startup_retrying = true;
+    s.startup_copied = false;
+    std::thread::spawn(|| match bundle::ensure() {
+        Ok(guard) => {
+            if guard.mode() != bundle::Mode::Remote {
+                startup_recovery::record_started(
+                    &bundle::app_root(),
+                    whats_new::APP_VERSION,
+                    startup_now_ms(),
+                );
+            }
+            startup_recovery::hold_retry_guard(guard);
+            startup_recovery::set_failure(None);
+        }
+        Err(reason) => {
+            startup_recovery::set_failure(Some(startup_recovery::Failure::capture(
+                &bundle::app_root(),
+                whats_new::APP_VERSION,
+                reason,
+                startup_now_ms(),
+            )));
+        }
+    });
+}
+
+fn startup_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
 /// Footer chip: glyph + 13.5px label + chevron, v1 PickerChip.
 fn chip(
     key: &str,
@@ -11710,6 +11903,21 @@ fn content_border(s: &State) -> [f32; 4] {
 /// Empty-thread content + composer. Connection phases
 /// replace/overlay it per the v1 shell.
 fn content(s: &State, t: Tokens) -> El {
+    // Startup recovery (v1 StartupFailed): a failed
+    // bundled-kokod start owns the surface until the
+    // daemon answers, over connecting/unavailable.
+    if s.conn != daemon::Conn::Connected
+        && let Some(failure) = &s.startup_failure
+    {
+        return col()
+            .key("content")
+            .grow(1.0)
+            .h_full()
+            .fill(t.content)
+            .corners([0.0, 12.0, 12.0, 0.0])
+            .border_sides(content_border(s), t.card_edge)
+            .child(startup_failed(s, t, failure));
+    }
     match &s.conn {
         daemon::Conn::Connecting => {
             return col()
@@ -12877,16 +13085,23 @@ fn report_overlay(s: &State, t: Tokens) -> Option<El> {
             .fill(t.content)
             .border(1.0, t.wash(0.10))
             .shadow(4.0, 24.0, Color::BLACK.alpha(0.18))
-            .child(label("Koko closed unexpectedly", 17.0, 600.0, t.text))
+            .child(spoken::announcer(
+                "crash-offer-announcer",
+                startup_recovery::crash_offer_spoken(startup_recovery::CrashOffer {
+                    offered: true,
+                    answered: false,
+                }),
+            ))
+            .child(label(
+                startup_recovery::CRASH_OFFER_TITLE,
+                17.0,
+                600.0,
+                t.text,
+            ))
             .child(
-                label(
-                    "Last time, Koko hit a problem and had to close. A report with the crash details and the end of the app log attached would help fix it. You can read exactly what would be sent, with anything personal already removed, before deciding.",
-                    13.0,
-                    400.0,
-                    t.dim(0.62),
-                )
-                .font(font(13.0, 400.0).lh(19.0))
-                .wrap(),
+                label(startup_recovery::CRASH_OFFER_BODY, 13.0, 400.0, t.dim(0.62))
+                    .font(font(13.0, 400.0).lh(19.0))
+                    .wrap(),
             )
             .child(
                 row()
@@ -13025,8 +13240,7 @@ fn report_overlay(s: &State, t: Tokens) -> Option<El> {
                         can_submit.into(),
                         t,
                         |s: &mut State| {
-                            let Some(draft) =
-                                s.features.report.as_ref().and_then(|d| d.composed())
+                            let Some(draft) = s.features.report.as_ref().and_then(|d| d.composed())
                             else {
                                 return;
                             };
@@ -18652,6 +18866,22 @@ fn apply_clipboard_paste(s: &mut State) -> bool {
     reason = "spinner angle in [0, TAU); f32 paint precision is enough"
 )]
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    // Startup recovery: a Try-again settle lands here;
+    // success also cuts the client backoff so the fresh
+    // daemon is dialed now (v1 reconnect).
+    if let Some(failure) = startup_recovery::take_changed() {
+        s.startup_retrying = false;
+        s.startup_copied = false;
+        let landed = failure.is_none();
+        s.startup_failure = failure;
+        if landed {
+            reconnect(s);
+        }
+    }
+    if s.conn == daemon::Conn::Connected && s.startup_failure.is_some() {
+        s.startup_failure = None;
+        startup_recovery::set_failure(None);
+    }
     persist_quotes(s);
     persist_drafts(s);
     if s.client.is_some()
@@ -20992,16 +21222,33 @@ fn main() {
     // Bundled kokod auto-start (src/bundle.rs): a different
     // app from v1, own data dir/port/token, no external
     // daemon or env needed. Seeded snap runs never spawn it.
-    // A failure still opens the UI, whose unavailable surface
-    // names the data dir; the guard kills a spawned daemon
-    // when the window closes and `rune::run` returns.
+    // A failure still opens the UI on the startup-recovery
+    // card (v1 StartupFailed, src/startup_recovery.rs);
+    // a local success records the last-started version.
+    // The guard kills a spawned daemon when the window
+    // closes and `rune::run` returns.
     let _daemon = if args.iter().any(|a| a == "--snap") {
         None
     } else {
         match bundle::ensure() {
-            Ok(guard) => Some(guard),
+            Ok(guard) => {
+                if guard.mode() != bundle::Mode::Remote {
+                    startup_recovery::record_started(
+                        &bundle::app_root(),
+                        whats_new::APP_VERSION,
+                        startup_now_ms(),
+                    );
+                }
+                Some(guard)
+            }
             Err(reason) => {
                 eprintln!("bundled kokod: {reason}");
+                startup_recovery::set_failure(Some(startup_recovery::Failure::capture(
+                    &bundle::app_root(),
+                    whats_new::APP_VERSION,
+                    reason,
+                    startup_now_ms(),
+                )));
                 None
             }
         }
@@ -21390,6 +21637,21 @@ fn main() {
                 s.mode = Mode::Dark;
                 s.conn = daemon::Conn::Connected;
                 s.network_intro = network_intro::Intro::seeded();
+            }),
+            ("startup-failed", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Unavailable {
+                    reason: "bundled kokod exited early".into(),
+                };
+                s.startup_failure = Some(startup_recovery::Failure::seeded());
+            }),
+            ("startup-failed-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Unavailable {
+                    reason: "bundled kokod exited early".into(),
+                };
+                s.startup_failure = Some(startup_recovery::Failure::seeded());
+                s.startup_details = true;
             }),
             ("pal-chat", |s: &mut State| {
                 s.mode = Mode::Light;
@@ -24924,6 +25186,46 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("conn-unavailable").is_some());
         assert!(rt.find("reconnect").is_some());
+    }
+
+    #[test]
+    fn startup_failed_card_paints_and_details_toggle() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        // A captured failure owns the surface over the
+        // generic unavailable phase (v1 StartupFailed).
+        let failed = State {
+            conn: daemon::Conn::Unavailable {
+                reason: "bundled kokod exited early".to_owned(),
+            },
+            startup_failure: Some(startup_recovery::Failure::seeded()),
+            ..State::default()
+        };
+        let mut rt = Runtime::new(failed, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("startup-failed").is_some());
+        assert!(rt.find("conn-unavailable").is_none());
+        assert!(rt.find("startup-quit").is_some());
+        assert!(rt.find("startup-copy").is_some());
+        assert!(rt.find("startup-retry").is_some());
+        assert!(rt.find("startup-details-box").is_none());
+        let (x, y) = rt.find("startup-details").expect("details toggle");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.startup_details);
+        assert!(rt.find("startup-details-box").is_some());
+        // Connected clears the card even with a failure held.
+        let connected = State {
+            conn: daemon::Conn::Connected,
+            startup_failure: Some(startup_recovery::Failure::seeded()),
+            ..State::default()
+        };
+        let mut rt = Runtime::new(connected, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("startup-failed").is_none());
     }
 
     #[test]
