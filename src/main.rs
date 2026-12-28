@@ -9800,32 +9800,36 @@ fn queued_row(
         // Why this Pal message waits instead of joining.
         row_ = row_.child(label(note, 13.0, 400.0, t.dim(0.55)).shrink().truncate());
     }
-    // v1 Row right column: minWidth 52, padding 4/2,
-    // the trailing value (image count) sizes it at
-    // rest and trades for the actions on reveal.
+    // v1 Row right column: minWidth 52, padding 4/2;
+    // the visible side sizes it — the trailing value
+    // (image count) at rest, the actions on reveal.
     // Hidden actions stay mounted out of layout so
-    // Tab still reaches them and focus reveals the row.
-    let mut right = row()
-        .items_center()
-        .justify_end()
-        .min_w(52.0)
-        .h(28.0)
-        .pl(4.0)
-        .pr(2.0);
+    // Tab still reaches them and focus reveals the
+    // row. The revealed actions are a direct child:
+    // a min-width wrapper does not grow to them in
+    // Rune layout and they would overflow the tray.
     if reveal {
-        right = right.child(actions);
+        row_.child(actions.pl(4.0).pr(2.0))
     } else {
+        let mut right = row()
+            .items_center()
+            .justify_end()
+            .w(52.0)
+            .h(28.0)
+            .pl(4.0)
+            .pr(2.0);
         if image_count > 0 && !images_only {
             right = right.child(label(&format!("+{image_count}"), 12.0, 400.0, t.dim(0.45)));
         }
-        right = right.child(
-            el().w(0.0)
-                .h(24.0)
-                .opacity(0.0)
-                .child(actions.absolute(0.0, 0.0)),
-        );
+        row_.child(
+            right.child(
+                el().w(0.0)
+                    .h(24.0)
+                    .opacity(0.0)
+                    .child(actions.absolute(0.0, 0.0)),
+            ),
+        )
     }
-    row_.child(right)
 }
 
 /// Stop the open thread's running turn
