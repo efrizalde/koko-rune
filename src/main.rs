@@ -21411,6 +21411,34 @@ fn main() {
                 s.settings
                     .toggle_select_menu(settings::SelectMenu::TitleAgent);
             }),
+            ("settings-projects-select", |s: &mut State| {
+                seed_settings_tab(s, Mode::Light, settings::PROJECTS_TAB);
+                s.settings.older_after = Some("seven_days".to_owned());
+                s.settings.toggle_dynamic_select_menu(
+                    settings::SelectMenu::ProjectOlderAfter,
+                    std::iter::once(("inherit".to_owned(), "Use the general setting".to_owned()))
+                        .chain(
+                            [
+                                ("never", "Never"),
+                                ("thirty_minutes", "30 minutes"),
+                                ("two_hours", "2 hours"),
+                                ("one_day", "1 day"),
+                                ("three_days", "3 days"),
+                                ("seven_days", "7 days"),
+                                ("thirty_days", "30 days"),
+                            ]
+                            .iter()
+                            .map(|(v, l)| ((*v).to_owned(), (*l).to_owned())),
+                        )
+                        .collect(),
+                    0,
+                    String::new(),
+                    // Anchor the pane computes for the
+                    // seeded rows (project + older rows
+                    // present); frame-tested below.
+                    -(30.0 + 121.4 + 102.8 + 102.8 + 80.4 + 1.0 + 50.9) - 102.8,
+                );
+            }),
             ("settings-appearance", |s: &mut State| {
                 seed_settings_tab(s, Mode::Light, 1)
             }),
@@ -22073,6 +22101,109 @@ mod tests {
             assert!(
                 (oy - ty).abs() < 6.0,
                 "{trigger} settle={settle} idle={idle}: option y {oy} vs trigger y {ty}"
+            );
+        }
+    }
+
+    #[test]
+    fn projects_select_popovers_align_over_triggers() {
+        // Projects pane (r55): each popover's selected
+        // row sits over its 190 trigger, with and
+        // without the auto-settle row. Options/anchor
+        // come from the pane itself via a trigger
+        // press simulated by opening with the pane's
+        // snapshot shape; here we open through the
+        // same toggle the press calls, using the
+        // centres the pane computes.
+        for (menu, trigger, selected, older) in [
+            (
+                settings::SelectMenu::ProjectPick,
+                "projects-select",
+                0,
+                true,
+            ),
+            (
+                settings::SelectMenu::ProjectOlderAfter,
+                "projects-older-after",
+                0,
+                true,
+            ),
+            (
+                settings::SelectMenu::ProjectSettleAfter,
+                "projects-settle-after",
+                0,
+                true,
+            ),
+            (
+                settings::SelectMenu::ProjectSettleAfter,
+                "projects-settle-after",
+                0,
+                false,
+            ),
+            (
+                settings::SelectMenu::ProjectPick,
+                "projects-select",
+                0,
+                false,
+            ),
+        ] {
+            let mut state = State::default();
+            state.settings.open = true;
+            state.settings.tab = settings::PROJECTS_TAB;
+            if older {
+                state.settings.older_after = Some("seven_days".to_owned());
+            }
+            // Render once closed so the pane paints its
+            // triggers, then open with the pane centre
+            // formula (below_settle + rows above).
+            let below_settle = 30.0 + 121.4 + 102.8 + 102.8 + 80.4;
+            let center = match menu {
+                settings::SelectMenu::ProjectPick => {
+                    -(below_settle + 102.8 + if older { 102.8 } else { 0.0 } + 30.0)
+                }
+                settings::SelectMenu::ProjectOlderAfter => -(below_settle + 1.0 + 50.9) - 102.8,
+                _ => -(below_settle + 1.0 + 50.9),
+            };
+            let options = match menu {
+                settings::SelectMenu::ProjectPick => state
+                    .projects
+                    .iter()
+                    .map(|p| (p.name.clone(), p.name.clone()))
+                    .collect(),
+                settings::SelectMenu::ProjectOlderAfter => {
+                    std::iter::once(("inherit".to_owned(), "Use the general setting".to_owned()))
+                        .chain(
+                            [("never", "Never"), ("one_day", "1 day")]
+                                .iter()
+                                .map(|(v, l)| ((*v).to_owned(), (*l).to_owned())),
+                        )
+                        .collect()
+                }
+                _ => vec![("never".to_owned(), "Only when archived".to_owned())],
+            };
+            state.settings.toggle_dynamic_select_menu(
+                menu,
+                options,
+                selected,
+                String::new(),
+                center,
+            );
+            let env = Env {
+                system_dark: false,
+                scale: 1.0,
+            };
+            let mut rt = Runtime::new(state, view, (1280.0, 1600.0), env);
+            rt.frame(0.0);
+            let (tx, ty) = rt.find(trigger).expect(trigger);
+            let key = format!("settings-select-option-{selected}");
+            let (ox, oy) = rt.find(&key).expect(&key);
+            assert!(
+                (oy - ty).abs() < 6.0,
+                "{trigger} older={older}: option y {oy} vs trigger y {ty}"
+            );
+            assert!(
+                ((ox + 105.0) - (tx + 95.0) - 1.0).abs() < 2.0,
+                "{trigger}: option x {ox} vs trigger x {tx}"
             );
         }
     }
