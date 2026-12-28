@@ -24477,7 +24477,9 @@ mod tests {
         // v1 connectedRemoteNames + rows.tsx: a connected
         // remote row wears the glyph badge (Projects) /
         // server-name chip (Activity); offline, local,
-        // and unknown-machine rows paint neither.
+        // and unknown-machine rows paint neither. Fresh
+        // runtime per scenario: direct state mutation
+        // after a frame does not repaint.
         let machine = |id: &str, local: bool, online: bool| rest::Machine {
             id: id.to_owned(),
             name: id.to_owned(),
@@ -24490,60 +24492,63 @@ mod tests {
             update: None,
             update_progress: false,
         };
-        let mut state = State {
-            conn: daemon::Conn::Connected,
-            ..State::default()
+        let paints = |online: bool, shown: projects::View| {
+            let mut state = State {
+                conn: daemon::Conn::Connected,
+                ..State::default()
+            };
+            state.rest.machines = vec![
+                machine("m-self", true, true),
+                machine("m-studio", false, online),
+            ];
+            state.projects_ui.view = shown;
+            let th = &mut state.projects[0].threads[0];
+            th.id = "t-remote".to_owned();
+            th.machine_id = Some("m-studio".to_owned());
+            th.machine_offline = !online;
+            let env = Env {
+                system_dark: false,
+                scale: 1.0,
+            };
+            let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+            rt.frame(0.0);
+            rt.find("machine-t-remote").is_some()
         };
-        state.rest.machines = vec![
-            machine("m-self", true, true),
-            machine("m-studio", false, true),
-        ];
-        let th = &mut state.projects[0].threads[0];
-        th.id = "t-remote".to_owned();
-        th.machine_id = Some("m-studio".to_owned());
-        let env = Env {
-            system_dark: false,
-            scale: 1.0,
-        };
-        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
-        rt.frame(0.0);
         assert!(
-            rt.find("machine-t-remote").is_some(),
+            paints(true, projects::View::Projects),
             "badge paints on the connected remote row"
         );
-        rt.state.projects_ui.view = projects::View::Activity;
-        rt.frame(1.0 / 60.0);
         assert!(
-            rt.find("machine-t-remote").is_some(),
+            paints(true, projects::View::Activity),
             "server-name chip paints in Activity"
         );
         // Offline: the cached row keeps its place, dimmed
         // whole, but no badge or name paints (v1 names
         // map excludes offline machines).
-        rt.state.rest.machines[1].online = false;
-        rt.state.projects[0].threads[0].machine_offline = true;
-        // Settle past any exit fade before probing absence.
-        rt.frame(1.0);
         assert!(
-            rt.find("machine-t-remote").is_none(),
+            !paints(false, projects::View::Activity),
             "offline row paints no machine name in Activity"
         );
-        rt.state.projects_ui.view = projects::View::Projects;
-        rt.frame(2.0);
         assert!(
-            rt.find("machine-t-remote").is_none(),
+            !paints(false, projects::View::Projects),
             "offline row paints no badge in Projects"
         );
         // Local and unknown machines never name a row.
-        let th = rt.state.projects[0].threads[0].clone();
-        let mut local = th.clone();
-        local.machine_id = Some("m-self".to_owned());
-        local.machine_offline = false;
-        assert_eq!(remote_machine_name(&rt.state, &local), None);
-        let mut unknown = th;
-        unknown.machine_id = Some("m-gone".to_owned());
-        unknown.machine_offline = false;
-        assert_eq!(remote_machine_name(&rt.state, &unknown), None);
+        let mut state = State::default();
+        state.rest.machines = vec![
+            machine("m-self", true, true),
+            machine("m-studio", false, true),
+        ];
+        let mut th = state.projects[0].threads[0].clone();
+        th.machine_id = Some("m-self".to_owned());
+        assert_eq!(remote_machine_name(&state, &th), None);
+        th.machine_id = Some("m-gone".to_owned());
+        assert_eq!(remote_machine_name(&state, &th), None);
+        th.machine_id = Some("m-studio".to_owned());
+        assert_eq!(
+            remote_machine_name(&state, &th).as_deref(),
+            Some("m-studio")
+        );
     }
 
     #[test]
