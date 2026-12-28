@@ -1189,6 +1189,14 @@ pub enum TaskMenu {
     Priority,
 }
 
+/// Open batch-composer chip menu (v1 `BatchChips.tsx`
+/// `TasksChip` / `BatchModeChip` PickerMenus).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskBatchChip {
+    Tasks,
+    Mode,
+}
+
 /// Detail in-place edit field (v1 `Content.tsx`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskEditField {
@@ -2339,6 +2347,9 @@ pub struct Rest {
     /// leave one and it stays a batch, never a follow-up).
     /// Empty = closed. Shares the draft/busy below.
     pub task_run_batch: Vec<String>,
+    /// Open batch chip menu, if any (v1 PickerMenu open
+    /// state per chip; one at a time here).
+    pub task_batch_chip: Option<TaskBatchChip>,
     /// Tray project pick (v1 `projectId`): the single
     /// task's project, else the first project; empty = no
     /// project anywhere. Seeded at composer open, cycled
@@ -2648,6 +2659,7 @@ impl Default for Rest {
             task_federation_footer: None,
             task_run_open: None,
             task_run_batch: Vec::new(),
+            task_batch_chip: None,
             task_send_project: String::new(),
             task_send_choices: TaskSendPrefs::default(),
             task_drag: None,
@@ -5097,6 +5109,7 @@ impl Rest {
                 self.task_selected = settle.skipped.iter().map(|(id, _)| id.clone()).collect();
                 self.task_run_busy = false;
                 self.task_run_batch.clear();
+                self.task_batch_chip = None;
                 self.task_run_combined = false;
                 self.task_run_draft = TextEdit::default();
                 self.task_problem = None;
@@ -9776,6 +9789,12 @@ fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
     }
     if ev.key == Key::Escape && s.rest.task_drag.is_some() {
         end_task_drag(s, crate::pals_ui::DragEnd::Cancel);
+        return true;
+    }
+    if s.rest.task_batch_chip.is_some() && ev.key == Key::Escape {
+        // v1 PickerMenu Escape closes the menu only; the
+        // composer under it must not take the same press.
+        s.rest.task_batch_chip = None;
         return true;
     }
     if s.rest.task_quick_scope_open && ev.key == Key::Escape {
@@ -15037,6 +15056,7 @@ fn open_task_composer(s: &mut State, ids: Vec<String>) {
             .position(|task| task_ident(task) == ids[0])
         {
             s.rest.task_run_batch.clear();
+            s.rest.task_batch_chip = None;
             s.rest.task_open = Some(i);
             s.rest.task_focused = Some(i);
             open_task_run(s, i);
@@ -15052,6 +15072,7 @@ fn open_task_composer(s: &mut State, ids: Vec<String>) {
         seed_task_send(s, None);
     }
     s.rest.task_run_batch = ids;
+    s.rest.task_batch_chip = None;
     s.rest.task_run_open = None;
     s.rest.task_menu = None;
     s.rest.task_problem = None;
@@ -15064,6 +15085,28 @@ fn open_task_composer(s: &mut State, ids: Vec<String>) {
 fn remove_from_task_batch(s: &mut State, id: &str) {
     s.rest.task_run_batch.retain(|other| other != id);
     s.rest.task_selected.retain(|other| other != id);
+    if s.rest.task_run_batch.is_empty() {
+        // Removing the last task closes the composer, and
+        // its chip menu with it (v1 `removeFromRun`).
+        s.rest.task_batch_chip = None;
+    }
+}
+
+/// Batch chip press (v1 PickerMenu trigger): toggles its
+/// menu, closing the sibling chip's.
+fn toggle_task_batch_chip(s: &mut State, chip: TaskBatchChip) {
+    s.rest.task_batch_chip = if s.rest.task_batch_chip == Some(chip) {
+        None
+    } else {
+        Some(chip)
+    };
+}
+
+/// Batch mode pick (v1 `BatchModeChip.onChange`): sets
+/// the mode and closes the menu (PickerItem pick).
+fn pick_task_batch_mode(s: &mut State, combined: bool) {
+    s.rest.task_run_combined = combined;
+    s.rest.task_batch_chip = None;
 }
 
 /// Batch tasks still in the list, batch order kept (v1
@@ -16417,16 +16460,186 @@ fn task_run_composer(s: &State, i: usize, t: Tokens) -> El {
     )
 }
 
+/// Batch chip popover (v1 `BatchChips.tsx` PickerMenus,
+/// side top, offset 8, house panel from `task_menu_view`):
+/// TasksChip is 320 wide — "Tasks in this run" label,
+/// rows past 264 scroll, key 52 muted, title, remove
+/// control, menu stays open per removal (`keepOpen`);
+/// BatchModeChip is 256 — "Run tasks as", the two modes
+/// with hints and a check on the current one, picking
+/// closes. Zero-height anchor under the chip row (the
+/// settings select seam): the panel floats up over the
+/// list, an outside press closes without picking (v1
+/// `onMouseDownOutside`). Exact chip-width anchoring for
+/// the mode menu and keyboard nav are owed.
+fn task_batch_chip_view(s: &State, picked: &[Task], t: Tokens) -> Option<El> {
+    let chip = s.rest.task_batch_chip?;
+    let label_row = |text: &str| {
+        row()
+            .px(8.0)
+            .py(6.0)
+            .child(label(text, 12.0, 400.0, t.dim(0.45)))
+    };
+    let (height, x, panel) = match chip {
+        TaskBatchChip::Tasks => {
+            let mut rows = col().key("task-batch-tasks-rows").max_h(264.0);
+            for task in picked {
+                let id = task_ident(task);
+                let remove_label = format!("Remove {} from this run", task.key);
+                rows = rows.child(
+                    row()
+                        .key(format!("task-batch-task-{id}"))
+                        .role("menuitem")
+                        .label(task.title.clone())
+                        .h(26.0)
+                        .items_center()
+                        .gap(8.0)
+                        .pl(8.0)
+                        .pr(2.0)
+                        .radius(8.0)
+                        .hover(t.wash(0.05))
+                        .child(label(&task.key, 12.0, 400.0, t.dim(0.6)).w(52.0).truncate())
+                        .child(
+                            label(
+                                if task.title.is_empty() {
+                                    "Untitled task"
+                                } else {
+                                    &task.title
+                                },
+                                13.5,
+                                400.0,
+                                t.text,
+                            )
+                            .grow(1.0)
+                            .truncate(),
+                        )
+                        .child(
+                            row()
+                                .key(format!("task-batch-remove-{id}"))
+                                .role("button")
+                                .label(remove_label)
+                                .size(24.0, 24.0)
+                                .center()
+                                .radius(6.0)
+                                .hover(t.wash(0.08))
+                                .on_press(move |s: &mut State| {
+                                    remove_from_task_batch(s, &id);
+                                })
+                                .child(icon(&X, 11.0).color(t.dim(0.65))),
+                        ),
+                );
+            }
+            #[expect(clippy::cast_precision_loss, reason = "batch size is small")]
+            let rows_h = (picked.len() as f32 * 26.0).min(264.0);
+            let panel = col()
+                .key("task-batch-tasks-menu")
+                .w(320.0)
+                .padding(4.0)
+                .radius(12.0)
+                .fill(t.popover)
+                .border(1.0, t.wash(0.10))
+                .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+                .child(label_row("Tasks in this run"))
+                .child(rows.scroll(ScrollSpec::default()).shrink().min_h(0.0));
+            (8.0 + 28.0 + rows_h, 0.0, panel)
+        }
+        TaskBatchChip::Mode => {
+            let mut panel = col()
+                .key("task-batch-mode-menu")
+                .w(256.0)
+                .padding(4.0)
+                .radius(12.0)
+                .fill(t.popover)
+                .border(1.0, t.wash(0.10))
+                .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+                .child(label_row("Run tasks as"));
+            for (combined, name, hint) in [
+                (false, "Separate runs", "One agent per task"),
+                (true, "One run", "One agent for all tasks"),
+            ] {
+                let checked = s.rest.task_run_combined == combined;
+                panel = panel.child(
+                    row()
+                        .key(if combined {
+                            "task-batch-mode-combined"
+                        } else {
+                            "task-batch-mode-separate"
+                        })
+                        .role("menuitem")
+                        .label(name.to_owned())
+                        .a11y_selected(checked)
+                        .items_center()
+                        .gap(8.0)
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(8.0)
+                        .hover(t.wash(0.05))
+                        .on_press(move |s: &mut State| pick_task_batch_mode(s, combined))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .py(3.0)
+                                .child(label(name, 13.5, 400.0, t.text).truncate())
+                                .child(label(hint, 12.0, 400.0, t.dim(0.7)).truncate()),
+                        )
+                        .child(el().size(12.0, 12.0).center().child(if checked {
+                            icon(&CHECK, 12.0).color(t.text)
+                        } else {
+                            el().size(0.0, 0.0)
+                        })),
+                );
+            }
+            // Mode chip sits right of the tasks chip;
+            // its width varies with the count label.
+            (8.0 + 28.0 + 2.0 * 50.0, 104.0, panel)
+        }
+    };
+    Some(
+        el().key("task-batch-chip-anchor")
+            .h(0.0)
+            .child(
+                el().key("task-batch-chip-scrim")
+                    .size(4000.0, 4000.0)
+                    .on_press(|s: &mut State| {
+                        s.rest.task_batch_chip = None;
+                    })
+                    .absolute(-2000.0, -2000.0),
+            )
+            // Anchor sits one gap below the 28px chip
+            // row; menu bottom 8 above the chip top.
+            .child(panel.absolute(x, -(height + 44.0))),
+    )
+}
+
 /// Batch run composer (v1 `RunComposer` batch arm +
-/// `BatchChips`): tray line with the tasks count and the
-/// mode chip (Separate runs / One run; press cycles, the
-/// repo-wide select substitute — v1's chip menus are
-/// owed), one row per task with its remove control
-/// (v1's TasksChip menu, inline here), incompatible /
+/// `BatchChips`): tasks chip + mode chip (Separate runs
+/// / One run, only while >1 picked), each opening its
+/// popover menu above the chip row, incompatible /
 /// linked-notes lines, tray pickers, prompt field, Send.
 fn task_batch_composer(s: &State, t: Tokens) -> El {
     let picked = task_batch_picked(s);
     let n = picked.len();
+    // v1 BatchChips: the tasks chip always, the mode
+    // chip only while more than one task is picked
+    // (`picked.length > 1` in RunComposer).
+    let mut chips = row().items_center().gap(8.0).child(button(
+        "task-batch-tasks",
+        &format!("{n} {}", if n == 1 { "task" } else { "tasks" }),
+        t,
+        |s: &mut State| toggle_task_batch_chip(s, TaskBatchChip::Tasks),
+    ));
+    if n > 1 {
+        chips = chips.child(button(
+            "task-batch-mode",
+            if s.rest.task_run_combined {
+                "One run"
+            } else {
+                "Separate runs"
+            },
+            t,
+            |s: &mut State| toggle_task_batch_chip(s, TaskBatchChip::Mode),
+        ));
+    }
     let mut panel = col()
         .key("task-batch-composer")
         .gap(8.0)
@@ -16434,66 +16647,17 @@ fn task_batch_composer(s: &State, t: Tokens) -> El {
         .radius(14.0)
         .fill(t.card)
         .border(0.5, t.wash(0.10))
-        .child(
-            row()
-                .items_center()
-                .gap(8.0)
-                .child(label(
-                    &format!("{n} {}", if n == 1 { "task" } else { "tasks" }),
-                    12.5,
-                    600.0,
-                    t.text,
-                ))
-                .child(button(
-                    "task-batch-mode",
-                    if s.rest.task_run_combined {
-                        "One run"
-                    } else {
-                        "Separate runs"
-                    },
-                    t,
-                    |s: &mut State| {
-                        s.rest.task_run_combined = !s.rest.task_run_combined;
-                    },
-                ))
-                .child(el().grow(1.0))
-                .child(ghost("task-batch-close", "Hide", t, |s: &mut State| {
-                    s.rest.task_run_batch.clear();
-                })),
-        );
-    for task in &picked {
-        let id = task_ident(task);
-        panel = panel.child(
-            row()
-                .key(format!("task-batch-task-{id}"))
-                .items_center()
-                .gap(8.0)
-                .child(
-                    label(&task.key, 12.0, 400.0, t.dim(0.55))
-                        .w(52.0)
-                        .truncate(),
-                )
-                .child(
-                    label(
-                        if task.title.is_empty() {
-                            "Untitled task"
-                        } else {
-                            &task.title
-                        },
-                        13.0,
-                        400.0,
-                        t.text,
-                    )
-                    .grow(1.0)
-                    .truncate(),
-                )
-                .child(ghost(
-                    &format!("task-batch-remove-{id}"),
-                    "Remove",
-                    t,
-                    move |s: &mut State| remove_from_task_batch(s, &id),
-                )),
-        );
+        .child(chips.child(el().grow(1.0)).child(ghost(
+            "task-batch-close",
+            "Hide",
+            t,
+            |s: &mut State| {
+                s.rest.task_run_batch.clear();
+                s.rest.task_batch_chip = None;
+            },
+        )));
+    if let Some(menu) = task_batch_chip_view(s, &picked, t) {
+        panel = panel.child(menu);
     }
     if task_batch_incompatible(s, &picked) {
         panel = panel.child(label(
@@ -21841,6 +22005,49 @@ mod tests {
                 .unwrap()
                 .contains("send the tasks to an agent")
         );
+    }
+
+    #[test]
+    fn task_batch_chip_menus_toggle_pick_and_keep_open() {
+        use rune::Mods;
+        let mut s = State::default();
+        s.rest.page = Page::Tasks;
+        let mut k1 = live_task("k1", 1, "2026-12-09T10:00:00Z");
+        k1.key = "TSK-1".to_owned();
+        let mut k2 = live_task("k2", 1, "2026-12-09T10:00:00Z");
+        k2.key = "TSK-2".to_owned();
+        s.rest.apply_task_list(vec![k1, k2], None);
+        open_task_composer(&mut s, vec!["k1".to_owned(), "k2".to_owned()]);
+        assert_eq!(s.rest.task_batch_chip, None);
+        // Chip press toggles; the sibling chip replaces.
+        toggle_task_batch_chip(&mut s, TaskBatchChip::Tasks);
+        assert_eq!(s.rest.task_batch_chip, Some(TaskBatchChip::Tasks));
+        toggle_task_batch_chip(&mut s, TaskBatchChip::Mode);
+        assert_eq!(s.rest.task_batch_chip, Some(TaskBatchChip::Mode));
+        toggle_task_batch_chip(&mut s, TaskBatchChip::Mode);
+        assert_eq!(s.rest.task_batch_chip, None);
+        // Mode pick sets and closes (v1 PickerItem).
+        toggle_task_batch_chip(&mut s, TaskBatchChip::Mode);
+        pick_task_batch_mode(&mut s, true);
+        assert!(s.rest.task_run_combined);
+        assert_eq!(s.rest.task_batch_chip, None);
+        // Escape closes the menu only, composer stays.
+        toggle_task_batch_chip(&mut s, TaskBatchChip::Tasks);
+        let esc = KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        };
+        assert!(tasks_key(&mut s, &esc));
+        assert_eq!(s.rest.task_batch_chip, None);
+        assert_eq!(s.rest.task_run_batch, ["k1", "k2"]);
+        // Removal keeps the tasks menu open (keepOpen);
+        // removing the last closes composer + menu.
+        toggle_task_batch_chip(&mut s, TaskBatchChip::Tasks);
+        remove_from_task_batch(&mut s, "k1");
+        assert_eq!(s.rest.task_batch_chip, Some(TaskBatchChip::Tasks));
+        remove_from_task_batch(&mut s, "k2");
+        assert_eq!(s.rest.task_batch_chip, None);
+        assert!(s.rest.task_run_batch.is_empty());
     }
 
     #[test]
