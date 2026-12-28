@@ -168,6 +168,9 @@ pub struct ProjectRow {
     pub repo: Option<RepoIdentity>,
     /// A group's member identities (wire `repos`).
     pub repos: Vec<RepoIdentity>,
+    /// Wire `is_git`: the tasks tray worktree chip and
+    /// `use_worktree` default read it (v1 `Project.is_git`).
+    pub is_git: bool,
     /// Space this project belongs to (wire `space_id`,
     /// v1 `Project.space_id`): absent for free chat and
     /// on daemons without spaces.
@@ -2131,6 +2134,7 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         let space = str_field(row, "space_id").trim();
                         (!space.is_empty()).then(|| space.to_owned())
                     },
+                    is_git: row.get("is_git").and_then(Value::as_bool).unwrap_or(false),
                     group: str_field(row, "kind").trim() == "group",
                     repo: parse_repo_identity(row.get("repo")),
                     repos: row
@@ -5744,6 +5748,8 @@ fn task_call_rpc(call: &TaskCall) -> (&'static str, Value) {
             model,
             effort,
             permission_mode,
+            use_worktree,
+            base_branch,
             project_id,
             prompt,
             note_ids,
@@ -5755,6 +5761,8 @@ fn task_call_rpc(call: &TaskCall) -> (&'static str, Value) {
                 model,
                 effort,
                 permission_mode,
+                use_worktree: *use_worktree,
+                base_branch,
                 project_id,
                 prompt,
                 note_ids,
@@ -5772,9 +5780,12 @@ fn task_call_rpc(call: &TaskCall) -> (&'static str, Value) {
             model,
             effort,
             permission_mode,
+            use_worktree,
+            base_branch,
             project_id,
             prompt,
             note_ids,
+            ..
         } => {
             let mut params = task_send_common(&TaskSendCommon {
                 provider_kind,
@@ -5782,6 +5793,8 @@ fn task_call_rpc(call: &TaskCall) -> (&'static str, Value) {
                 model,
                 effort,
                 permission_mode,
+                use_worktree: *use_worktree,
+                base_branch,
                 project_id,
                 prompt,
                 note_ids,
@@ -5805,14 +5818,17 @@ fn task_call_rpc(call: &TaskCall) -> (&'static str, Value) {
 /// single and batch sends; unset model/effort omitted,
 /// never null. `message` (not `prompt`) so the daemon
 /// adds the task mention + saved follow-up, as for v1
-/// desktop. use_worktree/base_branch omitted: no tray
-/// picker yet, daemon default applies (owed).
+/// desktop. `use_worktree` always rides (v1 sends the
+/// bool); `base_branch` only with a worktree pick (v1
+/// null/undefined otherwise, dropped here).
 struct TaskSendCommon<'a> {
     provider_kind: &'a str,
     provider_instance: &'a str,
     model: &'a Option<String>,
     effort: &'a Option<String>,
     permission_mode: &'a str,
+    use_worktree: bool,
+    base_branch: &'a Option<String>,
     project_id: &'a Option<String>,
     prompt: &'a str,
     note_ids: &'a [String],
@@ -5825,6 +5841,7 @@ fn task_send_common(common: &TaskSendCommon<'_>) -> Value {
             "instance": common.provider_instance,
         },
         "permission_mode": common.permission_mode,
+        "use_worktree": common.use_worktree,
         "project_id": common.project_id,
         "message": { "parts": [{ "type": "text", "text": common.prompt }] },
         "note_ids": common.note_ids,
@@ -5835,6 +5852,11 @@ fn task_send_common(common: &TaskSendCommon<'_>) -> Value {
         }
         if let Some(effort) = common.effort {
             object.insert("effort".into(), json!(effort));
+        }
+        if common.use_worktree
+            && let Some(branch) = common.base_branch
+        {
+            object.insert("base_branch".into(), json!(branch));
         }
     }
     params
@@ -9020,9 +9042,13 @@ mod tests {
                 model: Some("gpt-x".to_owned()),
                 effort: None,
                 permission_mode: "supervised".to_owned(),
+                use_worktree: true,
+                base_branch: None,
                 project_id: Some("p1".to_owned()),
                 prompt: "do it".to_owned(),
                 note_ids: vec!["n1".to_owned()],
+                prefs_key: "p1".to_owned(),
+                prefs: crate::rest::TaskSendPrefs::default(),
             },
         );
         let sent = sent.unwrap().unwrap();
@@ -9115,9 +9141,13 @@ mod tests {
             model: None,
             effort: Some("high".to_owned()),
             permission_mode: "supervised".to_owned(),
+            use_worktree: true,
+            base_branch: Some("main".to_owned()),
             project_id: Some("p1".to_owned()),
             prompt: "do both".to_owned(),
             note_ids: vec!["n1".to_owned()],
+            prefs_key: "p1".to_owned(),
+            prefs: crate::rest::TaskSendPrefs::default(),
         });
         assert_eq!(method, "tasks.items.send_batch");
         assert_eq!(
@@ -9127,6 +9157,8 @@ mod tests {
                 "mode": "combined",
                 "provider": {"kind": "codex", "instance": "default"},
                 "permission_mode": "supervised",
+                "use_worktree": true,
+                "base_branch": "main",
                 "project_id": "p1",
                 "message": {"parts": [{"type": "text", "text": "do both"}]},
                 "note_ids": ["n1"],
@@ -11001,9 +11033,13 @@ mod tests {
             model: None,
             effort: None,
             permission_mode: "auto".to_owned(),
+            use_worktree: false,
+            base_branch: None,
             project_id: None,
             prompt: "go".to_owned(),
             note_ids: Vec::new(),
+            prefs_key: "global".to_owned(),
+            prefs: crate::rest::TaskSendPrefs::default(),
         };
         assert!(matches!(
             task_route(&send, &owners),
@@ -11017,9 +11053,13 @@ mod tests {
             model: None,
             effort: None,
             permission_mode: "auto".to_owned(),
+            use_worktree: false,
+            base_branch: None,
             project_id: None,
             prompt: "go".to_owned(),
             note_ids: Vec::new(),
+            prefs_key: "global".to_owned(),
+            prefs: crate::rest::TaskSendPrefs::default(),
         };
         assert!(matches!(
             task_route(&batch, &owners),

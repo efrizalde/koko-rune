@@ -607,6 +607,7 @@ mod tests {
             repos: Vec::new(),
             space_id: Some("s-mac".to_owned()),
             group: false,
+            is_git: false,
         }
     }
 

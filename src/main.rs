@@ -872,6 +872,8 @@ struct Project {
     settled_open: bool,
     /// Group of repositories (v1 group project).
     group: bool,
+    /// Git checkout (wire `is_git`): tasks tray worktree.
+    is_git: bool,
     /// Machines with a checkout here (sidebar machine
     /// filter): `None` = free chat, `Some([])` = none
     /// recorded (local only). From
@@ -4756,6 +4758,7 @@ impl Default for State {
                     collapsed: false,
                     settled_open: false,
                     group: false,
+                    is_git: false,
                     checkout_machines: Some(Vec::new()),
                     space_id: None,
                 })
@@ -6327,6 +6330,7 @@ impl State {
                     collapsed: fold.is_some_and(|(_, collapsed, _)| *collapsed),
                     settled_open: fold.is_some_and(|(_, _, open)| *open),
                     group: p.group,
+                    is_git: p.is_git,
                     checkout_machines: p.checkout_machines.clone(),
                     space_id: p.space_id.clone(),
                 }
@@ -24902,6 +24906,7 @@ mod tests {
                 checkout_machines: Some(vec!["m-studio".to_owned()]),
                 space_id: Some("sp-work".to_owned()),
                 group: true,
+                is_git: true,
                 repo: None,
                 repos: Vec::new(),
             }],
@@ -25074,6 +25079,7 @@ mod tests {
             collapsed: false,
             settled_open: false,
             group: false,
+            is_git: false,
             checkout_machines: Some(Vec::new()),
             space_id: None,
         });
@@ -25094,6 +25100,7 @@ mod tests {
                 checkout_machines: Some(Vec::new()),
                 space_id: None,
                 group: true,
+                is_git: true,
                 repo: None,
                 repos: Vec::new(),
             }],
@@ -25128,6 +25135,7 @@ mod tests {
                     checkout_machines: Some(Vec::new()),
                     space_id: None,
                     group: false,
+                    is_git: false,
                     repo: None,
                     repos: Vec::new(),
                 }],
@@ -25217,6 +25225,7 @@ mod tests {
             repos: Vec::new(),
             space_id: None,
             group: false,
+            is_git: false,
         };
         let thread = |id: &str, project_id: &str| daemon::ThreadRow {
             id: id.to_owned(),
