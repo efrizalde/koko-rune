@@ -615,6 +615,98 @@ pub fn format_usd(v: f64) -> String {
     }
 }
 
+// ---------------------------------------------------------------- plan value
+//
+// Port of v1 `usage/planValue.ts` at a29d4c6. The known
+// plan-price table is empty in v1 on purpose (no list
+// price is evidenced), so a price is only ever the one
+// set by hand; the plan name still paints beside it.
+
+/// Keep only usable stored prices (v1 `cleanPrices`):
+/// finite and positive, first-seen order.
+pub fn clean_plan_prices(value: Option<&Value>) -> Vec<(String, f64)> {
+    let Some(rows) = value.and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|(kind, price)| {
+            // v1 Number(value): numeric strings coerce.
+            let price = price
+                .as_f64()
+                .or_else(|| price.as_str().and_then(|v| v.trim().parse().ok()))?;
+            (price.is_finite() && price > 0.0).then(|| (kind.clone(), price))
+        })
+        .collect()
+}
+
+/// The old single plan cost moves to the one agent with
+/// turns; with zero or several it stays unassigned so it
+/// is never counted twice (v1 `migrateLegacy`).
+pub fn migrate_legacy_plan(
+    legacy: Option<f64>,
+    agent_kinds: &[String],
+) -> (Vec<(String, f64)>, Option<f64>) {
+    let Some(legacy) = legacy.filter(|v| v.is_finite() && *v > 0.0) else {
+        return (Vec::new(), None);
+    };
+    if agent_kinds.len() == 1 {
+        (vec![(agent_kinds[0].clone(), legacy)], None)
+    } else {
+        (Vec::new(), Some(legacy))
+    }
+}
+
+/// Subscription cost for the period index into
+/// `USAGE_PERIODS`, or `None` on all time (v1
+/// `periodCost`: 24h counts one day of the month).
+pub fn plan_period_cost(monthly: f64, period: usize) -> Option<f64> {
+    let days = match period {
+        0 => 1.0,
+        1 => 7.0,
+        2 => 30.0,
+        _ => return None,
+    };
+    (monthly > 0.0).then_some(monthly * days / 30.0)
+}
+
+/// Pay-as-you-go cost over period subscription cost
+/// (v1 `valueMultiple`).
+pub fn plan_value_multiple(cost: f64, monthly: f64, period: usize) -> Option<f64> {
+    plan_period_cost(monthly, period).map(|spent| cost / spent)
+}
+
+/// Combined multiple over priced agents only; unpriced
+/// agents stay out (v1 `combinedMultiple`).
+pub fn plan_combined_multiple(agents: &[(f64, Option<f64>)], period: usize) -> Option<f64> {
+    let (mut cost, mut spent) = (0.0, 0.0);
+    for (agent_cost, monthly) in agents {
+        let Some(monthly) = monthly else { continue };
+        spent += plan_period_cost(*monthly, period)?;
+        cost += agent_cost;
+    }
+    (spent > 0.0).then_some(cost / spent)
+}
+
+/// Multiple label (v1 `multipleLabel`): one decimal
+/// under 10x, whole above.
+pub fn plan_multiple_label(multiple: f64) -> String {
+    if multiple >= 10.0 {
+        // v1 Math.round(...).toLocaleString(): grouped.
+        let whole = format!("{:.0}", multiple.round());
+        let (sign, digits) = whole.split_at(usize::from(whole.starts_with('-')));
+        let mut grouped = String::new();
+        for (i, c) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i) % 3 == 0 {
+                grouped.push(',');
+            }
+            grouped.push(c);
+        }
+        format!("{sign}{grouped}\u{d7}")
+    } else {
+        format!("{multiple:.1}\u{d7}")
+    }
+}
+
 /// Usage periods (v1 PERIODS): label + days back (`None` =
 /// all time, no `since`).
 pub const USAGE_PERIODS: [(&str, Option<i64>); 4] = [
@@ -1992,13 +2084,6 @@ impl UsageLimits {
             })
     }
 
-    /// v1 groups: per provider kind in first-seen order,
-    /// pooled account cards when present, else the global
-    /// entry; entries without windows never paint a card.
-    pub fn groups(&self) -> Vec<(String, Vec<LimitCard<'_>>)> {
-        self.groups_excluding(&[])
-    }
-
     /// v1 groups with untracked providers folded out
     /// (the tracked-providers menu): their cards, quota
     /// sources and forecast pools never paint.
@@ -3007,12 +3092,18 @@ impl LimitFill {
 /// restarts. Stored beside `notify-prefs.json` as
 /// `usage-prefs.json`; seeded scenes never load it, so
 /// snaps keep the defaults (remaining, Usage tab).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct UsagePrefs {
     /// Limit bars fill by remaining/used.
     pub fill: LimitFill,
     /// Limits tab was the last one open.
     pub limits_tab: bool,
+    /// Monthly plan price set by hand, per agent kind
+    /// (v1 `usage.plan-costs`).
+    pub plan_costs: Vec<(String, f64)>,
+    /// Old single plan cost not yet assigned to an agent
+    /// (v1 `usage.plan-cost`).
+    pub plan_legacy: Option<f64>,
 }
 
 impl UsagePrefs {
@@ -3022,14 +3113,26 @@ impl UsagePrefs {
         Self {
             fill: LimitFill::parse(value.get("fill-mode").and_then(Value::as_str)),
             limits_tab: value.get("tab").and_then(Value::as_str) == Some("limits"),
+            plan_costs: clean_plan_prices(value.get("plan-costs")),
+            plan_legacy: value
+                .get("plan-cost")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0),
         }
     }
 
     /// The stored JSON document, v1 key spellings.
-    pub fn to_json(self) -> Value {
+    pub fn to_json(&self) -> Value {
+        let costs: serde_json::Map<String, Value> = self
+            .plan_costs
+            .iter()
+            .map(|(kind, price)| (kind.clone(), json!(price)))
+            .collect();
         json!({
             "fill-mode": self.fill.as_str(),
             "tab": if self.limits_tab { "limits" } else { "usage" },
+            "plan-costs": costs,
+            "plan-cost": self.plan_legacy,
         })
     }
 
@@ -5921,6 +6024,22 @@ pub struct Features {
     pub usage_profile_failed: bool,
     /// Hovered calendar day (v1 `hovered`).
     pub usage_profile_hover: Option<String>,
+    /// Monthly plan prices set by hand, per agent kind
+    /// (v1 PlanValue `manual`).
+    pub plan_costs: Vec<(String, f64)>,
+    /// Old single plan cost awaiting assignment.
+    pub plan_legacy: Option<f64>,
+    /// Agent the old cost moved to, named once (v1
+    /// `movedTo`).
+    pub plan_moved_to: Option<String>,
+    /// Agent whose plan cost is being edited.
+    pub plan_edit: Option<String>,
+    /// Plan-cost edit field (digits and dot only).
+    pub plan_draft: TextEdit,
+    /// Plan-cost save failure line (v1 `error`).
+    pub plan_error: Option<String>,
+    /// Legacy migration already ran this run (v1 ref).
+    pub plan_migrated: bool,
     /// Limits tab selected (v1 TABS; default Usage).
     pub limits_tab: bool,
     /// Limits page data; `None` = not loaded yet.
@@ -6100,6 +6219,13 @@ impl Default for Features {
             usage_profile_days: None,
             usage_profile_failed: false,
             usage_profile_hover: None,
+            plan_costs: Vec::new(),
+            plan_legacy: None,
+            plan_moved_to: None,
+            plan_edit: None,
+            plan_draft: TextEdit::default(),
+            plan_error: None,
+            plan_migrated: false,
             limits_tab: false,
             limits: None,
             limits_loading: false,
@@ -6389,6 +6515,8 @@ impl Features {
         let prefs = UsagePrefs::load();
         self.limits_fill = prefs.fill;
         self.limits_tab = prefs.limits_tab;
+        self.plan_costs = prefs.plan_costs;
+        self.plan_legacy = prefs.plan_legacy;
         self.usage_prefs_loaded = true;
     }
 
@@ -6402,8 +6530,144 @@ impl Features {
         UsagePrefs {
             fill: self.limits_fill,
             limits_tab: self.limits_tab,
+            plan_costs: self.plan_costs.clone(),
+            plan_legacy: self.plan_legacy,
         }
         .save()
+    }
+
+    /// Agents for Subscription value (v1 PlanValue
+    /// `agents`): provider breakdown recombined from
+    /// the profile model rows for the same period,
+    /// agents with turns only; none with turns falls
+    /// back to one All agents row at the total cost.
+    /// `None` until the model breakdown lands.
+    pub fn plan_agents(&self) -> Option<Vec<(String, f64)>> {
+        let models = self.usage_profile_models.as_ref()?;
+        let named: Vec<UsageRow> = models
+            .iter()
+            .cloned()
+            .map(|mut row| {
+                if row.provider.is_none() {
+                    row.provider = Some("unknown".to_owned());
+                }
+                row
+            })
+            .collect();
+        let agents: Vec<(String, f64)> = combine_usage(&named, "", 1)
+            .into_iter()
+            .filter(|row| row.turns > 0)
+            .map(|row| (row.key, row.cost_usd))
+            .collect();
+        if agents.is_empty() {
+            let total = self.usage.as_ref().map_or(0.0, |u| u.total.cost_usd);
+            Some(vec![("all".to_owned(), total)])
+        } else {
+            Some(agents)
+        }
+    }
+
+    /// Hand-set monthly price for an agent, when usable.
+    pub fn plan_price(&self, kind: &str) -> Option<f64> {
+        self.plan_costs
+            .iter()
+            .find(|(k, _)| k == kind)
+            .map(|(_, price)| *price)
+            .filter(|v| v.is_finite() && *v > 0.0)
+    }
+
+    /// Persists plan prices (v1 `persist`): failure
+    /// names itself and the edit stays open.
+    fn persist_plan(&mut self, before: (Vec<(String, f64)>, Option<f64>)) -> bool {
+        match self.save_usage_prefs() {
+            Ok(()) => {
+                self.plan_error = None;
+                true
+            }
+            Err(_) => {
+                // v1 applies state only after the save lands.
+                (self.plan_costs, self.plan_legacy) = before;
+                self.plan_error = Some(
+                    "Unable to save plan cost. Check your local preferences folder and try again."
+                        .to_owned(),
+                );
+                false
+            }
+        }
+    }
+
+    /// Migrate the old single cost once the agents with
+    /// turns are known (v1 effect); cleared from its old
+    /// key either way so it never counts twice. An
+    /// unassigned remainder stays for the picker rows.
+    pub fn migrate_plan_legacy(&mut self) {
+        if self.plan_migrated || self.plan_legacy.is_none() {
+            return;
+        }
+        let Some(agents) = self.plan_agents() else {
+            return;
+        };
+        if agents.is_empty() {
+            return;
+        }
+        self.plan_migrated = true;
+        let before = (self.plan_costs.clone(), self.plan_legacy);
+        if !self.plan_costs.is_empty() {
+            self.plan_legacy = None;
+            self.persist_plan(before);
+            return;
+        }
+        let kinds: Vec<String> = agents
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .filter(|kind| kind != "all")
+            .collect();
+        let (prices, unassigned) = migrate_legacy_plan(self.plan_legacy, &kinds);
+        if unassigned.is_none() {
+            let moved = prices.first().map(|(kind, _)| kind.clone());
+            self.plan_costs = prices;
+            self.plan_legacy = None;
+            if self.persist_plan(before) {
+                self.plan_moved_to = moved;
+            }
+        }
+    }
+
+    /// Save the edit field as an agent's monthly price;
+    /// blank/invalid clears it (v1 `save`).
+    pub fn save_plan_cost(&mut self, kind: &str) {
+        let draft: String = self
+            .plan_draft
+            .text
+            .chars()
+            .filter(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        let before = (self.plan_costs.clone(), self.plan_legacy);
+        self.plan_costs.retain(|(k, _)| k != kind);
+        if let Ok(price) = draft.parse::<f64>()
+            && price.is_finite()
+            && price > 0.0
+        {
+            self.plan_costs.push((kind.to_owned(), price));
+        }
+        if self.persist_plan(before) {
+            self.plan_edit = None;
+        }
+    }
+
+    /// Assign the unassigned old cost to an agent (v1
+    /// `assignLegacy`).
+    pub fn assign_plan_legacy(&mut self, kind: &str) {
+        let Some(legacy) = self.plan_legacy else {
+            return;
+        };
+        let before = (self.plan_costs.clone(), self.plan_legacy);
+        self.plan_costs.retain(|(k, _)| k != kind);
+        self.plan_costs.push((kind.to_owned(), legacy));
+        self.plan_legacy = None;
+        if self.persist_plan(before) {
+            self.plan_moved_to = Some(kind.to_owned());
+        }
     }
 
     /// Limits call carrying the untracked fold.
@@ -8221,7 +8485,10 @@ impl Features {
                     Some(summary) => {
                         match *group_by {
                             "project" => self.usage_profile_projects = Some(summary.rows),
-                            "model" => self.usage_profile_models = Some(summary.rows),
+                            "model" => {
+                                self.usage_profile_models = Some(summary.rows);
+                                self.migrate_plan_legacy();
+                            }
                             _ => self.usage_profile_days = Some(summary.rows),
                         }
                         self.usage_profile_failed = false;
@@ -9326,7 +9593,8 @@ mod tests {
             UsagePrefs::parse(&json!({"fill-mode": "used", "tab": "limits"})),
             UsagePrefs {
                 fill: LimitFill::Used,
-                limits_tab: true
+                limits_tab: true,
+                ..UsagePrefs::default()
             }
         );
         // Junk falls back, never errors (v1 readers).
@@ -9337,6 +9605,8 @@ mod tests {
         let prefs = UsagePrefs {
             fill: LimitFill::Used,
             limits_tab: true,
+            plan_costs: vec![("codex".into(), 20.0)],
+            plan_legacy: Some(200.0),
         };
         assert_eq!(UsagePrefs::parse(&prefs.to_json()), prefs);
         assert_eq!(prefs.to_json()["fill-mode"], "used");
@@ -10095,7 +10365,7 @@ mod tests {
         }))
         .expect("parses");
         assert_eq!(parse_limits(&json!({})), None);
-        let groups = limits.groups();
+        let groups = limits.groups_excluding(&[]);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].0, "codex", "provider order first-seen");
         assert_eq!(groups[1].1.len(), 1, "pooled account card");
@@ -10315,6 +10585,85 @@ mod tests {
             f.move_usage_hours(1);
         }
         assert_eq!(f.usage_hours_back, 0);
+    }
+
+    #[test]
+    fn plan_value_multiples_and_migration() {
+        // Mirrors v1 usage/planValue.test.ts at a29d4c6.
+        // 30 days: each monthly price is the period cost.
+        assert_eq!(plan_value_multiple(400.0, 20.0, 2), Some(20.0));
+        assert_eq!(plan_value_multiple(600.0, 200.0, 2), Some(3.0));
+        let combined =
+            plan_combined_multiple(&[(400.0, Some(20.0)), (600.0, Some(200.0))], 2).unwrap();
+        assert!((combined - 1000.0 / 220.0).abs() < 1e-9);
+        // An agent with no price stays out of the combined.
+        assert_eq!(
+            plan_combined_multiple(&[(400.0, Some(20.0)), (600.0, None)], 2),
+            Some(20.0)
+        );
+        assert_eq!(plan_combined_multiple(&[(400.0, None)], 2), None);
+        assert_eq!(
+            plan_combined_multiple(&[(400.0, Some(20.0))], 3),
+            None,
+            "all time shows no multiple"
+        );
+        // 24h counts one day, 7 days counts seven.
+        assert_eq!(plan_period_cost(300.0, 0), Some(10.0));
+        assert_eq!(plan_period_cost(300.0, 1), Some(70.0));
+        assert_eq!(plan_multiple_label(5.64), "5.6\u{d7}");
+        assert_eq!(plan_multiple_label(23.6), "24\u{d7}");
+        assert_eq!(plan_multiple_label(1234.6), "1,235\u{d7}");
+        // Legacy migration: one agent takes it, else stays.
+        assert_eq!(
+            migrate_legacy_plan(Some(200.0), &["codex".into()]),
+            (vec![("codex".into(), 200.0)], None)
+        );
+        assert_eq!(
+            migrate_legacy_plan(Some(200.0), &["codex".into(), "claude-code".into()]),
+            (Vec::new(), Some(200.0))
+        );
+        assert_eq!(
+            migrate_legacy_plan(Some(200.0), &[]),
+            (Vec::new(), Some(200.0))
+        );
+        assert_eq!(
+            migrate_legacy_plan(None, &["codex".into()]),
+            (Vec::new(), None)
+        );
+        assert_eq!(
+            migrate_legacy_plan(Some(0.0), &["codex".into()]),
+            (Vec::new(), None)
+        );
+        // Stored prices keep only usable numbers.
+        assert_eq!(
+            clean_plan_prices(Some(
+                &json!({"codex": 20, "omp": "nope", "pi": -5, "cursor": 0, "claude-code": "200"})
+            )),
+            vec![("codex".into(), 20.0), ("claude-code".into(), 200.0)]
+        );
+        assert!(clean_plan_prices(None).is_empty());
+        assert!(clean_plan_prices(Some(&json!(200))).is_empty());
+    }
+
+    #[test]
+    fn plan_cost_save_clear_and_assign() {
+        let mut f = Features {
+            plan_draft: TextEdit::new("$25.50/mo"),
+            ..Features::default()
+        };
+        f.save_plan_cost("codex");
+        assert_eq!(f.plan_price("codex"), Some(25.50));
+        assert!(f.plan_edit.is_none());
+        // Blank clears back to unpriced.
+        f.plan_draft = TextEdit::new("");
+        f.save_plan_cost("codex");
+        assert_eq!(f.plan_price("codex"), None);
+        // Unassigned legacy assigns once and names the move.
+        f.plan_legacy = Some(200.0);
+        f.assign_plan_legacy("claude-code");
+        assert_eq!(f.plan_price("claude-code"), Some(200.0));
+        assert_eq!(f.plan_legacy, None);
+        assert_eq!(f.plan_moved_to.as_deref(), Some("claude-code"));
     }
 
     #[test]
