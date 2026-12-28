@@ -18862,6 +18862,21 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s.pals_ui.deleting = None;
                 return true;
             }
+            // Group settings sheet: Escape closes at once
+            // (v1 kit Sheet useEscapeLayer -> closeGroup
+            // Settings, no busy guard; a save in flight
+            // still settles daemon-side). Delete-group
+            // above claims first when both are open.
+            if ev.key == Key::Escape && s.pals_ui.group_settings.is_some() {
+                s.pals_ui.group_settings = None;
+                return true;
+            }
+            // New group dialog: Escape closes, never while
+            // creating (v1 CreateGroupDialog onClose).
+            if ev.key == Key::Escape && s.pals_ui.creating_group && !s.pals_ui.create_group.busy {
+                s.pals_ui.creating_group = false;
+                return true;
+            }
             if ev.key == Key::Escape
                 && s.pals_ui
                     .transfer
