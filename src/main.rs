@@ -6702,7 +6702,10 @@ fn titlebar(s: &State, t: Tokens) -> El {
             // (62b5248 ref), not inside the content card.
             rest::tasks_title(s).to_owned()
         } else {
-            "Tasks".to_owned()
+            // Usage is the only other rail page; it
+            // painted the Tasks title until the seeded
+            // usage-profile scene showed it.
+            "Usage".to_owned()
         };
         // Settings drops the chrome buttons (v1 refs: wordmark
         // only, dim breadcrumb); rail pages keep them with a
@@ -20712,6 +20715,218 @@ fn seed_queued_tray(s: &mut State, mode: Mode) {
     s.features.queue_pause_supported = true;
 }
 
+/// Seeded sidebar worktree groups (a29d4c6 #267):
+/// grouping on, Alpha's retry cluster open (it holds
+/// the selected row), Beta's offline cluster folded so
+/// the count paints. No v1 ref yet — this scene is the
+/// capture target for the next refs round.
+fn seed_projects_worktrees(s: &mut State, mode: Mode) {
+    seed_pals_empty(s);
+    s.mode = mode;
+    s.selected = SELECTED;
+    s.conn = daemon::Conn::Connected;
+    s.projects_ui.group_by_worktree = true;
+    for th in &mut s.projects[0].threads[1..] {
+        th.worktree_branch = Some("koko/retry-backoff".to_owned());
+        th.worktree_path = Some("/seed/worktrees/retry-backoff".to_owned());
+    }
+    for th in &mut s.projects[1].threads[..2] {
+        th.worktree_branch = Some("koko/offline-queue".to_owned());
+        th.worktree_path = Some("/seed/worktrees/offline-queue".to_owned());
+    }
+    // Seed project ids are empty; the fold key is
+    // `{project}:{cluster}` over that id.
+    s.projects_ui
+        .toggle_worktree_fold("", "/seed/worktrees/offline-queue");
+}
+
+/// Seeded Settings > Storage with the a29d4c6 Worktrees
+/// section: two projects, safe/dirty/in-use rows, all
+/// measured so no "Measuring…" state paints.
+fn seed_settings_storage(s: &mut State, mode: Mode) {
+    seed_settings_tab(s, mode, settings::STORAGE_TAB);
+    s.settings.storage = Some(crate::storage_rpc::StorageStats {
+        database_bytes: 48_200_000,
+        files_bytes: 1_240_000_000,
+        reclaimable_bytes: 312_000_000,
+        reclaimable_files_bytes: 290_000_000,
+        needed_disk_bytes: 0,
+        free_disk_bytes: Some(84_000_000_000),
+        terminal_scrollback_bytes: 0,
+        media_processed: 0,
+        media_total: 0,
+        media_done: true,
+        reclaim: crate::storage_rpc::Reclaim::Idle,
+    });
+    s.settings.worktrees_supported = true;
+    let row = |path: &str,
+               project: &str,
+               branch: &str,
+               health: crate::storage_rpc::WorktreeHealth,
+               reasons: &[&str],
+               threads: &[(&str, bool)],
+               bytes: u64| crate::storage_rpc::Worktree {
+        path: path.to_owned(),
+        project_id: project.to_owned(),
+        project_name: if project == "alpha" {
+            "Alpha Service".to_owned()
+        } else {
+            "Beta Mobile".to_owned()
+        },
+        branch: branch.to_owned(),
+        health,
+        reasons: reasons.iter().map(|r| (*r).to_owned()).collect(),
+        threads: threads
+            .iter()
+            .map(|(title, archived)| ((*title).to_owned(), *archived))
+            .collect(),
+        estimated_bytes: Some(bytes),
+        build_output_bytes: Some(bytes / 2),
+    };
+    use crate::storage_rpc::WorktreeHealth as Health;
+    s.settings.worktrees = Some(vec![
+        row(
+            "/seed/worktrees/retry-backoff",
+            "alpha",
+            "koko/retry-backoff",
+            Health::InUse,
+            &[],
+            &[("Fix the flaky checkout test", false)],
+            412_000_000,
+        ),
+        row(
+            "/seed/worktrees/metrics",
+            "alpha",
+            "koko/metrics",
+            Health::Safe,
+            &[],
+            &[("Add writer-labelled metrics", true)],
+            268_000_000,
+        ),
+        row(
+            "/seed/worktrees/offline-queue",
+            "beta",
+            "koko/offline-queue",
+            Health::Dirty,
+            &["2 files changed."],
+            &[("Offline queue for uploads", false)],
+            196_000_000,
+        ),
+        row(
+            "/seed/worktrees/photo-picker",
+            "beta",
+            "koko/photo-picker",
+            Health::Safe,
+            &[],
+            &[("Crash on rotation in the photo picker", true)],
+            154_000_000,
+        ),
+    ]);
+}
+
+/// Seeded Usage page with the a29d4c6 Profile section:
+/// highlight tiles + 26-week calendar. `usage_now` is
+/// pinned so the calendar frame is deterministic.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "seed turn counts are tiny literals"
+)]
+fn seed_usage_profile(s: &mut State, mode: Mode) {
+    s.mode = mode;
+    s.selected = SELECTED;
+    s.conn = daemon::Conn::Connected;
+    s.rest.page = rest::Page::Usage;
+    // 2026-12-28 12:00 UTC, the a29d4c6 capture week.
+    s.features.usage_now = 1_798_459_200;
+    let row = |key: &str, turns: u64, input: u64, output: u64, provider: Option<&str>| {
+        features::UsageRow {
+            key: key.to_owned(),
+            turns,
+            input,
+            output,
+            cached: input / 3,
+            cost_usd: turns as f64 * 0.42,
+            cache_saved_usd: None,
+            estimated: false,
+            unpriced: false,
+            provider: provider.map(str::to_owned),
+            unmeasured_turns: 0,
+            partial_turns: 0,
+        }
+    };
+    s.features.usage = Some(features::UsageSummary {
+        rows: vec![
+            row(
+                "claude-code",
+                412,
+                9_800_000,
+                1_240_000,
+                Some("claude-code"),
+            ),
+            row("codex", 268, 6_100_000, 820_000, Some("codex")),
+        ],
+        total: row("", 680, 15_900_000, 2_060_000, None),
+        unreadable_turns: 0,
+    });
+    s.features.usage_profile_projects = Some(vec![
+        row("Alpha Service", 388, 9_200_000, 1_150_000, None),
+        row("Beta Mobile", 204, 4_600_000, 610_000, None),
+        row("Gamma Experiments", 88, 2_100_000, 300_000, None),
+    ]);
+    s.features.usage_profile_models = Some(vec![
+        row(
+            "claude-sonnet-4-5",
+            412,
+            9_800_000,
+            1_240_000,
+            Some("claude-code"),
+        ),
+        row("GPT-6.1-Sol", 268, 6_100_000, 820_000, Some("codex")),
+    ]);
+    // Weekday-ish activity over the last 26 weeks,
+    // ending the pinned capture day.
+    let mut days = Vec::new();
+    let start = s.features.usage_now - 181 * 86_400;
+    for i in 0..182_i64 {
+        if i % 7 == 5 {
+            continue;
+        }
+        let secs = start + i * 86_400;
+        let day = daemon::rfc3339_utc(secs);
+        let weight = u64::try_from((i * 37) % 11).unwrap_or(0);
+        days.push(row(
+            &day[..10],
+            2 + weight,
+            40_000 + weight * 31_000,
+            6_000 + weight * 4_200,
+            None,
+        ));
+    }
+    s.features.usage_profile_days = Some(days);
+    // Daily-cost chart timeline: last 7 days split by
+    // provider, ending the pinned capture day.
+    let mut timeline = Vec::new();
+    for i in 0..7_i64 {
+        let day = daemon::rfc3339_utc(s.features.usage_now - (6 - i) * 86_400);
+        let weight = u64::try_from(i + 2).unwrap_or(0);
+        timeline.push(row(
+            &day[..10],
+            9 + weight * 2,
+            210_000 + weight * 45_000,
+            27_000 + weight * 5_500,
+            Some("claude-code"),
+        ));
+        timeline.push(row(
+            &day[..10],
+            6 + weight,
+            130_000 + weight * 30_000,
+            18_000 + weight * 4_000,
+            Some("codex"),
+        ));
+    }
+    s.features.usage_timeline = timeline;
+}
+
 fn main() {
     // Factory reset erase runs before anything opens our
     // root or claims single-instance (v1 factoryReset.ts
@@ -21402,6 +21617,12 @@ fn main() {
             ("projects-create-dark", |s: &mut State| {
                 seed_projects(s, Mode::Dark, 3)
             }),
+            ("projects-worktrees", |s: &mut State| {
+                seed_projects_worktrees(s, Mode::Light)
+            }),
+            ("projects-worktrees-dark", |s: &mut State| {
+                seed_projects_worktrees(s, Mode::Dark)
+            }),
             ("settings", |s: &mut State| seed_settings(s, Mode::Light)),
             ("settings-dark", |s: &mut State| {
                 seed_settings(s, Mode::Dark);
@@ -21538,6 +21759,18 @@ fn main() {
             }),
             ("settings-accounts-dark", |s: &mut State| {
                 seed_settings_tab(s, Mode::Dark, settings::ACCOUNTS_TAB);
+            }),
+            ("settings-storage", |s: &mut State| {
+                seed_settings_storage(s, Mode::Light)
+            }),
+            ("settings-storage-dark", |s: &mut State| {
+                seed_settings_storage(s, Mode::Dark)
+            }),
+            ("usage-profile", |s: &mut State| {
+                seed_usage_profile(s, Mode::Light)
+            }),
+            ("usage-profile-dark", |s: &mut State| {
+                seed_usage_profile(s, Mode::Dark)
             }),
             ("schedules", |s: &mut State| seed_schedules(s, Mode::Light)),
             ("schedules-dark", |s: &mut State| {
@@ -24997,6 +25230,49 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("transcript-scroll").is_some());
         assert!(rt.find("transcript-column").is_some());
+    }
+
+    #[test]
+    fn seeded_new_surfaces_paint() {
+        // a29d4c6 surfaces with no v1 ref yet: sidebar
+        // worktree groups, Settings > Storage worktrees,
+        // Usage Profile. Scenes are the capture targets;
+        // each must paint its surface, not a loading or
+        // empty state.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State::default();
+        seed_projects_worktrees(&mut state, Mode::Dark);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.find("worktree-0-koko/retry-backoff").is_some(),
+            "open cluster paints"
+        );
+        assert!(
+            rt.find("worktree-1-koko/offline-queue").is_some(),
+            "folded cluster paints"
+        );
+
+        let mut state = State::default();
+        seed_settings_storage(&mut state, Mode::Light);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.find("storage-worktrees-free").is_some(),
+            "free-up paints for safe rows"
+        );
+        assert!(rt.find("storage-worktrees-show").is_some());
+
+        let mut state = State::default();
+        seed_usage_profile(&mut state, Mode::Dark);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("usage-profile").is_some(), "profile paints");
+        assert!(rt.find("usage-calendar").is_some(), "calendar paints");
+        assert!(rt.find("usage-day-2026-12-28").is_some());
     }
 
     #[test]
