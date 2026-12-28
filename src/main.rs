@@ -25033,31 +25033,26 @@ mod tests {
             ["b", "c"]
         );
         // A lone row hides at rest too (no pin): focus
-        // is what reveals it. Move the pointer off the
-        // tray first: row b slides up under the Steer
-        // click point, so a resting pointer hover-
-        // reveals it before the at-rest read.
+        // is what reveals it. The hidden actions mount
+        // absolute at the same x they reveal at, so
+        // edit x does not move; the preview giving up
+        // the right column is the reveal signal.
         rt.state.features.queued.retain(|q| q.id == "b");
         rt.pointer_move(10.0, 10.0);
         rt.state.features.queue_hover = None;
         rt.state.features.queue_focus = None;
         rt.frame(3.0 / 60.0);
-        let (lone_rest_x, _) = rt.find("queued-edit-b").expect("edit mounted hidden");
-        let rest_state = format!(
-            "hover={:?} focus={:?} steer={:?}",
-            rt.state.features.queue_hover,
-            rt.state.features.queue_focus,
-            rt.find("queued-steer-b")
-        );
+        let (lone_rest_x, _) = rt.find("queued-preview").expect("preview at rest");
         rt.state.features.queue_focus = Some("b".to_owned());
         rt.frame(4.0 / 60.0);
-        let (lone_focus_x, _) = rt.find("queued-edit-b").expect("edit reveals");
+        let (lone_focus_x, _) = rt.find("queued-preview").expect("preview on focus");
         assert!(
             lone_focus_x < lone_rest_x - 20.0,
-            "lone row reveals on focus only: {lone_rest_x} -> {lone_focus_x}; \
-             rest {rest_state}; after hover={:?} focus={:?} steer={:?}",
+            "lone row reveals on focus only: preview {lone_rest_x} -> {lone_focus_x}; \
+             hover={:?} focus={:?} edit={:?} steer={:?}",
             rt.state.features.queue_hover,
             rt.state.features.queue_focus,
+            rt.find("queued-edit-b"),
             rt.find("queued-steer-b")
         );
         assert!(rt.find("queued-steer-b").is_some(), "lone row Steer pill");
