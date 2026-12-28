@@ -26,12 +26,13 @@ use rune::{
 
 use crate::diff_comments::{self, DiffComment, LineKind, Side};
 use crate::dock_rpc::{
-    ArtifactRow, BASE_PAGE_SIZE, BlobOutcome, BlobSide, BlobWant, BranchRow, ChangeRow,
-    ChangesData, CommitRow, DiffSettings, DiffSource, DockData, DockFetch, EntryRow, FIND_FILE_CAP,
-    FileData, FileVerb, FindLineKind, FindMatch, GitAction, GitFileStatus, GitRow, LINKED_SORTS,
-    LinkedSort, LinksData, LinksKind, NoteDetail, NoteRow, PatchRow, ReasonTone, SelectionClick,
-    Truncated, TurnRow, base_matches, batch_verb_label, binary_status_label, commit_date,
-    diff_file_open, diff_range_for, discard_batch_warning, discard_warning, find_count_text,
+    ArtifactRow, ArtifactStatus, BASE_PAGE_SIZE, BlobOutcome, BlobSide, BlobWant, BranchRow,
+    ChangeRow, ChangesData, CommitRow, DiffSettings, DiffSource, DockData, DockFetch, EntryRow,
+    FIND_FILE_CAP, FileData, FileVerb, FindLineKind, FindMatch, GitAction, GitFileStatus, GitRow,
+    LINKED_SORTS, LinkedSort, LinksData, LinksKind, NoteDetail, NoteRow, PatchRow, ReasonTone,
+    SelectionClick, Truncated, TurnRow, base_matches, batch_verb_label, binary_status_label,
+    commit_date, diff_file_open, diff_range_for, discard_batch_warning, discard_warning,
+    find_count_text,
     find_in_visible_patches, format_byte_delta, format_bytes, format_hex_rows, git_write_blocker,
     hide_whitespace_only, hunk_patch, hunk_stageable, issue_matches, next_file_selection,
     parse_hex, parse_patch_rows, patch_copy_verdict, prune_file_selection, pull_matches,
@@ -963,6 +964,12 @@ pub struct Dock {
     pub artifacts_notice: Option<String>,
     artifacts_error: Option<String>,
     publish_busy: bool,
+    /// Selected thread is running or awaiting approval
+    /// (v1 `thread.status`): an artifact publish check
+    /// queues behind the turn instead of sending into it.
+    /// Mirrored from the thread list by the main poll,
+    /// like `autosave`.
+    pub thread_busy: bool,
     notes: Load<Vec<NoteRow>>,
     /// `notes.list` `history_since` (Undated snippets).
     notes_history_since: Option<String>,
@@ -1138,6 +1145,7 @@ impl Default for Dock {
             artifacts_notice: None,
             artifacts_error: None,
             publish_busy: false,
+            thread_busy: false,
             notes: Load::Idle,
             notes_history_since: None,
             note_editor: None,
@@ -2027,6 +2035,7 @@ impl Dock {
         self.artifacts_notice = None;
         self.artifacts_error = None;
         self.publish_busy = false;
+        self.thread_busy = false;
         self.notes = Load::Idle;
         // A compact editor is the old thread's note; a full
         // editor / quick draft survives the thread switch
@@ -4635,7 +4644,7 @@ impl Dock {
             thread_id: self.thread_id.clone(),
             path: path.trim().to_owned(),
             url,
-            running: false,
+            running: self.thread_busy,
         });
     }
 
@@ -12989,34 +12998,40 @@ fn links_sort_menu(dock: &Dock, t: Tokens) -> El {
 struct Artifact {
     key: &'static str,
     title: &'static str,
-    status: &'static str,
-    published: bool,
+    status: ArtifactStatus,
+    path: &'static str,
+    url: Option<&'static str>,
 }
 
 fn artifact_card(
     key: &str,
     title: &str,
-    status: &str,
-    published: On,
+    status: ArtifactStatus,
+    publish_busy: On,
     path: Option<String>,
     url: Option<String>,
     t: Tokens,
 ) -> El {
-    let published = published == On::Yes;
-    let preview_path = path.clone();
-    let mut actions = row().gap(8.0).mt(13.0).child(button(
-        &format!("{key}-preview"),
-        "Preview",
-        t,
-        ButtonKind::Secondary,
-        move |s: &mut State| {
-            if !s.dock.seeded
-                && let Some(path) = &preview_path
-            {
-                s.dock.open_file(path.clone());
-            }
-        },
-    ));
+    let publish_busy = publish_busy == On::Yes;
+    let published = url.is_some();
+    // v1 Artifacts card verbs: Preview and the publish
+    // check need a source path, Open/Share need the
+    // publication URL, and no publish check is offered
+    // while one is already publishing.
+    let mut actions = row().gap(8.0).mt(13.0);
+    if let Some(preview_path) = path.clone() {
+        actions = actions.child(button(
+            &format!("{key}-preview"),
+            "Preview",
+            t,
+            ButtonKind::Secondary,
+            move |s: &mut State| {
+                if !s.dock.seeded {
+                    s.dock.open_file(preview_path.clone());
+                }
+            },
+        ));
+    }
     if published {
         let open_url = url.clone();
         let share_url = url.clone();
@@ -13055,22 +13070,29 @@ fn artifact_card(
                 .ml(1.0),
             );
     }
-    let publish_path = path;
-    actions = actions.child(button(
-        &format!("{key}-{}", if published { "update" } else { "publish" }),
-        if published {
-            "Ask to update publication"
-        } else {
-            "Check publishing options"
-        },
-        t,
-        ButtonKind::Ghost,
-        move |s: &mut State| {
-            if let Some(path) = &publish_path {
-                s.dock.artifact_publish(path.clone(), url.clone());
-            }
-        },
-    ));
+    if let Some(publish_path) = path
+        && status != ArtifactStatus::Publishing
+    {
+        actions = actions.child(button(
+            &format!("{key}-{}", if published { "update" } else { "publish" }),
+            if publish_busy {
+                "Sending\u{2026}"
+            } else if published {
+                "Ask to update publication"
+            } else {
+                "Check publishing options"
+            },
+            t,
+            if publish_busy {
+                ButtonKind::Disabled
+            } else {
+                ButtonKind::Ghost
+            },
+            move |s: &mut State| {
+                s.dock.artifact_publish(publish_path.clone(), url.clone());
+            },
+        ));
+    }
     col()
         .key(key.to_owned())
         .h(102.0)
@@ -13098,7 +13120,7 @@ fn artifact_card(
             // Status core ~146 dark / ~128 light in
             // the 04b022b refs: dim 0.56 (0.62 painted
             // 155 dark / 119 light).
-            label(status, 12.0, 400.0, t.dim(0.56))
+            label(status.label(), 12.0, 400.0, t.dim(0.56))
                 .h(16.0)
                 .pt(2.0)
                 .mt(4.0),
@@ -13130,7 +13152,11 @@ fn artifacts_pane(dock: &Dock, t: Tokens) -> El {
                     "artifacts-refresh",
                     "Refresh",
                     t,
-                    ButtonKind::Ghost,
+                    if dock.publish_busy || dock.artifacts_busy || dock.artifacts.loading() {
+                        ButtonKind::Disabled
+                    } else {
+                        ButtonKind::Ghost
+                    },
                     |s: &mut State| s.dock.queue_artifacts(Refresh::Force),
                 )),
         );
@@ -13213,7 +13239,7 @@ fn artifacts_pane(dock: &Dock, t: Tokens) -> El {
                             "artifact-publish",
                             "Check publishing options",
                             t,
-                            if dock.artifact_path.text.trim().is_empty() {
+                            if dock.artifact_path.text.trim().is_empty() || dock.publish_busy {
                                 ButtonKind::Disabled
                             } else {
                                 ButtonKind::Secondary
@@ -13237,23 +13263,25 @@ fn artifacts_pane(dock: &Dock, t: Tokens) -> El {
             Artifact {
                 key: "artifact-41",
                 title: "Webhook retry dashboard",
-                status: "Published on Claude",
-                published: true,
+                status: ArtifactStatus::Published,
+                path: "artifacts/webhook-retry-dashboard.html",
+                url: Some("https://claude.ai/artifacts/webhook-retry-dashboard"),
             },
             Artifact {
                 key: "artifact-38",
                 title: "Rollout checklist",
-                status: "Check Claude\u{2019}s publication result",
-                published: false,
+                status: ArtifactStatus::Completed,
+                path: "artifacts/rollout-checklist.html",
+                url: None,
             },
         ] {
             list = list.child(artifact_card(
                 artifact.key,
                 artifact.title,
                 artifact.status,
-                artifact.published.into(),
-                None,
-                None,
+                On::No,
+                Some(artifact.path.to_owned()),
+                artifact.url.map(str::to_owned),
                 t,
             ));
         }
@@ -13275,8 +13303,8 @@ fn artifacts_pane(dock: &Dock, t: Tokens) -> El {
                     list = list.child(artifact_card(
                         &format!("artifact-{}", item.seq),
                         &item.title,
-                        item.status.label(),
-                        item.url.is_some().into(),
+                        item.status,
+                        dock.publish_busy.into(),
                         item.path.clone(),
                         item.url.clone(),
                         t,
@@ -13291,7 +13319,11 @@ fn artifacts_pane(dock: &Dock, t: Tokens) -> El {
                             "Load earlier artifacts"
                         },
                         t,
-                        ButtonKind::Ghost,
+                        if dock.artifacts_busy {
+                            ButtonKind::Disabled
+                        } else {
+                            ButtonKind::Ghost
+                        },
                         |s: &mut State| s.dock.artifacts_older(),
                     )));
                 }
@@ -14391,6 +14423,60 @@ mod tests {
         dock.set_context("t1", "p1", "Live", "/work/app", Link::Online);
         dock.toggle();
         dock
+    }
+
+    #[test]
+    fn artifact_publish_queues_behind_a_busy_thread() {
+        // v1 Artifacts `publish`: a running or
+        // approval-waiting thread takes the capability
+        // check via `queue.add`, an idle one via
+        // `threads.send`; a second press while one is in
+        // flight sends nothing.
+        let mut dock = live_dock();
+        dock.take_pending();
+        dock.thread_busy = true;
+        dock.artifact_publish("artifacts/report.html".into(), None);
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::Publish {
+                thread_id: "t1".into(),
+                path: "artifacts/report.html".into(),
+                url: None,
+                running: true,
+            }]
+        );
+        dock.artifact_publish("artifacts/report.html".into(), None);
+        assert!(dock.take_pending().is_empty(), "busy hold");
+        let fetch = DockFetch::Publish {
+            thread_id: "t1".into(),
+            path: "artifacts/report.html".into(),
+            url: None,
+            running: true,
+        };
+        dock.apply(
+            &fetch,
+            Ok(DockData::Notice(
+                "Publishing capability check queued.".into(),
+            )),
+        );
+        assert_eq!(
+            dock.artifacts_notice.as_deref(),
+            Some("Publishing capability check queued.")
+        );
+        dock.thread_busy = false;
+        dock.artifact_publish(
+            "artifacts/report.html".into(),
+            Some("https://claude.ai/artifacts/report".into()),
+        );
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::Publish {
+                thread_id: "t1".into(),
+                path: "artifacts/report.html".into(),
+                url: Some("https://claude.ai/artifacts/report".into()),
+                running: false,
+            }]
+        );
     }
 
     const COMMENT_PATCH: &str = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,4 +1,4 @@\n const a = 1\n-const b = 2\n+const b = 3\n const c = 4\n const d = 5\n";

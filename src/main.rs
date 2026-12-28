@@ -19644,6 +19644,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         &project_path,
         connected,
     );
+    // Artifact publish queues behind a running or
+    // approval-waiting turn (v1 Artifacts `publish`).
+    s.dock.thread_busy = !s.new_chat
+        && s.thread_at(s.selected)
+            .is_some_and(|th| matches!(th.status, Status::Running | Status::Pending));
     // Theme terminal palette: OSC 4/10/12 report the
     // derived ANSI palette of a non-default theme.
     {
