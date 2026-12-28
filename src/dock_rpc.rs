@@ -3874,6 +3874,7 @@ mod tests {
             generated: false,
             binary,
             status: status.into(),
+            repo: None,
         };
         assert!(hunk_stageable(&row("modified", false, None)));
         assert!(hunk_stageable(&row("added", false, None)));

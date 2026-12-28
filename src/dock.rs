@@ -8698,15 +8698,17 @@ fn binary_diff_body(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
     let (Some(before), Some(after)) = (before, after) else {
         return loading_lines(&format!("dock-binary-loading-{}", file.path), t);
     };
-    let meta = |side: &BlobSide| match side {
-        BlobSide::Meta {
-            label,
-            size,
-            oid,
-            header_hex,
-        } => Some((label, *size, oid, header_hex)),
-        BlobSide::Missing | BlobSide::Error(_) => None,
-    };
+    fn meta<'a>(side: &'a BlobSide) -> Option<(&'a String, u64, &'a Option<String>, &'a String)> {
+        match side {
+            BlobSide::Meta {
+                label,
+                size,
+                oid,
+                header_hex,
+            } => Some((label, *size, oid, header_hex)),
+            BlobSide::Missing | BlobSide::Error(_) => None,
+        }
+    }
     let before_meta = meta(before);
     let after_meta = meta(after);
     if let BlobSide::Error(message) = before
