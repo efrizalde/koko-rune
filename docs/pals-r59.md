@@ -32,9 +32,11 @@ and CreateGroup name `autoFocus`
 
 ## Landed
 
-- Sheet panel is role dialog "Group settings",
-  focusable; every opener press focuses it
-  (v1 Sheet `focus`, no ring) and records its
+- Sheet panel is role dialog "Group settings";
+  every opener press focuses its name field
+  (v1 Sheet `focus`; a focusable panel subtree
+  is retained after unmount and its scrim eats
+  presses — coordinator fix) and records its
   return target: detail button (now focusable),
   title-bar actions button (menu row unmounts),
   group row (menu row unmounts). Close by any

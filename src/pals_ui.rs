@@ -5247,7 +5247,7 @@ fn group_menu(ui: &PalsUi, t: Tokens) -> Option<El> {
                         if item == GroupMenuItem::Settings {
                             // v1 Sheet `focus`: into the
                             // sheet once the intent mounts it.
-                            tx.focus_when_shown("group-settings-sheet", false);
+                            tx.focus_when_shown("group-settings-name-input", false);
                         }
                     }
                     true
@@ -5287,7 +5287,7 @@ fn group_menu(ui: &PalsUi, t: Tokens) -> Option<El> {
                 .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                     s.pals_ui.pick_group_menu_item(&group_id, item);
                     if item == GroupMenuItem::Settings {
-                        tx.focus_when_shown("group-settings-sheet", false);
+                        tx.focus_when_shown("group-settings-name-input", false);
                     }
                 })
                 .child(icon(glyph, 16.0).color(if danger { t.red } else { t.dim(0.8) }))
@@ -6653,15 +6653,15 @@ fn group_settings_sheet(ui: &PalsUi, form: &GroupSettingsForm, t: Tokens) -> Opt
     }
     footer = footer.child(save);
 
-    // v1 kit Sheet `focus` + `useReturnFocus`: the
-    // sheet itself takes focus on open (opener press
-    // asks for it) and hands it back to the opener
-    // on close, whichever path closes it.
+    // v1 kit Sheet `focus` + `useReturnFocus`: focus
+    // moves into the sheet on open (its name field;
+    // a focusable panel subtree is retained after
+    // unmount and its scrim eats presses) and hands
+    // back to the opener on close, any path.
     let mut panel = col()
         .key("group-settings-sheet")
         .role("dialog")
         .label("Group settings")
-        .focusable(true)
         .w(600.0)
         .h_full()
         .fill(t.popover)

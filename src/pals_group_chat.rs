@@ -688,7 +688,7 @@ fn actions_menu(group: &Group, t: Tokens) -> El {
                 // the title-bar actions button.
                 s.pals_ui
                     .open_group_settings_from(&settings_id, "group-actions-button");
-                tx.focus("group-settings-sheet", false);
+                tx.focus("group-settings-name-input", false);
             },
         ));
     if talking {
@@ -855,7 +855,7 @@ pub fn detail_pane(s: &State, t: Tokens) -> Option<El> {
                     .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                         s.pals_ui
                             .open_group_settings_from(&settings_id, "group-detail-settings");
-                        tx.focus("group-settings-sheet", false);
+                        tx.focus("group-settings-name-input", false);
                     })
                     .child(icon(&GEAR, 13.0).color(t.content))
                     .child(label("Edit group settings\u{2026}", 13.0, 500.0, t.content)),
