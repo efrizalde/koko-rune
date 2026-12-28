@@ -3815,7 +3815,23 @@ impl Client<'_> {
         if action.is_mutation() {
             self.machines_in_flight = Some(action.clone());
         }
-        let answered = self.call_rpc(action.method(), action.params());
+        // Retry rides that machine's own connection (v1
+        // `clientFor(id)`): this machine answers locally,
+        // a member over its relay socket; an unreachable
+        // member settles named, session stands.
+        let answered = match &action {
+            MachineAction::RetryUpdate { machine_id }
+                if !self.network.as_ref().is_some_and(|status| {
+                    status
+                        .machines
+                        .iter()
+                        .any(|machine| machine.local && &machine.id == machine_id)
+                }) =>
+            {
+                self.remote_call(machine_id, action.method(), action.params())
+            }
+            _ => self.call_rpc(action.method(), action.params()),
+        };
         self.machines_in_flight = None;
         let result = answered?.and_then(|value| parse_outcome(&action, &value));
         if let Ok(MachineOutcome::Status(status)) = &result {
@@ -9096,6 +9112,14 @@ mod tests {
                                "skipped": [{"machine_id": "m-off",
                                             "reason": "Offline"}]})
                     }
+                    "daemon_update.run" => {
+                        assert_eq!(params, &json!({}));
+                        json!({"update_id": "attempt-1",
+                               "target_version": "0.3.3",
+                               "status": "restarting", "message": "",
+                               "current_version": "0.3.2",
+                               "latest_version": "0.3.3"})
+                    }
                     "network.doctor" => {
                         assert_eq!(params, &json!({"machine_id": null}));
                         doctor_calls += 1;
@@ -9285,6 +9309,19 @@ mod tests {
         };
         assert_eq!(updated.started, ["m-studio"]);
         assert_eq!(updated.skipped[0].reason, "Offline");
+        // Retry of this machine rides the local socket
+        // (v1 clientFor(local)); the answer is its report.
+        let MachineOutcome::RetryUpdate(report) = run(
+            &handle,
+            MachineAction::RetryUpdate {
+                machine_id: "m-self".into(),
+            },
+        )
+        .unwrap() else {
+            unreachable!("expected retry outcome");
+        };
+        assert_eq!(report.status, "restarting");
+        assert_eq!(report.target_version.as_deref(), Some("0.3.3"));
         let MachineOutcome::Doctor(report) = run(&handle, MachineAction::Doctor).unwrap() else {
             unreachable!("expected doctor outcome");
         };
@@ -10272,6 +10309,8 @@ mod tests {
                 paused,
                 version: None,
                 ts_name: None,
+                update: None,
+                update_progress: false,
             }
         };
         let status = NetworkStatus {

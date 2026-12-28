@@ -133,7 +133,7 @@ use std::collections::VecDeque;
 
 use crate::machines_rpc::{
     DoctorReport, FoundRow, MachineAction, MachineOutcome, NetworkStatus, OutboxItem,
-    TailscaleState, UpdateAllResult,
+    TailscaleState,
 };
 use crate::search_rpc::{
     ArchivedRow, FIND_DEBOUNCE, FIND_LIMIT, FIND_RENDER_PAGE, FindHit, FindPage, FindStep,
@@ -141,6 +141,7 @@ use crate::search_rpc::{
     SearchJumpTarget, find_day, first_index_from, resolve_search_hit, search_hit_page_direction,
     step_index, target_of,
 };
+use crate::update_run::{UpdateMachine, UpdatePhase, UpdateRunRow};
 use crate::{
     ARCHIVE, CALENDAR, CHAT_PLUS, CHECK, CHEV_D, CHEV_R, DOWNLOAD, FEATHER, FOLDER, GEAR, HISTORY,
     LAPTOP, MARK, PANEL_R, PIN, PLUS, SEARCH, State, Status, TASKS, Thread, Tokens, X, font, glyph,
@@ -643,6 +644,16 @@ impl From<&str> for TaskFailure {
 /// v1 `plainSentence`: the text when it already reads as
 /// one plain sentence a person can act on, else `None`
 /// (wire jargon, exit codes and paths stay detail-only).
+/// Epoch milliseconds for update-run stamps (v1
+/// `Date.now()`).
+fn update_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
 fn plain_sentence(text: &str) -> Option<String> {
     let t = text.trim();
     if t.is_empty() || t.len() > 240 || t.contains('\n') || !t.contains(char::is_whitespace) {
@@ -1025,7 +1036,7 @@ pub enum TaskView {
 /// seeded scene row (second, offline machine so the card
 /// states paint; seeded ids never reach the daemon because
 /// snap runs start no client).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Machine {
     pub id: String,
     pub name: String,
@@ -1037,6 +1048,10 @@ pub struct Machine {
     pub paused: bool,
     /// Reported version, for the Updates rows.
     pub version: Option<String>,
+    /// Daemon update report (v1 `MachineCard.update`).
+    pub update: Option<crate::update_run::DaemonUpdate>,
+    /// `update.progress.v1` reported by this member.
+    pub update_progress: bool,
 }
 
 /// Modal dialog kinds (v1 `dialogs/Dialogs.tsx` subset).
@@ -1855,9 +1870,14 @@ pub struct Rest {
     pub doctor_report: Option<DoctorReport>,
     /// A doctor check is in flight (Run check busy, v1).
     pub doctor_busy: bool,
-    /// Last `network.update_all` answer; rows stay on
-    /// the Updates section until the next run (v1).
-    pub update_result: Option<UpdateAllResult>,
+    /// The update run (v1 `UpdateRunStore`): one row per
+    /// machine the last Update-all / Retry touched,
+    /// reconciled on every status fold and persisted to
+    /// `machine-updates.json` (live only).
+    pub update_run: Vec<UpdateRunRow>,
+    /// Where the run persists; `None` until the live
+    /// load arms it (seeded/tests write nothing).
+    update_run_path: Option<std::path::PathBuf>,
     /// Refused update-all, shown as the Updates summary
     /// (v1 `error || summary`); cleared on the next run.
     pub update_error: Option<String>,
@@ -2248,7 +2268,8 @@ impl Default for Rest {
             machines_refresh_stamps: VecDeque::new(),
             doctor_report: None,
             doctor_busy: false,
-            update_result: None,
+            update_run: Vec::new(),
+            update_run_path: None,
             update_error: None,
             update_busy: false,
             outbox_items: Vec::new(),
@@ -3391,10 +3412,42 @@ impl Rest {
             self.machines_busy = true;
             self.join_busy = matches!(action, MachineAction::Join { .. });
             self.doctor_busy = matches!(action, MachineAction::Doctor);
-            self.update_busy = matches!(action, MachineAction::UpdateAll);
-            if self.update_busy {
-                // v1 run(): the old error clears first.
+            self.update_busy = matches!(
+                action,
+                MachineAction::UpdateAll | MachineAction::RetryUpdate { .. }
+            );
+            if matches!(action, MachineAction::UpdateAll) {
+                // v1 run(): the old error clears first, and
+                // every member reads Checking before the
+                // request (`updateRuns.begin`).
                 self.update_error = None;
+                let machines = self.update_machines();
+                crate::update_run::begin_update(&mut self.update_run, &machines, update_now_ms());
+                self.persist_update_run();
+            }
+            if let MachineAction::RetryUpdate { machine_id } = &action {
+                // v1 retryMachineUpdate begins just that
+                // machine; an unlisted id still gets its
+                // row under its own name.
+                let machines: Vec<UpdateMachine> = self
+                    .update_machines()
+                    .into_iter()
+                    .filter(|machine| &machine.id == machine_id)
+                    .collect();
+                let machines = if machines.is_empty() {
+                    vec![UpdateMachine {
+                        id: machine_id.clone(),
+                        name: machine_id.clone(),
+                        version: None,
+                        offline: false,
+                        update: None,
+                        progress_feature: false,
+                    }]
+                } else {
+                    machines
+                };
+                crate::update_run::begin_update(&mut self.update_run, &machines, update_now_ms());
+                self.persist_update_run();
             }
             self.clipboard_auto_busy = matches!(action, MachineAction::SetClipboardAuto { .. });
             self.outbox_busy = match &action {
@@ -3472,8 +3525,15 @@ impl Rest {
                 local: row.local,
                 paused: row.paused,
                 version: row.version,
+                update: row.update,
+                update_progress: row.update_progress,
             })
             .collect();
+        // v1 emit(): every status reconciles the update
+        // run against the members' reports.
+        let machines = self.update_machines();
+        crate::update_run::reconcile_updates(&mut self.update_run, &machines, update_now_ms());
+        self.persist_update_run();
         self.found_machines = status.found;
         self.tailscale_note = status.tailscale_note;
         self.tailscale_missing = status.tailscale_missing;
@@ -3494,6 +3554,121 @@ impl Rest {
         if matches!(action, MachineAction::Refresh) {
             self.machines_refresh_stamps.pop_front();
         }
+    }
+
+    /// Member facts for the update-run model (v1
+    /// `MachineCard` subset). Offline is the presence
+    /// word only: a paused/link-down member still
+    /// reconciles, as in v1.
+    fn update_machines(&self) -> Vec<UpdateMachine> {
+        self.machines
+            .iter()
+            .map(|machine| UpdateMachine {
+                id: machine.id.clone(),
+                name: machine.name.clone(),
+                version: machine.version.clone(),
+                offline: machine.status == "Offline",
+                update: machine.update.clone(),
+                progress_feature: machine.update_progress,
+            })
+            .collect()
+    }
+
+    /// Live load of the persisted update run (v1
+    /// `updateRuns.hydrate` from `machine-updates.json`);
+    /// arms the write path. A damaged or stale file
+    /// restores empty (v1), never a guessed run.
+    pub fn load_update_run(&mut self) {
+        let path = crate::bundle::app_root().join("machine-updates.json");
+        self.load_update_run_from(path);
+    }
+
+    fn load_update_run_from(&mut self, path: std::path::PathBuf) {
+        let text = std::fs::read_to_string(&path).ok();
+        self.update_run = crate::update_run::restore_update_run(text.as_deref(), update_now_ms());
+        self.update_run_path = Some(path);
+    }
+
+    /// Persist the run (v1 store write). A failed write
+    /// is silent and the next change retries (v1); the
+    /// in-memory run stands either way.
+    fn persist_update_run(&self) {
+        let Some(path) = &self.update_run_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            drop(std::fs::create_dir_all(parent));
+        }
+        drop(std::fs::write(
+            path,
+            crate::update_run::save_update_run(&self.update_run),
+        ));
+    }
+
+    /// Updates-section rows (v1 Machines.tsx `Updates`):
+    /// the run row while it stands (a restarting machine
+    /// shows even offline), else the pre-run Offline /
+    /// Ready to update / Check for updates row. A settled
+    /// row's version follows the card's newer report.
+    pub fn update_paint_rows(&self) -> Vec<UpdateRunRow> {
+        let latest = self
+            .machines
+            .iter()
+            .find(|m| m.local)
+            .and_then(|m| m.version.as_deref());
+        self.machines
+            .iter()
+            .map(|machine| {
+                let held = self
+                    .update_run
+                    .iter()
+                    .find(|row| row.machine_id == machine.id);
+                if let Some(row) = held
+                    && (machine.online || row.phase == UpdatePhase::Restarting)
+                {
+                    let mut row = row.clone();
+                    if let Some(version) = &machine.version
+                        && &row.current_version != version
+                        && !row.phase.is_updating()
+                    {
+                        row.current_version = version.clone();
+                    }
+                    return row;
+                }
+                UpdateRunRow {
+                    machine_id: machine.id.clone(),
+                    name: machine.name.clone(),
+                    phase: UpdatePhase::Skipped,
+                    current_version: machine.version.clone().unwrap_or_default(),
+                    target_version: None,
+                    update_id: None,
+                    previous_id: None,
+                    started_at: 0,
+                    text: if !machine.online {
+                        "Offline".to_owned()
+                    } else if !machine.local
+                        && crate::machines_rpc::is_behind(machine.version.as_deref(), latest)
+                    {
+                        "Ready to update".to_owned()
+                    } else {
+                        "Check for updates".to_owned()
+                    },
+                    progress: None,
+                }
+            })
+            .collect()
+    }
+
+    /// Whether any painted row came from the run (v1
+    /// `hasRun`): the summary then speaks the run, not
+    /// the behind count.
+    pub fn update_has_run(&self) -> bool {
+        self.machines.iter().any(|machine| {
+            self.update_run.iter().any(|row| {
+                row.machine_id == machine.id
+                    && (machine.online || row.phase == UpdatePhase::Restarting)
+            })
+        })
     }
 
     /// Members worth renaming (v1 `unnamedMachines`):
@@ -3649,7 +3824,10 @@ impl Rest {
         if matches!(action, MachineAction::Doctor) {
             self.doctor_busy = false;
         }
-        if matches!(action, MachineAction::UpdateAll) {
+        if matches!(
+            action,
+            MachineAction::UpdateAll | MachineAction::RetryUpdate { .. }
+        ) {
             self.update_busy = false;
         }
         if matches!(action, MachineAction::Rename { .. }) {
@@ -3705,8 +3883,34 @@ impl Rest {
                 self.machines_problem = None;
             }
             Ok(MachineOutcome::UpdateAll(result)) => {
-                self.update_result = Some(*result);
+                // v1 updateRuns.accept: started legacy
+                // members read one-shot, skips explain.
+                let machines = self.update_machines();
+                crate::update_run::accept_updates(&mut self.update_run, &result, &machines);
+                self.persist_update_run();
                 self.update_error = None;
+                self.machines_problem = None;
+            }
+            Ok(MachineOutcome::RetryUpdate(report)) => {
+                // v1 retryMachineUpdate reconciles that
+                // machine with the answer as its report.
+                if let MachineAction::RetryUpdate { machine_id } = action {
+                    let machines: Vec<UpdateMachine> = self
+                        .update_machines()
+                        .into_iter()
+                        .filter(|machine| &machine.id == machine_id)
+                        .map(|mut machine| {
+                            machine.update = Some((*report).clone());
+                            machine
+                        })
+                        .collect();
+                    crate::update_run::reconcile_updates(
+                        &mut self.update_run,
+                        &machines,
+                        update_now_ms(),
+                    );
+                    self.persist_update_run();
+                }
                 self.machines_problem = None;
             }
             Ok(MachineOutcome::Outbox(items)) => {
@@ -3792,8 +3996,21 @@ impl Rest {
                     self.notice = Some(format!("Unable to paste from {name}: {reason}"));
                 } else if matches!(action, MachineAction::UpdateAll) {
                     // v1: the Updates summary line, not
-                    // the pane problem; last rows stand.
+                    // the pane problem; checking rows fail
+                    // actionable (`updateRuns.fail`).
+                    let ids: Vec<String> = self.machines.iter().map(|m| m.id.clone()).collect();
+                    crate::update_run::fail_updates(&mut self.update_run, &ids);
+                    self.persist_update_run();
                     self.update_error = Some(reason);
+                } else if let MachineAction::RetryUpdate { machine_id } = action {
+                    // v1 toastProblem on the retry; the row
+                    // fails actionable.
+                    crate::update_run::fail_updates(
+                        &mut self.update_run,
+                        std::slice::from_ref(machine_id),
+                    );
+                    self.persist_update_run();
+                    self.notice = Some(format!("Unable to retry the update: {reason}"));
                 } else if matches!(action, MachineAction::OutboxList) {
                     // v1 `loadOutbox` catch: a daemon without
                     // the outbox paints nothing waiting; the
@@ -3905,6 +4122,8 @@ impl Rest {
                 local: true,
                 paused: false,
                 version: None,
+                update: None,
+                update_progress: false,
             },
             Machine {
                 id: "seed-studio".to_owned(),
@@ -3915,6 +4134,8 @@ impl Rest {
                 local: false,
                 paused: false,
                 version: None,
+                update: None,
+                update_progress: false,
             },
         ];
         self.machines_loaded = true;
@@ -10497,6 +10718,12 @@ pub fn machines_pane(s: &State, t: Tokens) -> Vec<El> {
                     },
                 ));
             }
+            // v1 card fold: a restarting machine reads
+            // Restarting… (warn dot), never offline.
+            let restarting = rest
+                .update_run
+                .iter()
+                .any(|row| row.machine_id == machine.id && row.phase == UpdatePhase::Restarting);
             let mut machine_card = col()
                 .key(format!("machine-card-{i}"))
                 .padding(18.0)
@@ -10528,9 +10755,24 @@ pub fn machines_pane(s: &State, t: Tokens) -> Vec<El> {
                                         .gap(8.0)
                                         .child(label(&machine.name, 15.0, 600.0, t.text).truncate())
                                         .child(el().size(7.0, 7.0).radius(3.5).fill(
-                                            if machine.online { t.green } else { t.dim(0.35) },
+                                            if restarting {
+                                                hue(0x00D9_8A2E)
+                                            } else if machine.online {
+                                                t.green
+                                            } else {
+                                                t.dim(0.35)
+                                            },
                                         ))
-                                        .child(label(&machine.status, 12.0, 400.0, t.dim(0.55))),
+                                        .child(label(
+                                            if restarting {
+                                                "Restarting…"
+                                            } else {
+                                                &machine.status
+                                            },
+                                            12.0,
+                                            400.0,
+                                            t.dim(0.55),
+                                        )),
                                 )
                                 .child(label(&machine.detail, 13.0, 400.0, t.dim(0.6)).truncate()),
                         )
@@ -20044,6 +20286,8 @@ mod tests {
                 paused: false,
                 version: None,
                 ts_name: None,
+                update: None,
+                update_progress: false,
             }],
             found: Vec::new(),
             tailscale_note: None,
@@ -20158,6 +20402,8 @@ mod tests {
                     paused: false,
                     version: None,
                     ts_name: None,
+                    update: None,
+                    update_progress: false,
                 }],
                 found: Vec::new(),
                 tailscale_note: None,
@@ -20365,6 +20611,8 @@ mod tests {
             local,
             paused: false,
             version: None,
+            update: None,
+            update_progress: false,
         };
         let mut rest = Rest {
             machines: vec![
@@ -20429,6 +20677,8 @@ mod tests {
                     paused: false,
                     version: None,
                     ts_name: None,
+                    update: None,
+                    update_progress: false,
                 }],
                 found: Vec::new(),
                 tailscale_note: None,
@@ -20464,37 +20714,154 @@ mod tests {
     }
 
     #[test]
-    fn update_all_busy_result_and_error_summary_fold() {
+    fn update_all_begins_accepts_fails_and_retry_reconciles() {
         use crate::machines_rpc::{UpdateAllResult, UpdateSkipped};
+        use crate::update_run::{DaemonUpdate, UpdatePhase};
+        let machine = |id: &str, name: &str, local: bool, progress: bool| Machine {
+            id: id.into(),
+            name: name.into(),
+            detail: String::new(),
+            status: "Online".into(),
+            online: true,
+            local,
+            paused: false,
+            version: Some("0.5.1".into()),
+            update: None,
+            update_progress: progress,
+        };
         let mut rest = Rest {
             update_error: Some("old refusal".into()),
+            machines: vec![
+                machine("m-self", "Desk", true, true),
+                machine("m-studio", "Studio", false, false),
+            ],
             ..Rest::default()
         };
-        // Queue clears the old error, busy-guards twins.
+        // Queue clears the old error, begins Checking rows
+        // synchronously, busy-guards twins (v1).
         assert!(rest.queue_machine(MachineAction::UpdateAll));
         assert!(rest.update_busy && rest.machines_busy);
         assert!(rest.update_error.is_none());
+        assert_eq!(rest.update_run.len(), 2);
+        assert!(
+            rest.update_run
+                .iter()
+                .all(|row| row.phase == UpdatePhase::Checking)
+        );
         assert!(!rest.queue_machine(MachineAction::UpdateAll));
         rest.apply_machines(
             &MachineAction::UpdateAll,
             Ok(MachineOutcome::UpdateAll(Box::new(UpdateAllResult {
                 started: vec!["m-studio".into()],
                 skipped: vec![UpdateSkipped {
-                    machine_id: "m-off".into(),
-                    reason: "Offline".into(),
+                    machine_id: "m-self".into(),
+                    reason: "Already up to date".into(),
                 }],
             }))),
         );
         assert!(!rest.update_busy && !rest.machines_busy);
-        assert_eq!(rest.update_result.as_ref().unwrap().started, ["m-studio"]);
+        // Legacy member one-shot; skip explains version.
+        let studio = rest
+            .update_run
+            .iter()
+            .find(|row| row.machine_id == "m-studio")
+            .expect("studio row");
+        assert_eq!(studio.phase, UpdatePhase::Legacy);
+        assert_eq!(studio.text, "Update started");
+        let desk = rest
+            .update_run
+            .iter()
+            .find(|row| row.machine_id == "m-self")
+            .expect("desk row");
+        assert_eq!(desk.text, "Already on 0.5.1");
         assert!(rest.machines_problem.is_none());
-        // Refusal lands on the Updates summary, rows stand,
-        // pane problem untouched (v1 error || summary).
+        // Refusal lands on the Updates summary and checking
+        // rows fail actionable (v1 error || summary + fail).
         assert!(rest.queue_machine(MachineAction::UpdateAll));
         rest.apply_machines(&MachineAction::UpdateAll, Err("daemon is busy".into()));
         assert_eq!(rest.update_error.as_deref(), Some("daemon is busy"));
-        assert!(rest.update_result.is_some());
+        assert!(
+            rest.update_run
+                .iter()
+                .all(|row| row.phase == UpdatePhase::Failed)
+        );
         assert!(rest.machines_problem.is_none());
+        // Retry begins only that machine; its answer
+        // reconciles into the row, the other stands.
+        assert!(rest.queue_machine(MachineAction::RetryUpdate {
+            machine_id: "m-studio".into(),
+        }));
+        assert_eq!(
+            rest.update_run
+                .iter()
+                .find(|row| row.machine_id == "m-studio")
+                .expect("studio row")
+                .phase,
+            UpdatePhase::Checking
+        );
+        assert_eq!(
+            rest.update_run
+                .iter()
+                .find(|row| row.machine_id == "m-self")
+                .expect("desk row")
+                .phase,
+            UpdatePhase::Failed
+        );
+        rest.apply_machines(
+            &MachineAction::RetryUpdate {
+                machine_id: "m-studio".into(),
+            },
+            Ok(MachineOutcome::RetryUpdate(Box::new(DaemonUpdate {
+                update_id: Some("attempt-2".into()),
+                target_version: Some("0.5.2".into()),
+                download_percent: Some(40.0),
+                busy_thread: None,
+                status: "updating".into(),
+                message: "Downloading".into(),
+                current_version: "0.5.1".into(),
+                latest_version: Some("0.5.2".into()),
+            }))),
+        );
+        let studio = rest
+            .update_run
+            .iter()
+            .find(|row| row.machine_id == "m-studio")
+            .expect("studio row");
+        assert_eq!(studio.phase, UpdatePhase::Downloading);
+        assert_eq!(studio.progress, Some(40.0));
+        assert!(rest.update_has_run());
+        assert_eq!(rest.update_paint_rows().len(), 2);
+    }
+
+    #[test]
+    fn update_run_persists_and_restores_from_disk() {
+        let dir = std::env::temp_dir().join(format!("koko-rune-update-run-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let path = dir.join("machine-updates.json");
+        let mut rest = Rest::default();
+        rest.load_update_run_from(path.clone());
+        assert!(rest.update_run.is_empty());
+        rest.machines = vec![Machine {
+            id: "m-self".into(),
+            name: "Desk".into(),
+            detail: String::new(),
+            status: "Online".into(),
+            online: true,
+            local: true,
+            paused: false,
+            version: Some("0.5.1".into()),
+            update: None,
+            update_progress: true,
+        }];
+        assert!(rest.queue_machine(MachineAction::UpdateAll));
+        let mut reloaded = Rest::default();
+        reloaded.load_update_run_from(path);
+        assert_eq!(reloaded.update_run.len(), 1);
+        assert_eq!(
+            reloaded.update_run[0].phase,
+            crate::update_run::UpdatePhase::Checking
+        );
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -20508,6 +20875,8 @@ mod tests {
             local,
             paused: false,
             version: None,
+            update: None,
+            update_progress: false,
         };
         let mut rest = Rest {
             machines: vec![
@@ -22997,6 +23366,8 @@ mod tests {
             local,
             paused: false,
             version: None,
+            update: None,
+            update_progress: false,
         };
         let mut s = State::default();
         let mut tx = rune::Tx::default();

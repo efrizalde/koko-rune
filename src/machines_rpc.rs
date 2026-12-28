@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use crate::settings::On;
 
 /// One network member (`network.status` `members[]` subset).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MachineRow {
     /// Machine id (canonical: non-blank, unpadded).
     pub id: String,
@@ -47,6 +47,12 @@ pub struct MachineRow {
     /// Tailscale name (v1 `ts_name`): friendly-name source
     /// + card tooltip.
     pub ts_name: Option<String>,
+    /// Daemon update report (v1 `MachineCard.update`):
+    /// the update-run reconcile reads it on every fold.
+    pub update: Option<crate::update_run::DaemonUpdate>,
+    /// `update.progress.v1` in the member's features:
+    /// started updates stream phases, not one-shot.
+    pub update_progress: bool,
 }
 
 /// One machine found on the tailnet, not yet a member
@@ -76,7 +82,7 @@ pub struct TailscaleState {
 }
 
 /// Parsed `network.status` (also every mutation's answer).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NetworkStatus {
     /// The Koko network is on for this machine.
     pub enabled: bool,
@@ -323,6 +329,14 @@ pub enum MachineAction {
     /// (v1 `updateAllMachines`); answers
     /// `NetworkUpdateAllResult`, not a status.
     UpdateAll,
+    /// `daemon_update.run {}` on one machine (v1
+    /// `retryMachineUpdate`): the failed row's Retry,
+    /// routed to that machine's own connection (relay
+    /// for a member, local for this machine).
+    RetryUpdate {
+        /// Machine whose update retries.
+        machine_id: String,
+    },
     /// `network.doctor {machine_id: null}`: "Check the
     /// network" / Run check (v1 Machines > Your network);
     /// answers a `DoctorReport`, not a status.
@@ -401,6 +415,7 @@ impl MachineAction {
             Self::SetKeepReachable(_) => "network.keep_reachable.set",
             Self::SetFollowUpdates(_) => "network.follow_updates.set",
             Self::UpdateAll => "network.update_all",
+            Self::RetryUpdate { .. } => "daemon_update.run",
             Self::Doctor => "network.doctor",
             Self::OutboxList => "outbox.list",
             Self::OutboxRetry { .. } => "outbox.retry",
@@ -442,7 +457,10 @@ impl MachineAction {
                 json!({ "enabled": enabled })
             }
             Self::Doctor => json!({ "machine_id": null }),
-            Self::OutboxList | Self::ClipboardStatus | Self::UpdateAll => json!({}),
+            Self::OutboxList
+            | Self::ClipboardStatus
+            | Self::UpdateAll
+            | Self::RetryUpdate { .. } => json!({}),
             Self::OutboxRetry { id } | Self::OutboxCancel { id } => json!({ "id": id }),
             Self::SetClipboardAuto {
                 machine_id,
@@ -538,23 +556,8 @@ pub struct UpdateSkipped {
     pub reason: String,
 }
 
-/// One painted Updates row (v1 `updateResultRows` /
-/// pre-run fallback rows in Machines.tsx `Updates`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpdateRow {
-    /// Machine id.
-    pub machine_id: String,
-    /// Display name ("A machine" when unknown, v1).
-    pub name: String,
-    /// "Update started", the skip reason, or the pre-run
-    /// Offline / Ready to update / Check for updates.
-    pub text: String,
-    /// Current version, when reported.
-    pub version: Option<String>,
-}
-
 /// What a settled machines call carries back.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MachineOutcome {
     /// Fresh status (refresh and every mutation but ShowCode).
     Status(Box<NetworkStatus>),
@@ -591,9 +594,13 @@ pub enum MachineOutcome {
     /// `clipboard.get` answered: the source's text
     /// (empty = nothing to paste, v1).
     ClipboardText(String),
-    /// `network.update_all` answered; rows stay on the
-    /// Updates section until the next run (v1 `updated`).
+    /// `network.update_all` answered; accepted into the
+    /// update run (v1 `updateRuns.accept`).
     UpdateAll(Box<UpdateAllResult>),
+    /// `daemon_update.run` answered with that machine's
+    /// fresh report; reconciled into the run (v1
+    /// `retryMachineUpdate`).
+    RetryUpdate(Box<crate::update_run::DaemonUpdate>),
 }
 
 /// A host name as people say it (v1 `shortMachineName`,
@@ -904,66 +911,6 @@ pub fn is_behind(version: Option<&str>, latest: Option<&str>) -> bool {
     false
 }
 
-/// The line above the update rows (v1 `updateSummary`).
-pub fn update_summary(result: &UpdateAllResult) -> String {
-    let started = result.started.len();
-    if started == 0 {
-        return if result.skipped.is_empty() {
-            "No other machines to update.".to_owned()
-        } else {
-            "Nothing was updated.".to_owned()
-        };
-    }
-    let head = if started == 1 {
-        "Started 1 update".to_owned()
-    } else {
-        format!("Started {started} updates")
-    };
-    if result.skipped.is_empty() {
-        format!("{head}.")
-    } else {
-        format!("{head}, {} skipped.", result.skipped.len())
-    }
-}
-
-/// Result rows: started first, then skipped with reasons
-/// (v1 `updateResultRows`); names resolve against the
-/// current member list, unknown reads "A machine".
-pub fn update_result_rows(
-    result: &UpdateAllResult,
-    machines: &[(&str, &str, Option<&str>)],
-) -> Vec<UpdateRow> {
-    let lookup = |id: &str| {
-        machines
-            .iter()
-            .find(|(machine_id, _, _)| *machine_id == id)
-            .map(|(_, name, version)| ((*name).to_owned(), version.map(str::to_owned)))
-            .unwrap_or_else(|| ("A machine".to_owned(), None))
-    };
-    result
-        .started
-        .iter()
-        .map(|id| {
-            let (name, version) = lookup(id);
-            UpdateRow {
-                machine_id: id.clone(),
-                name,
-                text: "Update started".to_owned(),
-                version,
-            }
-        })
-        .chain(result.skipped.iter().map(|item| {
-            let (name, version) = lookup(&item.machine_id);
-            UpdateRow {
-                machine_id: item.machine_id.clone(),
-                name,
-                text: item.reason.clone(),
-                version,
-            }
-        }))
-        .collect()
-}
-
 /// Parses a `network.update_all` answer. No started/
 /// skipped lists is unreadable, not "nothing updated".
 pub fn parse_update_all(result: &Value) -> Result<MachineOutcome, String> {
@@ -1094,6 +1041,17 @@ pub fn parse_status(result: &Value) -> Result<NetworkStatus, String> {
                 (!v.is_empty()).then(|| v.to_owned())
             };
             let spec = spec_line(member, "Running Koko");
+            let update = member
+                .get("update")
+                .and_then(crate::update_run::parse_daemon_update);
+            let update_progress = member
+                .get("features")
+                .and_then(Value::as_array)
+                .is_some_and(|features| {
+                    features
+                        .iter()
+                        .any(|feature| feature.as_str() == Some("update.progress.v1"))
+                });
             Some(MachineRow {
                 name: if name.is_empty() && local {
                     "This computer".to_owned()
@@ -1113,6 +1071,8 @@ pub fn parse_status(result: &Value) -> Result<NetworkStatus, String> {
                 paused,
                 version,
                 ts_name,
+                update,
+                update_progress,
                 id,
             })
         })
@@ -1683,6 +1643,9 @@ pub fn parse_outcome(action: &MachineAction, result: &Value) -> Result<MachineOu
         MachineAction::ShowCode => parse_code(result),
         MachineAction::Doctor => parse_doctor(result),
         MachineAction::UpdateAll => parse_update_all(result),
+        MachineAction::RetryUpdate { .. } => crate::update_run::parse_daemon_update(result)
+            .map(|update| MachineOutcome::RetryUpdate(Box::new(update)))
+            .ok_or_else(|| "The daemon returned no update report.".to_owned()),
         MachineAction::OutboxList => parse_outbox(result),
         MachineAction::OutboxRetry { .. } | MachineAction::OutboxCancel { .. } => {
             parse_outbox_settled(result)
@@ -1961,7 +1924,7 @@ mod tests {
     /// Ported from v1 `sidebar/machineFilter.test.ts`
     /// (b482d8f): same projects/threads/machinesOf fixture.
     #[test]
-    fn update_all_wire_parse_rows_summary_and_friendly_names() {
+    fn update_all_wire_parse_and_friendly_names() {
         assert_eq!(MachineAction::UpdateAll.method(), "network.update_all");
         assert_eq!(MachineAction::UpdateAll.params(), json!({}));
         assert!(MachineAction::UpdateAll.is_mutation());
@@ -2031,23 +1994,54 @@ mod tests {
         };
         assert_eq!(result.started, ["m-vps"]);
         assert_eq!(result.skipped.len(), 1);
-        assert_eq!(update_summary(&result), "Started 1 update, 1 skipped.");
-        let names: Vec<(&str, &str, Option<&str>)> = status
-            .machines
-            .iter()
-            .map(|m| (m.id.as_str(), m.name.as_str(), m.version.as_deref()))
-            .collect();
-        let rows = update_result_rows(&result, &names);
-        assert_eq!(rows[0].name, "studio");
-        assert_eq!(rows[0].text, "Update started");
-        assert_eq!(rows[0].version.as_deref(), Some("0.4.6"));
-        assert_eq!(rows[1].name, "A machine");
-        assert_eq!(rows[1].text, "Offline");
-        assert_eq!(
-            update_summary(&UpdateAllResult::default()),
-            "No other machines to update."
-        );
         assert!(parse_outcome(&MachineAction::UpdateAll, &json!({})).is_err());
+        // Member update report + progress feature parse
+        // (v1 MachineCard.update/features); absent reads
+        // as no report, never an invented phase.
+        assert!(status.machines[0].update.is_none());
+        assert!(!status.machines[0].update_progress);
+        let status = parse_status(&json!({
+            "enabled": true,
+            "members": [{
+                "machine_id": "m-vps", "name": "studio",
+                "version": "0.4.6", "status": "online",
+                "features": ["update.progress.v1"],
+                "update": {
+                    "update_id": "attempt-1",
+                    "target_version": "0.5.0",
+                    "download_percent": 64,
+                    "status": "updating",
+                    "message": "Downloading",
+                    "current_version": "0.4.6",
+                    "latest_version": "0.5.0",
+                },
+            }],
+        }))
+        .unwrap();
+        assert!(status.machines[0].update_progress);
+        let update = status.machines[0].update.as_ref().expect("report");
+        assert_eq!(update.status, "updating");
+        assert_eq!(update.download_percent, Some(64.0));
+        // Retry wire: daemon_update.run {} on that machine;
+        // the answer is its fresh report, unreadable is an
+        // error, not a settled retry.
+        let retry = MachineAction::RetryUpdate {
+            machine_id: "m-vps".into(),
+        };
+        assert_eq!(retry.method(), "daemon_update.run");
+        assert_eq!(retry.params(), json!({}));
+        assert!(retry.is_mutation());
+        let outcome = parse_outcome(
+            &retry,
+            &json!({"status": "restarting", "message": "",
+                    "current_version": "0.4.6", "latest_version": "0.5.0"}),
+        )
+        .unwrap();
+        let MachineOutcome::RetryUpdate(report) = outcome else {
+            unreachable!("retry outcome");
+        };
+        assert_eq!(report.status, "restarting");
+        assert!(parse_outcome(&retry, &json!({})).is_err());
     }
 
     #[test]
