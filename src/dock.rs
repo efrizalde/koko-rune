@@ -998,6 +998,12 @@ pub struct Dock {
     pub artifacts_notice: Option<String>,
     artifacts_error: Option<String>,
     publish_busy: bool,
+    /// Source path the open file tab was previewed from
+    /// via an artifact Preview verb. Rune has no webview
+    /// substrate, so that preview is the inert HTML text
+    /// preview; the footer names the fallback and offers
+    /// the browser instead of faking v1's webview ticket.
+    artifact_preview: Option<String>,
     /// Selected thread is running or awaiting approval
     /// (v1 `thread.status`): an artifact publish check
     /// queues behind the turn instead of sending into it.
@@ -1182,6 +1188,7 @@ impl Default for Dock {
             artifacts_notice: None,
             artifacts_error: None,
             publish_busy: false,
+            artifact_preview: None,
             thread_busy: false,
             notes: Load::Idle,
             notes_history_since: None,
@@ -2075,6 +2082,7 @@ impl Dock {
         self.artifacts_notice = None;
         self.artifacts_error = None;
         self.publish_busy = false;
+        self.artifact_preview = None;
         self.thread_busy = false;
         self.notes = Load::Idle;
         // A compact editor is the old thread's note; a full
@@ -4840,6 +4848,34 @@ impl Dock {
             thread_id: self.thread_id.clone(),
             before_seq: Some(before),
         });
+    }
+
+    /// Artifact Preview (card verb / Preview file): v1
+    /// opens a webview ticket; Rune has no webview, so
+    /// this opens the inert HTML preview and records the
+    /// origin so its footer can say so and offer the
+    /// browser fallback (v1 `artifactFallback.ts` leg).
+    fn artifact_preview_open(&mut self, path: String) {
+        if self.seeded || path.trim().is_empty() {
+            return;
+        }
+        let path = path.trim().to_owned();
+        self.artifact_preview = Some(path.clone());
+        self.open_file(path);
+    }
+
+    /// Browser fallback for the artifact preview footer:
+    /// queue the source file's `file://` URL for the
+    /// external opener. No resolvable absolute path (no
+    /// local project root) queues nothing.
+    fn artifact_open_in_browser(&mut self) {
+        let Some(path) = self.artifact_preview.clone() else {
+            return;
+        };
+        if path != self.file_path {
+            return;
+        }
+        self.open_url_pending = artifact_browser_url(&self.project_path, &path);
     }
 
     fn artifact_publish(&mut self, path: String, url: Option<String>) {
@@ -11125,7 +11161,7 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
 fn file_preview_pane(dock: &Dock, kind: PreviewKind, source: &str, t: Tokens) -> El {
     match kind {
         PreviewKind::Table => table_preview(dock, source, t),
-        PreviewKind::Html => html_preview(source, t),
+        PreviewKind::Html => html_preview(dock, source, t),
         PreviewKind::Rtf => rtf_preview(source, t),
         PreviewKind::Svg => dock_empty(
             "dock-file-svg-preview",
@@ -11146,7 +11182,12 @@ fn preview_footer(key: &str, text: String, t: Tokens) -> El {
         .pl(12.0)
         .pr(12.0)
         .border_sides([0.6, 0.0, 0.0, 0.0], t.border_light())
-        .child(label(&text, 12.0, 400.0, t.dim(0.62)).truncate())
+        .child(
+            label(&text, 12.0, 400.0, t.dim(0.62))
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
 }
 
 /// CSV/TSV grid (v1 `TablePreview`): header sort toggle,
@@ -11426,7 +11467,7 @@ fn table_preview(dock: &Dock, source: &str, t: Tokens) -> El {
 }
 
 /// HTML report as inert blocks (v1 `HtmlPreview`).
-fn html_preview(source: &str, t: Tokens) -> El {
+fn html_preview(dock: &Dock, source: &str, t: Tokens) -> El {
     let parsed = match parse_html_preview(source) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -11518,7 +11559,19 @@ fn html_preview(source: &str, t: Tokens) -> El {
             HtmlBlock::Rule => el().key(key).h(1.0).w_full().fill(t.border_light()),
         });
     }
-    let footer = if parsed.truncated {
+    // Artifact origin: v1 previews in a webview; ours is
+    // static text, so name that and offer the browser
+    // (only when the source resolves to a local path).
+    let artifact = dock
+        .artifact_preview
+        .as_deref()
+        .is_some_and(|path| path == dock.file_path);
+    let browser = artifact
+        .then(|| artifact_browser_url(&dock.project_path, &dock.file_path))
+        .flatten();
+    let footer = if artifact {
+        "Static preview \u{2014} no webview here yet, so scripts don\u{2019}t run.".to_owned()
+    } else if parsed.truncated {
         format!(
             "Showing the first {} blocks. Scripts, links and images are off. \
              Switch to Source for the rest.",
@@ -11527,12 +11580,22 @@ fn html_preview(source: &str, t: Tokens) -> El {
     } else {
         "Read-only preview. Scripts, links and images are off.".to_owned()
     };
+    let mut footer_el = preview_footer("dock-file-html-footer", footer, t);
+    if browser.is_some() {
+        footer_el = footer_el.child(button(
+            "dock-artifact-open-browser",
+            "Open in browser",
+            t,
+            ButtonKind::Ghost,
+            |s: &mut State| s.dock.artifact_open_in_browser(),
+        ));
+    }
     col()
         .key("dock-file-html-preview")
         .grow(1.0)
         .min_h(0.0)
         .child(doc.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
-        .child(preview_footer("dock-file-html-footer", footer, t))
+        .child(footer_el)
 }
 
 /// RTF as inert styled paragraphs (v1 `RtfPreview`); runs
@@ -13606,6 +13669,25 @@ fn links_sort_menu(dock: &Dock, t: Tokens) -> El {
     menu.absolute(12.0, 72.0)
 }
 
+/// `file://` URL for an artifact source, for the
+/// browser fallback: absolute against the local project
+/// root, Windows separators/drive spelled as a URL.
+/// `None` when a relative path has no root to resolve
+/// against (remote/unknown project) — never guess one.
+fn artifact_browser_url(root: &str, path: &str) -> Option<String> {
+    let absolute = crate::copy_file::absolute_file(root, path)?;
+    let slashed = absolute.replace('\\', "/");
+    // `C:/...` needs the empty-host slash and a bare
+    // drive colon, which `file_uri` would escape.
+    let bytes = slashed.as_bytes();
+    if bytes.len() > 2 && bytes.get(1) == Some(&b':') && bytes.get(2) == Some(&b'/') {
+        let rest = crate::copy_file::file_uri(slashed.get(2..)?);
+        let drive = slashed.get(..1)?;
+        return Some(format!("file:///{drive}:{}", rest.get(7..)?));
+    }
+    Some(crate::copy_file::file_uri(&slashed))
+}
+
 // --- Artifacts ---------------------------------------------------
 
 struct Artifact {
@@ -13639,9 +13721,7 @@ fn artifact_card(
             t,
             ButtonKind::Secondary,
             move |s: &mut State| {
-                if !s.dock.seeded {
-                    s.dock.open_file(preview_path.clone());
-                }
+                s.dock.artifact_preview_open(preview_path.clone());
             },
         ));
     }
@@ -13841,10 +13921,8 @@ fn artifacts_pane(dock: &Dock, t: Tokens) -> El {
                             ButtonKind::Secondary
                         },
                         |s: &mut State| {
-                            let path = s.dock.artifact_path.text.trim().to_owned();
-                            if !s.dock.seeded && !path.is_empty() {
-                                s.dock.open_file(path);
-                            }
+                            let path = s.dock.artifact_path.text.clone();
+                            s.dock.artifact_preview_open(path);
                         },
                     ))
                     .child(
@@ -15299,6 +15377,40 @@ mod tests {
                 running: false,
             }]
         );
+    }
+
+    #[test]
+    fn artifact_preview_names_fallback_and_opens_browser() {
+        // No webview substrate: Preview records its origin
+        // (footer names the static fallback) and the
+        // browser verb queues the source `file://` URL.
+        let mut dock = live_dock();
+        dock.take_pending();
+        dock.artifact_preview_open("artifacts/my report#.html".into());
+        assert_eq!(dock.file_path, "artifacts/my report#.html");
+        assert!(dock.file_preview, "html opens in Preview");
+        dock.artifact_open_in_browser();
+        assert_eq!(
+            dock.open_url_pending.as_deref(),
+            Some("file:///work/app/artifacts/my%20report%23.html")
+        );
+        // A different open file is not the artifact: the
+        // fallback verb queues nothing for it.
+        dock.open_url_pending = None;
+        dock.open_file("src/main.rs".into());
+        dock.artifact_open_in_browser();
+        assert_eq!(dock.open_url_pending, None);
+        // URL spelling: Windows drive, absolute passthrough,
+        // relative with no root refused.
+        assert_eq!(
+            artifact_browser_url(r"C:\work\app", r"artifacts\a b.html").as_deref(),
+            Some("file:///C:/work/app/artifacts/a%20b.html")
+        );
+        assert_eq!(
+            artifact_browser_url("", "/tmp/a.html").as_deref(),
+            Some("file:///tmp/a.html")
+        );
+        assert_eq!(artifact_browser_url("", "artifacts/a.html"), None);
     }
 
     const COMMENT_PATCH: &str = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,4 +1,4 @@\n const a = 1\n-const b = 2\n+const b = 3\n const c = 4\n const d = 5\n";
