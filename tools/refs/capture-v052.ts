@@ -109,7 +109,11 @@ const count = (app: App, testId: string) => app.getByTestId(testId).count()
 /** Dismiss the fresh-config Machines intro; fail on error toast. */
 async function cleanFrame(app: App, theme: string) {
   await sleep(1000)
-  if ((await count(app, 'network-intro')) > 0) {
+  // One click sometimes misses while the intro animates in
+  // (refs-v052 52405897995: intro still up at timeout);
+  // retry until it is actually gone.
+  for (let i = 0; i < 8; i++) {
+    if ((await count(app, 'network-intro')) === 0) break
     await app.getByTestId('network-intro-later').click().catch(() => {})
     await sleep(1000)
   }
