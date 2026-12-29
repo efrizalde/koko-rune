@@ -349,6 +349,9 @@ pub struct ThreadRow {
     /// Person's own labels (wire `tags`, #307), normalized
     /// like v1 `normalizeThreadTags`.
     pub tags: Vec<String>,
+    /// Latest turn recap (wire `recap`, #178); the
+    /// sidebar cue/peek read it.
+    pub recap: Option<crate::protocol::TurnRecap>,
 }
 
 /// v1 `normalizeThreadTags` (#307): trimmed, inner
@@ -2243,6 +2246,7 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         .get("members")
                         .and_then(Value::as_array)
                         .is_some_and(|members| !members.is_empty()),
+                    recap: crate::protocol::TurnRecap::parse_thread(row),
                     tags: normalize_tags(
                         row.get("tags")
                             .and_then(Value::as_array)

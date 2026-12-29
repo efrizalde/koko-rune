@@ -121,6 +121,7 @@ mod storage_rpc;
 mod syntax_palette;
 mod terminal;
 mod theme;
+mod thread_cue;
 mod transcript;
 mod update_run;
 mod whats_new;
@@ -630,7 +631,14 @@ glyphs! {
     ANTENNA = r#"<path d="M7.5 21.5 L12 9.5 L16.5 21.5 M9 17.5 H15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M13.25 7.5 A1.25 1.25 0 1 1 10.75 7.5 A1.25 1.25 0 1 1 13.25 7.5 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.54 5.5 A4 4 0 0 0 8.54 9.5 M15.46 5.5 A4 4 0 0 1 15.46 9.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M5.5 3.75 A7.5 7.5 0 0 0 5.5 11.25 M18.5 3.75 A7.5 7.5 0 0 1 18.5 11.25" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
     CHAT_PLUS = r#"<path d="M3 21 V5.5 A2 2 0 0 1 5 3.5 H19 A2 2 0 0 1 21 5.5 V15.5 A2 2 0 0 1 19 17.5 H6.5 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 7 V14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M8.5 10.5 H15.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
     ALERT = r#"<path d="M7.76 3.51 A1.75 1.75 0 0 1 9 3 L15 3 A1.75 1.75 0 0 1 16.24 3.51 L20.49 7.76 A1.75 1.75 0 0 1 21 9 L21 15 A1.75 1.75 0 0 1 20.49 16.24 L16.24 20.49 A1.75 1.75 0 0 1 15 21 L9 21 A1.75 1.75 0 0 1 7.76 20.49 L3.51 16.24 A1.75 1.75 0 0 1 3 15 L3 9 A1.75 1.75 0 0 1 3.51 7.76 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 9 L15 15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M15 9 L9 15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
-    PLUS_CIRCLE = r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 8v8M8 12h8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
+    // v1 fcd3d08 `WorkingGlyph`: a sparkle inside a
+    // ring (14 box: ring r5.75 stroke 1.5, star
+    // scaled 2/3), here in the 24 box. The loading
+    // wave survives only in subagent hover previews,
+    // a surface Rune does not paint yet; the breathe
+    // paint loop has no Rune seam, so it rests lit
+    // like v1 under Reduce Motion.
+    WORKING = r#"<circle cx="12" cy="12" r="9.86" fill="none" stroke="currentColor" stroke-width="2.57"/><path d="M12 5.14C13.03 9.94 14.57 11.49 18.86 12C14.57 12.51 13.03 14.06 12 18.86C10.97 14.06 9.43 12.51 5.14 12C9.43 11.49 10.97 9.94 12 5.14Z" fill="currentColor"/>"#;
     DOTS = r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#;
     SWAP = r#"<path d="M4 12h16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M10 7 4 12l6 5M14 7l6 5-6 5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SPINNER = r#"<path d="M12 3a9 9 0 1 0 9 9" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#;
@@ -859,6 +867,10 @@ struct Thread {
     /// Person's own labels (wire `tags`, #307); the
     /// sidebar Tag filter reads them. Empty for seed rows.
     tags: Vec<String>,
+    /// Latest turn recap (wire `recap`, #178); the
+    /// sidebar cue/peek read it. `None` for seed rows
+    /// and older daemons.
+    recap: Option<protocol::TurnRecap>,
 }
 
 impl Thread {
@@ -954,6 +966,7 @@ impl From<&SeedThread> for Thread {
             pinned: seed.status == Status::Pinned,
             group_members: false,
             tags: Vec::new(),
+            recap: None,
         }
     }
 }
@@ -6270,6 +6283,7 @@ impl State {
                 pinned: t.pinned,
                 group_members: t.group_members,
                 tags: t.tags.clone(),
+                recap: t.recap.clone(),
             }
         };
         // Pal-owned threads stay out of the ordinary
@@ -7652,17 +7666,12 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         _ if th.problem.is_some() && !matches!(th.status, Status::Pending | Status::Running) => {
             icon(&ALERT, 13.0).color(t.red)
         }
-        Status::Pending => row()
-            .items_center()
-            .gap(4.0)
-            .mt(-2.0)
-            .ml(2.0)
-            // v1 badge Label size 10 (rows.tsx); 12
-            // painted 44px wide vs ref 36 (6b5042c).
-            .child(label("Pending", 10.0, 500.0, amber))
-            .child(icon(&HOURGLASS, 13.0).color(amber)),
+        // The pending words ride the cue label after
+        // the title now (v1 threadRowCue); the glyph
+        // alone stays trailing.
+        Status::Pending => icon(&HOURGLASS, 13.0).color(amber),
         Status::Running => {
-            icon(&PLUS_CIRCLE, 15.0).color(hue(if t.dark { 0x006A_A7F4 } else { 0x0027_6ED2 }))
+            icon(&WORKING, 14.0).color(hue(if t.dark { 0x006A_A7F4 } else { 0x0027_6ED2 }))
         }
         Status::Failed => icon(&ALERT, 13.0).color(t.red),
         Status::Pinned | Status::Idle if th.unread => {
@@ -7673,6 +7682,27 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         Status::Idle => el().size(0.0, 0.0),
     };
     let hovered = s.projects_ui.hover_thread == Some(idx);
+    // Micro-token cue (v1 `rowAttentionCue`): one quiet
+    // status word after the title; narrow sidebar, so
+    // extras hide while a cue paints (v1
+    // `showProjectLineExtras` = wide || !cue).
+    let cue = thread_cue::cue_for_thread(th, daemon::now_unix());
+    let mentions = thread_cue::mention_count(s, th);
+    let peek_eligible = thread_cue::should_show_peek(thread_cue::PeekFacts {
+        title: if th.title.is_empty() {
+            "Untitled"
+        } else {
+            &th.title
+        },
+        swapped: false,
+        has_full_status: cue.is_some() || th.problem.is_some(),
+        has_worktree: th.worktree_branch.is_some(),
+        has_machine: remote_machine_name(s, th).is_some(),
+        has_draft: th.has_draft(live_draft(s, idx)),
+        tag_count: th.tags.len(),
+        has_compare: th.compare_label.is_some(),
+        mention_count: mentions,
+    });
     let mut row_ = row()
         .key(format!("thread-{idx}"))
         // An offline machine's cached rows dim whole
@@ -7685,6 +7715,17 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             let mut parts = vec![th.title.clone()];
             if let Some(compare) = &th.compare_label {
                 parts.push(compare.clone());
+            }
+            if let Some(cue) = &cue
+                && cue.kind == thread_cue::CueKind::Recap
+            {
+                parts.push(cue.full.clone());
+            }
+            if mentions > 0 {
+                parts.push(format!(
+                    "{mentions} mention{} of you",
+                    if mentions == 1 { "" } else { "s" }
+                ));
             }
             if let Some(words) = thread_status_label(
                 th.status,
@@ -7722,13 +7763,34 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         })
         .hover(t.wash(0.037))
         .press_fill(t.wash(0.06))
-        .on_press(move |s: &mut State| s.select_thread(idx))
-        .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut Tx| {
+        .on_press(move |s: &mut State| {
+            // Double-click begins inline rename (v1
+            // rows.tsx `clickCount === 2`); the first
+            // press already opened the thread.
+            let (rename, last) = thread_cue::press_is_double(
+                s.projects_ui.last_row_press,
+                idx,
+                thread_cue::now_ms(),
+            );
+            s.projects_ui.last_row_press = last;
+            if rename {
+                rest::start_rename_at(s, idx);
+            } else {
+                s.select_thread(idx);
+            }
+        })
+        .on_hover_change(move |s: &mut State, hovered: bool, tx: &mut Tx| {
             if hovered {
                 s.projects_ui.hover_thread = Some(idx);
             } else if s.projects_ui.hover_thread == Some(idx) {
                 s.projects_ui.hover_thread = None;
             }
+            if thread_cue::peek_hover(s, idx, None, peek_eligible, hovered, thread_cue::now_ms()) {
+                tx.request_poll();
+            }
+        })
+        .on_pointer_move_local(move |s: &mut State, e: rune::PointerEvent, _tx: &mut Tx| {
+            thread_cue::peek_anchor(s, idx, e);
         })
         // v1 thread context menu at the pointer; the
         // row is not selected first.
@@ -7762,32 +7824,43 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             .shrink()
             .truncate(),
         );
-    // Comparison label after the title, never truncated:
-    // it tells same-title runs apart (v1 #1888, 11px
-    // secondary; v1's fixed digit cells are owed).
-    if let Some(compare) = &th.compare_label {
-        row_ = row_
-            .child(label(compare, 11.0, 400.0, t.dim(0.52)).key(format!("compare-label-{idx}")));
+    // Extras (draft, mentions, tags, worktree, machine)
+    // paint only with no cue at this width (v1
+    // `showProjectLineExtras`); the cue label itself
+    // sits after them in v1 order.
+    if cue.is_none() {
+        if th.has_draft(live_draft(s, idx)) {
+            row_ = row_.child(draft_marker(MarkerSide::Top, t));
+        }
+        if mentions > 0 {
+            row_ = row_.child(thread_cue::mention_hint(idx, mentions, t));
+        }
+        // v1 TagChips after the draft marker (#307).
+        if let Some(chips) = projects::tag_chips(idx, th, s, t) {
+            row_ = row_.child(chips);
+        }
     }
-    // Projects view markers stay on the top line
-    // (fc51519): draft pencil after the title, worktree
-    // fork before the trailing status glyph.
-    if th.has_draft(live_draft(s, idx)) {
-        row_ = row_.child(draft_marker(MarkerSide::Top, t));
+    if let Some(cue) = &cue {
+        row_ = row_.child(if cue.kind == thread_cue::CueKind::Compare {
+            // Comparison label, never truncated: it tells
+            // same-title runs apart (v1 #1888, 11px
+            // secondary; fixed digit cells still owed).
+            label(&cue.text, 11.0, 400.0, t.dim(0.52)).key(format!("compare-label-{idx}"))
+        } else {
+            thread_cue::cue_label(idx, cue, t, t.dim(0.52))
+        });
     }
-    // v1 TagChips after the draft marker (#307).
-    if let Some(chips) = projects::tag_chips(idx, th, s, t) {
-        row_ = row_.child(chips);
-    }
-    if let Some(branch) = &th.worktree_branch {
-        row_ = row_.child(worktree_marker(branch, MarkerSide::Top, t));
-    }
-    // Machine glyph on other machines' rows (v1
-    // rows.tsx `MachineBadge` after the worktree
-    // marker): seeded/local rows carry no machine, so
-    // seeded scenes are unchanged.
-    if let Some(badge) = machine_badge(s, th, t) {
-        row_ = row_.child(badge);
+    if cue.is_none() {
+        if let Some(branch) = &th.worktree_branch {
+            row_ = row_.child(worktree_marker(branch, MarkerSide::Top, t));
+        }
+        // Machine glyph on other machines' rows (v1
+        // rows.tsx `MachineBadge` after the worktree
+        // marker): seeded/local rows carry no machine,
+        // so seeded scenes are unchanged.
+        if let Some(badge) = machine_badge(s, th, t) {
+            row_ = row_.child(badge);
+        }
     }
     if hovered {
         // v1 reveal: the resting glyph swaps for pin +
@@ -19561,6 +19634,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(menu) = bell_menu(s, t) {
         root = root.child(menu);
     }
+    // ThreadPeek hover popover (v1 `ThreadPeek`):
+    // above the sidebar, below modal overlays.
+    if let Some(peek) = thread_cue::overlay(s, t) {
+        root = root.child(peek);
+    }
     if let Some(overlay) = wt_merge_overlay(s, t) {
         root = root.child(overlay);
     }
@@ -20165,6 +20243,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if apply_clipboard_paste(s) {
         return true;
     }
+    // ThreadPeek dwell (v1 360ms hover): open when it
+    // elapses, keep polling while it is pending.
+    let peek_changed = thread_cue::tick_peek(s, thread_cue::now_ms());
+    if thread_cue::peek_pending(s) {
+        tx.request_poll();
+    }
     // OS-notification clicks (src/notify.rs): a followed
     // pull opens the dock PRs pane (v1 openFollowed).
     let mut clicks_changed = false;
@@ -20320,7 +20404,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     } else {
         dock::Link::Offline
     };
-    let mut changed = clicks_changed;
+    let mut changed = clicks_changed || peek_changed;
     changed |= s.dock.set_context(
         &thread_id,
         &project_id,
@@ -21715,6 +21799,7 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             pinned: false,
             group_members: false,
             tags: Vec::new(),
+            recap: None,
         })
         .collect();
 }
@@ -25798,6 +25883,7 @@ mod tests {
                     last_seq: 0,
                     group_members: false,
                     tags: Vec::new(),
+                    recap: None,
                 },
                 daemon::ThreadRow {
                     id: "t2".to_owned(),
@@ -25836,6 +25922,7 @@ mod tests {
                     last_seq: 0,
                     group_members: false,
                     tags: Vec::new(),
+                    recap: None,
                 },
                 daemon::ThreadRow {
                     id: "t3".to_owned(),
@@ -25874,6 +25961,7 @@ mod tests {
                     last_seq: 0,
                     group_members: false,
                     tags: Vec::new(),
+                    recap: None,
                 },
             ],
             archived_projects: vec!["p1".to_owned()],
@@ -26033,6 +26121,7 @@ mod tests {
             last_seq: 0,
             group_members: false,
             tags: Vec::new(),
+            recap: None,
         };
         s.apply(lists(true, vec![row("t1"), row("t2")]));
         s.projects[0].threads[1].draft = "keep me".to_owned();
@@ -26115,6 +26204,7 @@ mod tests {
             last_seq: 0,
             group_members: false,
             tags: Vec::new(),
+            recap: None,
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: vec![project("p-local", "root-1")],
@@ -26240,6 +26330,7 @@ mod tests {
             last_seq: 0,
             group_members: false,
             tags: Vec::new(),
+            recap: None,
         };
         let child = |id: &str, running: bool| {
             let mut row = thread(id, "p-there");
@@ -26403,6 +26494,7 @@ mod tests {
             last_seq: 0,
             group_members: false,
             tags: Vec::new(),
+            recap: None,
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: Vec::new(),
@@ -27747,6 +27839,59 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("pals-header").is_some(), "Pals section paints");
         assert!(rt.find("project-block-0").is_some());
+    }
+
+    #[test]
+    fn double_press_thread_row_begins_rename_and_cue_peek_paint() {
+        // v1 rows.tsx double-click rename + threadRowCue
+        // cue + ThreadPeek (fcd3d08): first press opens,
+        // second inside the window opens the inline
+        // rename seeded with the title; a pending row
+        // paints its cue; an open peek paints its card.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State::default();
+        state.projects[0].threads[0].status = Status::Pending;
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("thread-cue-0").is_some(), "pending cue paints");
+        let (x, y) = rt.find("thread-1").expect("row target");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+        assert_eq!(rt.state.selected, 1, "first press opens");
+        assert!(rt.state.rest.rename_thread.is_none());
+        let (x, y) = rt.find("thread-1").expect("row still paints");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        assert_eq!(rt.state.rest.rename_thread, Some(1), "double press renames");
+        assert_eq!(
+            rt.state.rest.rename_input.text,
+            rt.state.projects[0].threads[1].title
+        );
+        assert!(
+            rt.find("thread-rename-input").is_some(),
+            "rename field paints"
+        );
+        // Peek: dwell elapsed + open paints the card for
+        // the long-title row; leaving hover hides it.
+        rt.state.rest.rename_thread = None;
+        rt.state.projects_ui.hover_thread = Some(1);
+        rt.state.projects_ui.peek = Some(thread_cue::Peek {
+            idx: 1,
+            project: None,
+            anchor: (308.0, 200.0),
+            since_ms: 0,
+            open: true,
+        });
+        rt.frame(1.5);
+        assert!(rt.find("thread-peek-1").is_some(), "peek card paints");
+        rt.state.projects_ui.hover_thread = None;
+        rt.frame(2.0);
+        assert!(rt.find("thread-peek-1").is_none(), "peek hides off hover");
     }
 
     #[test]

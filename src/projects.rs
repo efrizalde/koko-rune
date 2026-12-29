@@ -29,7 +29,7 @@ pub(crate) use overlay::{FOLDER_PLUS, TAG};
 use rune::{Color, El, TextEdit, col, el, icon, row};
 
 use crate::{
-    ALERT, ARCHIVE, CHEV_D, CHEV_R, HOURGLASS, MAIL, MARK, PIN, PLUS_CIRCLE, State, Status, Tokens,
+    ALERT, ARCHIVE, CHEV_D, CHEV_R, HOURGLASS, MAIL, MARK, PIN, State, Status, Tokens, WORKING,
     hue, label,
 };
 
@@ -409,6 +409,16 @@ pub struct Ui {
     /// `useHover`): its resting glyph swaps for the
     /// pin + archive/settle/wake actions.
     pub hover_thread: Option<usize>,
+    /// ThreadPeek hover state (v1 `ThreadPeek` dwell):
+    /// the row, its anchor, and whether it opened.
+    pub peek: Option<crate::thread_cue::Peek>,
+    /// When the last peek closed (ms); gliding to an
+    /// adjacent row inside the skip window opens the
+    /// next peek at once (v1 `TOOLTIP_SKIP_MS`).
+    pub peek_closed_at_ms: Option<u64>,
+    /// Last thread-row press (flat index, ms) for the
+    /// double-click rename entry (v1 `clickCount === 2`).
+    pub last_row_press: Option<(usize, u64)>,
     /// Activity sections folded shut (v1 nav
     /// `activityCollapsed`), persisted in sidebar
     /// prefs; Settled is the inverse flag below,
@@ -1628,6 +1638,16 @@ pub fn hover_second(th: &crate::Thread, form: RowForm) -> HoverSecond {
     }
 }
 
+/// Activity trailing reserve (v1 fcd3d08 rows.tsx
+/// `trailingPad`): 40px for the time, right inset and
+/// title gap, plus 20 for the optional glyph, never
+/// less than the hover actions' own width
+/// (`actionInset`: right 2 + 24px buttons + gap 4).
+pub fn activity_trailing_reserve(has_glyph_or_pinned: bool, second_action: bool) -> f32 {
+    let actions = 2.0 + if second_action { 48.0 } else { 24.0 } + 4.0;
+    actions.max(if has_glyph_or_pinned { 60.0 } else { 40.0 })
+}
+
 fn hover_button(
     key: String,
     glyph: &'static rune::Icon,
@@ -1742,7 +1762,7 @@ fn status_glyph_el(glyph: StatusGlyph, t: Tokens) -> El {
     let (art, words) = match glyph {
         StatusGlyph::Pending => (icon(&HOURGLASS, 13.0).color(amber), "Pending approval"),
         StatusGlyph::Working => (
-            icon(&PLUS_CIRCLE, 15.0).color(hue(if t.dark { 0x006A_A7F4 } else { 0x0027_6ED2 })),
+            icon(&WORKING, 14.0).color(hue(if t.dark { 0x006A_A7F4 } else { 0x0027_6ED2 })),
             "Working",
         ),
         StatusGlyph::Failed => (icon(&ALERT, 13.0).color(t.red), "Failed"),
@@ -1769,15 +1789,87 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
     let settled_ink = t.dim(if t.dark { 0.57 } else { 0.64 });
     let when = crate::rest::relative_when(&th.updated_at, now_secs());
     let machine_name = crate::remote_machine_name(s, th);
-    let mut bottom = row().items_center().gap(4.0).child(
-        // v1 project line paints ink(0.88), not the
-        // secondary ink the time/machine wear.
-        label(project, 12.0, 400.0, t.dim(0.88))
+    // Micro-token cue (v1 `rowAttentionCue` +
+    // `activitySubtitleMode`): narrow sidebar, so Line 2
+    // is the cue at rest and cross-reveals the project
+    // line on hover.
+    let cue = crate::thread_cue::cue_for_thread(th, now_secs());
+    let mentions = crate::thread_cue::mention_count(s, th);
+    let hovered = s.projects_ui.hover_thread == Some(idx);
+    let renaming = s.rest.rename_thread == Some(idx);
+    let mode =
+        crate::thread_cue::activity_subtitle_mode(cue.is_some(), hovered && !renaming, false);
+    let secondary = if dim { settled_ink } else { t.dim(0.52) };
+    let peek_eligible = crate::thread_cue::should_show_peek(crate::thread_cue::PeekFacts {
+        title: if th.title.is_empty() {
+            "Untitled"
+        } else {
+            &th.title
+        },
+        swapped: cue.is_some(),
+        has_full_status: cue.is_some() || th.problem.is_some(),
+        has_worktree: th.worktree_branch.is_some(),
+        has_machine: machine_name.is_some(),
+        has_draft: th.has_draft(crate::live_draft(s, idx)),
+        tag_count: th.tags.len(),
+        has_compare: th.compare_label.is_some(),
+        mention_count: mentions,
+    });
+    let mut bottom = if mode == crate::thread_cue::SubtitleMode::Cue
+        && let Some(cue) = &cue
+    {
+        let mut line = row().items_center().gap(4.0).child(
+            label(
+                &cue.text,
+                12.0,
+                if cue.tone == crate::thread_cue::CueTone::Warning {
+                    500.0
+                } else {
+                    400.0
+                },
+                crate::thread_cue::cue_ink(cue.tone, t, secondary),
+            )
+            .key(format!("thread-cue-{idx}"))
+            .label(cue.full.clone())
             .grow(1.0)
             .shrink()
             .truncate(),
-    );
-    if let Some(name) = &machine_name {
+        );
+        if mentions > 0 {
+            line = line.child(crate::thread_cue::mention_hint(idx, mentions, t));
+        }
+        if cue.kind != crate::thread_cue::CueKind::Recap
+            && let Some(chips) = tag_chips(idx, th, s, t)
+        {
+            line = line.child(chips);
+        }
+        if th.has_draft(crate::live_draft(s, idx)) {
+            line = line.child(crate::draft_marker(crate::MarkerSide::Right, t));
+        }
+        if let Some(branch) = &th.worktree_branch {
+            line = line.child(crate::worktree_marker(branch, crate::MarkerSide::Right, t));
+        }
+        line
+    } else {
+        let mut line = row().items_center().gap(4.0).child(
+            // v1 project line paints ink(0.88), not the
+            // secondary ink the time/machine wear.
+            label(project, 12.0, 400.0, t.dim(0.88))
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        );
+        if let Some(chips) = tag_chips(idx, th, s, t) {
+            line = line.child(chips);
+        }
+        if mentions > 0 {
+            line = line.child(crate::thread_cue::mention_hint(idx, mentions, t));
+        }
+        line
+    };
+    if mode != crate::thread_cue::SubtitleMode::Cue
+        && let Some(name) = &machine_name
+    {
         // v1: h18, gap 4, max-width 80, server 14 +
         // name 12/500 secondary truncated, tooltip and
         // label "Remote machine: {name}" on the right.
@@ -1797,13 +1889,29 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
                 .child(label(name, 12.0, 500.0, t.dim(0.52)).shrink().truncate()),
         );
     }
-    if th.has_draft(crate::live_draft(s, idx)) {
+    if mode != crate::thread_cue::SubtitleMode::Cue && th.has_draft(crate::live_draft(s, idx)) {
         bottom = bottom.child(crate::draft_marker(crate::MarkerSide::Right, t));
     }
-    if let Some(branch) = &th.worktree_branch {
+    if mode != crate::thread_cue::SubtitleMode::Cue
+        && let Some(branch) = &th.worktree_branch
+    {
         bottom = bottom.child(crate::worktree_marker(branch, crate::MarkerSide::Right, t));
     }
-    let mut top = row().items_center().gap(4.0).child(
+    let mut top = row().items_center().gap(4.0).child(if renaming {
+        // Inline rename on the title line (v1 same row
+        // component in both views; double-click entry).
+        rune::text_input(&s.rest.rename_input, crate::font(14.0, 400.0))
+            .single_line()
+            .key("thread-rename-input")
+            .label("Thread name")
+            .color(t.text)
+            .placeholder("Thread name", t.dim(0.4))
+            .on_edit(|s: &mut State| &mut s.rest.rename_input)
+            .on_submit(|s: &mut State, _: &mut rune::Tx| crate::rest::commit_rename(s))
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+    } else {
         label(
             &th.title,
             14.0,
@@ -1818,22 +1926,21 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
         )
         .grow(1.0)
         .shrink()
-        .truncate(),
-    );
-    // Comparison label on the title line, as in the
-    // Projects view (v1 #1888 labels both views).
-    if let Some(compare) = &th.compare_label {
-        top =
-            top.child(label(compare, 11.0, 400.0, t.dim(0.52)).key(format!("compare-label-{idx}")));
-    }
-    if let Some(chips) = tag_chips(idx, th, s, t) {
-        top = top.child(chips);
-    }
+        .truncate()
+    });
     // Hover swaps the resting time + status glyph
     // for the reveal cluster (v1: both paint only
-    // when not revealed, gap 5, glyph box 15).
-    if s.projects_ui.hover_thread == Some(idx) {
-        top = top.child(hover_actions(idx, th, RowForm::Activity, t));
+    // when not revealed, gap 5, glyph box 15). Both
+    // sit in the fixed trailing reserve (v1 fcd3d08
+    // `trailingPad`) so the title truncates clear of
+    // the time and hovering never squeezes it; the
+    // row's own pr(8) is part of the reserve.
+    let reserve = activity_trailing_reserve(
+        status_glyph(th).is_some() || is_pinned(th),
+        hover_second(th, RowForm::Activity) != HoverSecond::None,
+    ) - 8.0;
+    let trailing = if hovered && !renaming {
+        hover_actions(idx, th, RowForm::Activity, t)
     } else {
         let mut resting = row().items_center().gap(5.0);
         if !when.is_empty() {
@@ -1847,8 +1954,16 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
         if let Some(glyph) = status_glyph(th) {
             resting = resting.child(status_glyph_el(glyph, t));
         }
-        top = top.child(resting);
-    }
+        resting
+    };
+    top = top.child(
+        row()
+            .key(format!("activity-trailing-{idx}"))
+            .w(reserve)
+            .items_center()
+            .justify_end()
+            .child(trailing),
+    );
     row()
         .key(format!("thread-{idx}"))
         // An offline machine's cached rows dim whole
@@ -1882,14 +1997,46 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
         })
         .hover(t.wash(0.037))
         .press_fill(t.wash(0.06))
-        .on_press(move |s: &mut State| s.select_thread(idx))
-        .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
-            if hovered {
-                s.projects_ui.hover_thread = Some(idx);
-            } else if s.projects_ui.hover_thread == Some(idx) {
-                s.projects_ui.hover_thread = None;
+        .on_press(move |s: &mut State| {
+            // Double-click begins inline rename (v1
+            // rows.tsx `clickCount === 2`).
+            let (rename, last) = crate::thread_cue::press_is_double(
+                s.projects_ui.last_row_press,
+                idx,
+                crate::thread_cue::now_ms(),
+            );
+            s.projects_ui.last_row_press = last;
+            if rename {
+                crate::rest::start_rename_at(s, idx);
+            } else {
+                s.select_thread(idx);
             }
         })
+        .on_hover_change({
+            let project = project.to_owned();
+            move |s: &mut State, hovered: bool, tx: &mut rune::Tx| {
+                if hovered {
+                    s.projects_ui.hover_thread = Some(idx);
+                } else if s.projects_ui.hover_thread == Some(idx) {
+                    s.projects_ui.hover_thread = None;
+                }
+                if crate::thread_cue::peek_hover(
+                    s,
+                    idx,
+                    Some(project.clone()),
+                    peek_eligible,
+                    hovered,
+                    crate::thread_cue::now_ms(),
+                ) {
+                    tx.request_poll();
+                }
+            }
+        })
+        .on_pointer_move_local(
+            move |s: &mut State, e: rune::PointerEvent, _tx: &mut rune::Tx| {
+                crate::thread_cue::peek_anchor(s, idx, e);
+            },
+        )
         .on_secondary_press_local(
             move |s: &mut State, e: rune::PointerEvent, _tx: &mut rune::Tx| {
                 crate::rest::open_thread_menu(s, idx, e.window_x, e.window_y);
@@ -2191,6 +2338,16 @@ pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_trailing_reserve_matches_v1_fcd3d08() {
+        // Time alone 40, time + glyph 60; two hover
+        // actions (54) never shrink either reserve.
+        assert_eq!(activity_trailing_reserve(false, false), 40.0);
+        assert_eq!(activity_trailing_reserve(false, true), 54.0);
+        assert_eq!(activity_trailing_reserve(true, false), 60.0);
+        assert_eq!(activity_trailing_reserve(true, true), 60.0);
+    }
 
     #[test]
     fn hover_second_matches_v1_reveal() {
