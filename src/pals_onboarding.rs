@@ -215,6 +215,7 @@ impl Form {
             tasks: self.tasks,
             automations: self.automations,
             own_skills: self.own_skills,
+            browser: true,
             model: self.model.clone(),
         }
     }

@@ -316,6 +316,7 @@ pub fn create_params(form: &CreateForm) -> CreatePal {
             tasks: true,
             automations: true,
             own_skills: true,
+            browser: true,
             model: form.model.clone(),
         }),
         draft_id: form.generated.as_ref().map(|draft| draft.draft_id.clone()),

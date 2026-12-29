@@ -4075,6 +4075,19 @@ fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
                             On::Yes,
                             |c| c.own_skills = !c.own_skills,
                             t,
+                        ))
+                        .child(switch_row(
+                            "pal-capability-browser",
+                            "Browser",
+                            if crate::settings::browser_use_doc(s.settings.doc.as_ref()).enabled {
+                                "Can open sites in a private browser you can watch."
+                            } else {
+                                "Can open sites in a private browser, once Browser use is on in Settings."
+                            },
+                            caps.browser.into(),
+                            On::Yes,
+                            |c| c.browser = !c.browser,
+                            t,
                         )),
                     t,
                 ))
@@ -4397,7 +4410,7 @@ mod tests {
                 "pal_id": "riri", "expected_version": 3, "soul": "be blunt",
                 "capabilities": {
                     "memory": false, "tasks": true, "automations": true,
-                    "own_skills": true, "model": {}
+                    "own_skills": true, "browser": true, "model": {}
                 }
             })
         );

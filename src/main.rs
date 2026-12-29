@@ -2715,7 +2715,7 @@ fn deliver_agent(s: &mut State, delivery: agent_toasts::Delivery) {
 }
 
 /// Open a thread by daemon id (toast action / OS click).
-fn open_thread_by_id(s: &mut State, thread_id: &str) {
+pub(crate) fn open_thread_by_id(s: &mut State, thread_id: &str) {
     if let Some((idx, _, _)) = known_thread(s, thread_id) {
         s.select_thread(idx);
         if s.toasts.viewed(thread_id) {
@@ -3069,6 +3069,15 @@ fn pals_detail_action(s: &mut State, action: pals_detail::Action) {
             s.settings.tab = settings::COMPUTER_TAB;
             if s.client.is_some() {
                 s.settings.queue_call(settings::Call::ComputerStatus);
+            }
+        }
+        pals_detail::Action::BrowserSettings => {
+            s.record_nav();
+            s.settings.schedules_open = false;
+            s.settings.open = true;
+            s.settings.tab = settings::BROWSER_TAB;
+            if s.client.is_some() {
+                s.settings.queue_call(settings::Call::BrowserStatus);
             }
         }
         pals_detail::Action::JumpPin { thread_id, seq } => {
@@ -21004,9 +21013,15 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     }),
                     _ => None,
                 },
-                settings::Out::Respond { id, decision } => {
-                    Some(daemon::Command::RespondApproval { id, decision })
-                }
+                settings::Out::Respond {
+                    id,
+                    decision,
+                    response,
+                } => Some(daemon::Command::RespondApproval {
+                    id,
+                    decision,
+                    response,
+                }),
                 settings::Out::Interrupt { thread_id } => {
                     // Cancel turn settles through the same
                     // InterruptSettled arm as silence Stop.

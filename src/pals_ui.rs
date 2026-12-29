@@ -424,6 +424,8 @@ pub struct Group {
     pub talking: bool,
     /// Pals whose turn is running now (status line).
     pub speaking: Vec<String>,
+    /// Their conversation threads, same order.
+    pub speaking_threads: Vec<String>,
     /// Organizer deciding whether to split work.
     pub planning: Option<String>,
     /// Keep-talking round number (0 = user-started).
@@ -3854,6 +3856,7 @@ impl PalsUi {
                 auto_continue_plan: false,
                 talking: true,
                 speaking: vec!["rhea".to_owned()],
+                speaking_threads: Vec::new(),
                 planning: None,
                 auto_round: 0,
                 plan: None,
@@ -4359,6 +4362,7 @@ pub(crate) fn seeded_pal() -> crate::pals_rpc::Pal {
                 tasks: true,
                 automations: true,
                 own_skills: true,
+                browser: true,
                 model: PalModel {
                     provider: Some(ProviderInstance {
                         kind: "grok-build".to_owned(),
@@ -4474,6 +4478,10 @@ fn fold_group(group: &PalGroup) -> Group {
             .round
             .as_ref()
             .map_or_else(Vec::new, |round| round.speaking.clone()),
+        speaking_threads: group
+            .round
+            .as_ref()
+            .map_or_else(Vec::new, |round| round.speaking_threads.clone()),
         planning: group.planning.clone(),
         auto_round: group.round.as_ref().map_or(0, |round| round.auto_round),
         plan: group.plan.clone(),

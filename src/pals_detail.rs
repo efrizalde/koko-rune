@@ -118,6 +118,7 @@ pub enum Action {
     OpenSchedule(String),
     AllSchedules,
     ComputerSettings,
+    BrowserSettings,
     Settings {
         pal_id: String,
         page: Page,
@@ -1395,7 +1396,7 @@ pub fn view(s: &State, pal: &Pal, mark: Mark, thread_id: &str, t: Tokens) -> El 
         Tab::Work => work_tab(s, pal, thread_id, t),
         Tab::Safety => safety_tab(s, pal, approvals, t),
         Tab::Mind => mind_tab(s, pal, full, t),
-        Tab::Device => device_tab(s, t),
+        Tab::Device => device_tab(s, pal, full, t),
     };
     pane = pane.child(
         body.pt(14.0)
@@ -2603,7 +2604,7 @@ fn mind_tab(s: &State, pal: &Pal, full: Option<&crate::pals_rpc::Pal>, t: Tokens
     body
 }
 
-fn device_tab(s: &State, t: Tokens) -> El {
+fn device_tab(s: &State, pal: &Pal, full: Option<&crate::pals_rpc::Pal>, t: Tokens) -> El {
     let computer = crate::settings::computer_use(s);
     let status = s.settings.computer.as_ref();
     let ready = computer.enabled && status.is_none_or(|status| status.ready);
@@ -2791,55 +2792,190 @@ fn device_tab(s: &State, t: Tokens) -> El {
     );
     card = card.child(inner);
 
-    let browser = col()
-        .key("pal-detail-browser-card")
+    let browser_use = crate::settings::browser_use_doc(s.settings.doc.as_ref());
+    let browser_tint = if browser_use.enabled {
+        positive(t)
+    } else {
+        tertiary(t)
+    };
+    let mut browser_inner = col()
         .padding(14.0)
-        .gap(10.0)
-        .radius(11.0)
-        .border(1.0, t.wash(0.08))
-        .fill(t.wash(if t.dark { 0.025 } else { 0.02 }))
+        .gap(12.0)
         .child(
             row()
                 .items_center()
                 .justify_between()
-                .gap(8.0)
+                .gap(10.0)
                 .child(
                     row()
                         .items_center()
                         .gap(9.0)
-                        .child(icon(&BROWSER, 16.0).color(secondary(t)))
-                        .child(label("Browser use", 13.5, 600.0, t.text)),
+                        .grow(1.0)
+                        .shrink()
+                        .child(icon(&BROWSER, 16.0).color(if browser_use.enabled {
+                            browser_tint
+                        } else {
+                            secondary(t)
+                        }))
+                        .child(label("Browser use", 14.0, 600.0, t.text))
+                        .child(mono(
+                            if browser_use.enabled { "ON" } else { "OFF" },
+                            10.0,
+                            600.0,
+                            browser_tint,
+                        )),
                 )
-                .child(
-                    mono(
-                        "Coming soon",
-                        10.5,
-                        600.0,
-                        if t.dark { t.accent_fg() } else { t.text },
-                    )
-                    .key("pal-detail-browser-coming-soon")
-                    .px(7.0)
-                    .py(2.0)
-                    .radius(5.0)
-                    .fill(t.accent_fg().alpha(if t.dark { 0.14 } else { 0.11 })),
-                ),
+                .child(crate::settings::switch(
+                    "pal-detail-browser-toggle",
+                    browser_use.enabled.into(),
+                    t,
+                    move |s: &mut State| {
+                        let on = crate::settings::browser_use_doc(s.settings.doc.as_ref()).enabled;
+                        if !crate::settings::patch_browser_enabled(s, (!on).into()) {
+                            s.rest.notice = Some(
+                                "Not connected to kokod \u{2014} browser use was not changed."
+                                    .into(),
+                            );
+                        }
+                    },
+                )),
         )
         .child(
             label(
-                "Inspect open tabs, fill forms, and capture pages directly from your Pal. Currently on the Koko backlog.",
+                "Open web pages, read them, and click and type in them, in a private browser for each chat.",
+                12.5,
+                400.0,
+                secondary(t),
+            )
+            .font(font(12.5, 400.0).lh(18.0))
+            .wrap(),
+        );
+    if browser_use.enabled
+        && let Some(full) = full
+    {
+        let pal_name = pal.display_name().to_owned();
+        let pal_id = full.id.clone();
+        let version = full.version;
+        let caps = full.profile.capabilities.clone();
+        let browser_on = caps.browser;
+        browser_inner = browser_inner.child(
+            row()
+                .items_center()
+                .justify_between()
+                .gap(10.0)
+                .py(8.0)
+                .border_sides(
+                    [1.0, 0.0, 1.0, 0.0],
+                    t.wash(if t.dark { 0.075 } else { 0.07 }),
+                )
+                .child(
+                    label(&format!("{pal_name} can use it"), 12.5, 400.0, t.text)
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(crate::settings::switch(
+                    "pal-detail-pal-browser-toggle",
+                    browser_on.into(),
+                    t,
+                    move |s: &mut State| {
+                        let mut caps = caps.clone();
+                        caps.browser = !caps.browser;
+                        s.pals_ui.queue(crate::pals_rpc::PalAction::Update(Box::new(
+                            crate::pals_rpc::UpdatePal {
+                                pal_id: pal_id.clone(),
+                                expected_version: version,
+                                capabilities: Some(caps.clone()),
+                                ..crate::pals_rpc::UpdatePal::default()
+                            },
+                        )));
+                    },
+                )),
+        );
+    }
+    let mut allowed_sites = col()
+        .gap(6.0)
+        .child(mono("ALLOWED SITES", 10.5, 600.0, tertiary(t)));
+    if browser_use.allowed_sites.is_empty() {
+        allowed_sites = allowed_sites.child(
+            label(
+                "None yet. Choose \u{201c}Always allow\u{201d} when a Pal asks to open a site.",
                 12.0,
                 400.0,
                 secondary(t),
             )
-            .font(font(12.0, 400.0).lh(17.0))
             .wrap(),
-        )
-        .child(mono(
-            "Tab reading \u{b7} Form actions \u{b7} Live capture",
-            11.0,
-            400.0,
-            secondary(t),
-        ));
+        );
+    } else {
+        let mut chips = row().gap(6.0).flex_wrap();
+        for site in &browser_use.allowed_sites {
+            let removed = site.clone();
+            chips = chips.child(
+                row()
+                    .key(format!("pal-detail-allowed-site-{site}"))
+                    .items_center()
+                    .gap(5.0)
+                    .pl(8.0)
+                    .pr(4.0)
+                    .h(24.0)
+                    .radius(7.0)
+                    .fill(t.wash(0.055))
+                    .child(label(site, 12.0, 500.0, t.text))
+                    .child(
+                        el().key(format!("pal-detail-allowed-site-remove-{site}"))
+                            .role("button")
+                            .label(format!("Stop allowing {site}"))
+                            .size(16.0, 16.0)
+                            .radius(4.0)
+                            .center()
+                            .hover(t.wash(0.07))
+                            .on_press(move |s: &mut State| {
+                                if !crate::settings::patch_browser_allowed(s, &removed) {
+                                    s.rest.notice = Some(
+                                        "Not connected to kokod \u{2014} the site list was not changed."
+                                            .into(),
+                                    );
+                                }
+                            })
+                            .child(icon(&CLOSE, 9.0).color(secondary(t))),
+                    ),
+            );
+        }
+        allowed_sites = allowed_sites.child(chips);
+    }
+    browser_inner = browser_inner.child(allowed_sites).child(
+        row()
+            .key("pal-detail-open-browser-settings")
+            .role("button")
+            .label("Open Browser use settings")
+            .h(30.0)
+            .items_center()
+            .justify_center()
+            .px(12.0)
+            .radius(8.0)
+            .border(1.0, t.wash(0.1))
+            .fill(t.wash(0.03))
+            .hover(t.wash(0.055))
+            .on_press(|s: &mut State| {
+                s.pals_detail.action = Some(Action::BrowserSettings);
+            })
+            .child(label("Open Browser use settings", 12.5, 500.0, t.text)),
+    );
+    let browser = col()
+        .key("pal-detail-browser-card")
+        .radius(11.0)
+        .border(1.0, t.wash(if t.dark { 0.1 } else { 0.095 }))
+        .fill(if t.dark {
+            Color::srgb(0x001C_1C1D)
+        } else {
+            Color::WHITE
+        })
+        .clip_rounded(11.0)
+        .child(el().h(2.0).fill(if browser_use.enabled {
+            browser_tint
+        } else {
+            t.wash(if t.dark { 0.08 } else { 0.06 })
+        }))
+        .child(browser_inner);
 
     col()
         .key("pal-detail-tab-panel-computer")

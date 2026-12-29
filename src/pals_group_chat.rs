@@ -617,6 +617,28 @@ fn speaking_names(ui: &PalsUi, group: &Group) -> Vec<String> {
         .collect()
 }
 
+/// First speaking Pal waiting on the user (v1
+/// `useWaitingPal`): its conversation thread holds a
+/// pending request card. (name, thread_id)
+fn waiting_pal(s: &State, group: &Group) -> Option<(String, String)> {
+    let ui = &s.pals_ui;
+    for (at, thread_id) in group.speaking_threads.iter().enumerate() {
+        if s.settings
+            .requests
+            .iter()
+            .any(|request| &request.thread_id == thread_id)
+        {
+            let name = group
+                .speaking
+                .get(at)
+                .and_then(|id| ui.pals.iter().find(|pal| &pal.id == id))
+                .map_or_else(|| "A Pal".to_owned(), |pal| pal.name.clone());
+            return Some((name, thread_id.clone()));
+        }
+    }
+    None
+}
+
 fn writing_line(names: &[String]) -> String {
     match names {
         [] => "The Pals are talking\u{2026}".to_owned(),
@@ -646,7 +668,7 @@ pub fn stage(s: &State, t: Tokens) -> El {
         } else {
             timeline(s, ui, group, column_w, t)
         })
-        .child(floating_header(ui, group, t))
+        .child(floating_header(s, ui, group, t))
         .child(
             row()
                 .key("group-composer-row")
@@ -1028,15 +1050,18 @@ pub fn detail_pane(s: &State, t: Tokens) -> Option<El> {
 /// Floating cluster + chip (v1 `GroupFloatingHeader`):
 /// 42px stacked avatars, name + count, status line
 /// while planning/talking; press toggles the dock.
-fn floating_header(ui: &PalsUi, group: &Group, t: Tokens) -> El {
+fn floating_header(s: &State, ui: &PalsUi, group: &Group, t: Tokens) -> El {
     let planner = group.planning.as_ref().map(|id| {
         ui.pals
             .iter()
             .find(|pal| &pal.id == id)
             .map_or_else(|| "The organizer".to_owned(), |pal| pal.name.clone())
     });
+    let waiting = waiting_pal(s, group);
     let status = if let Some(planner) = &planner {
         Some(format!("{planner} is splitting the work\u{2026}"))
+    } else if let Some((name, _)) = &waiting {
+        Some(format!("{name} is waiting for you"))
     } else if group.talking {
         Some(writing_line(&speaking_names(ui, group)))
     } else {
@@ -1247,13 +1272,25 @@ fn timeline(s: &State, ui: &PalsUi, group: &Group, column_w: f32, t: Tokens) -> 
         ));
     }
     if group.talking {
-        let keep = keep_talking_line(group);
-        let line = format!(
-            "{}{}",
-            keep.map_or_else(String::new, |k| format!("{k}. ")),
-            writing_line(&speaking_names(ui, group))
-        );
-        column = column.child(status_row("group-chat-round", &line, "group-chat-stop", t));
+        let waiting = waiting_pal(s, group);
+        let line = match &waiting {
+            Some((name, _)) => format!("{name} is waiting for you"),
+            None => {
+                let keep = keep_talking_line(group);
+                format!(
+                    "{}{}",
+                    keep.map_or_else(String::new, |k| format!("{k}. ")),
+                    writing_line(&speaking_names(ui, group))
+                )
+            }
+        };
+        column = column.child(status_row_answer(
+            "group-chat-round",
+            &line,
+            "group-chat-stop",
+            waiting,
+            t,
+        ));
     }
     if can_continue(group, &ui.timeline) {
         column = column.child(
@@ -1290,29 +1327,55 @@ fn timeline(s: &State, ui: &PalsUi, group: &Group, column_w: f32, t: Tokens) -> 
 }
 
 fn status_row(key: &str, text: &str, stop_key: &str, t: Tokens) -> El {
-    row()
+    status_row_answer(key, text, stop_key, None, t)
+}
+
+fn status_row_answer(
+    key: &str,
+    text: &str,
+    stop_key: &str,
+    waiting: Option<(String, String)>,
+    t: Tokens,
+) -> El {
+    let mut row_ = row()
         .key(key.to_owned())
         .items_center()
         .gap(10.0)
         .pt(4.0)
         .child(label(text, 13.0, 400.0, t.dim(0.8)).truncate())
-        .child(el().grow(1.0))
-        .child(
+        .child(el().grow(1.0));
+    if let Some((name, thread_id)) = waiting {
+        row_ = row_.child(
             row()
-                .key(stop_key.to_owned())
+                .key("group-chat-answer")
                 .role("button")
-                .label("Stop")
+                .label(format!("Answer {name}"))
                 .h(28.0)
                 .items_center()
-                .gap(5.0)
-                .px(10.0)
-                .radius(7.0)
-                .border(1.0, t.wash(0.1))
-                .hover(t.wash(0.05))
-                .on_press(|s: &mut State| s.pals_ui.stop_group())
-                .child(icon(&STOP, 11.0).color(t.text))
-                .child(label("Stop", 12.5, 500.0, t.text)),
-        )
+                .px(12.0)
+                .radius(8.0)
+                .fill(t.accent())
+                .hover(t.accent())
+                .on_press(move |s: &mut State| crate::open_thread_by_id(s, &thread_id))
+                .child(label(&format!("Answer {name}"), 13.0, 600.0, t.on_accent())),
+        );
+    }
+    row_.child(
+        row()
+            .key(stop_key.to_owned())
+            .role("button")
+            .label("Stop")
+            .h(28.0)
+            .items_center()
+            .gap(5.0)
+            .px(10.0)
+            .radius(7.0)
+            .border(1.0, t.wash(0.1))
+            .hover(t.wash(0.05))
+            .on_press(|s: &mut State| s.pals_ui.stop_group())
+            .child(icon(&STOP, 11.0).color(t.text))
+            .child(label("Stop", 12.5, 500.0, t.text)),
+    )
 }
 
 fn message_row(ui: &PalsUi, group: &Group, message: &PalGroupMessage, t: Tokens) -> El {
