@@ -414,7 +414,7 @@ fn decode_escapes_entities(text: &str) -> String {
                 out.push(chars.next().unwrap_or('\\'));
             }
             '&' => {
-                let rest: String = chars.clone().take(12).collect();
+                let rest: String = chars.clone().take(16).collect();
                 let entity = rest.find(';').and_then(|end| {
                     let name = &rest[..end];
                     let decoded = match name {
@@ -424,13 +424,18 @@ fn decode_escapes_entities(text: &str) -> String {
                         "quot" => Some('"'),
                         "apos" => Some('\''),
                         "nbsp" => Some(' '),
+                        // Out of range, surrogate, and null
+                        // references are not characters: they
+                        // stay as written (v1), never decode.
                         _ => name
                             .strip_prefix("#x")
+                            .or_else(|| name.strip_prefix("#X"))
                             .and_then(|hex| u32::from_str_radix(hex, 16).ok())
                             .or_else(|| {
                                 name.strip_prefix('#')
                                     .and_then(|dec| dec.parse::<u32>().ok())
                             })
+                            .filter(|code| *code > 0)
                             .and_then(char::from_u32),
                     }?;
                     Some((decoded, end + 1))
@@ -1201,6 +1206,15 @@ mod tests {
             inline_text("snake_case stays, _emphasis_ goes"),
             "snake_case stays, emphasis goes"
         );
+        assert_eq!(inline_text("A &#X41; &#65;"), "A A A");
+        // Out of range, surrogate, and null references
+        // stay as written, never throw or decode.
+        assert_eq!(
+            inline_text("A &#x110000; &#1114112; &#xD800; &#0;"),
+            "A &#x110000; &#1114112; &#xD800; &#0;"
+        );
+        let (headings, _) = split_sections("# A &#x110000; B");
+        assert_eq!(headings[0].text, "A &#x110000; B");
     }
 
     #[test]

@@ -4556,9 +4556,7 @@ pub fn queue_hold_label(reason: &str) -> &'static str {
 /// One plain line of markdown (v1 `plainLine`): first
 /// non-fence line, links/images read as their text,
 /// leading markers and emphasis stripped, capped at
-/// `limit` chars (v1 counts graphemes; identical for
-/// the BMP text a queue body carries) at a word edge
-/// past 65% of the cap.
+/// `limit` graphemes at a word edge past 65% of the cap.
 fn plain_line(text: &str, limit: usize) -> String {
     let source: String = text.chars().take(2048).collect();
     let first = source
@@ -4594,13 +4592,15 @@ fn plain_line(text: &str, limit: usize) -> String {
         .map(|word| word.trim_matches('_'))
         .collect::<Vec<_>>()
         .join(" ");
-    if plain.chars().count() <= limit {
+    if !crate::text::exceeds_graphemes(&plain, limit) {
         return plain;
     }
-    let prefix: String = plain.chars().take(limit).collect();
+    let prefix = crate::text::grapheme_prefix(&plain, limit);
     let cut = match prefix.rfind(' ') {
-        Some(space) if prefix[..space].chars().count() * 20 > limit * 13 => &prefix[..space],
-        _ => prefix.as_str(),
+        Some(space) if crate::text::exceeds_graphemes(&prefix[..space], limit * 13 / 20) => {
+            &prefix[..space]
+        }
+        _ => prefix,
     };
     format!("{}\u{2026}", cut.trim_end())
 }
@@ -4855,9 +4855,10 @@ fn merge_part_label(part: &Value) -> Option<String> {
             if line.is_empty() {
                 return None;
             }
-            // v1 truncates at 60 chars: 57 + ellipsis.
-            let shown: String = if line.chars().count() > 60 {
-                format!("{}\u{2026}", line.chars().take(57).collect::<String>())
+            // v1 truncates at 60 graphemes: 57 + ellipsis,
+            // a joined emoji at the cut stays whole.
+            let shown: String = if crate::text::exceeds_graphemes(line, 60) {
+                format!("{}\u{2026}", crate::text::grapheme_prefix(line, 57))
             } else {
                 line.to_owned()
             };
@@ -10428,6 +10429,43 @@ mod tests {
                 format!("Text: {}\u{2026}", "x".repeat(57)),
                 "Image".to_owned()
             ])
+        );
+        // A shortened merge label never splits a
+        // character at the cut (v1 queueMerge).
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
+        let joined = vec![
+            row(
+                "a",
+                false,
+                r#"[{"type":"attachment","name":"shot.png","media_type":"image/png"}]"#,
+            ),
+            row(
+                "b",
+                false,
+                &text(&format!("{}{family}bbbbb", "a".repeat(56))),
+            ),
+        ];
+        assert_eq!(
+            merge_confirmation(&joined, "b"),
+            Some(vec![
+                "Image: shot.png".to_owned(),
+                format!("Text: {}{family}\u{2026}", "a".repeat(56)),
+            ])
+        );
+        // Within the limit in characters is not cut for
+        // its byte/code-point length.
+        let flags = "\u{1F1EF}\u{1F1F5}".repeat(20);
+        let flagged = vec![
+            row(
+                "a",
+                false,
+                r#"[{"type":"attachment","name":"shot.png","media_type":"image/png"}]"#,
+            ),
+            row("b", false, &text(&flags)),
+        ];
+        assert_eq!(
+            merge_confirmation(&flagged, "b"),
+            Some(vec!["Image: shot.png".to_owned(), format!("Text: {flags}")])
         );
         // Settle: success closes the confirmation, a
         // refusal keeps it up unbusied with v1 words.

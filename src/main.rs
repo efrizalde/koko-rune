@@ -120,6 +120,7 @@ mod stash;
 mod storage_rpc;
 mod syntax_palette;
 mod terminal;
+mod text;
 mod theme;
 mod transcript;
 mod update_run;
@@ -3250,6 +3251,9 @@ fn media_type_for(name: &str) -> &'static str {
         "jpg" | "jpeg" | "jfif" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "avif" => "image/avif",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
         "svg" => "image/svg+xml",
         "bmp" => "image/bmp",
         "tif" | "tiff" => "image/tiff",
@@ -23633,6 +23637,18 @@ fn main() {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn media_type_for_names_modern_image_types() {
+        // v1 mediaTypes IMAGE_MEDIA_TYPES (fcd3d08).
+        assert_eq!(media_type_for("pic.avif"), "image/avif");
+        assert_eq!(media_type_for("photo.heic"), "image/heic");
+        assert_eq!(media_type_for("photo.heif"), "image/heif");
+        assert_eq!(media_type_for("scan.bmp"), "image/bmp");
+        assert_eq!(media_type_for("scan.tif"), "image/tiff");
+        assert_eq!(media_type_for("scan.tiff"), "image/tiff");
+        assert_eq!(media_type_for("SHOT.PNG"), "image/png");
+    }
 
     #[test]
     fn thread_status_label_follows_glyph_precedence() {
