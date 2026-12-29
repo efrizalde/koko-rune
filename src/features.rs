@@ -1197,6 +1197,13 @@ pub struct UsageHighlight {
     pub value: String,
     /// `42% of 318 turns`.
     pub detail: String,
+    /// Winner share of turns, percent (v1 `share`).
+    pub share: u64,
+    /// Turns in the breakdown (v1 `totalTurns`).
+    pub total_turns: u64,
+    /// Winner row key before display naming
+    /// (v1 `winnerKey`).
+    pub winner_key: String,
 }
 
 fn turns_text(n: u64) -> String {
@@ -1248,6 +1255,9 @@ pub fn usage_highlights(
                 title,
                 value: name(&row.key),
                 detail: format!("{share}% of {}", turns_text(total)),
+                share,
+                total_turns: total,
+                winner_key: row.key.clone(),
             });
         }
     };
@@ -6248,6 +6258,10 @@ pub struct Features {
     pub usage_hours_requested: Option<String>,
     /// Hovered hour cell key (v1 HourRow active).
     pub usage_hours_hover: Option<String>,
+    /// Activity section view: false = By hour,
+    /// true = By day calendar (v1 `usage.activity-view`;
+    /// persistence owed).
+    pub usage_activity_days: bool,
     /// Profile project breakdown; `None` = not loaded.
     pub usage_profile_projects: Option<Vec<UsageRow>>,
     /// Profile model breakdown (also feeds Top agent).
@@ -6459,6 +6473,7 @@ impl Default for Features {
             usage_hours_oldest: 3,
             usage_hours_requested: None,
             usage_hours_hover: None,
+            usage_activity_days: false,
             usage_profile_projects: None,
             usage_profile_models: None,
             usage_profile_days: None,
@@ -11240,6 +11255,15 @@ mod tests {
                 ("Top agent", "Claude Code", "90% of 10 turns"),
             ]
         );
+        assert_eq!(
+            (
+                tiles[0].share,
+                tiles[0].total_turns,
+                tiles[0].winner_key.as_str()
+            ),
+            (60, 10, "unknown")
+        );
+        assert_eq!(tiles[1].winner_key, "claude-code");
         // Sunday 2026-12-27, Tokyo: two Monday-first
         // weeks fold local hours into days.
         let now = parse_iso_unix("2026-12-27T03:00:00Z").expect("iso");

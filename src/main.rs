@@ -18006,14 +18006,13 @@ fn usage_greens(t: Tokens) -> [u32; 5] {
 /// most-worked project / top agent / top model tiles
 /// for the period + 26-week tokens-by-day calendar.
 /// Unknown days are outlined, never filled as zero.
+/// Most active (v1 usage/UsageProfile at 52d4680):
+/// hairline three-column strip under the breakdown —
+/// title + share, winner, 2px share bar. The daily
+/// calendar no longer lives here; it is the By day
+/// view of the unified Activity section below.
 fn usage_profile_view(s: &State, t: Tokens) -> El {
     let f = &s.features;
-    let now = if f.usage_now > 0 {
-        f.usage_now
-    } else {
-        daemon::now_unix()
-    };
-    let offset_at = |secs: i64| rune::LocalTime::at(secs.saturating_mul(1000)).offset;
     let provider = &f.usage_provider;
     let tiles = match (&f.usage_profile_projects, &f.usage_profile_models) {
         (Some(projects), Some(models)) => {
@@ -18037,8 +18036,119 @@ fn usage_profile_view(s: &State, t: Tokens) -> El {
         }
         _ => None,
     };
+    let total_turns = tiles
+        .as_ref()
+        .and_then(|t| t.first())
+        .map_or(0, |t| t.total_turns);
+    let mut head = row()
+        .items_center()
+        .child(label("Most active", 14.0, 600.0, t.text).grow(1.0));
+    if total_turns > 0 {
+        head = head.child(label(
+            &format!(
+                "{total_turns} {}",
+                if total_turns == 1 { "turn" } else { "turns" }
+            ),
+            12.0,
+            400.0,
+            t.dim(0.62),
+        ));
+    }
+    let mut section = col().key("usage-profile").gap(10.0).child(head);
+    match &tiles {
+        Some(tiles) if !tiles.is_empty() => {
+            let mut line = row().items_stretch();
+            for (i, tile) in tiles.iter().enumerate() {
+                if i > 0 {
+                    line = line.child(el().w(1.0).fill(t.border_light()));
+                }
+                let bar = if tile.key == "provider" && tile.winner_key != "unknown" {
+                    hue(features::provider_color(
+                        &tile.winner_key,
+                        usize::from(!t.dark),
+                    ))
+                } else if tile.key == "project" {
+                    t.dim(0.72)
+                } else {
+                    t.dim(0.45)
+                };
+                #[expect(clippy::cast_precision_loss, reason = "share bar grow")]
+                let share = tile.share as f32;
+                let mut value = row().items_center().gap(6.0);
+                if tile.key == "provider" && tile.winner_key != "unknown" {
+                    value = value.child(settings::provider_mark(&tile.winner_key, 15.0, t));
+                }
+                value = value.child(label(&tile.value, 15.0, 600.0, t.text).truncate());
+                line = line.child(
+                    col()
+                        .key(format!("usage-highlight-{}", tile.key))
+                        .label(format!("{}: {}, {}", tile.title, tile.value, tile.detail))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(7.0)
+                        .pt(12.0)
+                        .pb(13.0)
+                        .pl(if i == 0 { 0.0 } else { 18.0 })
+                        .pr(if i + 1 == tiles.len() { 0.0 } else { 18.0 })
+                        .child(
+                            row()
+                                .items_center()
+                                .child(label(tile.title, 11.0, 400.0, t.dim(0.62)).grow(1.0))
+                                .child(label(
+                                    &format!("{}%", tile.share),
+                                    12.0,
+                                    500.0,
+                                    t.dim(0.62),
+                                )),
+                        )
+                        .child(value)
+                        .child(
+                            row()
+                                .h(2.0)
+                                .radius(2.0)
+                                .fill(t.wash(0.08))
+                                .child(el().grow(share.max(0.01)).radius(2.0).fill(bar))
+                                .child(el().grow((100.0 - share).max(0.01))),
+                        ),
+                );
+            }
+            section = section
+                .child(el().h(1.0).fill(t.border_light()))
+                .child(line)
+                .child(el().h(1.0).fill(t.border_light()));
+        }
+        Some(_) => {
+            section = section.child(label("No turns in this period.", 12.0, 400.0, t.dim(0.62)));
+        }
+        None if f.usage_profile_failed => {
+            section = section.child(label(
+                "Could not load highlights. Refresh to try again.",
+                12.0,
+                400.0,
+                t.dim(0.62),
+            ));
+        }
+        None => {
+            section = section.child(el().h(64.0).radius(8.0).fill(t.wash(0.04)));
+        }
+    }
+    section
+}
+
+/// Daily token calendar (v1 ActiveHours By day at
+/// 52d4680): 26 Monday-first weeks from the profile
+/// `day_hour` rows. Width-adaptive week count (v1
+/// `calendarWeeks`, up to 52) owed.
+fn usage_calendar_view(s: &State, t: Tokens) -> El {
+    let f = &s.features;
+    let now = if f.usage_now > 0 {
+        f.usage_now
+    } else {
+        daemon::now_unix()
+    };
+    let offset_at = |secs: i64| rune::LocalTime::at(secs.saturating_mul(1000)).offset;
     let calendar = f.usage_profile_days.as_ref().map(|days| {
-        let combined = features::combine_usage(days, provider, 0);
+        let combined = features::combine_usage(days, &f.usage_provider, 0);
         features::token_calendar(
             &combined,
             26,
@@ -18052,8 +18162,6 @@ fn usage_profile_view(s: &State, t: Tokens) -> El {
         ];
         const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
         let month: usize = day[5..7].parse().unwrap_or(1);
-        // Weekday from the civil date: days since epoch,
-        // 1970-01-01 Thursday (Mon = 0 offset +3).
         let (y, m, d): (i64, i64, i64) = (
             day[..4].parse().unwrap_or(1970),
             day[5..7].parse().unwrap_or(1),
@@ -18073,48 +18181,7 @@ fn usage_profile_view(s: &State, t: Tokens) -> El {
         )
     };
     let greens = usage_greens(t);
-    let mut section = col().key("usage-profile").gap(14.0);
-    match &tiles {
-        Some(tiles) => {
-            let mut line = row().gap(12.0);
-            for tile in tiles {
-                line = line.child(
-                    col()
-                        .key(format!("usage-highlight-{}", tile.key))
-                        .label(format!("{}: {}, {}", tile.title, tile.value, tile.detail))
-                        .grow(1.0)
-                        .min_w(160.0)
-                        .gap(3.0)
-                        .px(14.0)
-                        .py(10.0)
-                        .radius(10.0)
-                        .border(1.0, t.card_edge)
-                        .child(label(tile.title, 11.0, 400.0, t.dim(0.62)))
-                        .child(label(&tile.value, 14.0, 600.0, t.text).truncate())
-                        .child(label(&tile.detail, 11.0, 400.0, t.dim(0.62))),
-                );
-            }
-            section = section.child(line);
-        }
-        None if f.usage_profile_failed => {}
-        None => {
-            section = section.child(el().h(64.0).radius(8.0).fill(t.wash(0.04)));
-        }
-    }
-    let mut head = row()
-        .items_center()
-        .gap(8.0)
-        .child(label("Tokens by day", 14.0, 600.0, t.text))
-        .child(label("Last 26 weeks · Local time", 12.0, 400.0, t.dim(0.62)).grow(1.0));
-    if let Some(calendar) = &calendar {
-        head = head.child(label(
-            &features::calendar_caption(calendar),
-            12.0,
-            400.0,
-            t.dim(0.62),
-        ));
-    }
-    let mut block = col().gap(8.0).child(head);
+    let mut block = col().gap(8.0);
     match &calendar {
         Some(calendar) => {
             let mut grid = row().key("usage-calendar").gap(2.0);
@@ -18132,7 +18199,7 @@ fn usage_profile_view(s: &State, t: Tokens) -> El {
                         .label(features::day_summary(cell, &day_name(&cell.day)))
                         .size(11.0, 11.0)
                         .radius(2.0)
-                        .fill(if cell.future {
+                        .fill(if cell.future || features::day_unknown(cell) {
                             Color::TRANSPARENT
                         } else {
                             hue(greens[level])
@@ -18140,7 +18207,7 @@ fn usage_profile_view(s: &State, t: Tokens) -> El {
                     if f.usage_profile_hover.as_deref() == Some(cell.day.as_str()) {
                         box_el = box_el.border(1.0, t.text);
                     } else if features::day_unknown(cell) {
-                        box_el = box_el.border(1.0, t.dim(0.62));
+                        box_el = box_el.border(1.0, t.dim(0.42));
                     }
                     let day = cell.day.clone();
                     column = column.child(box_el.on_hover_change(
@@ -18160,15 +18227,15 @@ fn usage_profile_view(s: &State, t: Tokens) -> El {
             block = block.child(grid);
         }
         None if f.usage_profile_failed => {
-            block = block.child(label(
+            block = block.child(row().h(136.0).center().child(label(
                 "Could not load daily usage. Refresh to try again.",
                 12.0,
                 400.0,
                 t.dim(0.62),
-            ));
+            )));
         }
         None => {
-            block = block.child(el().h(89.0).radius(8.0).fill(t.wash(0.04)));
+            block = block.child(el().h(136.0).radius(8.0).fill(t.wash(0.04)));
         }
     }
     let hovered = calendar.as_ref().and_then(|calendar| {
@@ -18180,26 +18247,21 @@ fn usage_profile_view(s: &State, t: Tokens) -> El {
             .find(|cell| cell.day == hover)
             .map(|cell| features::day_summary(cell, &day_name(&cell.day)))
     });
-    let mut foot = row()
-        .items_center()
-        .gap(5.0)
-        .child(
-            label(
-                hovered
-                    .as_deref()
-                    .unwrap_or("Outlined days had turns that reported no usage."),
-                11.0,
-                400.0,
-                t.dim(0.62),
-            )
-            .grow(1.0),
-        )
-        .child(label("Fewer tokens", 11.0, 400.0, t.dim(0.62)));
-    for color in greens {
-        foot = foot.child(el().size(11.0, 11.0).radius(2.0).fill(hue(color)));
+    let mut foot = row().items_center().gap(5.0);
+    if let Some(hovered) = &hovered {
+        foot = foot.child(label(hovered, 11.0, 400.0, t.dim(0.62)).grow(1.0));
+    } else if calendar.as_ref().is_some_and(|c| c.unknown_turns > 0) {
+        foot = foot
+            .child(el().size(10.0, 10.0).radius(2.0).border(1.0, t.dim(0.42)))
+            .child(label("Unmeasured day", 11.0, 400.0, t.dim(0.62)).grow(1.0));
+    } else {
+        foot = foot.child(el().grow(1.0));
     }
-    block = block.child(foot.child(label("More", 11.0, 400.0, t.dim(0.62))));
-    section.child(block)
+    foot = foot.child(label("Less", 11.0, 400.0, t.dim(0.62)));
+    for color in greens {
+        foot = foot.child(el().size(10.0, 10.0).radius(2.0).fill(hue(color)));
+    }
+    block.child(foot.child(label("More", 11.0, 400.0, t.dim(0.62))))
 }
 
 /// Active hours (v1 usage/ActiveHours): Mon-Sun x 24h
@@ -18524,23 +18586,60 @@ fn usage_hours_view(s: &State, t: Tokens) -> El {
         }
         button
     };
-    let mut section = col().key("usage-hours").gap(10.0).child(
-        row()
-            .items_center()
-            .gap(8.0)
-            .child(label("Active hours", 14.0, 600.0, t.text))
-            .child(
-                label(
-                    &busiest.map_or_else(
+    // Unified Activity section (v1 ActiveHours at
+    // 52d4680): By hour heatmap / By day calendar
+    // share one header and footprint.
+    let days = f.usage_activity_days;
+    let mut segmented = row().key("usage-activity-view").items_center().gap(4.0);
+    for (is_days, key, name) in [
+        (false, "usage-activity-hours", "By hour"),
+        (true, "usage-activity-days", "By day"),
+    ] {
+        let active = days == is_days;
+        segmented = segmented.child(
+            row()
+                .key(key)
+                .role("button")
+                .label(name.to_owned())
+                .a11y_selected(active)
+                .h(26.0)
+                .items_center()
+                .px(10.0)
+                .radius(7.0)
+                .fill(if active {
+                    t.wash(0.105)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| {
+                    s.features.usage_activity_days = is_days;
+                })
+                .child(label(name, 13.0, 500.0, t.text)),
+        );
+    }
+    let mut head = row()
+        .items_center()
+        .gap(8.0)
+        .child(label("Activity", 14.0, 600.0, t.text))
+        .child(
+            label(
+                &if days {
+                    "Last 26 weeks · Local time".to_owned()
+                } else {
+                    busiest.map_or_else(
                         || "Local time".to_owned(),
                         |h| format!("Busiest around {h:02}:00 · Local time"),
-                    ),
-                    12.0,
-                    400.0,
-                    t.dim(0.62),
-                )
-                .grow(1.0),
+                    )
+                },
+                12.0,
+                400.0,
+                t.dim(0.62),
             )
+            .grow(1.0),
+        );
+    if !days {
+        head = head
             .child(nav("usage-week-prev", &ARROW_L, "Previous week", true, -1))
             .child(label(&range, 12.0, 500.0, t.text).w(178.0))
             .child(nav(
@@ -18549,8 +18648,15 @@ fn usage_hours_view(s: &State, t: Tokens) -> El {
                 "Next week",
                 f.usage_hours_back > 0,
                 1,
-            )),
-    );
+            ));
+    }
+    let mut section = col()
+        .key("usage-hours")
+        .gap(10.0)
+        .child(head.child(segmented));
+    if days {
+        return section.child(usage_calendar_view(s, t));
+    }
     // Hover detail line (v1 HourTip figures).
     if let (Some(grid), Some(hover)) = (&grid, &f.usage_hours_hover)
         && let Some((day, cell)) = grid
@@ -18660,7 +18766,7 @@ fn usage_hours_view(s: &State, t: Tokens) -> El {
                 .items_center()
                 .gap(5.0)
                 .child(el().grow(1.0))
-                .child(label("Fewer tokens", 11.0, 400.0, t.dim(0.62)));
+                .child(label("Less", 11.0, 400.0, t.dim(0.62)));
             for color in greens {
                 legend = legend.child(el().size(11.0, 11.0).radius(2.0).fill(hue(color)));
             }
@@ -18803,22 +18909,21 @@ fn usage_view(s: &State, t: Tokens) -> El {
                 .child(label(name, 13.0, 500.0, t.text)),
         );
     }
-    let mut body = col()
-        .key("page-usage")
-        .grow(1.0)
-        .h_full()
-        .min_h(0.0)
-        .px(40.0)
+    // One scrolling section list (v1 virtual-list at
+    // 52d4680): toolbar, chart, breakdown, note, Most
+    // active, Activity, plan — chart + breakdown first,
+    // profile below the fold, never squeezed into the
+    // viewport. Sections cap at v1 maxWidth 960.
+    let mut sections = col()
+        .key("usage-scroll")
+        .w_full()
+        .max_w(960.0)
         .pt(26.0)
-        .pb(40.0)
-        .gap(16.0)
-        .fill(t.content)
-        .corners([12.0, 12.0, 12.0, 12.0])
-        .border(0.6, t.card_edge)
-        .child(toolbar)
-        .child(groups);
+        .pb(64.0)
+        .gap(28.0)
+        .child(toolbar);
     if s.conn != daemon::Conn::Connected {
-        body = body.child(label(
+        sections = sections.child(label(
             "Not connected to kokod — usage loads when the daemon answers.",
             14.0,
             400.0,
@@ -18826,9 +18931,9 @@ fn usage_view(s: &State, t: Tokens) -> El {
         ));
     }
     if let Some(error) = &f.usage_error {
-        body = body.child(label(error, 13.5, 400.0, t.red).wrap());
+        sections = sections.child(label(error, 13.5, 400.0, t.red).wrap());
         if f.usage.is_some() {
-            body = body.child(label(
+            sections = sections.child(label(
                 "Showing the last loaded totals.",
                 13.0,
                 400.0,
@@ -18839,14 +18944,14 @@ fn usage_view(s: &State, t: Tokens) -> El {
     match &f.usage {
         None => {
             if f.usage_loading || s.conn == daemon::Conn::Connected {
-                body = body
+                sections = sections
                     .child(label("Loading usage…", 13.0, 400.0, t.dim(0.62)).key("usage-loading"));
             }
         }
         Some(summary) => {
             let total = &summary.total;
             if total.turns == 0 && summary.rows.is_empty() {
-                body = body.child(label(
+                sections = sections.child(label(
                     if f.usage_period == features::USAGE_PERIODS.len() - 1 {
                         "No usage recorded yet"
                     } else {
@@ -18857,9 +18962,9 @@ fn usage_view(s: &State, t: Tokens) -> El {
                     t.text,
                 ));
             } else {
-                body = body.child(usage_chart(s, t, summary));
+                sections = sections.child(usage_chart(s, t, summary));
                 if summary.unreadable_turns > 0 {
-                    body = body.child(label(
+                    sections = sections.child(label(
                         &format!(
                             "{} turn{} couldn't be read; totals may be low.",
                             summary.unreadable_turns,
@@ -18874,18 +18979,41 @@ fn usage_view(s: &State, t: Tokens) -> El {
                         t.dim(0.62),
                     ));
                 }
-                // Header + rows (v1 COLUMNS).
-                let header = row()
-                    .key("usage-columns")
-                    .items_center()
-                    .gap(12.0)
-                    .pb(6.0)
-                    .child(label("", 12.0, 600.0, t.dim(0.55)).grow(1.0));
+                // Breakdown (v1): heading + group
+                // segmented, column labels, hairline rows.
+                let header = row().key("usage-columns").items_center().child(
+                    label(
+                        if f.usage_group == 3 {
+                            "Day (UTC)"
+                        } else {
+                            features::USAGE_GROUPS[f.usage_group.min(3)].1
+                        },
+                        11.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .grow(1.0),
+                );
                 let mut header = header;
                 for name in ["Turns", "Input", "Output", "Cached", "Tokens", "Cost"] {
-                    header = header.child(label(name, 12.0, 600.0, t.dim(0.55)).w(76.0));
+                    header = header.child(row().w(76.0).justify_end().child(label(
+                        name,
+                        11.0,
+                        400.0,
+                        t.dim(0.62),
+                    )));
                 }
-                let mut table = col().key("usage-rows").gap(2.0).child(header);
+                let mut table = col()
+                    .key("usage-rows")
+                    .gap(0.0)
+                    .child(
+                        row()
+                            .items_center()
+                            .pb(18.0)
+                            .child(label("Breakdown", 14.0, 600.0, t.text).grow(1.0))
+                            .child(groups),
+                    )
+                    .child(col().gap(18.0).pb(10.0).child(header));
                 let mut rows = features::combine_usage(&summary.rows, &f.usage_provider, 0);
                 if f.usage_group == 3 {
                     rows.sort_by(|a, b| b.key.cmp(&a.key));
@@ -18896,33 +19024,61 @@ fn usage_view(s: &State, t: Tokens) -> El {
                             .then(b.turns.cmp(&a.turns))
                     });
                 }
+                let max_amount = rows
+                    .iter()
+                    .map(|r| features::usage_amount(r, f.usage_metric.min(2)))
+                    .fold(0.0_f64, f64::max);
                 for usage_row in &rows {
+                    table = table.child(el().h(1.0).fill(t.border_light()));
                     let mut line = row()
                         .key(format!("usage-row-{}", usage_row.key))
                         .items_center()
-                        .gap(12.0)
-                        .py(7.0)
-                        .px(8.0)
-                        .radius(8.0)
-                        .hover(t.wash(0.04));
+                        .py(13.0);
                     if f.usage_group == 0 && !usage_row.key.is_empty() {
                         line = line.child(settings::provider_mark(&usage_row.key, 14.0, t));
                     }
-                    line = line.child(
-                        label(
-                            if usage_row.key.is_empty() {
-                                "—"
-                            } else {
-                                &usage_row.key
-                            },
-                            14.0,
-                            500.0,
-                            t.text,
-                        )
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
+                    let mut name_cell = col().grow(1.0).min_w(0.0).gap(7.0).child(
+                        row().items_center().gap(6.0).child(
+                            label(
+                                if usage_row.key.is_empty() {
+                                    "—"
+                                } else {
+                                    &usage_row.key
+                                },
+                                13.0,
+                                400.0,
+                                t.text,
+                            )
+                            .shrink()
+                            .truncate(),
+                        ),
                     );
+                    if max_amount > 0.0 {
+                        #[expect(clippy::cast_possible_truncation, reason = "bar grow")]
+                        let share = (features::usage_amount(usage_row, f.usage_metric.min(2))
+                            / max_amount
+                            * 100.0) as f32;
+                        let bar = if f.usage_group == 0 || !f.usage_provider.is_empty() {
+                            let key = if f.usage_provider.is_empty() {
+                                &usage_row.key
+                            } else {
+                                &f.usage_provider
+                            };
+                            hue(features::provider_color(key, usize::from(!t.dark)))
+                        } else {
+                            t.accent_fg()
+                        };
+                        name_cell = name_cell.child(
+                            row()
+                                .w(260.0)
+                                .h(3.0)
+                                .radius(2.0)
+                                .fill(t.wash(0.08))
+                                .child(el().grow(share.max(0.01)).radius(2.0).fill(bar))
+                                .child(el().grow((100.0 - share).max(0.01))),
+                        );
+                    }
+                    line = line.child(name_cell);
                     if f.usage_group == 1 && usage_row.unpriced {
                         let model = usage_row.key.clone();
                         line = line.child(usage_ghost_button(
@@ -18959,7 +19115,12 @@ fn usage_view(s: &State, t: Tokens) -> El {
                             if usage_row.estimated { " est." } else { "" }
                         ),
                     ] {
-                        line = line.child(label(&value, 13.5, 400.0, t.dim(0.9)).w(76.0));
+                        line = line.child(
+                            row()
+                                .w(76.0)
+                                .justify_end()
+                                .child(label(&value, 13.0, 400.0, t.text)),
+                        );
                     }
                     table = table.child(line);
                     if let Some(saved) = usage_row.cache_saved_usd.filter(|v| *v > 0.0) {
@@ -18974,16 +19135,51 @@ fn usage_view(s: &State, t: Tokens) -> El {
                         );
                     }
                 }
-                body = body.child(table.scroll(ScrollSpec::default()).shrink().min_h(0.0));
-                body = body.child(usage_profile_view(s, t));
-                body = body.child(usage_hours_view(s, t));
+                sections = sections.child(table);
+                sections = sections.child(
+                    label(
+                        &format!(
+                            "Tokens = input + output. Input includes cache writes. Cached shows reads only. ≈ includes estimates at standard API rates; + marks partial costs. Cache writes recorded before the one-hour split price at the 5-minute rate. Fast turns show as (fast) and estimate at standard rates. Your prices override reported costs. Missing Pi prices use list rates. Antigravity default and Neon Orchestrator use Gemini 4 Neon as a reference, not an exact model split.{}",
+                            total.cache_saved_usd.filter(|v| *v > 0.0).map_or_else(
+                                String::new,
+                                |saved| format!(
+                                    " Cache reads saved ≈{} against the full input price.",
+                                    features::format_usd(saved)
+                                ),
+                            )
+                        ),
+                        12.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .key("usage-note")
+                    .wrap(),
+                );
+                sections = sections.child(usage_profile_view(s, t));
+                sections = sections.child(usage_hours_view(s, t));
                 if let Some(plan) = usage_plan_view(s, t) {
-                    body = body.child(plan);
+                    sections = sections.child(plan);
                 }
             }
         }
     }
-    body
+    col()
+        .key("page-usage")
+        .grow(1.0)
+        .h_full()
+        .min_h(0.0)
+        .px(40.0)
+        .fill(t.content)
+        .corners([12.0, 12.0, 12.0, 12.0])
+        .border(0.6, t.card_edge)
+        .child(
+            row()
+                .justify_center()
+                .child(sections)
+                .scroll(ScrollSpec::default())
+                .shrink()
+                .min_h(0.0),
+        )
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -22132,6 +22328,10 @@ fn seed_usage_profile(s: &mut State, mode: Mode) {
         ));
     }
     s.features.usage_profile_days = Some(days);
+    // By day so the seeded scene exercises the
+    // calendar in its Activity home (v1 default is
+    // By hour; the snap still opens chart-first).
+    s.features.usage_activity_days = true;
     // Hand-set plan costs so Subscription value paints
     // its combined multiple in the seeded scene.
     s.features.plan_costs = vec![
@@ -27472,6 +27672,14 @@ mod tests {
         let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
         rt.frame(0.0);
         assert!(rt.find("usage-profile").is_some(), "profile paints");
+        assert!(rt.find("usage-scroll").is_some(), "one section scroll");
+        assert!(rt.find("usage-rows").is_some(), "breakdown paints");
+        assert!(rt.find("usage-note").is_some(), "note paints");
+        assert!(
+            rt.find("usage-highlight-project").is_some(),
+            "most active strip paints"
+        );
+        assert!(rt.find("usage-activity-view").is_some(), "activity toggle");
         assert!(rt.find("usage-calendar").is_some(), "calendar paints");
         assert!(rt.find("usage-day-2026-12-28").is_some());
 
