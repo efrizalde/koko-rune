@@ -66,6 +66,10 @@ static EXTERNAL: Icon = glyph(
     "external",
     r#"<path d="M14 4h6v6M20 4l-9 9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M19 13.5V19a1.5 1.5 0 0 1-1.5 1.5h-12A1.5 1.5 0 0 1 4 19V7A1.5 1.5 0 0 1 5.5 5.5H11" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
 );
+static ARROW_DOWN: Icon = glyph(
+    "arrow-down",
+    r#"<path d="M12 4v16m0 0 6-6m-6 6-6-6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
 static DOTS_H: Icon = glyph(
     "dots-h",
     r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#,
@@ -2665,8 +2669,16 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
                 tx.live_only();
             },
         );
+        // v1 `atTail`: any scroll up off the tail shows
+        // the scroll-to-bottom button; the report flips
+        // state only on the crossing, so free scrolling
+        // itself never rebuilds the view.
+        scroll = scroll.on_scroll_tail_gap_if(1.0, |s: &mut State, scrolled_up: bool| {
+            let thread = s.open_thread.clone();
+            s.rest.note_transcript_tail_gap(&thread, scrolled_up)
+        });
     }
-    col()
+    let mut outer = col()
         .key("transcript")
         .grow(1.0)
         .min_h(0.0)
@@ -2687,7 +2699,39 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
                     stack.child(crate::composer(s, t))
                 }),
         )
-        .child(prompt_rail(t))
+        .child(prompt_rail(t));
+    if s.slice == Slice::Live && s.rest.transcript_scrolled_up(&s.open_thread) {
+        // v1 `ScrollToBottom`: 32px round elevated pill,
+        // centred, floating above the composer (overlay
+        // + 24 in v1; the composer row here is ~124 tall
+        // in flow, so the pill's top sits 180 above the
+        // column bottom). Press glides to the tail and
+        // re-attaches stick-bottom follow.
+        outer = outer.child(
+            el().key("scroll-to-bottom")
+                .role("button")
+                .label("Scroll to bottom")
+                .size(32.0, 32.0)
+                .center()
+                .radius(16.0)
+                .fill(t.popover)
+                .border(1.0, t.card_edge())
+                .shadow(
+                    2.0,
+                    8.0,
+                    Color::BLACK.alpha(if t.dark { 0.4 } else { 0.12 }),
+                )
+                .hover(t.wash(0.037))
+                .on_press(|_: &mut State, tx: &mut rune::Tx| {
+                    tx.scroll_to_bottom("transcript-scroll");
+                })
+                .child(icon(&ARROW_DOWN, 14.0).color(t.text))
+                .absolute_frac(0.5, 1.0)
+                .ml(-16.0)
+                .mt(-180.0),
+        );
+    }
+    outer
 }
 
 // ------------------------------------------------------------ live work
