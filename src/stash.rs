@@ -333,21 +333,7 @@ fn entry_json(entry: &StashEntry) -> Value {
         "id": entry.id,
         "at": entry.at,
         "text": entry.text,
-        "attachments": entry.attachments.iter().map(|a| {
-            // Borrowed rides only when set (v1 spread,
-            // #1878); a fresh attachment writes no marker.
-            let mut row = json!({
-                "name": a.name,
-                "image": a.image,
-                "asset_id": a.asset_id,
-                "media_type": a.media_type,
-                "size": a.size,
-            });
-            if a.borrowed {
-                row["borrowed"] = json!(true);
-            }
-            row
-        }).collect::<Vec<_>>(),
+        "attachments": entry.attachments.iter().map(attachment_json).collect::<Vec<_>>(),
         "quotes": entry.quotes.iter().map(quote_json).collect::<Vec<_>>(),
         "thread_id": entry.thread_id,
     })
@@ -394,7 +380,25 @@ fn parse_entry(row: &Value) -> Option<StashEntry> {
     })
 }
 
-fn parse_attachment(row: &Value) -> Option<StashedAttachment> {
+/// One attachment as persisted (shared with
+/// composer drafts, r60): borrowed rides only
+/// when set (v1 spread, #1878); a fresh
+/// attachment writes no marker.
+pub(crate) fn attachment_json(a: &StashedAttachment) -> Value {
+    let mut row = json!({
+        "name": a.name,
+        "image": a.image,
+        "asset_id": a.asset_id,
+        "media_type": a.media_type,
+        "size": a.size,
+    });
+    if a.borrowed {
+        row["borrowed"] = json!(true);
+    }
+    row
+}
+
+pub(crate) fn parse_attachment(row: &Value) -> Option<StashedAttachment> {
     Some(StashedAttachment {
         name: text_of(row, "name")?.to_owned(),
         image: row.get("image").and_then(Value::as_bool).unwrap_or(false),
