@@ -2222,6 +2222,15 @@ pub fn reset_requested<'a>(args: impl IntoIterator<Item = &'a str>, env: Option<
     env == Some("1") || args.into_iter().any(|arg| arg == "--reset-theme")
 }
 
+/// Whether a studio-sheet draft preview is overlaying the
+/// active theme (v1 `previewThemes` non-empty), for
+/// [`ThemeState::reset_to_default`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewDraft {
+    Active,
+    None,
+}
+
 impl ThemeState {
     /// Themes for a variant: built-ins then customs (v1
     /// `listThemesForVariant`).
@@ -2356,12 +2365,18 @@ impl ThemeState {
     /// writes nothing) when already default with no
     /// preview, like v1. The reset chord that calls this
     /// (and clears the sheet) is a separate lane.
-    #[expect(
-        dead_code,
-        reason = "reset chord lane wires the caller; launch-flag half already live"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "reset chord lane wires the caller; launch-flag half already live"
+        )
     )]
-    pub fn reset_to_default(&mut self, preview: bool) -> bool {
-        if self.dark_id == DEFAULT_ID && self.light_id == DEFAULT_ID && !preview {
+    pub fn reset_to_default(&mut self, preview: PreviewDraft) -> bool {
+        if self.dark_id == DEFAULT_ID
+            && self.light_id == DEFAULT_ID
+            && preview == PreviewDraft::None
+        {
             return false;
         }
         self.dark_id = DEFAULT_ID.to_owned();
@@ -3032,13 +3047,13 @@ mod tests {
             ..ThemeState::default()
         };
         // Already default, no preview: no-op, like v1.
-        assert!(!state.reset_to_default(false));
+        assert!(!state.reset_to_default(PreviewDraft::None));
         // A preview alone still resets (clears the draft
         // overlay's claim on the window).
-        assert!(state.reset_to_default(true));
+        assert!(state.reset_to_default(PreviewDraft::Active));
         state.dark_id = "dracula".to_owned();
         state.light_id = "dracula".to_owned();
-        assert!(state.reset_to_default(false));
+        assert!(state.reset_to_default(PreviewDraft::None));
         assert_eq!(state.dark_id, DEFAULT_ID);
         assert_eq!(state.light_id, DEFAULT_ID);
     }

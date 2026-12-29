@@ -67,14 +67,21 @@ and fcd3d08 refs are not landed in this lane.
   detected line for all six formats + background.
 - `reset_escape_matches_v1`: flag/env parsing exact
   (`KOKO_RESET_THEME=1` only), no-op, preview, reset.
-- Gate: `cargo fmt` clean locally; targeted test run
-  killed after ~20min under 12-lane load with no
-  result — CI on push is the compile/clippy/test gate.
+- Gate: `cargo fmt` clean; ohmyrust audit 0 errors.
+  First CI run (4b1df0d) failed linux clippy:
+  `fn_params_excessive_bools` on
+  `reset_to_default(preview: bool)` plus unfulfilled
+  `expect(dead_code)` in the test target. Fixed with a
+  `PreviewDraft::{Active,None}` enum and
+  `cfg_attr(not(test), expect(dead_code))`; re-gated
+  locally + CI on push.
 
 ## Gaps still
 
 - Reset chord/toast (lane 9), import announcer spoken
   line, editor-bar button kinds vs v1 secondary/danger
-  (conflict/close bars), dock text-AA floor, fcd3d08
-  refs re-measure. Not release-ready: unsigned, no
-  device test.
+  (conflict/close bars), v1 "Restored draft" header
+  label (no `buffer.restored` in the Rune buffer model
+  yet — pre-existing, needs draft-restore plumbing),
+  dock text-AA floor, fcd3d08 refs re-measure. Not
+  release-ready: unsigned, no device test.
