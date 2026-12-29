@@ -2118,6 +2118,13 @@ fn atomic_write(path: &std::path::Path, text: &str) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
+/// Launch escape for a theme too broken to use the
+/// shortcut (v1 `theme/store.ts`): `--reset-theme`
+/// or `KOKO_RESET_THEME=1`.
+pub fn reset_requested(args: &[String], env_value: Option<&str>) -> bool {
+    args.iter().any(|arg| arg == "--reset-theme") || env_value == Some("1")
+}
+
 impl ThemeState {
     /// Themes for a variant: built-ins then customs (v1
     /// `listThemesForVariant`).
@@ -2280,6 +2287,25 @@ impl ThemeState {
         } else {
             None
         };
+    }
+
+    /// Back to the default theme in both modes (v1
+    /// `resetThemesToDefault`): the escape from an
+    /// unreadable custom theme. False when both
+    /// variants already stand on the default, so the
+    /// caller toasts only on a real reset.
+    pub fn reset_to_default(&mut self) -> bool {
+        if self.dark_id == DEFAULT_ID && self.light_id == DEFAULT_ID {
+            return false;
+        }
+        self.dark_id = DEFAULT_ID.to_owned();
+        self.light_id = DEFAULT_ID.to_owned();
+        self.error = if self.persist {
+            self.save().err()
+        } else {
+            None
+        };
+        true
     }
 
     /// Active backdrop kind for a variant from the preserved

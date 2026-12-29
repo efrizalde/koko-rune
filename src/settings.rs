@@ -3353,6 +3353,10 @@ pub struct Settings {
     /// Rebindable shortcuts (v1 `koko.keybindings`
     /// in device-prefs.json; src/keybindings.rs).
     pub keybindings: crate::keybindings::Bindings,
+    /// Interface size (v1 `shell/uiZoom.ts`, device
+    /// pref `ui.zoom`): one of `UI_ZOOM_STEPS`,
+    /// applied in the root view via `Cx::zoom`.
+    pub ui_zoom: f32,
     /// Keyboard recorder target command id.
     pub kb_recording: Option<&'static str>,
     /// Recorded chord awaiting Replace/Use-anyway.
@@ -3558,6 +3562,7 @@ impl Default for Settings {
             update_track_dev: false,
             device_prefs_path: None,
             keybindings: crate::keybindings::Bindings::default(),
+            ui_zoom: 1.0,
             kb_recording: None,
             kb_pending: None,
             kb_error: None,
@@ -4474,6 +4479,7 @@ impl Settings {
             // non-boolean reads as on.
             self.badge_count = get("badge.enabled").unwrap_or(true);
             self.keybindings = crate::keybindings::Bindings::from_json(doc.get("koko.keybindings"));
+            self.ui_zoom = snap_ui_zoom(doc.get("ui.zoom").and_then(serde_json::Value::as_f64));
             // v1 composer/surface.ts `composer.shape`
             // (attached/flat/legacy; unknown reads
             // attached, the onboarding segmented shows
@@ -4547,6 +4553,44 @@ impl Settings {
         {
             eprintln!("keybindings not saved: {reason}");
         }
+    }
+
+    /// Step the interface size (v1 `zoomIn` /
+    /// `zoomOut` / `resetZoom`): `dir` +1/-1 walks
+    /// `UI_ZOOM_STEPS`, 0 is actual size. At either
+    /// end the size stands; the readout still answers
+    /// (the caller paints it). Persists `ui.zoom`;
+    /// seeded scenes (no path) keep it in memory.
+    /// Display-fit clamping is owed: Rune exposes no
+    /// display size here (v1 `stepFits`).
+    pub fn step_ui_zoom(&mut self, dir: i32) -> f32 {
+        let next = if dir == 0 {
+            1.0
+        } else if dir > 0 {
+            UI_ZOOM_STEPS
+                .iter()
+                .copied()
+                .find(|step| *step > self.ui_zoom + 1e-6)
+                .unwrap_or(self.ui_zoom)
+        } else {
+            UI_ZOOM_STEPS
+                .iter()
+                .rev()
+                .copied()
+                .find(|step| *step < self.ui_zoom - 1e-6)
+                .unwrap_or(self.ui_zoom)
+        };
+        if (next - self.ui_zoom).abs() > 1e-6 {
+            self.ui_zoom = next;
+            self.patches.push(format!("ui.zoom={next}"));
+            if let Some(path) = self.device_prefs_path.clone()
+                && let Err(reason) =
+                    save_device_pref(&path, "ui.zoom", serde_json::json!(f64::from(next)))
+            {
+                eprintln!("ui zoom not saved: {reason}");
+            }
+        }
+        self.ui_zoom
     }
 
     /// Background-sync pick (v1 `setBackgroundSyncMode`):
@@ -11040,8 +11084,24 @@ fn save_notify(st: &mut Settings) {
     st.notify_error = st.notify.save().err();
 }
 
+/// Interface-size steps (v1 `UI_ZOOM_STEPS`).
+pub const UI_ZOOM_STEPS: [f32; 8] = [0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+
+/// The step nearest a saved value (v1 `snapToStep`):
+/// junk, missing and non-finite read as 100%.
+pub fn snap_ui_zoom(value: Option<f64>) -> f32 {
+    let zoom = value.filter(|v| v.is_finite()).unwrap_or(1.0) as f32;
+    UI_ZOOM_STEPS.iter().copied().fold(1.0_f32, |best, step| {
+        if (step - zoom).abs() < (best - zoom).abs() {
+            step
+        } else {
+            best
+        }
+    })
+}
+
 fn keyboard_pane(s: &State, t: Tokens) -> Vec<El> {
-    // v1 9f61367 Keyboard.tsx, long-tail table
+    // v1 fcd3d08 Keyboard.tsx, bindable table
     // (src/keybindings.rs): every row records,
     // unassigns and resets; a conflicting or
     // built-in chord holds for Replace/Use anyway.
