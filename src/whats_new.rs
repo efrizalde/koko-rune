@@ -824,11 +824,7 @@ mod tests {
         let h = history();
         assert_eq!(h.first().map(|e| e.version.as_str()), Some(APP_VERSION));
         let first = &h[0];
-        assert!(
-            first
-                .summary
-                .starts_with("Keyboard chords for Close tab")
-        );
+        assert!(first.summary.starts_with("Keyboard chords for Close tab"));
         assert_eq!(
             eyebrow(first),
             "What\u{2019}s new \u{b7} v0.5.3 \u{b7} Dec 28, 2026"
@@ -836,9 +832,10 @@ mod tests {
         // 0.5.2 stays in history, second; an upgrade
         // from it shows the 0.5.3 notes exactly once.
         assert_eq!(h.get(1).map(|e| e.version.as_str()), Some("0.5.2"));
-        assert!(h[1]
-            .summary
-            .starts_with("Clone a repository straight into a new project"));
+        assert!(
+            h[1].summary
+                .starts_with("Clone a repository straight into a new project")
+        );
         let prefs = serde_json::json!({ SEEN_KEY: "0.5.2" });
         assert!(matches!(
             decide(APP_VERSION, Some(&prefs), h),
