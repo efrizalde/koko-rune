@@ -28,7 +28,10 @@ pub(crate) use overlay::{FOLDER_PLUS, TAG};
 
 use rune::{Color, El, TextEdit, col, el, icon, row};
 
-use crate::{ARCHIVE, CHEV_D, CHEV_R, MARK, PIN, State, Status, Tokens, label};
+use crate::{
+    ALERT, ARCHIVE, CHEV_D, CHEV_R, HOURGLASS, MAIL, MARK, PIN, PLUS_CIRCLE, State, Status, Tokens,
+    hue, label,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum View {
@@ -1698,12 +1701,78 @@ pub fn hover_actions(idx: usize, th: &crate::Thread, form: RowForm, t: Tokens) -
     cluster
 }
 
+/// Resting status glyph on an Activity row (v1
+/// `StatusGlyph`, 52d4680 `sidebar/rows.tsx`):
+/// pending, working, failed, unread, then the pin
+/// of a pinned thread. Monitoring has no local
+/// signal yet, as in the Projects rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusGlyph {
+    Pending,
+    Working,
+    Failed,
+    Unread,
+    Pinned,
+}
+
+pub fn status_glyph(th: &crate::Thread) -> Option<StatusGlyph> {
+    match th.status {
+        Status::Pending => Some(StatusGlyph::Pending),
+        Status::Running => Some(StatusGlyph::Working),
+        // Damaged paints the failed octagon even when
+        // the status word is archived/pinned (main
+        // thread_row, v1 9f61367).
+        _ if th.problem.is_some() => Some(StatusGlyph::Failed),
+        Status::Failed => Some(StatusGlyph::Failed),
+        _ if th.unread => Some(StatusGlyph::Unread),
+        _ if is_pinned(th) => Some(StatusGlyph::Pinned),
+        _ => None,
+    }
+}
+
+/// The glyph itself, 15px box, same artwork/ink as
+/// the Projects rows so both views agree. Words
+/// ride the tooltip (v1: never icon-only).
+fn status_glyph_el(glyph: StatusGlyph, t: Tokens) -> El {
+    let amber = if t.dark {
+        hue(0x00FF_D230).alpha(0.9)
+    } else {
+        hue(0x00E1_7100)
+    };
+    let (art, words) = match glyph {
+        StatusGlyph::Pending => (icon(&HOURGLASS, 13.0).color(amber), "Pending approval"),
+        StatusGlyph::Working => (
+            icon(&PLUS_CIRCLE, 15.0).color(hue(if t.dark { 0x006A_A7F4 } else { 0x0027_6ED2 })),
+            "Working",
+        ),
+        StatusGlyph::Failed => (icon(&ALERT, 13.0).color(t.red), "Failed"),
+        StatusGlyph::Unread => (
+            icon(&MAIL, 13.0).color(hue(if t.dark { 0x00E0_F9AA } else { 0x0052_6D28 })),
+            "Unread",
+        ),
+        StatusGlyph::Pinned => (icon(&PIN, 12.0).color(t.dim(0.20)), "Pinned"),
+    };
+    el().key("status-glyph")
+        .label(words)
+        .help(words)
+        .size(15.0, 15.0)
+        .center()
+        .child(art)
+}
+
 fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tokens) -> El {
     let selected = idx == s.selected && !s.new_chat;
+    // v1 settled dim: title + secondary ink drop to
+    // `settledInk` (0.64 light / 0.57 dark) at rest;
+    // selection and hover undim.
+    let dim = th.settled && !selected && s.projects_ui.hover_thread != Some(idx);
+    let settled_ink = t.dim(if t.dark { 0.57 } else { 0.64 });
     let when = crate::rest::relative_when(&th.updated_at, now_secs());
     let machine_name = crate::remote_machine_name(s, th);
     let mut bottom = row().items_center().gap(4.0).child(
-        label(project, 12.0, 400.0, t.dim(0.52))
+        // v1 project line paints ink(0.88), not the
+        // secondary ink the time/machine wear.
+        label(project, 12.0, 400.0, t.dim(0.88))
             .grow(1.0)
             .shrink()
             .truncate(),
@@ -1739,7 +1808,9 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
             &th.title,
             14.0,
             400.0,
-            if selected || !t.dark {
+            if dim {
+                settled_ink
+            } else if selected || !t.dark {
                 t.text
             } else {
                 t.dim(0.95)
@@ -1758,12 +1829,25 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
     if let Some(chips) = tag_chips(idx, th, s, t) {
         top = top.child(chips);
     }
-    // Hover swaps the relative time for the reveal
-    // cluster (v1: time paints only when not revealed).
+    // Hover swaps the resting time + status glyph
+    // for the reveal cluster (v1: both paint only
+    // when not revealed, gap 5, glyph box 15).
     if s.projects_ui.hover_thread == Some(idx) {
         top = top.child(hover_actions(idx, th, RowForm::Activity, t));
-    } else if !when.is_empty() {
-        top = top.child(label(&when, 12.0, 400.0, t.dim(0.52)));
+    } else {
+        let mut resting = row().items_center().gap(5.0);
+        if !when.is_empty() {
+            resting = resting.child(label(
+                &when,
+                12.0,
+                400.0,
+                if dim { settled_ink } else { t.dim(0.52) },
+            ));
+        }
+        if let Some(glyph) = status_glyph(th) {
+            resting = resting.child(status_glyph_el(glyph, t));
+        }
+        top = top.child(resting);
     }
     row()
         .key(format!("thread-{idx}"))
@@ -2128,6 +2212,28 @@ mod tests {
         th.snoozed = true;
         assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Wake);
         assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Wake);
+    }
+
+    #[test]
+    fn status_glyph_precedence_matches_v1() {
+        // v1 StatusGlyph: pending > working > failed
+        // > unread > pinned; idle read paints none.
+        let mut s = State::default();
+        let th = &mut s.projects[0].threads[0];
+        th.status = Status::Idle;
+        th.pinned = false;
+        th.unread = false;
+        assert_eq!(status_glyph(th), None);
+        th.pinned = true;
+        assert_eq!(status_glyph(th), Some(StatusGlyph::Pinned));
+        th.unread = true;
+        assert_eq!(status_glyph(th), Some(StatusGlyph::Unread));
+        th.status = Status::Failed;
+        assert_eq!(status_glyph(th), Some(StatusGlyph::Failed));
+        th.status = Status::Running;
+        assert_eq!(status_glyph(th), Some(StatusGlyph::Working));
+        th.status = Status::Pending;
+        assert_eq!(status_glyph(th), Some(StatusGlyph::Pending));
     }
 
     #[test]

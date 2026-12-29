@@ -1828,19 +1828,26 @@ fn search_palette(s: &State, t: Tokens) -> El {
     let mut thread_rows: Vec<El> = Vec::new();
     // Project threads, then free chats (Recents): a search
     // that cannot find a free chat is a fake surface.
-    let groups: Vec<(&str, &[crate::Thread], bool)> = s
+    let groups: Vec<(&str, &[crate::Thread], bool, Option<usize>)> = s
         .projects
         .iter()
-        .map(|p| {
+        .enumerate()
+        .map(|(pi, p)| {
             (
                 p.name.as_str(),
                 p.threads.as_slice(),
                 s.project_in_space(p) && s.project_on_machine(p),
+                Some(pi),
             )
         })
-        .chain(std::iter::once(("Free chat", s.recents.as_slice(), true)))
+        .chain(std::iter::once((
+            "Free chat",
+            s.recents.as_slice(),
+            true,
+            None,
+        )))
         .collect();
-    for (name, threads, in_scope) in groups {
+    for (name, threads, in_scope, pi) in groups {
         for th in threads {
             if in_scope && s.thread_on_machine(th) && hits(&th.title) && thread_rows.len() < 6 {
                 let at = idx;
@@ -1857,6 +1864,14 @@ fn search_palette(s: &State, t: Tokens) -> El {
                         .hover(t.wash(0.05))
                         .on_press(move |s: &mut State| {
                             s.projects_ui.search_open = false;
+                            // Reveal the picked row: a
+                            // collapsed card would hide
+                            // the selection it just made
+                            // (v1 palette reveal opens
+                            // the plan's folds).
+                            if let Some(p) = pi.and_then(|pi| s.projects.get_mut(pi)) {
+                                p.collapsed = false;
+                            }
                             s.select_thread(at);
                         })
                         .child(icon(&MARK, 13.0).color(crate::CLAUDE))
