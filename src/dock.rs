@@ -169,6 +169,7 @@ glyphs! {
     CHEV_D = r#"<path d="m6 9.5 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CHEV_U = r#"<path d="m6 14.5 6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#;
     FEATHER = r#"<path d="M20 4c-6 0-12 6-13.5 13.5L4 20l2.5-2.5C14 16 20 10 20 4Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M20 4C14 10 9 15 4 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#;
+    GLOBE = r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
     NOTE_ADD = r#"<path d="M6 3h8l4 4v14H6Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M14 3v4h4M12 11v6M9 14h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
 }
 
@@ -186,6 +187,8 @@ pub enum Tab {
     Links,
     Artifacts,
     Notes,
+    /// Agent browser (v1 `agent-browser` panel, fcd3d08).
+    AgentBrowser,
 }
 
 impl Tab {
@@ -213,6 +216,7 @@ impl Tab {
             Self::Links => "PRs & issues".into(),
             Self::Artifacts => "Artifacts".into(),
             Self::Notes => "Notes".into(),
+            Self::AgentBrowser => "Agent browser".into(),
         }
     }
 
@@ -225,6 +229,7 @@ impl Tab {
             Self::Links => "links",
             Self::Artifacts => "artifacts",
             Self::Notes => "notes",
+            Self::AgentBrowser => "agent-browser",
         }
     }
 
@@ -235,6 +240,7 @@ impl Tab {
             Self::Links => &PR,
             Self::Artifacts => &CUBE,
             Self::Notes => &FEATHER,
+            Self::AgentBrowser => &GLOBE,
         }
     }
 }
@@ -827,6 +833,9 @@ struct LinkDetail {
 
 pub struct Dock {
     pub open: bool,
+    /// Agent browser store (v1 agentBrowser/store.ts);
+    /// the panel paints from it, the poll drains it.
+    pub browser: crate::agent_browser::Store,
     tabs: Vec<Tab>,
     pub active: Option<Tab>,
     add_open: bool,
@@ -1110,6 +1119,7 @@ impl Default for Dock {
     fn default() -> Self {
         Self {
             open: false,
+            browser: crate::agent_browser::Store::default(),
             tabs: Vec::new(),
             active: None,
             add_open: false,
@@ -1496,6 +1506,23 @@ impl Dock {
     pub fn close_all_note_tabs(&mut self) -> bool {
         let changed = self.note_tabs.close_all();
         self.commit_note_tabs(changed)
+    }
+
+    /// Show the chat's browser in the dock (v1
+    /// `openAgentBrowser`).
+    pub fn open_agent_browser(&mut self) {
+        self.choose(Tab::AgentBrowser);
+    }
+
+    /// Panels offered now: the ported set, plus Agent
+    /// browser while this chat's machine enables it (v1
+    /// `dockPanels`).
+    fn panels(&self) -> Vec<Tab> {
+        let mut panels = PANELS.to_vec();
+        if self.browser.enabled(&self.thread_id) {
+            panels.push(Tab::AgentBrowser);
+        }
+        panels
     }
 
     /// Loaded notes rows for the palette group (v1 palette
@@ -2191,6 +2218,11 @@ impl Dock {
             "pulls" => dock.choose(Tab::Links),
             "previews" => dock.choose(Tab::Artifacts),
             "notes" => dock.choose(Tab::Notes),
+            "agent-browser" => {
+                dock.thread_id = "seed-browser".into();
+                dock.browser.seed("seed-browser");
+                dock.choose(Tab::AgentBrowser);
+            }
             _ => {}
         }
         dock
@@ -2629,6 +2661,9 @@ impl Dock {
             Tab::Links => self.queue_links(refresh),
             Tab::Artifacts => self.queue_artifacts(refresh),
             Tab::Notes => self.queue_notes(refresh),
+            // The browser feed is followed by the main
+            // poll (corner + panel share it), not here.
+            Tab::AgentBrowser => {}
         }
     }
 
@@ -5963,7 +5998,7 @@ fn add_menu(dock: &Dock, t: Tokens) -> El {
         .fill(t.popover)
         .border(1.0, t.wash(0.10))
         .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
-    for panel in PANELS {
+    for panel in dock.panels() {
         let open = dock.tabs.contains(&panel);
         menu = menu.child(
             row()
@@ -5998,7 +6033,7 @@ fn empty_pane(dock: &Dock, t: Tokens) -> El {
         .center()
         .gap(6.0)
         .px(24.0);
-    for panel in PANELS {
+    for panel in dock.panels() {
         chips = chips.child(
             row()
                 .key(format!("dock-empty-{}", panel.key()))
@@ -14958,6 +14993,9 @@ pub fn view(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El {
         Some(Tab::Links) => links_pane(dock, follow, t),
         Some(Tab::Artifacts) => artifacts_pane(dock, t),
         Some(Tab::Notes) => notes_pane(dock, t),
+        Some(Tab::AgentBrowser) => {
+            crate::agent_browser::panel(&dock.browser, &dock.thread_id, dock.thread_busy, t)
+        }
     };
     let mut shell = col()
         .key("right-dock")

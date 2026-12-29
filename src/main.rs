@@ -37,6 +37,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod agent_browser;
 mod agent_toasts;
 mod attachment_name;
 mod attention;
@@ -6696,6 +6697,12 @@ impl State {
                     && self.rest.active_space != space_before
                 {
                     rest::settle_space_chat(self, space_before, settle);
+                }
+            }
+            daemon::Event::BrowserCall { call, result } => {
+                let now = self.orbit_ms / 1000.0;
+                if let Some(problem) = self.dock.browser.apply(&call, result, now) {
+                    self.rest.notice = Some(problem);
                 }
             }
             daemon::Event::SettingsCall { call, result } => {
@@ -20664,6 +20671,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(overlay) = whats_new::overlay(s, t) {
         root = root.child(overlay);
     }
+    if let Some(corner) = agent_browser::corner(s, t, s.orbit_ms / 1000.0) {
+        root = root.child(corner);
+    }
     if let Some(overlay) = image_viewer::overlay(s, t) {
         root = root.child(overlay);
     }
@@ -21411,6 +21421,59 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.dock.thread_busy = !s.new_chat
         && s.thread_at(s.selected)
             .is_some_and(|th| matches!(th.status, Status::Running | Status::Pending));
+    // Agent browser feed (v1 agentBrowser/store.ts):
+    // setting from the settings doc, follow while the
+    // panel or corner could show, drain browser.* calls.
+    {
+        let tid = current_thread_id(s);
+        let enabled = s
+            .settings
+            .doc
+            .as_ref()
+            .and_then(|doc| doc.get("browser_use"))
+            .and_then(|browser| browser.get("enabled"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if s.conn == daemon::Conn::Connected && !s.dock.seeded {
+            s.dock.browser.set_enabled(&tid, enabled);
+            s.dock.browser.note_running(&tid, s.dock.thread_busy, now);
+            let panel_open = s.dock.open && s.dock.active == Some(dock::Tab::AgentBrowser);
+            let view = s.dock.browser.view(&tid);
+            let wanted = panel_open
+                || s.dock.thread_busy
+                || view.is_some_and(|view| !view.tabs.is_empty() || view.driving());
+            if enabled && wanted && s.window_visible {
+                let edge = if panel_open {
+                    agent_browser::picture_edge(538.0 * 2.0)
+                } else {
+                    720
+                };
+                if s.dock.browser.follow(&tid, edge, now) {
+                    changed = true;
+                }
+                tx.request_poll();
+            }
+            if !s.dock.browser.outbox.is_empty() {
+                let outbox = std::mem::take(&mut s.dock.browser.outbox);
+                for call in outbox {
+                    let sent = s.client.as_ref().is_some_and(|client| {
+                        client
+                            .commands
+                            .send(daemon::Command::BrowserCall(Box::new(call.clone())))
+                            .is_ok()
+                    });
+                    if !sent {
+                        s.dock
+                            .browser
+                            .apply(&call, Err("daemon client stopped".to_owned()), now);
+                        changed = true;
+                    }
+                }
+            }
+        } else if s.conn != daemon::Conn::Connected {
+            s.dock.browser.offline();
+        }
+    }
     // Theme terminal palette: OSC 4/10/12 report the
     // derived ANSI palette of a non-default theme.
     {
@@ -24390,6 +24453,12 @@ fn main() {
             }),
             ("dock-notes-dark", |s: &mut State| {
                 seed_dock(s, Mode::Dark, "notes")
+            }),
+            ("dock-agent-browser", |s: &mut State| {
+                seed_dock(s, Mode::Light, "agent-browser")
+            }),
+            ("dock-agent-browser-dark", |s: &mut State| {
+                seed_dock(s, Mode::Dark, "agent-browser")
             }),
             ("projects", |s: &mut State| seed_add_menu(s, Mode::Light)),
             ("projects-dark", |s: &mut State| {
