@@ -7338,11 +7338,11 @@ mod tests {
             "{live:?}"
         );
         assert!(
-            live.windows(4).any(|w| w == b"\x1b[?1;"),
+            live.windows(5).any(|w| w == b"\x1b[?1;"),
             "DECXCPR: {live:?}"
         );
         assert!(
-            live.windows(8).any(|w| w == b"\x1b[?25;1$y"),
+            live.windows(9).any(|w| w == b"\x1b[?25;1$y"),
             "DECRQM set: {live:?}"
         );
         assert!(
