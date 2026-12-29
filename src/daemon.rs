@@ -10734,6 +10734,7 @@ mod tests {
                 ts_name: None,
                 update: None,
                 update_progress: false,
+                online_ratio_7d: None,
             }
         };
         let status = NetworkStatus {

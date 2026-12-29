@@ -13565,12 +13565,220 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
             panes.push(section("Set up on your machines", rows, t));
         }
     }
+    if let Some(sharing) = shared_sign_ins_section(s, t) {
+        panes.push(sharing);
+    }
     // Select popover floats over the pane (zero-height
     // anchor after the master-detail card, r59).
     if let Some((at, menu)) = select_menu_view(st, t) {
         panes.insert(at.min(panes.len()), menu);
     }
     panes
+}
+
+/// Shared sign-ins (v1 `SharedSignIns`): choose which
+/// machine lends its sign-ins, per lendable agent on
+/// per-kind daemons, else one choice for every agent.
+/// Live multi-machine only; the seeded pane is
+/// unchanged. Choice buttons stand in for v1's Select
+/// popover (named deviation); stop-sharing asks first
+/// inline (v1 confirm dialog words).
+fn shared_sign_ins_section(s: &State, t: Tokens) -> Option<El> {
+    use crate::features::{LENDABLE_KINDS, LOGIN_BROKER_PER_KIND_FEATURE, LOGIN_SHARING_FEATURE};
+    let machines = &s.features.account_machines;
+    if !s.rest.machines_live || machines.len() < 2 {
+        return None;
+    }
+    if !s
+        .features
+        .local_features
+        .iter()
+        .any(|f| f == LOGIN_SHARING_FEATURE)
+    {
+        return None;
+    }
+    let per_kind = s
+        .features
+        .local_features
+        .iter()
+        .any(|f| f == LOGIN_BROKER_PER_KIND_FEATURE);
+    // Only the agents someone has: an account, or the
+    // agent installed on a machine (v1 `used`).
+    let used = |kind: &str| {
+        machines.iter().any(|m| {
+            m.accounts.iter().any(|a| a.kind == kind)
+                || m.providers
+                    .as_ref()
+                    .is_some_and(|ps| ps.iter().any(|(k, available)| k == kind && *available))
+        })
+    };
+    let kinds: Vec<Option<&str>> = if per_kind {
+        LENDABLE_KINDS
+            .iter()
+            .filter(|kind| used(kind))
+            .map(|kind| Some(*kind))
+            .collect()
+    } else {
+        vec![None]
+    };
+    if kinds.is_empty() {
+        return None;
+    }
+    let broker = s.features.broker.as_ref();
+    // Candidates: the daemon's lender list, else online
+    // machines (v1 falls back to online + sharing
+    // feature; remote features are unread here, so the
+    // daemon's refusal names itself on settle).
+    let candidates: Vec<(String, String, bool, Option<String>)> =
+        match broker.and_then(|b| b.options.clone()) {
+            Some(options) => options
+                .into_iter()
+                .map(|o| (o.machine_id, o.name, o.can_share, o.reason))
+                .collect(),
+            None => machines
+                .iter()
+                .filter(|m| m.online && !m.paused)
+                .map(|m| (m.id.clone(), m.name.clone(), true, None))
+                .collect(),
+        };
+    let claude_used = used("claude-code");
+    let mut rows: Vec<El> = Vec::new();
+    rows.push(setting_row(
+        "",
+        if claude_used {
+            "A machine without its own sign-in uses the one you choose. Claude Code is never shared: sign in to it on each machine."
+        } else {
+            "A machine without its own sign-in uses the one you choose."
+        },
+        el(),
+        t,
+    ));
+    if let Some(error) = &s.features.sharing_error {
+        rows.push(setting_row("", error, el(), t));
+    }
+    for kind in kinds {
+        let lender = broker.and_then(|b| match kind {
+            Some(kind) => b.lender_of(kind).cloned(),
+            None => b.sharing.clone(),
+        });
+        let title = match kind {
+            Some(kind) => crate::features::provider_name(kind).to_owned(),
+            None => "All agents".to_owned(),
+        };
+        let id = kind.unwrap_or("all");
+        let confirm = s.features.sharing_stop_confirm.as_ref() == Some(&kind.map(str::to_owned));
+        let mut controls = col().gap(6.0);
+        if confirm {
+            let lender_name = lender
+                .as_ref()
+                .map(|l| l.machine.clone())
+                .unwrap_or_default();
+            let provider = kind.map(str::to_owned);
+            let stop_name = lender_name.clone();
+            controls = controls
+                .child(label(
+                    &match kind {
+                        Some(kind) => format!(
+                            "Stop sharing {} sign-ins?",
+                            crate::features::provider_name(kind)
+                        ),
+                        None => format!("Stop sharing {lender_name}\u{2019}s sign-ins?"),
+                    },
+                    13.0,
+                    500.0,
+                    t.text,
+                ))
+                .child(label(
+                    "Machines that use them ask you to sign in when their current sign-in ends.",
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                ))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(button(
+                            &format!("sharing-stop-{id}"),
+                            "Stop sharing",
+                            t,
+                            move |s: &mut State| {
+                                s.features.share_sign_ins(
+                                    None,
+                                    stop_name.clone(),
+                                    provider.clone(),
+                                );
+                            },
+                        ))
+                        .child(ghost_button(
+                            &format!("sharing-keep-{id}"),
+                            "Keep sharing",
+                            t,
+                            |s: &mut State| s.features.cancel_stop_sharing(),
+                        )),
+                );
+        } else {
+            // Each machine signs in (stop, with confirm
+            // while a lender is set).
+            let each_current = lender.is_none();
+            let provider = kind.map(str::to_owned);
+            controls = controls.child(if each_current || s.features.broker_busy {
+                disabled_button(&format!("sharing-{id}-each"), "Each machine signs in", t)
+            } else {
+                button(
+                    &format!("sharing-{id}-each"),
+                    "Each machine signs in",
+                    t,
+                    move |s: &mut State| s.features.request_stop_sharing(provider.clone()),
+                )
+            });
+            let mut options = candidates.clone();
+            if let Some(lender) = &lender
+                && !options
+                    .iter()
+                    .any(|(mid, _, _, _)| mid == &lender.machine_id)
+            {
+                options.push((
+                    lender.machine_id.clone(),
+                    lender.machine.clone(),
+                    true,
+                    None,
+                ));
+            }
+            for (machine_id, name, can_share, _reason) in options {
+                let current = lender.as_ref().is_some_and(|l| l.machine_id == machine_id);
+                let label_text = format!("From {name}");
+                controls = controls.child(
+                    if current || s.features.broker_busy || (!can_share && !current) {
+                        disabled_button(&format!("sharing-{id}-{machine_id}"), &label_text, t)
+                    } else {
+                        let provider = kind.map(str::to_owned);
+                        button(
+                            &format!("sharing-{id}-{machine_id}"),
+                            &label_text,
+                            t,
+                            move |s: &mut State| {
+                                s.features.share_sign_ins(
+                                    Some(machine_id.clone()),
+                                    name.clone(),
+                                    provider.clone(),
+                                );
+                            },
+                        )
+                    },
+                );
+            }
+        }
+        let desc = match &lender {
+            Some(lender) if !lender.usable => lender
+                .reason
+                .clone()
+                .unwrap_or_else(|| format!("From {}", lender.machine)),
+            Some(lender) => format!("From {}", lender.machine),
+            None => "Each machine signs in".to_owned(),
+        };
+        rows.push(setting_row(&title, &desc, controls, t));
+    }
+    Some(section("Shared sign-ins", rows, t))
 }
 
 /// The Projects checklist (v1 ProjectsDialog): local
