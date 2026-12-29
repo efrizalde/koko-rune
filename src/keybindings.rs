@@ -1,6 +1,6 @@
-//! Rebindable shortcuts, long tail (v1 `9f61367`
-//! `nav/keybindings.ts` + `settings/Keyboard.tsx`,
-//! delta P2#7): one table drives the Keyboard
+//! Rebindable shortcuts (v1 `fcd3d08`
+//! `nav/keybindings.ts` + `settings/Keyboard.tsx`):
+//! one table drives the Keyboard
 //! settings rows, the recorder, persistence
 //! (`koko.keybindings` in `device-prefs.json`, v1's
 //! UI-state key) and root dispatch in `rest::key`.
@@ -110,26 +110,105 @@ pub const COMMANDS: &[Command] = &[
         default_chord: "mod+]",
         default_off_mac: Some("alt+right"),
     },
+    // r61 (52d4680 delta slice 4 + slice 8): the last
+    // fixed chords join the table; defaults/contexts
+    // are v1 `nav/keybindings.ts` at fcd3d08 verbatim.
+    cmd("close-tab", "Close tab", "Thread tabs", "mod+w"),
+    cmd("tab-1", "Tab 1", "Thread tabs", "mod+1"),
+    cmd("tab-2", "Tab 2", "Thread tabs", "mod+2"),
+    cmd("tab-3", "Tab 3", "Thread tabs", "mod+3"),
+    cmd("tab-4", "Tab 4", "Thread tabs", "mod+4"),
+    cmd("tab-5", "Tab 5", "Thread tabs", "mod+5"),
+    cmd("tab-6", "Tab 6", "Thread tabs", "mod+6"),
+    cmd("tab-7", "Tab 7", "Thread tabs", "mod+7"),
+    cmd("tab-8", "Tab 8", "Thread tabs", "mod+8"),
+    cmd("tab-9", "Tab 9", "Thread tabs", "mod+9"),
+    Command {
+        id: "space-1",
+        label: "Space 1",
+        context: "Spaces",
+        default_chord: "ctrl+1",
+        default_off_mac: Some("alt+1"),
+    },
+    Command {
+        id: "space-2",
+        label: "Space 2",
+        context: "Spaces",
+        default_chord: "ctrl+2",
+        default_off_mac: Some("alt+2"),
+    },
+    Command {
+        id: "space-3",
+        label: "Space 3",
+        context: "Spaces",
+        default_chord: "ctrl+3",
+        default_off_mac: Some("alt+3"),
+    },
+    Command {
+        id: "space-4",
+        label: "Space 4",
+        context: "Spaces",
+        default_chord: "ctrl+4",
+        default_off_mac: Some("alt+4"),
+    },
+    Command {
+        id: "space-5",
+        label: "Space 5",
+        context: "Spaces",
+        default_chord: "ctrl+5",
+        default_off_mac: Some("alt+5"),
+    },
+    Command {
+        id: "space-6",
+        label: "Space 6",
+        context: "Spaces",
+        default_chord: "ctrl+6",
+        default_off_mac: Some("alt+6"),
+    },
+    Command {
+        id: "space-7",
+        label: "Space 7",
+        context: "Spaces",
+        default_chord: "ctrl+7",
+        default_off_mac: Some("alt+7"),
+    },
+    Command {
+        id: "space-8",
+        label: "Space 8",
+        context: "Spaces",
+        default_chord: "ctrl+8",
+        default_off_mac: Some("alt+8"),
+    },
+    Command {
+        id: "space-9",
+        label: "Space 9",
+        context: "Spaces",
+        default_chord: "ctrl+9",
+        default_off_mac: Some("alt+9"),
+    },
+    cmd("zoom-in", "Zoom in", "Everywhere", "mod+="),
+    cmd("zoom-out", "Zoom out", "Everywhere", "mod+-"),
+    cmd("actual-size", "Actual size", "Everywhere", "mod+0"),
+    cmd(
+        "steer-or-send-and-advance",
+        "Steer or send and advance",
+        "Composer",
+        "mod+enter",
+    ),
+    cmd(
+        "reset-color-theme",
+        "Reset color theme",
+        "Everywhere",
+        "mod+alt+shift+0",
+    ),
 ];
 
 /// Built-in chords a custom binding can shadow (v1
 /// `BUILTIN_CHORDS`): the recorder warns first.
-pub const BUILTINS: &[(&str, &str)] = &[
-    ("mod+w", "Close tab"),
-    ("mod+enter", "Steer or send and advance"),
-    ("mod+=", "Zoom in"),
-    ("mod+-", "Zoom out"),
-    ("mod+0", "Actual size"),
-    ("mod+1", "Tab 1"),
-    ("mod+2", "Tab 2"),
-    ("mod+3", "Tab 3"),
-    ("mod+4", "Tab 4"),
-    ("mod+5", "Tab 5"),
-    ("mod+6", "Tab 6"),
-    ("mod+7", "Tab 7"),
-    ("mod+8", "Tab 8"),
-    ("mod+9", "Tab 9"),
-];
+/// v1 `BUILTIN_CHORDS` is empty at fcd3d08: every
+/// chord the recorder could shadow is bindable now,
+/// so no built-in warning ever holds a save.
+pub const BUILTINS: &[(&str, &str)] = &[];
 
 /// Whether this build uses macOS key conventions.
 pub fn is_mac() -> bool {
@@ -329,6 +408,37 @@ impl Chord {
             parts.push(&key);
             parts.join(" ")
         }
+    }
+
+    /// Key caps for hints (v1 `chordCaps`): macOS
+    /// glyphs, as the seeded caps paint everywhere.
+    pub fn caps(&self) -> String {
+        let mut out = String::new();
+        if self.primary {
+            out.push('\u{2318}');
+        }
+        if self.ctrl {
+            out.push('\u{2303}');
+        }
+        if self.alt {
+            out.push('\u{2325}');
+        }
+        if self.shift {
+            out.push('\u{21e7}');
+        }
+        out.push_str(match self.key.as_str() {
+            "enter" => "\u{21b5}",
+            "escape" => "\u{238b}",
+            "tab" => "\u{21e5}",
+            "backspace" => "\u{232b}",
+            "delete" => "\u{2326}",
+            "up" => "\u{2191}",
+            "down" => "\u{2193}",
+            "left" => "\u{2190}",
+            "right" => "\u{2192}",
+            other => return format!("{out}{}", other.to_uppercase()),
+        });
+        out
     }
 
     /// A bare printable chord would steal typing;
@@ -615,7 +725,7 @@ mod tests {
                 command.id
             );
         }
-        assert_eq!(COMMANDS.len(), 17);
+        assert_eq!(COMMANDS.len(), 41);
     }
 
     #[test]
@@ -722,9 +832,11 @@ mod tests {
             validate(&parse_chord("alt+q").expect("chord")),
             Verdict::Warn(_)
         ));
+        // r61: close tab is bindable, no built-in
+        // shadow warning remains (v1 empty list).
         assert_eq!(
             builtin_collision(&parse_chord("mod+w").expect("chord")),
-            Some("Close tab")
+            None
         );
         // Capture: Ctrl+Shift+T off macOS records mod.
         let press = ev(

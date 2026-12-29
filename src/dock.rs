@@ -2157,6 +2157,40 @@ impl Dock {
         self.open && self.active.is_some_and(|tab| self.tabs.contains(&tab))
     }
 
+    /// Tab-number shortcut over the strip chips
+    /// (v1 `numberIn` docs half): digit 2-8 picks
+    /// that chip, 9 the last; the File slot expands
+    /// to its file tabs as painted. True when a chip
+    /// actually opened. Digit 1 (the chat) is the
+    /// caller's.
+    pub fn activate_number(&mut self, digit: usize) -> bool {
+        let mut chips: Vec<(Tab, Option<String>)> = Vec::new();
+        for tab in &self.tabs {
+            if *tab == Tab::File && !self.file_tabs.is_empty() {
+                for path in &self.file_tabs {
+                    chips.push((*tab, Some(path.clone())));
+                }
+            } else {
+                chips.push((*tab, None));
+            }
+        }
+        let picked = if digit == 9 {
+            chips.last()
+        } else {
+            digit.checked_sub(2).and_then(|at| chips.get(at))
+        };
+        let Some((tab, file)) = picked.cloned() else {
+            return false;
+        };
+        self.choose(tab);
+        if let Some(path) = file
+            && path != self.file_path
+        {
+            self.switch_file(path);
+        }
+        true
+    }
+
     /// Reopen-tab shortcut: restore a closed dock
     /// tab as the active pane.
     pub fn reopen_tab(&mut self, tab: Tab) {

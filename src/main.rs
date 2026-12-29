@@ -1804,7 +1804,7 @@ fn pick_delivery(s: &mut State, pick: DeliveryPick) {
 /// never sent by habit: the chord is not claimed
 /// while one is held (v1 keeps it as text first).
 /// True = key consumed.
-fn send_chord(s: &mut State) -> bool {
+pub(crate) fn send_chord(s: &mut State) -> bool {
     if !s.secret_queue.is_empty() {
         return false;
     }
@@ -11893,16 +11893,9 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                 if skill_menu_key(s, ev) {
                     return true;
                 }
-                // ⌘↵ / Ctrl+Enter (AltGr-safe: Alt
-                // excluded): steer one send while
-                // running, send in place while idle.
-                if ev.key == Key::Enter
-                    && (ev.mods.cmd || ev.mods.ctrl)
-                    && !ev.mods.alt
-                    && !ev.mods.shift
-                {
-                    return send_chord(s);
-                }
+                // Steer-or-send-and-advance dispatches
+                // through the binding table in
+                // rest::key (r61); no fixed chord here.
                 if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
                     return false;
                 }
@@ -13327,6 +13320,13 @@ fn delivery_menu(s: &State, t: Tokens) -> El {
         .fill(t.popover)
         .border(1.0, t.wash(0.10))
         .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    // Steer caps read the chord in force and hide
+    // when unassigned (v1 DeliveryPicker).
+    let steer_caps = keybindings::COMMANDS
+        .iter()
+        .find(|command| command.id == "steer-or-send-and-advance")
+        .and_then(|command| s.settings.keybindings.chord(command))
+        .map(|chord| chord.caps());
     for (pick, key, glyph, name, desc, keys) in [
         (
             DeliveryPick::Queue,
@@ -13334,7 +13334,7 @@ fn delivery_menu(s: &State, t: Tokens) -> El {
             &CLOCK_Q,
             "Queue follow-up",
             "After the current work finishes",
-            "\u{21b5}",
+            Some("\u{21b5}".to_owned()),
         ),
         (
             DeliveryPick::Steer,
@@ -13342,7 +13342,7 @@ fn delivery_menu(s: &State, t: Tokens) -> El {
             &STEER_Q,
             "Steer now",
             "Guide the current turn now",
-            "\u{2318}\u{21b5}",
+            steer_caps,
         ),
     ] {
         menu = menu.child(
@@ -13367,7 +13367,10 @@ fn delivery_menu(s: &State, t: Tokens) -> El {
                         .child(label(name, 13.0, 500.0, t.text).truncate())
                         .child(label(desc, 12.0, 400.0, t.dim(0.6)).truncate()),
                 )
-                .child(kbd(keys, t))
+                .child(match &keys {
+                    Some(keys) => kbd(keys, t),
+                    None => el().size(0.0, 0.0),
+                })
                 .child(if steering == (pick == DeliveryPick::Steer) {
                     icon(&CHECK, 15.0).color(t.text)
                 } else {
@@ -20284,6 +20287,9 @@ fn usage_view(s: &State, t: Tokens) -> El {
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    // Interface size (v1 `shell/uiZoom.ts`): the
+    // whole window zooms, layout reflows.
+    cx.zoom(s.settings.ui_zoom);
     // Host reduced-motion (v1 `REDUCED_MOTION`):
     // terminal cursors stay solid under it. Read
     // here, the only place the signal exists; the
@@ -20728,6 +20734,13 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // Active color themes (theme-studio.json) load live
     // only; seeded scenes keep the default Koko theme.
     s.settings.theme_studio = theme::ThemeState::load();
+    // Broken-theme launch escape (v1 theme/store.ts).
+    if theme::reset_requested(
+        &std::env::args().collect::<Vec<_>>(),
+        std::env::var("KOKO_RESET_THEME").ok().as_deref(),
+    ) {
+        s.settings.theme_studio.reset_to_default();
+    }
     s.settings.backgrounds = background::BackgroundState::load();
     // Usage fill/tab prefs load live only; seeded scenes
     // keep remaining + Usage tab.

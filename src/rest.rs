@@ -8023,6 +8023,44 @@ pub(crate) fn close_pane(s: &mut State) -> bool {
     false
 }
 
+/// Close tab (v1 `closeFocusedTab`): the active
+/// dock tab first (a dirty editor's confirm bar
+/// still consumes), then the terminal pane, then
+/// a split pane (the chat tab of a split). A lone
+/// chat closes nothing and consumes nothing, so
+/// the window close stands. What closed is
+/// remembered for Reopen tab.
+pub(crate) fn close_tab(s: &mut State) -> bool {
+    if s.dock.has_active_tab() {
+        if let Some(tab) = s.dock.close_active_tab() {
+            s.rest.closed_pane = Some(ClosedPane::Dock(tab));
+        }
+        return true;
+    }
+    if s.rest.terminal_open {
+        close_terminal_pane(s);
+        return true;
+    }
+    if s.rest.panes.len() == 2 {
+        return close_pane(s);
+    }
+    false
+}
+
+/// Tab numbers (v1 `numberTab`/`numberIn`): 1 is
+/// the chat (the dock collapses to it), 2-8 the
+/// strip chips after it, 9 the last chip. Consumed
+/// on the home surface even out of range, as v1.
+pub(crate) fn number_tab(s: &mut State, digit: usize) -> bool {
+    if digit == 1 {
+        s.dock.open = false;
+        s.dock.add_open = false;
+        return true;
+    }
+    s.dock.activate_number(digit);
+    true
+}
+
 /// Header ✕ (v1 dock-tab close): the active shell
 /// closes with the tab and the pane hides; other
 /// sessions stay listed for the reopen. Remembered
@@ -9173,6 +9211,23 @@ fn notes_key(s: &mut State, ev: &KeyEvent) -> bool {
 
 fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     let Some(command) = s.settings.keybindings.command_for(ev) else {
+        // Zoom plus alias (v1 `zoomShortcut`):
+        // mod+shift+= (the plus key) zooms only while
+        // Zoom in stands uncustomized; moving or
+        // unassigning it frees both spellings. A
+        // command on the chord above already claimed
+        // or yielded the press, so no alias then.
+        let plus = matches!(&ev.key, Key::Text(text) if text == "=" || text == "+")
+            || matches!(ev.key, Key::Command('=') | Key::Command('+'));
+        if plus
+            && (ev.mods.cmd || ev.mods.ctrl)
+            && !ev.mods.alt
+            && !s.settings.keybindings.customized("zoom-in")
+        {
+            let zoom = s.settings.step_ui_zoom(1);
+            s.rest.notice = Some(format!("{}%", (zoom * 100.0).round() as i32));
+            return true;
+        }
         return false;
     };
     let Some(chord) = s.settings.keybindings.chord(command) else {
@@ -9184,7 +9239,24 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         return false;
     }
     let custom = s.settings.keybindings.customized(command.id);
-    if s.rest.term_focused && !custom && !crate::keybindings::is_mac() {
+    // Reset color theme escapes from anywhere,
+    // terminal included (v1 runs it before
+    // `terminalOwns`); zoom's shipped chords are
+    // the window's in a terminal too (v1
+    // `shippedZoomId`). A shipped space chord stays
+    // the shell's on every platform (ctrl digits
+    // are control bytes); a recorded one overrides.
+    if s.rest.term_focused && !custom && command.id.starts_with("space-") {
+        return false;
+    }
+    if s.rest.term_focused
+        && !custom
+        && !crate::keybindings::is_mac()
+        && !matches!(
+            command.id,
+            "zoom-in" | "zoom-out" | "actual-size" | "reset-color-theme"
+        )
+    {
         let shell_chord = ((chord.primary || chord.ctrl) && !chord.shift)
             || (chord.alt && !chord.primary && !chord.ctrl)
             || command.id == "copy-surface";
@@ -9194,6 +9266,61 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     }
     let home = s.rest.page == Page::Home && !s.settings.open && !s.rest.palette_open;
     match command.id {
+        // Everywhere, Settings and sheets included
+        // (v1 `themeResetShortcut`); toast only on a
+        // real reset, consumed either way.
+        "reset-color-theme" => {
+            let sheet = s.settings.theme_sheet.take().is_some();
+            if s.settings.theme_studio.reset_to_default() || sheet {
+                s.rest.notice = Some("Color theme reset to the default".to_owned());
+            }
+            true
+        }
+        // Interface size, everywhere (v1
+        // `zoomShortcut`); the readout answers even
+        // at either end.
+        "zoom-in" | "zoom-out" | "actual-size" => {
+            let dir = match command.id {
+                "zoom-in" => 1,
+                "zoom-out" => -1,
+                _ => 0,
+            };
+            let zoom = s.settings.step_ui_zoom(dir);
+            s.rest.notice = Some(format!("{}%", (zoom * 100.0).round() as i32));
+            true
+        }
+        // Space numbers (v1 `spaceKey`): only with
+        // 2+ spaces; a digit past the list picks
+        // nothing and is not consumed; 9 is last.
+        id if id.starts_with("space-") => {
+            let digit = id[6..].parse::<usize>().unwrap_or(0);
+            if s.rest.spaces.len() < 2 {
+                return false;
+            }
+            let Some(index) = space_for_digit(digit, s.rest.spaces.len()) else {
+                return false;
+            };
+            let space_id = s.rest.spaces[index].id.clone();
+            activate_space(s, &space_id);
+            true
+        }
+        // Close tab / tab numbers: home page outside
+        // Settings and the palette (v1
+        // `closeTabShortcut`/`numberTabShortcut`);
+        // close consumed only when a tab closes.
+        "close-tab" => {
+            if !home || s.rest.dialog.is_some() {
+                return false;
+            }
+            close_tab(s)
+        }
+        id if id.starts_with("tab-") => {
+            if !home || s.rest.dialog.is_some() {
+                return false;
+            }
+            let digit = id[4..].parse::<usize>().unwrap_or(0);
+            number_tab(s, digit)
+        }
         "new-chat" => {
             s.rest.close_palette();
             run_palette_tx(s, PaletteAction::NewChat, tx);
@@ -9251,7 +9378,10 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             run_palette_tx(s, PaletteAction::CopySurface, tx);
             true
         }
-        "stash-draft" | "edit-newest-queued" | "send-oldest-queued" => {
+        "stash-draft"
+        | "edit-newest-queued"
+        | "send-oldest-queued"
+        | "steer-or-send-and-advance" => {
             // Composer chords (v1 Composer.tsx): the
             // home composer surface only, never a
             // focused terminal/dialog/palette/settings.
@@ -9259,6 +9389,13 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
                 return false;
             }
             match command.id {
+                // Steer while running, send in place
+                // while idle; the advance half is the
+                // named comp-r52 delta. A held secret
+                // is never sent by habit.
+                "steer-or-send-and-advance" => {
+                    return crate::send_chord(s);
+                }
                 "stash-draft" => {
                     crate::stash_current(s);
                 }
@@ -9351,50 +9488,6 @@ pub fn space_for_digit(digit: usize, count: usize) -> Option<usize> {
         digit - 1
     };
     (index < count).then_some(index)
-}
-
-/// Space digit shortcut (v1 `spaceKey` + platform/keys.ts
-/// `isSpaceModifier`): Ctrl+1-9 on macOS, Alt+1-9
-/// elsewhere (Ctrl+digits pick tabs there; AltGr arrives
-/// as Ctrl+Alt and never matches). Only with 2+ spaces,
-/// and never while a terminal has focus (Ctrl+3-8 are
-/// control bytes for its PTY). Switching is the rail
-/// tile's `activate_space`: another space switches with
-/// its remembered chat, the active one goes Home.
-fn space_key(s: &mut State, ev: &KeyEvent) -> bool {
-    space_key_on(s, ev, crate::keybindings::is_mac())
-}
-
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "single platform seam so tests can drive both modifier maps"
-)]
-fn space_key_on(s: &mut State, ev: &KeyEvent, mac: bool) -> bool {
-    let m = &ev.mods;
-    let modifier = if mac {
-        m.ctrl && !m.cmd && !m.alt && !m.shift && !m.logo
-    } else {
-        m.alt && !m.ctrl && !m.cmd && !m.shift && !m.logo
-    };
-    if !modifier || s.rest.spaces.len() < 2 || s.rest.term_focused {
-        return false;
-    }
-    let digit = match &ev.key {
-        Key::Text(text) if text.chars().count() == 1 => {
-            text.chars().next().and_then(|c| c.to_digit(10))
-        }
-        Key::Command(c) => c.to_digit(10),
-        _ => None,
-    };
-    let Some(index) = digit
-        .and_then(|digit| usize::try_from(digit).ok())
-        .and_then(|digit| space_for_digit(digit, s.rest.spaces.len()))
-    else {
-        return false;
-    };
-    let id = s.rest.spaces[index].id.clone();
-    activate_space(s, &id);
-    true
 }
 
 /// Type-ahead hit (v1 kit Select `typeahead`): the
@@ -9702,12 +9795,6 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     // attention, reopen, close pane, copy, stash,
     // parent, queued edit/send, split, back/forward.
     if kb_dispatch(s, ev, tx) {
-        return true;
-    }
-    // Space digits (v1 spaces/keys.ts): after the
-    // rebindable chords, so a custom Alt+digit binding
-    // still wins off macOS.
-    if space_key(s, ev) {
         return true;
     }
     if ev.key == Key::Function(2) && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift
@@ -22033,7 +22120,10 @@ mod tests {
     #[test]
     fn space_digit_keys_mirror_v1_cases() {
         use rune::Mods;
-        // v1 spaces/keys.test.ts, case for case.
+        // v1 spaces/keys.ts through the binding
+        // table (r61): ctrl+digit macOS, alt+digit
+        // elsewhere by default; 9 is last; a digit
+        // past the list is not consumed.
         assert_eq!(space_for_digit(1, 3), Some(0));
         assert_eq!(space_for_digit(3, 3), Some(2));
         assert_eq!(space_for_digit(5, 3), None);
@@ -22045,11 +22135,19 @@ mod tests {
             key: Key::Text(digit.to_string()),
             mods,
         };
-        let ctrl = Mods {
-            ctrl: true,
-            ..Mods::default()
+        let shipped = if crate::keybindings::is_mac() {
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            }
+        } else {
+            Mods {
+                alt: true,
+                ..Mods::default()
+            }
         };
         let mut s = State::default();
+        let mut tx = rune::Tx::default();
         s.rest.spaces = ["s1", "s2", "s3"]
             .iter()
             .enumerate()
@@ -22061,87 +22159,174 @@ mod tests {
             })
             .collect();
         s.rest.active_space = Some("s1".to_owned());
-        // macOS: Ctrl+2 picks the second, Ctrl+9 the last,
-        // a digit beyond the list is not consumed.
-        assert!(space_key_on(&mut s, &press('2', ctrl), true));
+        assert!(key(&mut s, &press('2', shipped), &mut tx));
         assert_eq!(s.rest.active_space.as_deref(), Some("s2"));
-        assert!(space_key_on(&mut s, &press('9', ctrl), true));
+        assert!(key(&mut s, &press('9', shipped), &mut tx));
         assert_eq!(s.rest.active_space.as_deref(), Some("s3"));
-        assert!(!space_key_on(&mut s, &press('5', ctrl), true));
+        assert!(!key(&mut s, &press('5', shipped), &mut tx));
         assert_eq!(s.rest.active_space.as_deref(), Some("s3"));
-        // Other modifiers are left alone.
-        for mods in [
+        // A focused terminal keeps the shipped chord;
+        // a recorded chord is the explicit override.
+        s.rest.term_focused = true;
+        assert!(!key(&mut s, &press('1', shipped), &mut tx));
+        s.settings
+            .keybindings
+            .set("space-1", crate::keybindings::parse_chord("alt+shift+1"));
+        let recorded = press(
+            '1',
             Mods {
-                ctrl: true,
+                alt: true,
                 shift: true,
                 ..Mods::default()
             },
-            Mods {
+        );
+        assert!(key(&mut s, &recorded, &mut tx));
+        assert_eq!(s.rest.active_space.as_deref(), Some("s1"));
+        s.rest.term_focused = false;
+        // Unassigning kills the shipped chord; reset
+        // brings it back. One space: not ours.
+        s.settings.keybindings.set("space-2", None);
+        assert!(!key(&mut s, &press('2', shipped), &mut tx));
+        s.settings.keybindings.reset("space-2");
+        assert!(key(&mut s, &press('2', shipped), &mut tx));
+        s.rest.spaces.truncate(1);
+        assert!(!key(&mut s, &press('1', recorded), &mut tx));
+    }
+
+    #[test]
+    fn r61_chords_dispatch_through_table() {
+        use rune::Mods;
+        let cmd = |c: char| KeyEvent {
+            key: Key::Command(c),
+            mods: Mods {
                 cmd: true,
+                ctrl: !crate::keybindings::is_mac(),
                 ..Mods::default()
             },
-            Mods {
-                ctrl: true,
+        };
+        let mut s = State::default();
+        let mut tx = rune::Tx::default();
+        // Zoom trio + plus alias; unassigning zoom-in
+        // frees both spellings.
+        assert!(key(&mut s, &cmd('='), &mut tx));
+        assert_eq!(s.settings.ui_zoom, 1.1);
+        assert_eq!(s.rest.notice.as_deref(), Some("110%"));
+        let plus = KeyEvent {
+            key: Key::Text("+".to_owned()),
+            mods: Mods {
+                cmd: true,
+                ctrl: !crate::keybindings::is_mac(),
+                shift: true,
+                ..Mods::default()
+            },
+        };
+        assert!(key(&mut s, &plus, &mut tx));
+        assert_eq!(s.settings.ui_zoom, 1.25);
+        assert!(key(&mut s, &cmd('-'), &mut tx));
+        assert_eq!(s.settings.ui_zoom, 1.1);
+        assert!(key(&mut s, &cmd('0'), &mut tx));
+        assert_eq!(s.settings.ui_zoom, 1.0);
+        s.settings.keybindings.set("zoom-in", None);
+        assert!(!key(&mut s, &cmd('='), &mut tx));
+        assert!(!key(&mut s, &plus, &mut tx));
+        assert_eq!(s.settings.ui_zoom, 1.0);
+        s.settings.keybindings.reset("zoom-in");
+        // Tab numbers: 1 is the chat, 2 the first
+        // dock chip, 9 the last; close tab closes
+        // the active dock tab, then nothing.
+        s.dock.open_notes_tab();
+        assert!(s.dock.open);
+        assert!(key(&mut s, &cmd('1'), &mut tx));
+        assert!(!s.dock.open, "tab 1 collapses to chat");
+        assert!(key(&mut s, &cmd('9'), &mut tx));
+        assert!(s.dock.open, "tab 9 opens the last chip");
+        assert!(key(&mut s, &cmd('w'), &mut tx));
+        assert!(!s.dock.has_active_tab());
+        assert!(
+            !key(&mut s, &cmd('w'), &mut tx),
+            "lone chat: window close stands"
+        );
+        // Rebind close-tab: shipped chord dies, the
+        // recorded one closes the reopened tab.
+        assert!(key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Command('t'),
+                mods: Mods {
+                    cmd: true,
+                    ctrl: !crate::keybindings::is_mac(),
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+            &mut tx
+        ));
+        assert!(s.dock.has_active_tab(), "reopen tab restored it");
+        s.settings
+            .keybindings
+            .set("close-tab", crate::keybindings::parse_chord("alt+w"));
+        assert!(!key(&mut s, &cmd('w'), &mut tx));
+        let alt_w = KeyEvent {
+            key: Key::Text("w".to_owned()),
+            mods: Mods {
                 alt: true,
                 ..Mods::default()
             },
-            Mods::default(),
-        ] {
-            assert!(!space_key_on(&mut s, &press('1', mods), true));
-        }
-        assert_eq!(s.rest.active_space.as_deref(), Some("s3"));
-        // A focused terminal keeps the keys.
-        s.rest.term_focused = true;
-        assert!(!space_key_on(&mut s, &press('1', ctrl), true));
-        s.rest.term_focused = false;
-        assert!(space_key_on(&mut s, &press('1', ctrl), true));
-        assert_eq!(s.rest.active_space.as_deref(), Some("s1"));
-        // One space: not ours.
-        s.rest.spaces.truncate(1);
-        assert!(!space_key_on(&mut s, &press('1', ctrl), true));
-        // Off macOS Alt+digit picks; Ctrl+digit stays with
-        // the tabs and AltGr (Ctrl+Alt) never matches.
-        s.rest.spaces = ["s1", "s2", "s3"]
-            .iter()
-            .enumerate()
-            .map(|(index, id)| Space {
-                id: (*id).to_owned(),
-                name: (*id).to_owned(),
-                color: "blue".to_owned(),
-                is_default: index == 0,
-            })
-            .collect();
-        let alt = Mods {
-            alt: true,
-            ..Mods::default()
         };
-        assert!(!space_key_on(&mut s, &press('2', ctrl), false));
-        assert!(space_key_on(&mut s, &press('2', alt), false));
-        assert_eq!(s.rest.active_space.as_deref(), Some("s2"));
-        assert!(!space_key_on(
-            &mut s,
-            &press(
-                '3',
-                Mods {
-                    ctrl: true,
-                    alt: true,
-                    ..Mods::default()
-                },
-            ),
-            false,
-        ));
-        s.rest.term_focused = true;
-        assert!(!space_key_on(&mut s, &press('3', alt), false));
-        s.rest.term_focused = false;
-        // Root entry consumes it on this platform too.
-        let mut tx = rune::Tx::default();
-        let mods = if crate::keybindings::is_mac() {
-            ctrl
-        } else {
-            alt
+        assert!(key(&mut s, &alt_w, &mut tx));
+        assert!(!s.dock.has_active_tab());
+        // Reset color theme: everywhere, toast only
+        // on a real reset.
+        s.settings.theme_studio.dark_id = "dracula".to_owned();
+        s.settings.theme_studio.persist = false;
+        let reset = KeyEvent {
+            key: Key::Text("0".to_owned()),
+            mods: Mods {
+                cmd: true,
+                ctrl: !crate::keybindings::is_mac(),
+                alt: true,
+                shift: true,
+                ..Mods::default()
+            },
         };
-        assert!(key(&mut s, &press('3', mods), &mut tx));
-        assert_eq!(s.rest.active_space.as_deref(), Some("s3"));
+        s.rest.notice = None;
+        assert!(key(&mut s, &reset, &mut tx));
+        assert_eq!(s.settings.theme_studio.dark_id, crate::theme::DEFAULT_ID);
+        assert_eq!(
+            s.rest.notice.as_deref(),
+            Some("Color theme reset to the default")
+        );
+        s.rest.notice = None;
+        assert!(key(&mut s, &reset, &mut tx));
+        assert_eq!(s.rest.notice, None, "already default: no toast");
+        // Steer chord unbound: mod+enter no longer
+        // sends; rebound alt+enter does.
+        s.draft = rune::TextEdit::new("hello");
+        s.settings
+            .keybindings
+            .set("steer-or-send-and-advance", None);
+        let enter = KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                cmd: true,
+                ctrl: !crate::keybindings::is_mac(),
+                ..Mods::default()
+            },
+        };
+        assert!(!key(&mut s, &enter, &mut tx));
+        assert_eq!(s.draft.text, "hello");
+        s.settings.keybindings.set(
+            "steer-or-send-and-advance",
+            crate::keybindings::parse_chord("alt+enter"),
+        );
+        let alt_enter = KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                alt: true,
+                ..Mods::default()
+            },
+        };
+        assert!(key(&mut s, &alt_enter, &mut tx));
     }
 
     #[test]
