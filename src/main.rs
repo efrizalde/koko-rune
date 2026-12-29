@@ -115,6 +115,7 @@ mod skill_text;
     )
 )]
 mod spoken;
+mod ssh_host_keys;
 mod startup_recovery;
 mod stash;
 mod storage_rpc;

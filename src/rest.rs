@@ -1981,6 +1981,17 @@ pub enum ClosedPane {
     Terminal,
 }
 
+/// SSH probe failure: plain words, or the host-key
+/// question the person answers in the dialog (v1
+/// `HostKeyProblem` thrown through bootstrap).
+#[derive(Debug)]
+pub enum SshFailure {
+    /// `explain` words painted inside the dialog.
+    Message(String),
+    /// Refused host key awaiting trust/cancel.
+    HostKey(Box<crate::ssh_host_keys::HostKeyProblem>),
+}
+
 /// R4 rest state, owned by `State`.
 #[derive(Debug)]
 pub struct Rest {
@@ -2442,8 +2453,16 @@ pub struct Rest {
     pub ssh_busy: bool,
     /// The connect step passed for the typed target.
     pub ssh_connected: bool,
-    /// Probe settle slot the tick folds.
-    pub ssh_result: std::sync::Arc<std::sync::Mutex<Option<Result<(), String>>>>,
+    /// Probe settle slot the tick folds. A refused host
+    /// key settles as the question, not a plain error.
+    pub ssh_result: std::sync::Arc<std::sync::Mutex<Option<Result<(), SshFailure>>>>,
+    /// Pending host-key question (v1 `HostKeyProblem` in
+    /// the form): setup disabled while it shows, editing
+    /// the target drops it.
+    pub ssh_host_key: Option<crate::ssh_host_keys::HostKeyProblem>,
+    /// Included ssh_config files that could not be read
+    /// (v1 `unreadIncludes` hint).
+    pub ssh_unread_includes: Vec<String>,
     /// Flat thread index being renamed inline (v1 F2 row).
     pub rename_thread: Option<usize>,
     /// Daemon id of the rename target, captured at entry so
@@ -2715,6 +2734,8 @@ impl Default for Rest {
             ssh_busy: false,
             ssh_connected: false,
             ssh_result: std::sync::Arc::default(),
+            ssh_host_key: None,
+            ssh_unread_includes: Vec::new(),
             rename_thread: None,
             rename_id: None,
             rename_input: TextEdit::default(),
@@ -3193,9 +3214,14 @@ impl Rest {
                                 .to_owned(),
                         );
                     }
-                    Err(reason) => {
+                    Err(SshFailure::Message(reason)) => {
                         self.ssh_connected = false;
                         self.dialog_error = Some(reason);
+                    }
+                    Err(SshFailure::HostKey(problem)) => {
+                        self.ssh_connected = false;
+                        self.dialog_error = None;
+                        self.ssh_host_key = Some(*problem);
                     }
                 }
             }
@@ -10992,30 +11018,55 @@ pub fn open_add_machine(s: &mut State) {
 
 /// Opens the SSH-add dialog (v1 `showEnvironmentDialog
 /// {kind:'add'}`, SSH tab first): clean fields, host
-/// suggestions from `~/.ssh/config` (v1 `listSshHosts`;
-/// unreadable config is no suggestions, never an error).
+/// suggestions from `~/.ssh/config` and its Includes (v1
+/// `readSshConfigHosts`; unread includes named, a missing
+/// config is simply empty).
 pub fn open_add_ssh(s: &mut State) {
     s.rest.dialog_error = None;
     s.rest.dialog_input = TextEdit::default();
     s.rest.dialog_address = TextEdit::default();
     s.rest.dialog_data_dir = TextEdit::default();
     s.rest.ssh_connected = false;
-    s.rest.ssh_hosts = std::env::var_os("HOME")
-        .map(|home| std::path::PathBuf::from(home).join(".ssh/config"))
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .map(|text| crate::machines_rpc::ssh_config_hosts(&text))
-        .unwrap_or_default();
+    s.rest.ssh_host_key = None;
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from);
+    let config = std::env::var_os("KOKO_SSH_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| home.as_ref().map(|home| home.join(".ssh/config")));
+    let found = match (&config, &home) {
+        (Some(config), Some(home)) => crate::ssh_host_keys::read_ssh_config_hosts(config, home),
+        _ => Default::default(),
+    };
+    s.rest.ssh_hosts = found.hosts;
+    s.rest.ssh_unread_includes = found.skipped;
     s.rest.dialog = Some(Dialog::AddSshMachine { advanced: false });
+}
+
+/// Editing the SSH target drops a pending host-key
+/// question (v1 `changeTarget`): trust never applies to a
+/// different host.
+fn edit_ssh_target(s: &mut State) -> &mut TextEdit {
+    s.rest.ssh_host_key = None;
+    &mut s.rest.dialog_address
 }
 
 /// SSH-add submit (v1 `SshForm.submit`, connect step):
 /// name 1-80, target parsed rule-for-rule, then a real
-/// key-only ssh probe (`BatchMode`, v1 ssh arguments)
-/// on a thread; the tick folds its settle. Install /
-/// start / pair bootstrap legs stay owed and are named
-/// on success, never faked as added.
+/// key-only ssh probe with strict host-key checking
+/// against our store + the person's known_hosts (v1
+/// `sshArguments`) on a thread; the tick folds its settle.
+/// A refused key settles as the fingerprint question.
+/// Install / start / pair bootstrap legs stay owed and are
+/// named on success, never faked as added.
 pub fn submit_add_ssh(s: &mut State) {
-    if s.rest.ssh_busy {
+    submit_add_ssh_trusted(s, false);
+}
+
+fn submit_add_ssh_trusted(s: &mut State, trusted: bool) {
+    if s.rest.ssh_busy || (s.rest.ssh_host_key.is_some() && !trusted) {
         return;
     }
     let name = s.rest.dialog_input.text.trim().to_owned();
@@ -11032,58 +11083,100 @@ pub fn submit_add_ssh(s: &mut State) {
         }
     };
     s.rest.dialog_error = None;
+    s.rest.ssh_host_key = None;
     s.rest.ssh_connected = false;
     s.rest.ssh_busy = true;
     let slot = s.rest.ssh_result.clone();
     std::thread::spawn(move || {
-        let destination = parsed
-            .target
-            .strip_suffix(']')
-            .and_then(|head| {
-                head.rsplit_once('[').map(|(user, addr)| {
-                    if user.is_empty() {
-                        addr.to_owned()
-                    } else {
-                        format!("{user}{addr}")
-                    }
-                })
-            })
-            .unwrap_or_else(|| parsed.target.clone());
-        let mut command = std::process::Command::new("ssh");
-        command.args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            "ConnectTimeout=15",
-            "-o",
-            "LogLevel=ERROR",
-        ]);
-        if let Some(port) = parsed.port {
-            command.args(["-p", &port.to_string()]);
+        let result = ssh_probe(&parsed);
+        if let Ok(mut slot) = slot.lock() {
+            *slot = Some(result);
         }
-        let result = command
-            .arg(&destination)
-            .arg("true")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|_| "Start ssh; install OpenSSH and make sure `ssh` is on PATH".to_owned())
-            .and_then(|output| {
-                if output.status.success() {
-                    Ok(())
+    });
+}
+
+/// One strict connect probe (v1 bootstrap `connect` over
+/// `runSsh`): refusal at 255 becomes the inspected
+/// host-key question, anything else `explain` words.
+fn ssh_probe(parsed: &crate::machines_rpc::SshTarget) -> Result<(), SshFailure> {
+    let destination = parsed
+        .target
+        .strip_suffix(']')
+        .and_then(|head| {
+            head.rsplit_once('[').map(|(user, addr)| {
+                if user.is_empty() {
+                    addr.to_owned()
                 } else {
-                    Err(crate::machines_rpc::explain_ssh_failure(
-                        &destination,
-                        output.status.code(),
-                        &String::from_utf8_lossy(&output.stderr),
-                    ))
+                    format!("{user}{addr}")
                 }
+            })
+        })
+        .unwrap_or_else(|| parsed.target.clone());
+    let store = crate::ssh_host_keys::store_path();
+    let options = crate::ssh_host_keys::ssh_arguments(&store, parsed.port);
+    let ssh = std::env::var_os("KOKO_SSH").filter(|v| !v.is_empty());
+    let output = std::process::Command::new(ssh.as_deref().unwrap_or("ssh".as_ref()))
+        .args(&options)
+        .arg(&destination)
+        .arg("true")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|_| {
+            SshFailure::Message(
+                "Start ssh; install OpenSSH and make sure `ssh` is on PATH".to_owned(),
+            )
+        })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if output.status.code() == Some(255) && crate::ssh_host_keys::refused_host_key(&stderr) {
+        match crate::ssh_host_keys::inspect_host_key(options, destination.clone(), &store) {
+            Ok(Some(problem)) => return Err(SshFailure::HostKey(Box::new(problem))),
+            Ok(None) => {}
+            Err(reason) => return Err(SshFailure::Message(reason)),
+        }
+    }
+    Err(SshFailure::Message(
+        crate::machines_rpc::explain_ssh_failure(&destination, output.status.code(), &stderr),
+    ))
+}
+
+/// The person confirmed the fingerprint (v1 `trust`):
+/// record it in our store bound to that fingerprint, then
+/// run the connect step again. A different key on the
+/// re-ask saves nothing and names it.
+pub fn trust_ssh_host_key(s: &mut State) {
+    if s.rest.ssh_busy {
+        return;
+    }
+    let Some(problem) = s.rest.ssh_host_key.clone() else {
+        return;
+    };
+    if problem.state == crate::ssh_host_keys::HostKeyState::Revoked {
+        return;
+    }
+    s.rest.ssh_busy = true;
+    s.rest.dialog_error = None;
+    let slot = s.rest.ssh_result.clone();
+    // The re-probe needs the typed target again; capture
+    // it before the thread so trust + connect settle as
+    // one busy spell, like v1 trust-then-submit.
+    let typed = s.rest.dialog_address.text.trim().to_owned();
+    std::thread::spawn(move || {
+        let store = crate::ssh_host_keys::store_path();
+        let result = crate::ssh_host_keys::trust_host_key(&problem, &store)
+            .map_err(SshFailure::Message)
+            .and_then(|()| {
+                crate::machines_rpc::parse_ssh_target(&typed)
+                    .map_err(SshFailure::Message)
+                    .and_then(|parsed| ssh_probe(&parsed))
             });
         if let Ok(mut slot) = slot.lock() {
             *slot = Some(result);
         }
     });
+    s.rest.ssh_host_key = None;
 }
 
 /// Accent pill (v1 machines card actions): tinted fill,
@@ -16938,6 +17031,163 @@ enum DialogButton {
     Secondary,
 }
 
+/// Host-key question card (v1 `HostKeyQuestion`): inline
+/// in the form, first contact asks, a changed key needs a
+/// deliberate choice beside the recorded fingerprints, a
+/// revoked key is refused without a choice.
+fn host_key_question(problem: &crate::ssh_host_keys::HostKeyProblem, busy: bool, t: Tokens) -> El {
+    use crate::ssh_host_keys::HostKeyState;
+    let offered = crate::ssh_host_keys::key_name(&problem.key_type);
+    let fingerprint = |label_text: String, value: &str, key: String| {
+        col()
+            .key(key)
+            .gap(2.0)
+            .child(label(&label_text, 12.0, 400.0, t.dim(0.62)))
+            .child(
+                label(value, 13.0, 400.0, t.text)
+                    .font(font(13.0, 400.0).mono())
+                    .wrap(),
+            )
+    };
+    if problem.state == HostKeyState::Revoked {
+        return col()
+            .key("host-key-revoked")
+            .gap(4.0)
+            .p(12.0)
+            .radius(10.0)
+            .border(1.0, Color::srgb(0x00DC_2626).alpha(0.45))
+            .fill(Color::srgb(0x00DC_2626).alpha(0.08))
+            .child(label(
+                &format!("The host key for {} is revoked", problem.host),
+                14.0,
+                500.0,
+                t.text,
+            ))
+            .child(
+                label(
+                    "Koko never connects to a revoked key. Ask whoever runs that machine which key is current.",
+                    13.0,
+                    400.0,
+                    t.dim(0.62),
+                )
+                .wrap(),
+            )
+            .child(
+                label(
+                    &format!(
+                        "{} {}",
+                        offered.to_uppercase(),
+                        problem.fingerprint
+                    ),
+                    13.0,
+                    400.0,
+                    t.text,
+                )
+                .font(font(13.0, 400.0).mono())
+                .wrap(),
+            );
+    }
+    let changed = problem.state == HostKeyState::Changed;
+    let mut card = col()
+        .key("host-key-question")
+        .gap(10.0)
+        .p(12.0)
+        .radius(10.0)
+        .border(
+            1.0,
+            if changed {
+                Color::srgb(0x00DC_2626).alpha(0.45)
+            } else {
+                t.wash(if t.dark { 0.12 } else { 0.14 })
+            },
+        )
+        .child(label(
+            &if changed {
+                format!("The host key for {} changed", problem.host)
+            } else {
+                format!("First connection to {}", problem.host)
+            },
+            14.0,
+            500.0,
+            t.text,
+        ))
+        .child(
+            label(
+                &if changed {
+                    "The machine may have been reinstalled, or someone may be intercepting the connection. Trust the new key only if you know why it changed.".to_owned()
+                } else {
+                    format!(
+                        "Check that this fingerprint matches the machine before you trust it. On that machine, ssh-keygen -lf /etc/ssh/ssh_host_{offered}_key.pub prints it."
+                    )
+                },
+                13.0,
+                400.0,
+                t.dim(0.62),
+            )
+            .wrap(),
+        );
+    if changed {
+        card = card.fill(Color::srgb(0x00DC_2626).alpha(0.08));
+        for (index, key) in problem.recorded.iter().enumerate() {
+            card = card.child(fingerprint(
+                format!(
+                    "Recorded {} key{}",
+                    crate::ssh_host_keys::key_name(&key.key_type).to_uppercase(),
+                    if key.yours {
+                        ", from your known_hosts"
+                    } else {
+                        ""
+                    }
+                ),
+                &key.fingerprint,
+                format!("host-key-recorded-{index}"),
+            ));
+        }
+    }
+    card.child(fingerprint(
+        format!(
+            "{}{} key",
+            if changed { "New " } else { "" },
+            offered.to_uppercase()
+        ),
+        &problem.fingerprint,
+        "host-key-offered".to_owned(),
+    ))
+    .child(
+        row()
+            .gap(8.0)
+            .justify_end()
+            .child(dialog_button(
+                "host-key-cancel",
+                "Cancel",
+                DialogButton::Secondary,
+                t,
+                |s: &mut State| {
+                    if !s.rest.ssh_busy {
+                        s.rest.ssh_host_key = None;
+                    }
+                },
+            ))
+            .child(dialog_button(
+                "host-key-trust",
+                if busy {
+                    "Trusting\u{2026}"
+                } else if changed {
+                    "Trust the new key"
+                } else {
+                    "Trust and connect"
+                },
+                if changed {
+                    DialogButton::Destructive
+                } else {
+                    DialogButton::Primary
+                },
+                t,
+                |s: &mut State| trust_ssh_host_key(s),
+            )),
+    )
+}
+
 fn dialog_view(s: &State, t: Tokens) -> El {
     match &s.rest.dialog {
         Some(Dialog::Confirm {
@@ -17192,7 +17442,7 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                     "Address",
                     "100.64.0.2:4173",
                     &s.rest.dialog_address,
-                    |s: &mut State| &mut s.rest.dialog_address,
+                    edit_ssh_target,
                 ));
             if let Some(error) = &s.rest.dialog_error {
                 body = body.child(
@@ -17311,6 +17561,7 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                         &host,
                         t,
                         move |s: &mut State| {
+                            s.rest.ssh_host_key = None;
                             s.rest.dialog_address = TextEdit::new(&pick);
                         },
                     ));
@@ -17365,7 +17616,29 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                     .key("environment-setup-progress"),
                 );
             }
-            if let Some(error) = &s.rest.dialog_error {
+            if !s.rest.ssh_unread_includes.is_empty() {
+                let unread = &s.rest.ssh_unread_includes;
+                let one = unread.len() == 1;
+                body = body.child(
+                    label(
+                        &format!(
+                            "Hosts from {} missing because your SSH config includes {} but Koko could not read {}: {}",
+                            if one { "this file are" } else { "these files are" },
+                            if one { "it" } else { "them" },
+                            if one { "it" } else { "them" },
+                            unread.join(", ")
+                        ),
+                        13.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .key("ssh-unread-includes")
+                    .wrap(),
+                );
+            }
+            if let Some(problem) = &s.rest.ssh_host_key {
+                body = body.child(host_key_question(problem, s.rest.ssh_busy, t));
+            } else if let Some(error) = &s.rest.dialog_error {
                 body = body.child(
                     label(error, 13.0, 400.0, t.red)
                         .key("environment-error")
@@ -17387,17 +17660,32 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                             close_dialog(s);
                         },
                     ))
-                    .child(dialog_button(
-                        "environment-save",
-                        if s.rest.ssh_busy {
-                            "Setting up"
-                        } else {
-                            "Set up and connect"
-                        },
-                        DialogButton::Primary,
-                        t,
-                        |s: &mut State| submit_add_ssh(s),
-                    )),
+                    .child(if s.rest.ssh_host_key.is_some() {
+                        // v1: setup disabled while a question
+                        // shows; submit also refuses.
+                        row()
+                            .key("environment-save")
+                            .role("button")
+                            .label("Set up and connect".to_owned())
+                            .h(36.0)
+                            .items_center()
+                            .px(16.0)
+                            .radius(9.0)
+                            .fill(t.wash(0.06))
+                            .child(label("Set up and connect", 14.0, 500.0, t.dim(0.4)))
+                    } else {
+                        dialog_button(
+                            "environment-save",
+                            if s.rest.ssh_busy {
+                                "Setting up"
+                            } else {
+                                "Set up and connect"
+                            },
+                            DialogButton::Primary,
+                            t,
+                            |s: &mut State| submit_add_ssh(s),
+                        )
+                    }),
                 t,
             )
         }
@@ -23081,6 +23369,32 @@ mod tests {
                 .as_deref()
                 .is_some_and(|e| e.contains("not in this build yet")),
             "install/pair legs named, never faked as added"
+        );
+        // A refused host key settles as the question:
+        // setup refused while it shows, editing the target
+        // drops it (v1 HostKeyQuestion + changeTarget).
+        s.rest.ssh_busy = true;
+        *s.rest.ssh_result.lock().unwrap() = Some(Err(SshFailure::HostKey(Box::new(
+            crate::ssh_host_keys::HostKeyProblem {
+                state: crate::ssh_host_keys::HostKeyState::Unknown,
+                host: "dev".into(),
+                key_type: "ssh-ed25519".into(),
+                fingerprint: "SHA256:abc".into(),
+                recorded: Vec::new(),
+                options: Vec::new(),
+                destination: "dev".into(),
+                algorithm: Some("ssh-ed25519".into()),
+            },
+        ))));
+        s.rest.tick(0.0, Link::Offline, "");
+        assert!(!s.rest.ssh_busy && s.rest.ssh_host_key.is_some());
+        assert!(s.rest.dialog_error.is_none());
+        submit_add_ssh(&mut s);
+        assert!(!s.rest.ssh_busy, "setup disabled while question shows");
+        edit_ssh_target(&mut s).text = "other".into();
+        assert!(
+            s.rest.ssh_host_key.is_none(),
+            "editing target drops question"
         );
     }
 

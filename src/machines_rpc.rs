@@ -835,36 +835,83 @@ pub fn parse_ssh_target(input: &str) -> Result<SshTarget, String> {
     })
 }
 
-/// Host aliases from an ssh config (v1 `sshConfigHosts`):
-/// `Host` lines, comments dropped, wildcard/negated
-/// patterns skipped, first-seen order.
+/// Host aliases from an ssh config (v1 `sshConfigHosts`,
+/// in `crate::ssh_host_keys` with the Include walk).
 pub fn ssh_config_hosts(text: &str) -> Vec<String> {
-    let mut hosts: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let Some(rest) = line.trim_start().strip_prefix("Host") else {
-            continue;
-        };
-        if !rest.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let rest = rest.split('#').next().unwrap_or_default();
-        for host in rest.split_whitespace() {
-            if let Ok(parsed) = parse_ssh_target(host)
-                && !hosts.contains(&parsed.target)
-            {
-                hosts.push(parsed.target);
-            }
-        }
-    }
-    hosts
+    crate::ssh_host_keys::ssh_config_hosts(text)
 }
 
 /// Why an ssh run failed, in words (v1 `explain` in
-/// environments/ssh.ts, word for word on the arms this
-/// client can reach).
+/// environments/ssh.ts, word for word): a port that never
+/// connected and a handshake that stalled after connecting
+/// read differently and name host + port.
 pub fn explain_ssh_failure(target: &str, code: Option<i32>, stderr: &str) -> String {
     let host = target.rsplit('@').next().unwrap_or(target);
     let detail = stderr.trim();
+    let lower = detail.to_lowercase();
+    if (lower.contains("sh") && (lower.contains("not found") || lower.contains("not recognized")))
+        || lower.contains("not recognized")
+    {
+        // v1: /sh.*(not found|not recognized)|not recognized.*sh/i
+        let sh_arm = detail.lines().any(|line| {
+            let line = line.to_lowercase();
+            match line.find("sh") {
+                Some(at) => {
+                    let rest = &line[at..];
+                    rest.contains("not found") || rest.contains("not recognized")
+                }
+                None => false,
+            }
+        });
+        let recognized_arm = detail.lines().any(|line| {
+            let line = line.to_lowercase();
+            line.find("not recognized")
+                .is_some_and(|at| line[at..].contains("sh"))
+        });
+        if sh_arm || recognized_arm {
+            return "This SSH account uses a Windows shell. Install Koko from a release archive after verifying its detached signature with a separately trusted key, configure a persistent Windows service, then add its pairing invitation. Automatic Windows SSH installation is not supported.".to_owned();
+        }
+    }
+    // `ssh: connect to host H port P: reason`
+    if let Some(rest) = detail.split("connect to host ").nth(1)
+        && let Some((connect_host, rest)) = rest.split_once(" port ")
+        && let Some((port, reason)) = rest.split_once(": ")
+        && !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        let reason_lower = reason.to_lowercase();
+        if reason_lower.contains("timed out")
+            || reason_lower.contains("no route to host")
+            || reason_lower.contains("network is unreachable")
+        {
+            return format!(
+                "{connect_host} port {port} never answered. Check the address, and that no firewall or security group blocks that port"
+            );
+        }
+        if reason_lower.contains("refused") {
+            return format!(
+                "{connect_host} refused the connection on port {port}. Check that SSH runs there and listens on that port"
+            );
+        }
+    }
+    if lower.contains("timed out during banner exchange") {
+        return format!(
+            "{target} accepted the connection, but its SSH service did not answer in time. The service may be down or overloaded"
+        );
+    }
+    if lower.contains("kex_exchange_identification")
+        || lower.contains("connection reset by")
+        || detail.lines().any(|line| {
+            line.contains("Connection closed by ")
+                && line.rsplit(" port ").next().is_some_and(|tail| {
+                    !tail.trim().is_empty() && tail.trim().chars().all(|c| c.is_ascii_digit())
+                })
+        })
+    {
+        return format!(
+            "{target} closed the connection before SSH could start. Its SSH service may be restarting, or it does not accept this address"
+        );
+    }
     if detail.contains("Permission denied") {
         return format!(
             "SSH could not sign in to {target} without a password. Copy your key there with `ssh-copy-id {target}` or load it in ssh-agent, then try again"
@@ -874,14 +921,23 @@ pub fn explain_ssh_failure(target: &str, code: Option<i32>, stderr: &str) -> Str
     {
         return format!("Unable to resolve {host}. Check the address");
     }
-    if detail.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
-        || detail.contains("Host key verification failed")
-    {
+    if detail.contains("REVOKED HOST KEY") {
+        return format!("The SSH host key for {host} is revoked. Koko will not connect to it");
+    }
+    if detail.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
         return format!(
-            "The SSH host key for {host} changed. Verify the machine, then remove its old entry from ~/.ssh/known_hosts"
+            "The SSH host key for {host} changed. Check the machine, then add it over SSH to compare fingerprints"
         );
     }
-    if detail.contains("Connection refused") || detail.contains("timed out") {
+    if detail.contains("Host key verification failed") {
+        return format!(
+            "Koko has not trusted the SSH host key for {host} yet. Add the machine over SSH to check its fingerprint"
+        );
+    }
+    if detail.contains("Connection refused")
+        || detail.contains("timed out")
+        || detail.contains("No route to host")
+    {
         return format!(
             "Unable to reach {target} over SSH. Check that the machine is on and its SSH port is open"
         );
@@ -2568,6 +2624,65 @@ mod tests {
         assert_eq!(
             explain_ssh_failure("dev", Some(255), "boom"),
             "SSH to dev failed: boom"
+        );
+        // v1 sshFailures.test.ts: never-connected vs
+        // stalled handshake copy, host + port named.
+        assert_eq!(
+            explain_ssh_failure(
+                "me@db",
+                Some(255),
+                "ssh: connect to host 10.0.0.9 port 2222: Connection timed out"
+            ),
+            "10.0.0.9 port 2222 never answered. Check the address, and that no firewall or security group blocks that port"
+        );
+        assert!(
+            explain_ssh_failure(
+                "me@db",
+                Some(255),
+                "ssh: connect to host db port 22: No route to host"
+            )
+            .contains("db port 22 never answered")
+        );
+        assert_eq!(
+            explain_ssh_failure(
+                "me@db",
+                Some(255),
+                "ssh: connect to host 127.0.0.1 port 2299: Connection refused"
+            ),
+            "127.0.0.1 refused the connection on port 2299. Check that SSH runs there and listens on that port"
+        );
+        assert_eq!(
+            explain_ssh_failure(
+                "me@db",
+                Some(255),
+                "Connection timed out during banner exchange"
+            ),
+            "me@db accepted the connection, but its SSH service did not answer in time. The service may be down or overloaded"
+        );
+        assert!(
+            explain_ssh_failure(
+                "me@db",
+                Some(255),
+                "kex_exchange_identification: read: Connection reset by peer"
+            )
+            .contains("closed the connection before SSH could start")
+        );
+        assert!(
+            explain_ssh_failure("me@db", Some(255), "Connection closed by 10.0.0.9 port 22")
+                .contains("closed the connection before SSH could start")
+        );
+        // Host-key arms split unknown / changed / revoked.
+        assert!(
+            explain_ssh_failure("dev", Some(255), "Host key verification failed.")
+                .contains("has not trusted the SSH host key for dev yet")
+        );
+        assert!(
+            explain_ssh_failure("dev", Some(255), "REMOTE HOST IDENTIFICATION HAS CHANGED!")
+                .contains("host key for dev changed")
+        );
+        assert!(
+            explain_ssh_failure("dev", Some(255), "REVOKED HOST KEY DETECTED!")
+                .contains("host key for dev is revoked")
         );
     }
 
