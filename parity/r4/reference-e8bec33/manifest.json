@@ -1,0 +1,73 @@
+{
+  "v1_repo": "efrizalde/koko",
+  "v1_rev": "e8bec3326776771603ea7e4aba6678d70b91fec3",
+  "surface": "r4",
+  "size": [
+    1280,
+    820
+  ],
+  "seed": "fakedaemon r4 profile, Fix the flaky checkout test thread",
+  "material": "solid",
+  "files": {
+    "settings-general-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 195519
+    },
+    "settings-general-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 198335
+    },
+    "settings-appearance-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 176615
+    },
+    "settings-appearance-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 177326
+    },
+    "settings-agents-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 153646
+    },
+    "settings-agents-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 154553
+    },
+    "settings-accounts-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 137810
+    },
+    "settings-accounts-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 139099
+    },
+    "requests-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 165207
+    },
+    "requests-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 167110
+    },
+    "schedules-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 124544
+    },
+    "schedules-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 126144
+    }
+  }
+}

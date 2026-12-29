@@ -45,3 +45,14 @@ must be compared/landed and parity re-measured with
 the pin named before any vs-e8bec33 percentage is
 claimed. Not release-ready: unsigned, Grope device +
 scroll retest pending.
+
+Re-capture done 2026-12-29: all six refs workflows
+green on main 0f475f2 (dock 52441820494, r2
+52441820536, r4 52441820505, r5 52441820485, sidebar
+52441820600, v052 52441820507); 60 frames + 7 manifests
+landed under `parity/*/reference-e8bec33/` naming
+e8bec33. Byte check vs reference-fcd3d08: 41/60 frames
+identical, 19 differ (capture nondeterminism, mostly
+light frames; delta itself is version strings only).
+Parity re-measure vs these frames owed before any
+vs-e8bec33 percentage; 96.1371 stays vs fcd3d08.
