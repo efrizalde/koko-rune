@@ -506,7 +506,14 @@ impl Call {
                     "project_id": project_id,
                     "provider": provider,
                     "instance": instance,
+                    // v1 Completion: only `@` needs
+                    // connected apps; this `$`/`/`
+                    // picker is skills-only, so both
+                    // flags ride true (`skillsOnly =
+                    // !mention`) and plugin/connected-
+                    // app mentions are skipped.
                     "include_other_agents": true,
+                    "skills_only": true,
                 }),
             ),
             Self::Read {
@@ -748,5 +755,22 @@ mod tests {
         assert_eq!(skills[0].source_label(), "Personal");
         assert_eq!(skills[1].source_label(), "Plugin");
         assert!(skills[1].other_agent);
+    }
+
+    #[test]
+    fn list_call_is_skills_only() {
+        // v1 `skillsOnly = !mention`: the `$`/`/`
+        // picker sends both flags true.
+        let call = Call::List {
+            key: "k".to_owned(),
+            machine: None,
+            project_id: "p".to_owned(),
+            provider: "claude-code".to_owned(),
+            instance: "default".to_owned(),
+        };
+        let (method, params) = call.rpc();
+        assert_eq!(method, "skills.list");
+        assert_eq!(params["include_other_agents"], true);
+        assert_eq!(params["skills_only"], true);
     }
 }

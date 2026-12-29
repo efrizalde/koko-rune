@@ -1768,10 +1768,25 @@ fn palette_call_rpc(call: &PaletteCall) -> (&'static str, Value) {
             "threads.update",
             json!({ "thread_id": thread_id, "settle": true }),
         ),
-        PaletteCall::Snooze { thread_id, until } => (
+        PaletteCall::Snooze {
+            thread_id,
+            until,
+            client_now,
+        } => (
             "threads.update",
             match until {
-                Some(until) => json!({ "thread_id": thread_id, "snoozed_until": until }),
+                // v1 `snoozePatch`: a timed choice
+                // carries the client's clock reading
+                // so the daemon can shift the
+                // deadline by the clock difference.
+                Some(until) => match client_now {
+                    Some(now) => json!({
+                        "thread_id": thread_id,
+                        "snoozed_until": until,
+                        "snooze_client_now": now,
+                    }),
+                    None => json!({ "thread_id": thread_id, "snoozed_until": until }),
+                },
                 None => json!({ "thread_id": thread_id, "snooze_indefinitely": true }),
             },
         ),
@@ -2676,6 +2691,29 @@ enum InFlight {
     Interrupt(String),
 }
 
+/// Whether an `events.lagged` resyncs the
+/// subscription `mine`: unnamed (older daemon)
+/// resyncs all, a named one only its own, and a
+/// name this socket no longer holds is gone (v1
+/// client.ts).
+fn lagged_resyncs(named: Option<&str>, mine: Option<&str>) -> bool {
+    match named {
+        None => true,
+        Some(id) => mine == Some(id),
+    }
+}
+
+/// The `subscription_id` an `events.subscribe`
+/// answer carries, when it names one.
+fn subscription_id_of(answer: &Value) -> Option<String> {
+    answer
+        .get("subscription_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
 struct Client<'a> {
     ws: Socket,
     endpoint: Endpoint,
@@ -2736,6 +2774,11 @@ struct Client<'a> {
     commands: &'a Receiver<Command>,
     waker: &'a rune::Waker,
     last_seq: i64,
+    /// This socket's `events.subscribe` id, so an
+    /// `events.lagged` naming another (or a gone)
+    /// subscription resyncs nothing here (v1
+    /// client.ts named-subscription resync).
+    subscription_id: Option<String>,
     lists_dirty: bool,
     last_refresh: Instant,
     open_thread: Option<String>,
@@ -2791,6 +2834,9 @@ struct Remote {
     /// follows each machine's stream). Reset with the
     /// socket: a redial re-subscribes after its lists.
     subscribed: bool,
+    /// That socket's subscription id (named lagged
+    /// resync, as the local socket's).
+    subscription_id: Option<String>,
 }
 
 /// Relay URL for a machine through the local daemon:
@@ -3030,11 +3076,25 @@ impl Client<'_> {
                 self.last_seq = self.last_seq.max(head);
             }
             "events.lagged" => {
-                // Fell behind: resubscribe from the last applied
-                // seq and refresh the lists to close the gap.
-                let after = self.last_seq;
-                self.call_or_end("events.subscribe", json!({ "after_seq": after }))?;
-                self.lists_dirty = true;
+                // v1 client.ts: a named subscription
+                // resyncs alone; one already gone has
+                // nothing to resync. Unnamed (older
+                // daemon) resyncs this socket and
+                // refreshes the lists to close the gap.
+                let named = params
+                    .get("subscription_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty());
+                if lagged_resyncs(named, self.subscription_id.as_deref()) {
+                    let after = self.last_seq;
+                    let answer =
+                        self.call_or_end("events.subscribe", json!({ "after_seq": after }))?;
+                    self.subscription_id = subscription_id_of(&answer);
+                    if named.is_none() {
+                        self.lists_dirty = true;
+                    }
+                }
             }
             "settings.changed" | "schedules.changed" => {
                 self.r4_dirty = true;
@@ -3213,6 +3273,32 @@ impl Client<'_> {
             "pals.changed" => self.post(Event::RemotePalsChanged {
                 machine_id: machine.to_owned(),
             }),
+            "events.lagged" => {
+                // Named-subscription resync on this
+                // machine's socket only: drop the
+                // subscription and refetch its lists,
+                // which re-subscribes from their head
+                // (`fetch_remote_lists`). A lag naming
+                // another/gone subscription, or the
+                // local socket, touches nothing here.
+                let named = params
+                    .get("subscription_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty());
+                let mine = self
+                    .remotes
+                    .get(machine)
+                    .and_then(|remote| remote.subscription_id.as_deref());
+                if lagged_resyncs(named, mine) {
+                    if let Some(remote) = self.remotes.get_mut(machine) {
+                        remote.subscribed = false;
+                        remote.subscription_id = None;
+                    }
+                    self.remote_dirty.insert(machine.to_owned());
+                }
+                Ok(())
+            }
             "terminal.activity" => match parse_activity(params) {
                 Some(incoming) => self.post(Event::Terminal(incoming)),
                 None => Ok(()),
@@ -3290,6 +3376,7 @@ impl Client<'_> {
         self.remotes.insert(
             machine.to_owned(),
             Remote {
+                subscription_id: None,
                 ws,
                 next_id: 1,
                 subscribed: false,
@@ -3668,16 +3755,14 @@ impl Client<'_> {
             // A refused subscription only loses live
             // refetch; the lists just read still stand,
             // and the next sync retries.
-            if self
-                .remote_call(
-                    machine,
-                    "events.subscribe",
-                    json!({ "after_seq": lists.head_seq }),
-                )?
-                .is_ok()
-                && let Some(remote) = self.remotes.get_mut(machine)
+            if let Ok(answer) = self.remote_call(
+                machine,
+                "events.subscribe",
+                json!({ "after_seq": lists.head_seq }),
+            )? && let Some(remote) = self.remotes.get_mut(machine)
             {
                 remote.subscribed = true;
+                remote.subscription_id = subscription_id_of(&answer);
             }
         }
         Ok(Some(lists))
@@ -6199,6 +6284,7 @@ fn session(
         commands,
         waker,
         last_seq: 0,
+        subscription_id: None,
         lists_dirty: false,
         spaces_dirty: false,
         last_refresh: Instant::now(),
@@ -6427,7 +6513,8 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
     client.last_seq = lists.head_seq;
     let head_seq = lists.head_seq;
     client.post(Event::Lists(Box::new(lists)))?;
-    client.call_or_end("events.subscribe", json!({ "after_seq": head_seq }))?;
+    let subscribed = client.call_or_end("events.subscribe", json!({ "after_seq": head_seq }))?;
+    client.subscription_id = subscription_id_of(&subscribed);
     *ever_connected = true;
     client.post(Event::Conn(Conn::Connected))?;
     // Live picker catalog; failure keeps the seeded catalog
@@ -10039,6 +10126,57 @@ mod tests {
             Some(("OPENAI_API_KEY".into(), ".env.local".into(), false, true))
         );
         assert!(parse_palette_result(&store, &json!({})).is_err());
+    }
+
+    #[test]
+    fn lagged_resyncs_only_the_named_subscription() {
+        // v1 client.ts: named = that one alone,
+        // gone = nothing, unnamed = all.
+        assert!(lagged_resyncs(Some("s1"), Some("s1")));
+        assert!(!lagged_resyncs(Some("s2"), Some("s1")));
+        assert!(!lagged_resyncs(Some("s1"), None));
+        assert!(lagged_resyncs(None, Some("s1")));
+        assert!(lagged_resyncs(None, None));
+        assert_eq!(
+            subscription_id_of(&json!({"subscription_id": " s1 "})).as_deref(),
+            Some("s1")
+        );
+        assert_eq!(subscription_id_of(&json!({})), None);
+    }
+
+    #[test]
+    fn snooze_patch_carries_client_now_only_when_timed() {
+        // v1 `snoozePatch`: timed carries the client
+        // clock; indefinite and Wake send none.
+        let timed = PaletteCall::Snooze {
+            thread_id: "t1".into(),
+            until: Some("2026-12-29T01:00:00Z".into()),
+            client_now: Some("2026-12-29T00:30:00Z".into()),
+        };
+        assert_eq!(
+            palette_call_rpc(&timed),
+            (
+                "threads.update",
+                json!({
+                    "thread_id": "t1",
+                    "snoozed_until": "2026-12-29T01:00:00Z",
+                    "snooze_client_now": "2026-12-29T00:30:00Z",
+                })
+            )
+        );
+        let indefinite = PaletteCall::Snooze {
+            thread_id: "t1".into(),
+            until: None,
+            client_now: None,
+        };
+        assert_eq!(
+            palette_call_rpc(&indefinite).1,
+            json!({"thread_id": "t1", "snooze_indefinitely": true})
+        );
+        let wake = PaletteCall::Wake {
+            thread_id: "t1".into(),
+        };
+        assert!(palette_call_rpc(&wake).1.get("snooze_client_now").is_none());
     }
 
     #[test]
