@@ -23,6 +23,10 @@ use crate::{ALERT, HOURGLASS, MAIL, State, Status, Thread, Tokens, hue, label};
 
 /// Sidebar width at which Activity Line 2 fits project
 /// and cue together (v1 `WIDE_SIDEBAR_PX`).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wide-sidebar extras gate wires this next")
+)]
 pub(crate) const WIDE_SIDEBAR_PX: f32 = 320.0;
 /// Titles past this likely truncate at 256px, warranting
 /// the peek (v1 `PEEK_TITLE_LENGTH_HINT`).
@@ -146,6 +150,10 @@ pub(crate) fn recap_line(recap: &TurnRecap) -> String {
 /// The recap a row shows (v1 `visibleTurnRecap`): only
 /// while the thread needs attention for that turn, and
 /// only when no louder label already names the state.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub(crate) fn visible_recap_line(
     recap: Option<&TurnRecap>,
     needs_attention: bool,
@@ -169,6 +177,10 @@ pub(crate) fn compact_pending_badge(badge: &str) -> &str {
 /// At most one cue, strict urgency (v1
 /// `rowAttentionCue`): pending > snoozed > recap >
 /// compare.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub(crate) fn row_attention_cue(
     badge: Option<&str>,
     snoozed: bool,
@@ -225,6 +237,10 @@ pub(crate) enum SubtitleMode {
 /// Activity Line 2 layout (v1 `activitySubtitleMode`):
 /// no cue always project; wide shows both; narrow
 /// cross-reveals project on hover/focus, cue at rest.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub(crate) fn activity_subtitle_mode(has_cue: bool, revealing: bool, wide: bool) -> SubtitleMode {
     if !has_cue {
         SubtitleMode::Project
@@ -399,6 +415,10 @@ pub(crate) struct Peek {
 /// leaving records the close for the skip window.
 /// Returns true while a dwell is pending (caller asks
 /// for poll ticks).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub(crate) fn peek_hover(
     s: &mut State,
     idx: usize,

@@ -9224,7 +9224,7 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             && !s.settings.keybindings.customized("zoom-in")
         {
             let zoom = s.settings.step_ui_zoom(1);
-            s.rest.notice = Some(format!("{}%", (zoom * 100.0).round() as i32));
+            s.rest.notice = Some(format!("{:.0}%", zoom * 100.0));
             return true;
         }
         return false;
@@ -9290,7 +9290,7 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
                 _ => 0,
             };
             let zoom = s.settings.step_ui_zoom(dir);
-            s.rest.notice = Some(format!("{}%", (zoom * 100.0).round() as i32));
+            s.rest.notice = Some(format!("{:.0}%", zoom * 100.0));
             true
         }
         // Space numbers (v1 `spaceKey`): only with
@@ -11226,6 +11226,10 @@ pub fn submit_add_ssh(s: &mut State) {
     submit_add_ssh_trusted(s, false);
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn submit_add_ssh_trusted(s: &mut State, trusted: bool) {
     if s.rest.ssh_busy || (s.rest.ssh_host_key.is_some() && !trusted) {
         return;
@@ -17196,6 +17200,10 @@ enum DialogButton {
 /// in the form, first contact asks, a changed key needs a
 /// deliberate choice beside the recorded fingerprints, a
 /// revoked key is refused without a choice.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn host_key_question(problem: &crate::ssh_host_keys::HostKeyProblem, busy: bool, t: Tokens) -> El {
     use crate::ssh_host_keys::HostKeyState;
     let offered = crate::ssh_host_keys::key_name(&problem.key_type);
@@ -22281,7 +22289,7 @@ mod tests {
         s.settings.theme_studio.dark_id = "dracula".to_owned();
         s.settings.theme_studio.persist = false;
         let reset = KeyEvent {
-            key: Key::Text("0".to_owned()),
+            key: Key::Command('0'),
             mods: Mods {
                 cmd: true,
                 ctrl: !crate::keybindings::is_mac(),

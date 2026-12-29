@@ -835,12 +835,6 @@ pub fn parse_ssh_target(input: &str) -> Result<SshTarget, String> {
     })
 }
 
-/// Host aliases from an ssh config (v1 `sshConfigHosts`,
-/// in `crate::ssh_host_keys` with the Include walk).
-pub fn ssh_config_hosts(text: &str) -> Vec<String> {
-    crate::ssh_host_keys::ssh_config_hosts(text)
-}
-
 /// Why an ssh run failed, in words (v1 `explain` in
 /// environments/ssh.ts, word for word): a port that never
 /// connected and a handshake that stalled after connecting
@@ -2608,7 +2602,7 @@ mod tests {
         assert!(parse_ssh_target("a@b@c").is_err());
         assert!(parse_ssh_target("*.example.com").is_err());
         assert_eq!(
-            ssh_config_hosts(
+            crate::ssh_host_keys::ssh_config_hosts(
                 "Host dev *.example.com # work\nHostName x\n  Host vps dev\nHost !bad\n"
             ),
             ["dev", "vps"]

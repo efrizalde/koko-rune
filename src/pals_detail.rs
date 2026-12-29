@@ -2884,7 +2884,7 @@ fn device_tab(s: &State, pal: &Pal, full: Option<&crate::pals_rpc::Pal>, t: Toke
                             crate::pals_rpc::UpdatePal {
                                 pal_id: pal_id.clone(),
                                 expected_version: version,
-                                capabilities: Some(caps.clone()),
+                                capabilities: Some(caps),
                                 ..crate::pals_rpc::UpdatePal::default()
                             },
                         )));

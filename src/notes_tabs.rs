@@ -183,7 +183,8 @@ impl NotesTabs {
                 .position(|tab| tab == active)
                 .map_or(0, |i| i + 1)
         });
-        let next = (at as i32 + delta).rem_euclid(order_len as i32) as usize;
+        let next = (isize::try_from(at).unwrap_or(0) + isize::try_from(delta).unwrap_or(0))
+            .rem_euclid(isize::try_from(order_len).unwrap_or(1)) as usize;
         self.active = next.checked_sub(1).map(|i| self.tabs[i].clone());
         true
     }

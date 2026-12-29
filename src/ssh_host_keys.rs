@@ -386,7 +386,7 @@ pub fn trust_host_key(problem: &HostKeyProblem, store: &Path) -> Result<(), Stri
         return Err(problem.message());
     }
     let dir = std::env::temp_dir().join(format!("koko-host-key-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(&dir).map_err(|_| {
         "Koko could not create a temporary folder to check the host key.".to_owned()
     })?;
@@ -431,7 +431,7 @@ pub fn trust_host_key(problem: &HostKeyProblem, store: &Path) -> Result<(), Stri
             )),
         }
     });
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     result
 }
 
@@ -459,7 +459,7 @@ fn with_store_lock<T>(
                     .and_then(|modified| modified.elapsed().ok())
                     .is_some_and(|age| age.as_secs() > 30);
                 if stale {
-                    let _ = std::fs::remove_file(&lock);
+                    drop(std::fs::remove_file(&lock));
                     continue;
                 }
                 if attempt >= 40 {
@@ -473,7 +473,7 @@ fn with_store_lock<T>(
         }
     }
     let result = action();
-    let _ = std::fs::remove_file(&lock);
+    drop(std::fs::remove_file(&lock));
     result
 }
 
@@ -486,7 +486,10 @@ pub fn record_host_key(host: &str, key_type: &str, key: &str, file: &Path) -> Re
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            drop(std::fs::set_permissions(
+                parent,
+                std::fs::Permissions::from_mode(0o700),
+            ));
         }
     }
     with_store_lock(file, || {
@@ -524,7 +527,7 @@ pub fn record_host_key(host: &str, key_type: &str, key: &str, file: &Path) -> Re
             std::fs::rename(&temp, file).map_err(|e| e.to_string())
         })();
         if write.is_err() {
-            let _ = std::fs::remove_file(&temp);
+            drop(std::fs::remove_file(&temp));
         }
         write
     })
@@ -623,13 +626,13 @@ fn glob_segment(pattern: &str, name: &str) -> bool {
 }
 
 fn expand_include(pattern: &Path) -> Vec<PathBuf> {
-    let mut found = vec![PathBuf::from(
+    let mut found = vec![
         pattern
             .ancestors()
             .last()
             .filter(|_| pattern.is_absolute())
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
-    )];
+    ];
     for part in pattern.components() {
         let part = part.as_os_str().to_string_lossy().into_owned();
         if part == "/" || part.is_empty() {
@@ -674,6 +677,10 @@ pub fn read_ssh_config_hosts(file: &Path, home: &Path) -> SshConfigHosts {
     } else {
         home.join(".ssh")
     };
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     fn visit(
         current: &Path,
         depth: usize,
@@ -761,7 +768,7 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("koko-r61-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -845,7 +852,7 @@ mod tests {
             )
             .is_none()
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -910,7 +917,7 @@ mod tests {
                 .unwrap_err()
                 .contains("cannot read its SSH host key list")
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -962,6 +969,6 @@ mod tests {
             ),
             SshConfigHosts::default()
         );
-        let _ = std::fs::remove_dir_all(&home);
+        drop(std::fs::remove_dir_all(&home));
     }
 }

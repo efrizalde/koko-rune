@@ -10497,7 +10497,7 @@ mod tests {
             row(
                 "a",
                 false,
-                r#"[{"type":"attachment","name":"shot.png","media_type":"image/png"}]"#,
+                r#"[{"type":"attachment","name":"shot.png","media_type":"image/png"},{"type":"text","text":"see"}]"#,
             ),
             row(
                 "b",
@@ -10509,6 +10509,7 @@ mod tests {
             merge_confirmation(&joined, "b"),
             Some(vec![
                 "Image: shot.png".to_owned(),
+                "Text: see".to_owned(),
                 format!("Text: {}{family}\u{2026}", "a".repeat(56)),
             ])
         );
@@ -10519,13 +10520,17 @@ mod tests {
             row(
                 "a",
                 false,
-                r#"[{"type":"attachment","name":"shot.png","media_type":"image/png"}]"#,
+                r#"[{"type":"attachment","name":"shot.png","media_type":"image/png"},{"type":"text","text":"see"}]"#,
             ),
             row("b", false, &text(&flags)),
         ];
         assert_eq!(
             merge_confirmation(&flagged, "b"),
-            Some(vec!["Image: shot.png".to_owned(), format!("Text: {flags}")])
+            Some(vec![
+                "Image: shot.png".to_owned(),
+                "Text: see".to_owned(),
+                format!("Text: {flags}")
+            ])
         );
         // Settle: success closes the confirmation, a
         // refusal keeps it up unbusied with v1 words.

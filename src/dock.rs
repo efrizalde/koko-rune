@@ -1375,7 +1375,7 @@ impl Dock {
 
     /// Read the persisted strip once, live only (v1
     /// store init, incl. legacy last-open migration).
-    fn load_note_tabs(&mut self) {
+    pub fn load_note_tabs(&mut self) {
         if self.note_tabs_path.is_some() {
             return;
         }
@@ -1435,6 +1435,10 @@ impl Dock {
 
     /// Commit a tab-strip change: persist + editor
     /// follows. True when anything changed.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     fn commit_note_tabs(&mut self, changed: bool) -> bool {
         if changed {
             self.save_note_tabs();
@@ -16714,7 +16718,7 @@ mod tests {
         dock.note_tabs_path = Some(path.clone());
         dock.save_note_tabs();
         let mut restored = live_dock();
-        restored.load_note_tabs_from(path.clone());
+        restored.load_note_tabs_from(path);
         assert_eq!(restored.note_tabs().tabs(), ["n1", "n2"]);
         assert_eq!(restored.note_tabs().active(), Some("n1"));
         drop(std::fs::remove_dir_all(dir));

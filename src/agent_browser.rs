@@ -353,6 +353,13 @@ impl Input {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
     Status,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "browser setup call queued by the settings lane surface"
+        )
+    )]
     Setup,
     Frame {
         thread_id: String,
@@ -458,6 +465,10 @@ pub fn browser_open(view: Option<&View>) -> bool {
 
 /// One line saying what is going on (v1
 /// `browserStatusLine`), pinned under the page.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn status_line(view: &View, working: bool) -> String {
     if view.driving() {
         return view
@@ -566,6 +577,10 @@ const EDITING: [&str; 11] = [
 /// `mods.cmd` on macOS and Ctrl as `mods.cmd`+`ctrl`
 /// elsewhere, so primary is `mods.cmd` either way and
 /// the non-primary control key is what stays Koko's.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn browser_key(ev: &KeyEvent, mac: bool) -> Option<KeyAction> {
     let mods = ev.mods;
     // F6 moves between Koko's areas: the way out.
@@ -714,6 +729,10 @@ impl Store {
     /// `useBrowserSetting`): turning on peeks once to
     /// learn whether a quiet chat has a browser open,
     /// and reads `browser.status` once.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     pub fn set_enabled(&mut self, thread_id: &str, enabled: bool) {
         if thread_id.is_empty() {
             return;
@@ -920,6 +939,10 @@ impl Store {
 
     /// Corner linger bookkeeping (v1 `Corner`): running
     /// re-arms and un-dismisses; done lingers 12 s.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     pub fn note_running(&mut self, thread_id: &str, running: bool, now: f64) {
         if running {
             if self.corner_dismissed.as_deref() == Some(thread_id) {
@@ -929,6 +952,10 @@ impl Store {
         }
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     fn corner_wanted(&self, thread_id: &str, running: bool, now: f64) -> bool {
         let Some(entry) = self.entries.get(thread_id) else {
             return false;
@@ -990,6 +1017,10 @@ fn decode_picture(data: &str) -> Option<Pixels> {
 /// Dock panel width (v1 dock default; `dock::WIDTH`).
 const PANEL_W: f32 = 538.0;
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn icon_btn(
     key: &str,
     glyph: &'static Icon,
@@ -1062,6 +1093,10 @@ fn empty_state(key: &str, glyph: &'static Icon, title: &str, body: &str, t: Toke
 
 /// The dock panel (v1 `AgentBrowserPanel`): bar, tabs,
 /// page stage, status pinned under the page.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn panel(store: &Store, thread_id: &str, working: bool, t: Tokens) -> El {
     let view = store.view(thread_id);
     if !browser_open(view) {
@@ -1107,6 +1142,10 @@ pub fn panel(store: &Store, thread_id: &str, working: bool, t: Tokens) -> El {
     pane
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn bar(store: &Store, thread_id: &str, view: &View, working: bool, t: Tokens) -> El {
     let driving = view.driving();
     let tid = thread_id.to_owned();
@@ -1156,7 +1195,7 @@ fn bar(store: &Store, thread_id: &str, view: &View, working: bool, t: Tokens) ->
             move |s: &mut State| s.dock.browser.command(&stop, Command::Stop),
         ));
     }
-    let take = tid.clone();
+    let take = tid;
     bar = bar.child(if driving {
         bar_button(
             "agent-browser-release",
@@ -1365,6 +1404,10 @@ fn tabs_row(thread_id: &str, view: &View, t: Tokens) -> El {
 /// Page stage (v1 `BrowserPage` in the panel): picture
 /// at the page's shape, agent point dot, dialog card,
 /// problem/empty states in place of the picture.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn stage(
     store: &Store,
     thread_id: &str,
@@ -1614,6 +1657,10 @@ fn page_label(view: &View) -> String {
 
 /// Status line pinned under the page (v1 `Status`):
 /// min-h 30, hairlines top and bottom, 12px.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn status_row(view: &View, working: bool, t: Tokens) -> El {
     let line = status_line(view, working);
     let agent = !view.driving() && !view.stopped && view.hand_over.is_none();
@@ -1635,6 +1682,10 @@ fn status_row(view: &View, working: bool, t: Tokens) -> El {
 }
 
 /// Page dialog card (v1 `PageDialog`).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn dialog_card(store: &Store, thread_id: &str, dialog: &Dialog, can_answer: bool, t: Tokens) -> El {
     let mut card = col()
         .key("agent-browser-dialog")
@@ -2039,6 +2090,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::panic, reason = "test asserts the queued call shape")]
     fn store_feed_take_hands_and_status_line() {
         let mut store = Store::default();
         store.set_enabled("t1", true);
@@ -2052,7 +2104,7 @@ mod tests {
             "action": "Pressed", "width": 1280, "height": 800, "touch": false,
             "can_go_back": false, "can_go_forward": false
         }});
-        assert_eq!(store.apply(&peek, Ok(frame.clone()), 0.0), None);
+        assert_eq!(store.apply(&peek, Ok(frame), 0.0), None);
         assert!(browser_open(store.view("t1")));
         assert_eq!(
             status_line(store.view("t1").expect("view"), true),

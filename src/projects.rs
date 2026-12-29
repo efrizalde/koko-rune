@@ -1643,6 +1643,10 @@ pub fn hover_second(th: &crate::Thread, form: RowForm) -> HoverSecond {
 /// title gap, plus 20 for the optional glyph, never
 /// less than the hover actions' own width
 /// (`actionInset`: right 2 + 24px buttons + gap 4).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn activity_trailing_reserve(has_glyph_or_pinned: bool, second_action: bool) -> f32 {
     let actions: f32 = 2.0 + if second_action { 48.0 } else { 24.0 } + 4.0;
     actions.max(if has_glyph_or_pinned { 60.0 } else { 40.0 })
@@ -1788,6 +1792,10 @@ pub enum WorkingMark {
 }
 
 /// Gate: wave only inside a subagent preview.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn working_mark(subagent_preview: bool) -> WorkingMark {
     if subagent_preview {
         WorkingMark::Wave

@@ -7241,7 +7241,7 @@ mod tests {
             text: "@\"Reviewer\" review".to_owned(),
             pal_mentions: crate::pal_mentions::sendable_mentions(&parts),
             structured_parts: parts,
-            ..plain.clone()
+            ..plain
         };
         let tagged = SendRequest {
             thread_id: Some("t1".to_owned()),

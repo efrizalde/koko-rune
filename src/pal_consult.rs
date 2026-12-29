@@ -492,6 +492,10 @@ pub fn participants(turns: &[Turn]) -> Vec<Participant> {
 /// Any consultation still running (composer Stop
 /// routing, v1 `activePalConsultations`).
 #[must_use]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "composer Stop routing wires this next")
+)]
 pub fn any_running(turns: &[Turn]) -> bool {
     turns
         .iter()
@@ -550,6 +554,10 @@ fn avatar_el(
 
 /// Ghost small button (v1 kit `Button variant=ghost
 /// size=sm`); `secondary` fills and rims it.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn text_button(
     key: String,
     text: &str,
@@ -874,6 +882,10 @@ fn hover_track(key: String) -> impl Fn(&mut State, bool, &mut rune::Tx) {
     }
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn action_row(s: &State, consultation: &Consultation, name: &str, live: bool, t: Tokens) -> El {
     let id = consultation.id.clone();
     let reply_name = name.to_owned();
@@ -943,6 +955,10 @@ fn action_row(s: &State, consultation: &Consultation, name: &str, live: bool, t:
 
 /// Overflow menu (v1 Menu minWidth 176): View Pal
 /// details, Retry (completed only), Copy.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn menu_el(s: &State, consultation: &Consultation, live: bool, t: Tokens) -> El {
     let mut menu = col()
         .key(format!("pal-consultation-menu-panel:{}", consultation.id))
@@ -1015,6 +1031,10 @@ fn menu_el(s: &State, consultation: &Consultation, live: bool, t: Tokens) -> El 
     )
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn menu_row(
     s: &State,
     key: String,
@@ -1113,6 +1133,10 @@ fn retry(s: &mut State, id: &str) {
 
 /// Stop/retry settle: clear the busy mark; a refusal
 /// names itself (v1 `toastProblem`).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn settled(s: &mut State, id: &str, retry: bool, result: &Result<(), String>) {
     let busy = if retry {
         &mut s.pal_consult.retrying

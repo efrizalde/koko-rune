@@ -33,6 +33,10 @@ pub const PREFIX: &str = "koko://pal/";
 
 /// Filter chips in order (v1 `MENTION_KINDS`):
 /// Pals first after All.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "inline token paint wires this next")
+)]
 pub const MENTION_KINDS: [&str; 9] = [
     "pal", "thread", "note", "task", "file", "folder", "project", "model", "plugin",
 ];
@@ -40,6 +44,10 @@ pub const MENTION_KINDS: [&str; 9] = [
 /// Chip label for a filter kind (v1
 /// `MENTION_FILTER_LABEL`).
 #[must_use]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "inline token paint wires this next")
+)]
 pub fn filter_label(kind: &str) -> &'static str {
     match kind {
         "all" => "All",
@@ -85,6 +93,10 @@ pub fn pal_mention_path(id: &str) -> String {
 /// canonical hyphenated lowercase, as the protocol
 /// `Uuid` prints.
 #[must_use]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "inline token paint wires this next")
+)]
 pub fn parse_pal_mention_path(path: &str) -> Option<String> {
     let id = path.strip_prefix(PREFIX)?;
     canonical_uuid(id)
@@ -296,6 +308,10 @@ pub fn create_reference(id: &str, name: &str, existing: &[Reference]) -> Referen
 /// `mentionTokenKind` Pal arm; other kinds have no
 /// Rune token yet and read as the plugin fallback).
 #[must_use]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "inline token paint wires this next")
+)]
 pub fn token_kind(path: &str) -> &'static str {
     if parse_client_pal_id(path).is_some() {
         "pal"
@@ -307,7 +323,11 @@ pub fn token_kind(path: &str) -> &'static str {
 /// Token icon kind (v1 `tokenIcon` Pal arm: the
 /// spark glyph).
 #[must_use]
-pub fn token_icon_kind<'a>(kind: &'a str) -> &'a str {
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "inline token paint wires this next")
+)]
+pub fn token_icon_kind(kind: &str) -> &str {
     match kind {
         "pal" => "spark",
         other => other,
@@ -320,10 +340,11 @@ pub fn token_icon_kind<'a>(kind: &'a str) -> &'a str {
 #[must_use]
 pub fn inline_token_label(kind: &str, text: &str) -> String {
     let body = text.strip_prefix('@').unwrap_or(text);
-    if kind == "pal" && body.starts_with('"') {
-        if let Ok(label) = serde_json::from_str::<String>(body) {
-            return label;
-        }
+    if kind == "pal"
+        && body.starts_with('"')
+        && let Ok(label) = serde_json::from_str::<String>(body)
+    {
+        return label;
     }
     body.to_owned()
 }
@@ -983,10 +1004,10 @@ mod tests {
         assert_eq!(inline_token_label("pal", &reference.token), "Code Reviewer");
         assert_eq!(token_icon_kind("pal"), "spark");
         // A same-named second Pal never shares a token.
-        let second = create_reference("pal-2", "Code Reviewer", &[reference.clone()]);
+        let second = create_reference("pal-2", "Code Reviewer", std::slice::from_ref(&reference));
         assert_eq!(second.token, "@\"Code Reviewer (2)\"");
         assert_eq!(
-            create_reference("pal-1", "Renamed", &[reference.clone()]),
+            create_reference("pal-1", "Renamed", std::slice::from_ref(&reference)),
             reference
         );
     }

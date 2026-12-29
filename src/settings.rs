@@ -1366,7 +1366,7 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
                         format!("Allow on {here} in this chat"),
                         "allow_always".to_owned(),
                     ),
-                    decline.clone(),
+                    decline,
                 ],
             ),
             "upload" => (
@@ -1381,7 +1381,7 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
                         format!("Allow uploads to {here} in this chat"),
                         "allow_always".to_owned(),
                     ),
-                    decline.clone(),
+                    decline,
                 ],
             ),
             _ => (
@@ -1395,7 +1395,7 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
                     ("Allow for this turn".to_owned(), "allow_once".to_owned()),
                     ("Allow in this chat".to_owned(), "allow_always".to_owned()),
                     (format!("Always allow {where_}"), "submit_always".to_owned()),
-                    decline.clone(),
+                    decline,
                 ],
             ),
         };
@@ -1514,10 +1514,10 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
             ) {
                 None
             } else {
-                Some(("The page calls it".to_owned(), prompt.clone()))
+                Some(("The page calls it".to_owned(), prompt))
             }
         } else {
-            Some(("The prompt says".to_owned(), prompt.clone()))
+            Some(("The prompt says".to_owned(), prompt))
         };
         let warning = if web {
             let mut parts: Vec<String> = Vec::new();
@@ -11562,6 +11562,10 @@ pub const UI_ZOOM_STEPS: [f32; 8] = [0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
 /// The step nearest a saved value (v1 `snapToStep`):
 /// junk, missing and non-finite read as 100%.
 pub fn snap_ui_zoom(value: Option<f64>) -> f32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "snapped to a UI_ZOOM_STEPS entry right after"
+    )]
     let zoom = value.filter(|v| v.is_finite()).unwrap_or(1.0) as f32;
     UI_ZOOM_STEPS.iter().copied().fold(1.0_f32, |best, step| {
         if (step - zoom).abs() < (best - zoom).abs() {
@@ -15035,7 +15039,7 @@ pub fn browser_install_copy(
         return ("Checking\u{2026}".to_owned(), None, None);
     };
     let name = format!("Chrome for Testing {}", status.version);
-    let megabytes = (status.download_bytes as f64 / 1_000_000.0).round() as u64;
+    let megabytes = status.download_bytes.saturating_add(500_000) / 1_000_000;
     match status.install.as_str() {
         "unsupported" => (
             "Google makes no Chrome for this kind of computer, so agents can\u{2019}t use a browser here. Agents on your other machines can.".to_owned(),
@@ -27120,8 +27124,10 @@ mod tests {
                 "Decline and tell Claude what to do instead"
             ]
         );
-        let mut st = Settings::default();
-        st.requests = vec![site];
+        let mut st = Settings {
+            requests: vec![site],
+            ..Settings::default()
+        };
         st.answer(2);
         assert_eq!(
             st.outbox.last(),
@@ -27174,8 +27180,10 @@ mod tests {
                 .as_deref()
                 .is_some_and(|lock| lock.contains("never saves or logs"))
         );
-        let mut st = Settings::default();
-        st.requests = vec![req];
+        let mut st = Settings {
+            requests: vec![req],
+            ..Settings::default()
+        };
         st.sync_request_custom();
         // Empty send refuses, card stays.
         st.answer(1);
