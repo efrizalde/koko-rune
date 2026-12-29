@@ -1442,6 +1442,8 @@ pub fn day_summary(cell: &DayCell, label: &str) -> String {
 
 /// Calendar caption (v1 `calendarCaption`): totals,
 /// with unknown turns named, never folded into tokens.
+/// Paint owed (usage lane); kept tested until wired.
+#[cfg(test)]
 pub fn calendar_caption(calendar: &TokenCalendar) -> String {
     if calendar.turns == 0 && calendar.unknown_turns == 0 {
         return "No turns in the last 26 weeks".to_owned();
@@ -8131,7 +8133,12 @@ impl Features {
                 bytes,
                 replay,
             } if *terminal_id == id => {
-                let reply = session.feed(bytes, *replay);
+                let feed = if *replay {
+                    crate::terminal::Feed::Replay
+                } else {
+                    crate::terminal::Feed::Live
+                };
+                let reply = session.feed(bytes, feed);
                 if !reply.is_empty() {
                     let machine = self.login_term_machine.clone();
                     self.login_term_outbox.push((

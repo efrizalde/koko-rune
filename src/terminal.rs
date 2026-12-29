@@ -1262,6 +1262,15 @@ struct SelRow {
 /// xterm.js's default `wordSeparator` (v1 selection.ts).
 const WORD_SEPARATORS: &str = " ()[]{}'\",`";
 
+/// Whether PTY bytes are live output or replayed
+/// scrollback (v1 `write(text, replay)`); replay
+/// answers no queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feed {
+    Live,
+    Replay,
+}
+
 /// One live (or seeded) terminal session's paint state.
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -1555,9 +1564,9 @@ impl Session {
     /// (DA/DSR/focus answers ride the input stream).
     /// Replayed scrollback answers no queries (v1
     /// `write(text, replay)`).
-    pub fn feed(&mut self, bytes: &[u8], replay: bool) -> Vec<u8> {
+    pub fn feed(&mut self, bytes: &[u8], feed: Feed) -> Vec<u8> {
         self.focused = true;
-        self.replaying = replay;
+        self.replaying = feed == Feed::Replay;
         self.push_bytes(bytes);
         self.replaying = false;
         std::mem::take(&mut self.pending_reply)

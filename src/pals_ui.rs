@@ -1586,15 +1586,11 @@ impl PalsUi {
         true
     }
 
-    /// v1 `askDeleteGroup`: the confirm dialog asks
-    /// regardless; only the delete call needs the
-    /// daemon. The settings sheet stays under it.
-    pub fn ask_delete_group(&mut self, group_id: &str) {
-        self.ask_delete_group_from(group_id, None);
-    }
-
-    /// `ask_delete_group` recording the opener key
-    /// focus returns to when the confirm closes.
+    /// v1 `askDeleteGroup`, recording the opener key
+    /// focus returns to when the confirm closes. The
+    /// confirm dialog asks regardless; only the delete
+    /// call needs the daemon. The settings sheet stays
+    /// under it.
     pub fn ask_delete_group_from(&mut self, group_id: &str, return_to: Option<String>) {
         if let Some(group) = self.groups.iter().find(|group| group.id == group_id) {
             self.deleting_group = Some(GroupDeleteForm {
@@ -4932,7 +4928,7 @@ fn card_menu(ui: &PalsUi, t: Tokens) -> Option<El> {
         .fill(t.popover)
         .border(1.0, t.wash(0.08))
         .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
-        .on_key(|s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| {
+        .on_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
             let Some(menu) = &s.pals_ui.card_menu else {
                 return false;
             };

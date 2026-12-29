@@ -2675,7 +2675,12 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
         // itself never rebuilds the view.
         scroll = scroll.on_scroll_tail_gap_if(1.0, |s: &mut State, scrolled_up: bool| {
             let thread = s.open_thread.clone();
-            s.rest.note_transcript_tail_gap(&thread, scrolled_up)
+            let gap = if scrolled_up {
+                crate::rest::TailGap::ScrolledUp
+            } else {
+                crate::rest::TailGap::AtTail
+            };
+            s.rest.note_transcript_tail_gap(&thread, gap)
         });
     }
     let mut outer = col()

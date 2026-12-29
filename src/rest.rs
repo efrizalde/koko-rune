@@ -300,6 +300,14 @@ static COPY: Icon = glyph(
     r##"<rect x="9" y="9" width="11" height="11" rx="2" fill="#C8E6F8" fill-opacity="0.7" stroke="currentColor" stroke-width="2.1"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" transform="translate(2 2)" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##,
 );
 
+/// Transcript reader position vs the tail (v1
+/// `atTail`): scrolled up shows scroll-to-bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TailGap {
+    AtTail,
+    ScrolledUp,
+}
+
 /// Which rest page replaces sidebar+content in the card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Page {
@@ -2075,7 +2083,7 @@ pub struct Rest {
     /// off its tail, by thread (v1 `atTail`): drives
     /// the scroll-to-bottom button. A report for
     /// another thread never shows it here.
-    transcript_scrolled_up: Option<(String, bool)>,
+    transcript_scrolled_up: Option<(String, TailGap)>,
     /// Search fetches the main poll drains into daemon
     /// commands (the dock's pending pattern).
     pending: Vec<SearchFetch>,
@@ -2894,8 +2902,8 @@ impl Rest {
     /// (v1 `atTail`): true when the note changed the
     /// button's visibility, so the caller rebuilds
     /// only on the flip, never per scroll frame.
-    pub fn note_transcript_tail_gap(&mut self, thread_id: &str, scrolled_up: bool) -> bool {
-        let next = Some((thread_id.to_owned(), scrolled_up));
+    pub fn note_transcript_tail_gap(&mut self, thread_id: &str, gap: TailGap) -> bool {
+        let next = Some((thread_id.to_owned(), gap));
         let changed = self.transcript_scrolled_up != next;
         self.transcript_scrolled_up = next;
         changed
@@ -2908,7 +2916,7 @@ impl Rest {
     pub fn transcript_scrolled_up(&self, thread_id: &str) -> bool {
         matches!(
             &self.transcript_scrolled_up,
-            Some((thread, true)) if thread == thread_id
+            Some((thread, TailGap::ScrolledUp)) if thread == thread_id
         )
     }
 
@@ -20855,11 +20863,11 @@ mod tests {
         // another thread's scroll-up never shows here.
         let mut rest = Rest::default();
         assert!(!rest.transcript_scrolled_up("t1"));
-        assert!(rest.note_transcript_tail_gap("t1", true));
+        assert!(rest.note_transcript_tail_gap("t1", TailGap::ScrolledUp));
         assert!(rest.transcript_scrolled_up("t1"));
-        assert!(!rest.note_transcript_tail_gap("t1", true));
+        assert!(!rest.note_transcript_tail_gap("t1", TailGap::ScrolledUp));
         assert!(!rest.transcript_scrolled_up("t2"));
-        assert!(rest.note_transcript_tail_gap("t1", false));
+        assert!(rest.note_transcript_tail_gap("t1", TailGap::AtTail));
         assert!(!rest.transcript_scrolled_up("t1"));
     }
 
