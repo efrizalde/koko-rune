@@ -3635,6 +3635,10 @@ pub enum SelectMenu {
     AccountIdle,
     /// Storage > Worktrees project filter.
     StorageProject,
+    /// Behavior > Delegation > Active agents per
+    /// thread (v1 NumberField 1..16; popover here
+    /// instead of the old cycle press).
+    MaxAgents,
 }
 
 impl SelectMenu {
@@ -3663,7 +3667,8 @@ impl SelectMenu {
             | Self::QuietFrom
             | Self::QuietUntil
             | Self::AccountIdle
-            | Self::StorageProject => 0,
+            | Self::StorageProject
+            | Self::MaxAgents => 0,
         }
     }
 
@@ -3683,6 +3688,7 @@ impl SelectMenu {
                 | Self::QuietUntil
                 | Self::AccountIdle
                 | Self::StorageProject
+                | Self::MaxAgents
         )
     }
 
@@ -4048,6 +4054,14 @@ impl Settings {
                 // instance key (v1 setAccountIdleCompaction
                 // null leg).
                 self.account_set_idle(&kind, (!value.is_empty()).then_some(value.as_str()));
+            }
+            SelectMenu::MaxAgents if index != self.select_selected => {
+                if let Ok(next) = self.select_options[index].0.parse::<usize>()
+                    && (1..=16).contains(&next)
+                {
+                    self.max_active_children = next;
+                    self.patch("max_active_children", &next.to_string());
+                }
             }
             SelectMenu::StorageProject => {
                 let value = self.select_options[index].0.clone();
@@ -7691,8 +7705,9 @@ pub(crate) fn switch(key: &str, on: On, t: Tokens, on_press: impl Fn(&mut State)
 }
 
 /// Select trigger (v1 SelectTrigger): control fill, 14 label,
-/// 12 chevron at 50%. First slice cycles on press; the picker
-/// menu popover is owed.
+/// 12 chevron at 50%. Settings triggers open the kit Select
+/// popover (`select_menu_view`); the remaining cycle-on-press
+/// callers are the schedule editor and pairing expiry.
 pub(crate) fn select(
     key: &str,
     value: &str,
@@ -8876,7 +8891,7 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
                 // Accounts anchors after the master-detail
                 // card; Storage after the Worktrees
                 // section (Storage sizes, Worktrees).
-                SelectMenu::AccountIdle => 1,
+                SelectMenu::AccountIdle | SelectMenu::MaxAgents => 1,
                 SelectMenu::StorageProject => 2,
                 _ => 1,
             },
@@ -8917,9 +8932,17 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
                         s.settings.select_active = i;
                     }
                 })
-                .on_press(move |s: &mut State| {
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                     s.settings.select_active = i;
                     pick_select_in(s, i);
+                    // Mouse pick returns focus to the
+                    // trigger too (v1 kit Select
+                    // `focusTrigger` on commit), not
+                    // only the keyboard pick in rest.rs.
+                    let trigger = s.settings.select_trigger.clone();
+                    if !trigger.is_empty() {
+                        tx.focus(trigger, true);
+                    }
                 })
                 .child(if checked {
                     icon(&CHECK, 12.0).color(t.text)
@@ -8962,8 +8985,17 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
             .child(
                 el().key("settings-select-scrim")
                     .size(4000.0, 4000.0)
-                    .on_press(|s: &mut State| {
+                    .on_press(|s: &mut State, tx: &mut rune::Tx| {
                         s.settings.select_menu = None;
+                        // Outside press closes without
+                        // picking and focus returns to
+                        // the trigger (the scrim swallows
+                        // the press, so nothing else can
+                        // take focus from it).
+                        let trigger = s.settings.select_trigger.clone();
+                        if !trigger.is_empty() {
+                            tx.focus(trigger, true);
+                        }
                     })
                     .absolute(-2000.0, -2000.0),
             )
@@ -8987,8 +9019,12 @@ pub fn select_outside_scrim(s: &State) -> Option<El> {
     Some(
         el().key("settings-select-outside-scrim")
             .size(4000.0, 4000.0)
-            .on_press(|s: &mut State| {
+            .on_press(|s: &mut State, tx: &mut rune::Tx| {
                 s.settings.select_menu = None;
+                let trigger = s.settings.select_trigger.clone();
+                if !trigger.is_empty() {
+                    tx.focus(trigger, true);
+                }
             })
             .absolute(0.0, 0.0),
     )
@@ -12725,13 +12761,34 @@ fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
                             "settings-max-agents",
                             &format!("{} agents", st.max_active_children),
                             t,
-                            |s: &mut State| {
-                                s.settings.max_active_children =
-                                    s.settings.max_active_children % 16 + 1;
-                                let n = s.settings.max_active_children;
-                                s.settings.patch("max_active_children", &n.to_string());
+                            move |s: &mut State| {
+                                // v1 NumberField min 1 max
+                                // 16; the popover lists the
+                                // range instead of cycling
+                                // 1..16 one press at a time.
+                                // Anchor after Delegation
+                                // (index 1): centre is half
+                                // the two-line-desc row plus
+                                // the 30 section pad above
+                                // the anchor, as compaction
+                                // start computes it.
+                                let options = (1..=16_u32)
+                                    .map(|n| (n.to_string(), format!("{n} agents")))
+                                    .collect();
+                                let selected = s.settings.max_active_children.clamp(1, 16) - 1;
+                                s.settings.toggle_dynamic_select_menu_sized(
+                                    SelectMenu::MaxAgents,
+                                    options,
+                                    selected,
+                                    String::new(),
+                                    -(30.0 + 50.9),
+                                    96.0,
+                                    0.0,
+                                    "settings-max-agents",
+                                );
                             },
-                        ),
+                        )
+                        .w(96.0),
                         t,
                     )],
                     t,
@@ -25485,5 +25542,42 @@ mod tests {
         st.toggle_dynamic_select_menu(SelectMenu::StorageProject, projects, 0, String::new(), 0.0);
         st.pick_select(0);
         assert_eq!(st.wt_project, None);
+    }
+
+    #[test]
+    fn max_agents_popover_picks_instead_of_cycling() {
+        let mut st = Settings::default();
+        let options: Vec<(String, String)> = (1..=16_u32)
+            .map(|n| (n.to_string(), format!("{n} agents")))
+            .collect();
+        let selected = st.max_active_children.clamp(1, 16) - 1;
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::MaxAgents,
+            options.clone(),
+            selected,
+            String::new(),
+            -80.9,
+            96.0,
+            0.0,
+            "settings-max-agents",
+        );
+        assert_eq!(st.select_active, selected);
+        // Same-value pick patches nothing.
+        st.pick_select(selected);
+        assert!(st.patches.is_empty());
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::MaxAgents,
+            options,
+            selected,
+            String::new(),
+            -80.9,
+            96.0,
+            0.0,
+            "settings-max-agents",
+        );
+        st.pick_select(15);
+        assert_eq!(st.max_active_children, 16);
+        assert_eq!(st.patches, ["max_active_children=16"]);
+        assert_eq!(st.select_menu, None);
     }
 }
