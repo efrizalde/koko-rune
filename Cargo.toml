@@ -40,6 +40,10 @@ tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 # secure daemon uploads over HTTPS instead of failing named.
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-pki-types = "1"
+# SSH host-key fingerprints (SHA256) + hashed known_hosts
+# names (HMAC-SHA1, as ssh writes them); already in the
+# tree through rustls, named directly.
+ring = "0.17"
 webpki-roots = "0.26"
 
 [profile.release]
