@@ -5212,6 +5212,34 @@ fn icon_btn(
         .child(icon(glyph, 16.0).color(color))
 }
 
+/// Kit sm button fill. Secondary is a theme-split wash:
+/// dark wash 0.05 painted #272726 on the artifact card
+/// where the 52d4680 previews ref paints #2c2c2b
+/// (alpha 0.075 over the #1b1b1a card); light wash
+/// 0.05 already lands on the ref #deddd7. Disabled is
+/// wash 0.036 in both themes: dark #1d1d1d exact,
+/// light wash 0.05 painted #e6e5df vs ref #e8e8e2.
+fn button_fill(kind: ButtonKind, t: Tokens) -> Color {
+    match kind {
+        ButtonKind::Primary => accent(t),
+        ButtonKind::Ghost => Color::TRANSPARENT,
+        ButtonKind::Disabled => t.wash(0.036),
+        ButtonKind::Secondary => t.wash(if t.dark { 0.075 } else { 0.05 }),
+    }
+}
+
+/// v1 field fill: light wash, dark #232323 (kit track
+/// tone). The artifacts path input hand-rolled wash
+/// 0.04 in both themes and painted #1e1e1e dark where
+/// the 52d4680 previews ref paints #232323.
+fn field_fill(t: Tokens) -> Color {
+    if t.dark {
+        hue(0x0023_2323)
+    } else {
+        t.wash(0.04)
+    }
+}
+
 /// Kit sm button: h24, padX 8, 12px label, radius 8.
 fn button(
     key: &str,
@@ -5231,18 +5259,7 @@ fn button(
         .items_center()
         .px(8.0)
         .radius(8.0)
-        .fill(if primary {
-            accent(t)
-        } else if ghost {
-            Color::TRANSPARENT
-        } else if disabled && t.dark {
-            // Disabled pill fill #1d1d1d in the 6b5042c
-            // previews-dark ref; wash 0.05 painted
-            // #212121.
-            t.wash(0.036)
-        } else {
-            t.wash(0.05)
-        })
+        .fill(button_fill(kind, t))
         .hover(t.wash(0.08))
         .press_fill(t.wash(0.10))
         .on_press(on_press)
@@ -5381,12 +5398,7 @@ fn search(
         // 8 measured -0.0006 files-dark on clean CI
         // snaps, 7 worse.
         .radius(if small { 7.0 } else { 9.0 })
-        // v1 field: light wash, dark #232323 (kit track tone).
-        .fill(if t.dark {
-            hue(0x0023_2323)
-        } else {
-            t.wash(0.04)
-        })
+        .fill(field_fill(t))
         .child(icon(&SEARCH, 14.0).color(t.dim(if t.dark { 0.28 } else { 0.34 })))
         .child(
             text_input(edit, font(if small { 12.0 } else { 13.0 }, 400.0))
@@ -13894,7 +13906,7 @@ fn artifacts_pane(dock: &Dock, t: Tokens) -> El {
                     .pl(10.0)
                     .pr(8.0)
                     .radius(9.0)
-                    .fill(t.wash(0.04))
+                    .fill(field_fill(t))
                     .child(
                         text_input(&dock.artifact_path, font(13.0, 400.0))
                             .key("artifact-path")
@@ -14728,6 +14740,23 @@ pub fn view(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn button_and_field_fills_match_the_52d4680_previews_refs() {
+        // previews refs: dark secondary pill #2c2c2b on
+        // the #1b1b1a card (wash 0.075, not 0.05's
+        // #272726), disabled #1d1d1d dark / #e8e8e2
+        // light (wash 0.036 both), path field #232323
+        // dark / wash light like every other dock field.
+        let dark = Tokens::of(crate::Mode::Dark);
+        let light = Tokens::of(crate::Mode::Light);
+        assert_eq!(button_fill(ButtonKind::Secondary, dark), dark.wash(0.075));
+        assert_eq!(button_fill(ButtonKind::Secondary, light), light.wash(0.05));
+        assert_eq!(button_fill(ButtonKind::Disabled, dark), dark.wash(0.036));
+        assert_eq!(button_fill(ButtonKind::Disabled, light), light.wash(0.036));
+        assert_eq!(field_fill(dark), hue(0x0023_2323));
+        assert_eq!(field_fill(light), light.wash(0.04));
+    }
 
     #[test]
     fn archive_and_office_files_hold_outside_opens() {
