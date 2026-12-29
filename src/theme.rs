@@ -2226,6 +2226,13 @@ pub fn reset_requested<'a>(args: impl IntoIterator<Item = &'a str>, env: Option<
 /// active theme (v1 `previewThemes` non-empty), for
 /// [`ThemeState::reset_to_default`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "reset chord lane constructs Active; launch-flag half already live"
+    )
+)]
 pub enum PreviewDraft {
     Active,
     None,
