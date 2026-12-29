@@ -17,7 +17,7 @@
 # the exact apt line instead of hanging in the app.
 set -euo pipefail
 
-V1_REV=fcd3d085dfb9362fca12b9713cb0e4eb4f1eea8f
+V1_REV=e8bec3326776771603ea7e4aba6678d70b91fec3
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-"$here/../../parity"}
 mkdir -p "$out"

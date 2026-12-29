@@ -1,13 +1,13 @@
 name: refs-dock
 # Capture v1 R3 dock reference snaps (changes, history, files,
-# editor, pulls, previews, notes) at efrizalde/koko fcd3d08
-# (docs/refs-fcd3d08.md). Manual + on harness
-# changes on main / feat/pin-fcd3d08; PNGs land in
+# editor, pulls, previews, notes) at efrizalde/koko e8bec33
+# (docs/refs-e8bec33.md). Manual + on harness
+# changes on main / main; PNGs land in
 # the repo from a reviewed artifact download, not CI.
 on:
   workflow_dispatch:
   push:
-    branches: [main, feat/pin-fcd3d08]
+    branches: [main]
     paths:
       - tools/refs/**
       - xtask/**
@@ -40,7 +40,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
-          key: refs-addon-fcd3d08-v1
+          key: refs-addon-e8bec33-v1
       - name: Capture seeded dock refs (light + dark)
         run: bash tools/refs/capture-v1-dock.sh "$GITHUB_WORKSPACE/refs-out"
       # actions/cache's post-save is skipped on job failure;
@@ -50,9 +50,9 @@ jobs:
         if: always()
         with:
           path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
-          key: refs-addon-fcd3d08-v1
+          key: refs-addon-e8bec33-v1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dock-refs-fcd3d08
+          name: dock-refs-e8bec33
           path: refs-out/
