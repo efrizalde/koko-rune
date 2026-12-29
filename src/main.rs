@@ -19096,7 +19096,10 @@ fn usage_view(s: &State, t: Tokens) -> El {
                         ),
                     );
                     if max_amount > 0.0 {
-                        #[expect(clippy::cast_possible_truncation, reason = "bar grow")]
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "share is a 0-100 percent for bar grow, f32 paint precision"
+                        )]
                         let share = (features::usage_amount(usage_row, f.usage_metric.min(2))
                             / max_amount
                             * 100.0) as f32;
