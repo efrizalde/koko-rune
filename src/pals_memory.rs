@@ -1581,17 +1581,29 @@ fn ghost_button(
     t: Tokens,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
+    let on_press = std::rc::Rc::new(on_press);
+    let key_press = on_press.clone();
     let mut btn = row()
         .key(key)
         .role("button")
         .label(text.to_owned())
+        .focusable(true)
         .h(28.0)
         .items_center()
         .gap(6.0)
         .px(10.0)
         .radius(8.0)
         .hover(t.wash(if t.dark { 0.07 } else { 0.05 }))
-        .on_press(on_press);
+        .on_press(move |s: &mut State| on_press(s))
+        .on_key(
+            move |s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| {
+                if ev.key == rune::Key::Enter || ev.key == rune::Key::Text(" ".into()) {
+                    key_press(s);
+                    return true;
+                }
+                false
+            },
+        );
     if let Some(glyph) = glyph {
         btn = btn.child(icon(glyph, 14.0).color(color));
     }
@@ -1851,6 +1863,9 @@ pub fn delete_overlay(s: &State, t: Tokens) -> Option<El> {
     };
     let panel = col()
         .key(format!("memory-delete-dialog-{slot:?}"))
+        .role("alertdialog")
+        .label(format!("Delete \u{201c}{title}\u{201d}?"))
+        .focus_return(format!("memory-delete-{slot:?}"))
         .w(420.0)
         .child(
             col()
