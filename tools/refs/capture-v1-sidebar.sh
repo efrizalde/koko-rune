@@ -19,7 +19,7 @@
 # fails with the exact apt line instead of hanging in the app.
 set -euo pipefail
 
-V1_REV=e8bec3326776771603ea7e4aba6678d70b91fec3
+V1_REV=fa16153e928aeafee65ac7666f0900a550b897dc
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-"$here/../../parity/sidebar/reference-a29d4c6"}
 mkdir -p "$out"
