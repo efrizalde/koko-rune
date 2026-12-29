@@ -414,8 +414,13 @@ pub enum DockFetch {
         /// Self-contained fragment (file header + hunk,
         /// v1 `hunkPatch`).
         patch: String,
-        /// Hunk position, for the done notice.
-        index: usize,
+        /// What moved, for the done notice (v1
+        /// `actOnPatch` what: "hunk 1", "2 changed lines").
+        what: String,
+        /// Line pick: a landed write closes the pick
+        /// (v1 `onActLines` resolves true, draft clears;
+        /// a failed write keeps it).
+        line_pick: bool,
     },
     /// Environment write (commit/push/create PR).
     Git {
@@ -1992,6 +1997,289 @@ pub fn hunk_patch(patch: &str, hunk_index: usize) -> Option<String> {
 /// binary, renamed and deleted files stage by file.
 pub fn hunk_stageable(file: &ChangeRow) -> bool {
     !file.binary && file.old_path.is_none() && matches!(file.status.as_str(), "modified" | "added")
+}
+
+/// Rows a picked range covers, one flag per paint row
+/// (v1 `pickedRows`, diffPatch.ts): the span runs from
+/// the first picked row to the last inside each hunk, so
+/// changed lines between the ends that ride along in
+/// `line_range_patch` read as picked too. A pick across
+/// hunks highlights each hunk's part; staging refuses it.
+pub fn picked_rows(
+    rows: &[PatchRow],
+    side: crate::diff_comments::Side,
+    start_line: u64,
+    end_line: u64,
+) -> Vec<bool> {
+    let (lo, hi) = (start_line.min(end_line), start_line.max(end_line));
+    let mut picked = vec![false; rows.len()];
+    let mut span: Option<(usize, usize)> = None;
+    let flush = |span: &mut Option<(usize, usize)>, picked: &mut [bool]| {
+        if let Some((from, to)) = span.take() {
+            picked[from..=to].fill(true);
+        }
+    };
+    for (at, row) in rows.iter().enumerate() {
+        match row {
+            PatchRow::Hunk { .. } => flush(&mut span, &mut picked),
+            PatchRow::Line { old_no, new_no, .. } => {
+                let no = match side {
+                    crate::diff_comments::Side::New => *new_no,
+                    crate::diff_comments::Side::Old => *old_no,
+                };
+                if no.is_some_and(|no| (lo..=hi).contains(&no)) {
+                    span = Some(span.map_or((at, at), |(from, _)| (from, at)));
+                }
+            }
+        }
+    }
+    flush(&mut span, &mut picked);
+    picked
+}
+
+/// A picked range as a stageable fragment (v1
+/// `lineRangePatch` ok leg).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineRangePatch {
+    /// Self-contained fragment: header + rewritten hunk.
+    pub patch: String,
+    /// Changed lines the fragment carries.
+    pub changed: usize,
+}
+
+/// A selected range of lines inside one hunk as a
+/// self-contained fragment (#109, v1 `lineRangePatch`),
+/// for staging or unstaging part of a hunk. The range
+/// names lines on one side, like a line comment; changed
+/// lines between its ends ride along. Unselected removals
+/// become context and unselected additions drop out. A
+/// range across hunks, a range with no changed lines, and
+/// a partial pick in a hunk that ends without a newline
+/// are refused with v1's reason, never staged in part.
+pub fn line_range_patch(
+    patch: &str,
+    side: crate::diff_comments::Side,
+    start_line: u64,
+    end_line: u64,
+) -> Result<LineRangePatch, &'static str> {
+    const WHOLE: &str = "This file stages as a whole file.";
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Ctx,
+        Add,
+        Del,
+        Marker,
+    }
+    struct BodyLine<'a> {
+        raw: &'a str,
+        kind: Kind,
+        old_no: Option<u64>,
+        new_no: Option<u64>,
+    }
+    struct Hunk<'a> {
+        old_start: u64,
+        new_start: u64,
+        suffix: String,
+        body: Vec<BodyLine<'a>>,
+    }
+    let lines: Vec<&str> = patch.split('\n').collect();
+    let mut header: Vec<&str> = Vec::new();
+    let mut hunks: Vec<Hunk<'_>> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let Some(PatchRow::Hunk {
+            old_start,
+            old_count,
+            new_start,
+            new_count,
+            header: suffix,
+        }) = parse_hunk_header(line)
+        else {
+            if !hunks.is_empty() && !line.is_empty() {
+                return Err(WHOLE);
+            }
+            if line.starts_with("diff --git ") && !header.is_empty() {
+                return Err(WHOLE);
+            }
+            if [
+                "rename",
+                "copy",
+                "old mode",
+                "new mode",
+                "Binary files",
+                "GIT binary patch",
+            ]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+            {
+                return Err(WHOLE);
+            }
+            if !line.is_empty() {
+                header.push(line);
+            }
+            i += 1;
+            continue;
+        };
+        let mut old_left = i64::try_from(old_count).map_err(|_| WHOLE)?;
+        let mut new_left = i64::try_from(new_count).map_err(|_| WHOLE)?;
+        let (mut old_no, mut new_no) = (old_start, new_start);
+        let mut body: Vec<BodyLine<'_>> = Vec::new();
+        let mut j = i + 1;
+        while j < lines.len() && (old_left > 0 || new_left > 0) {
+            let raw = lines[j];
+            if raw.starts_with('\\') {
+                body.push(BodyLine {
+                    raw,
+                    kind: Kind::Marker,
+                    old_no: None,
+                    new_no: None,
+                });
+                j += 1;
+                continue;
+            }
+            if raw.starts_with('-') {
+                body.push(BodyLine {
+                    raw,
+                    kind: Kind::Del,
+                    old_no: Some(old_no),
+                    new_no: None,
+                });
+                old_no += 1;
+                old_left -= 1;
+            } else if raw.starts_with('+') {
+                body.push(BodyLine {
+                    raw,
+                    kind: Kind::Add,
+                    old_no: None,
+                    new_no: Some(new_no),
+                });
+                new_no += 1;
+                new_left -= 1;
+            } else if raw.starts_with(' ') || raw.is_empty() {
+                body.push(BodyLine {
+                    raw,
+                    kind: Kind::Ctx,
+                    old_no: Some(old_no),
+                    new_no: Some(new_no),
+                });
+                old_no += 1;
+                new_no += 1;
+                old_left -= 1;
+                new_left -= 1;
+            } else {
+                return Err(WHOLE);
+            }
+            if old_left < 0 || new_left < 0 {
+                return Err(WHOLE);
+            }
+            j += 1;
+        }
+        if old_left != 0 || new_left != 0 {
+            return Err(WHOLE);
+        }
+        if lines.get(j).is_some_and(|next| next.starts_with('\\')) {
+            body.push(BodyLine {
+                raw: lines[j],
+                kind: Kind::Marker,
+                old_no: None,
+                new_no: None,
+            });
+            j += 1;
+        }
+        hunks.push(Hunk {
+            old_start,
+            new_start,
+            suffix,
+            body,
+        });
+        i = j;
+    }
+    let (lo, hi) = (start_line.min(end_line), start_line.max(end_line));
+    let picked: Vec<(usize, usize)> = hunks
+        .iter()
+        .enumerate()
+        .flat_map(|(hunk_index, hunk)| {
+            hunk.body
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, line)| {
+                    let no = match side {
+                        crate::diff_comments::Side::New => line.new_no,
+                        crate::diff_comments::Side::Old => line.old_no,
+                    };
+                    no.filter(|no| (lo..=hi).contains(no))
+                        .map(|_| (hunk_index, index))
+                })
+        })
+        .collect();
+    let (Some(&(hunk_index, from)), Some(&(last_hunk, to))) = (picked.first(), picked.last())
+    else {
+        return Err("Pick lines the diff shows.");
+    };
+    if hunk_index != last_hunk {
+        return Err("Pick lines inside one hunk. Stage a whole hunk for more.");
+    }
+    let hunk = &hunks[hunk_index];
+    let changed_in = |a: usize, b: usize| {
+        hunk.body[a..=b]
+            .iter()
+            .filter(|line| matches!(line.kind, Kind::Add | Kind::Del))
+            .count()
+    };
+    let changed = changed_in(from, to);
+    if changed == 0 {
+        return Err("That range has no changed lines.");
+    }
+    if changed < changed_in(0, hunk.body.len() - 1)
+        && hunk.body.iter().any(|line| line.kind == Kind::Marker)
+    {
+        return Err("This hunk ends without a newline. Stage the whole hunk instead.");
+    }
+    let mut out: Vec<String> = Vec::new();
+    let (mut old_count, mut new_count) = (0u64, 0u64);
+    for (index, line) in hunk.body.iter().enumerate() {
+        let selected = (from..=to).contains(&index);
+        if line.kind == Kind::Marker {
+            out.push(line.raw.to_owned());
+            continue;
+        }
+        if line.kind == Kind::Add && !selected {
+            continue;
+        }
+        out.push(if line.kind == Kind::Del && !selected {
+            format!(" {}", &line.raw[1..])
+        } else {
+            line.raw.to_owned()
+        });
+        if line.kind != Kind::Add {
+            old_count += 1;
+        }
+        if !(line.kind == Kind::Del && selected) {
+            new_count += 1;
+        }
+    }
+    let suffix = if hunk.suffix.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", hunk.suffix)
+    };
+    let head = format!(
+        "@@ -{},{old_count} +{},{new_count} @@{suffix}",
+        hunk.old_start, hunk.new_start
+    );
+    let mut fragment = header.join("\n");
+    if !fragment.is_empty() {
+        fragment.push('\n');
+    }
+    fragment.push_str(&head);
+    fragment.push('\n');
+    fragment.push_str(&out.join("\n"));
+    fragment.push('\n');
+    Ok(LineRangePatch {
+        patch: fragment,
+        changed,
+    })
 }
 
 /// Paint rows with whitespace-only changes ignored (v1
@@ -4636,6 +4924,85 @@ mod tests {
         assert!(!hunk_stageable(&row("deleted", false, None)));
         assert!(!hunk_stageable(&row("modified", true, None)));
         assert!(!hunk_stageable(&row("modified", false, Some("b.ts"))));
+    }
+
+    #[test]
+    fn line_range_patch_and_picked_rows_match_v1() {
+        // v1 diffPatch.test.ts line-range cases (#109):
+        // one addition stages alone (removals read as
+        // context, the other addition drops), one removal
+        // drops both additions, context-only and unseen
+        // ranges refuse, cross-hunk and no-newline partial
+        // picks refuse with the reason, an added file
+        // keeps only the picked additions.
+        use crate::diff_comments::Side;
+        let patch = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,4 +1,4 @@\n const a = 1\n-const b = 2\n-const c = 4\n+const b = 3\n+const c = 5\n const d = 6\n";
+        let first = line_range_patch(patch, Side::New, 2, 2).expect("one addition");
+        assert_eq!(first.changed, 1);
+        assert!(first.patch.contains("@@ -1,4 +1,5 @@"));
+        assert!(
+            first
+                .patch
+                .contains(" const b = 2\n const c = 4\n+const b = 3")
+        );
+        assert!(!first.patch.contains("const c = 5"));
+        let removed = line_range_patch(patch, Side::Old, 2, 2).expect("one removal");
+        assert_eq!(removed.changed, 1);
+        assert!(removed.patch.contains("@@ -1,4 +1,3 @@"));
+        assert!(removed.patch.contains("-const b = 2\n const c = 4"));
+        assert!(!removed.patch.contains("const b = 3"));
+        assert_eq!(
+            line_range_patch(patch, Side::New, 1, 1),
+            Err("That range has no changed lines.")
+        );
+        assert_eq!(
+            line_range_patch(patch, Side::New, 40, 41),
+            Err("Pick lines the diff shows.")
+        );
+        // Picked rows span between the ends; reversed
+        // ends read the same; unseen picks nothing.
+        let rows = parse_patch_rows(patch);
+        let flags = |side, start, end| {
+            picked_rows(&rows, side, start, end)
+                .iter()
+                .enumerate()
+                .filter_map(|(at, on)| on.then_some(at))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(flags(Side::Old, 2, 2), [2], "one removal picks itself");
+        assert_eq!(flags(Side::New, 4, 1), [1, 2, 3, 4, 5, 6]);
+        assert!(flags(Side::New, 40, 41).is_empty());
+        // Cross-hunk and no-newline partial picks refuse.
+        let two = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,2 +1,2 @@\n-old one\n+new one\n keep\n@@ -10,2 +10,2 @@\n-old two\n+new two\n keep\n";
+        assert!(
+            line_range_patch(two, Side::New, 1, 10)
+                .expect_err("crossed")
+                .contains("one hunk")
+        );
+        let no_newline = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,2 +1,2 @@\n-old\n+new\n-last\n\\ No newline at end of file\n+final\n\\ No newline at end of file\n";
+        assert!(
+            line_range_patch(no_newline, Side::New, 1, 1)
+                .expect_err("partial")
+                .contains("without a newline")
+        );
+        assert!(line_range_patch(no_newline, Side::New, 1, 2).is_err());
+        assert!(line_range_patch(no_newline, Side::Old, 1, 2).is_err());
+        // Added file keeps only the picked additions.
+        let added = "diff --git a/new.ts b/new.ts\nnew file mode 100644\n--- /dev/null\n+++ b/new.ts\n@@ -0,0 +1,3 @@\n+one\n+two\n+three\n";
+        let kept = line_range_patch(added, Side::New, 2, 3).expect("added pick");
+        assert!(kept.patch.contains("@@ -0,0 +1,2 @@"));
+        assert!(!kept.patch.contains("+one"));
+        assert!(kept.patch.contains("+two\n+three"));
+        // Rename stages whole-file, never in part.
+        assert_eq!(
+            line_range_patch(
+                "diff --git a/a.ts b/b.ts\nrename from a.ts\nrename to b.ts\n@@ -1,1 +1,1 @@\n-x\n+y\n",
+                Side::New,
+                1,
+                1
+            ),
+            Err("This file stages as a whole file.")
+        );
     }
 
     #[test]
