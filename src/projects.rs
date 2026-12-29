@@ -29,8 +29,8 @@ pub(crate) use overlay::{FOLDER_PLUS, TAG};
 use rune::{Color, El, TextEdit, col, el, icon, row};
 
 use crate::{
-    ALERT, ARCHIVE, CHEV_D, CHEV_R, HOURGLASS, MAIL, MARK, PIN, PLUS_CIRCLE, State, Status, Tokens,
-    hue, label,
+    ALERT, ARCHIVE, CHEV_D, CHEV_R, HOURGLASS, MAIL, MARK, PIN, State, Status, Tokens,
+    WORKING_RING, hue, label,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1741,10 +1741,7 @@ fn status_glyph_el(glyph: StatusGlyph, t: Tokens) -> El {
     };
     let (art, words) = match glyph {
         StatusGlyph::Pending => (icon(&HOURGLASS, 13.0).color(amber), "Pending approval"),
-        StatusGlyph::Working => (
-            icon(&PLUS_CIRCLE, 15.0).color(hue(if t.dark { 0x006A_A7F4 } else { 0x0027_6ED2 })),
-            "Working",
-        ),
+        StatusGlyph::Working => (working_mark_el(working_mark(false), t), "Working"),
         StatusGlyph::Failed => (icon(&ALERT, 13.0).color(t.red), "Failed"),
         StatusGlyph::Unread => (
             icon(&MAIL, 13.0).color(hue(if t.dark { 0x00E0_F9AA } else { 0x0052_6D28 })),
@@ -1758,6 +1755,63 @@ fn status_glyph_el(glyph: StatusGlyph, t: Tokens) -> El {
         .size(15.0, 15.0)
         .center()
         .child(art)
+}
+
+/// Which working mark a surface paints (v1 fcd3d08):
+/// the bar wave is limited to subagent hover previews
+/// (`subagents/Hover.tsx` `HoverWave`); every other
+/// working glyph is the ring sparkle (`WorkingGlyph`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkingMark {
+    Ring,
+    Wave,
+}
+
+/// Gate: wave only inside a subagent preview.
+pub fn working_mark(subagent_preview: bool) -> WorkingMark {
+    if subagent_preview {
+        WorkingMark::Wave
+    } else {
+        WorkingMark::Ring
+    }
+}
+
+/// The gated mark itself. Wave: five 2px bars, heights
+/// 5/10/14/9/5, gap 1, radius 1, accent ink (v1
+/// `HoverWave`); ring: 14px sparkle-in-ring.
+pub fn working_mark_el(mark: WorkingMark, t: Tokens) -> El {
+    match mark {
+        WorkingMark::Ring => {
+            icon(&WORKING_RING, 14.0).color(hue(if t.dark { 0x006A_A7F4 } else { 0x0027_6ED2 }))
+        }
+        WorkingMark::Wave => {
+            let mut wave = row()
+                .key("subagent-wave")
+                .size(14.0, 14.0)
+                .items_center()
+                .gap(1.0);
+            for height in [5.0, 10.0, 14.0, 9.0, 5.0] {
+                wave = wave.child(el().size(2.0, height).radius(1.0).fill(t.accent()));
+            }
+            wave
+        }
+    }
+}
+
+/// Activity row trailing reserve (v1 `trailingPad` at
+/// fcd3d08): 40px for the time, right inset and title
+/// gap, plus 20 for the optional glyph, and never less
+/// than the hover actions need (`actionInset`: right 2
+/// + 24 per action + gap 4) — so the time stays
+/// separated from the title and hovering never shifts
+/// or squeezes it.
+pub fn activity_trailing_pad(action_count: usize, has_glyph_or_pinned: bool) -> f32 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "action count is 1 or 2, exact in f32"
+    )]
+    let action_width = 2.0 + action_count as f32 * 24.0 + 4.0;
+    action_width.max(if has_glyph_or_pinned { 60.0 } else { 40.0 })
 }
 
 fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tokens) -> El {
@@ -1831,9 +1885,19 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
     }
     // Hover swaps the resting time + status glyph
     // for the reveal cluster (v1: both paint only
-    // when not revealed, gap 5, glyph box 15).
-    if s.projects_ui.hover_thread == Some(idx) {
-        top = top.child(hover_actions(idx, th, RowForm::Activity, t));
+    // when not revealed, gap 5, glyph box 15). Both
+    // sit right-aligned in the same reserved slot
+    // (v1 `trailingPad` less this row's gap 4 + pr 8),
+    // so the time stays separated from the title and
+    // hovering never shifts or squeezes it.
+    let action_count = if hover_second(th, RowForm::Activity) == HoverSecond::None {
+        1
+    } else {
+        2
+    };
+    let slot = activity_trailing_pad(action_count, status_glyph(th).is_some() || th.pinned) - 12.0;
+    let trailing = if s.projects_ui.hover_thread == Some(idx) {
+        hover_actions(idx, th, RowForm::Activity, t)
     } else {
         let mut resting = row().items_center().gap(5.0);
         if !when.is_empty() {
@@ -1847,8 +1911,16 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
         if let Some(glyph) = status_glyph(th) {
             resting = resting.child(status_glyph_el(glyph, t));
         }
-        top = top.child(resting);
-    }
+        resting
+    };
+    top = top.child(
+        row()
+            .key(format!("activity-trailing-{idx}"))
+            .w(slot)
+            .items_center()
+            .justify_end()
+            .child(trailing),
+    );
     row()
         .key(format!("thread-{idx}"))
         // An offline machine's cached rows dim whole
@@ -2234,6 +2306,24 @@ mod tests {
         assert_eq!(status_glyph(th), Some(StatusGlyph::Working));
         th.status = Status::Pending;
         assert_eq!(status_glyph(th), Some(StatusGlyph::Pending));
+    }
+
+    #[test]
+    fn wave_is_limited_to_subagent_previews() {
+        // v1 fcd3d08: HoverWave only in the subagent
+        // hover preview; sidebar/other working glyphs
+        // are the ring sparkle.
+        assert_eq!(working_mark(true), WorkingMark::Wave);
+        assert_eq!(working_mark(false), WorkingMark::Ring);
+    }
+
+    #[test]
+    fn activity_trailing_pad_separates_time() {
+        // v1 trailingPad: max(actionInset, glyph ? 60 : 40).
+        assert_eq!(activity_trailing_pad(1, false), 40.0);
+        assert_eq!(activity_trailing_pad(1, true), 60.0);
+        assert_eq!(activity_trailing_pad(2, false), 54.0);
+        assert_eq!(activity_trailing_pad(2, true), 60.0);
     }
 
     #[test]

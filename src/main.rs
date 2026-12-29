@@ -630,7 +630,11 @@ glyphs! {
     ANTENNA = r#"<path d="M7.5 21.5 L12 9.5 L16.5 21.5 M9 17.5 H15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M13.25 7.5 A1.25 1.25 0 1 1 10.75 7.5 A1.25 1.25 0 1 1 13.25 7.5 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.54 5.5 A4 4 0 0 0 8.54 9.5 M15.46 5.5 A4 4 0 0 1 15.46 9.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M5.5 3.75 A7.5 7.5 0 0 0 5.5 11.25 M18.5 3.75 A7.5 7.5 0 0 1 18.5 11.25" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
     CHAT_PLUS = r#"<path d="M3 21 V5.5 A2 2 0 0 1 5 3.5 H19 A2 2 0 0 1 21 5.5 V15.5 A2 2 0 0 1 19 17.5 H6.5 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 7 V14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M8.5 10.5 H15.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
     ALERT = r#"<path d="M7.76 3.51 A1.75 1.75 0 0 1 9 3 L15 3 A1.75 1.75 0 0 1 16.24 3.51 L20.49 7.76 A1.75 1.75 0 0 1 21 9 L21 15 A1.75 1.75 0 0 1 20.49 16.24 L16.24 20.49 A1.75 1.75 0 0 1 15 21 L9 21 A1.75 1.75 0 0 1 7.76 20.49 L3.51 16.24 A1.75 1.75 0 0 1 3 15 L3 9 A1.75 1.75 0 0 1 3.51 7.76 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 9 L15 15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M15 9 L9 15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
-    PLUS_CIRCLE = r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 8v8M8 12h8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
+    // v1 WorkingGlyph at fcd3d08: a sparkle breathing
+    // inside a ring (14px box: ring r5.75 stroke 1.5,
+    // star scaled 0.667), rescaled to the 24 viewBox.
+    // The bar wave survives only in subagent previews.
+    WORKING_RING = r#"<circle cx="12" cy="12" r="9.86" fill="none" stroke="currentColor" stroke-width="2.57"/><path d="M6 0C6.9 4.2 7.8 5.1 12 6C7.8 6.9 6.9 7.8 6 12C5.1 7.8 4.2 6.9 0 6C4.2 5.1 5.1 4.2 6 0Z" transform="translate(5.14 5.14) scale(1.143)" fill="currentColor"/>"#;
     DOTS = r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#;
     SWAP = r#"<path d="M4 12h16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M10 7 4 12l6 5M14 7l6 5-6 5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SPINNER = r#"<path d="M12 3a9 9 0 1 0 9 9" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#;
@@ -7638,8 +7642,8 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
     // v1 glyph priority: pending > working > failed >
     // unread (envelope, link ink) > pinned; settled dims.
     // v1 StatusGlyph: hourglass 13 amber (#e17100 light,
-    // rgba(255,210,48,.9) dark), blue plus-circle working
-    // (#276ED2 light / #6AA7F4 dark, 4f45f35 refs),
+    // rgba(255,210,48,.9) dark), blue ring-sparkle working
+    // (#276ED2 light / #6AA7F4 dark, fcd3d08 WorkingGlyph),
     // octagon-x 13 red, pin 12 muted(0.34) = ink ~0.20.
     let amber = if t.dark {
         hue(0x00FF_D230).alpha(0.9)
@@ -7662,7 +7666,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             .child(label("Pending", 10.0, 500.0, amber))
             .child(icon(&HOURGLASS, 13.0).color(amber)),
         Status::Running => {
-            icon(&PLUS_CIRCLE, 15.0).color(hue(if t.dark { 0x006A_A7F4 } else { 0x0027_6ED2 }))
+            icon(&WORKING_RING, 14.0).color(hue(if t.dark { 0x006A_A7F4 } else { 0x0027_6ED2 }))
         }
         Status::Failed => icon(&ALERT, 13.0).color(t.red),
         Status::Pinned | Status::Idle if th.unread => {
@@ -17722,10 +17726,7 @@ fn usage_chart(s: &State, t: Tokens, summary: &features::UsageSummary) -> El {
                     &format!(
                         "{} · {note}",
                         if metric == 2 {
-                            format!(
-                                "{} tokens",
-                                features::format_tokens(total.input + total.output)
-                            )
+                            format!("{} tokens", features::format_tokens(total.total_tokens()))
                         } else {
                             format!("{} turns", total.turns)
                         }
@@ -17765,7 +17766,7 @@ fn usage_chart(s: &State, t: Tokens, summary: &features::UsageSummary) -> El {
             "—".to_owned()
         };
         let detail = if metric == 0 {
-            format!("{} tokens", features::format_tokens(p.input + p.output))
+            format!("{} tokens", features::format_tokens(p.total_tokens()))
         } else if features::usage_missing(p, 0) {
             "Cost unknown".to_owned()
         } else {
@@ -19153,7 +19154,7 @@ fn usage_view(s: &State, t: Tokens) -> El {
                         features::format_tokens(usage_row.input),
                         features::format_tokens(usage_row.output),
                         features::format_tokens(usage_row.cached),
-                        features::format_tokens(usage_row.input + usage_row.output),
+                        features::format_tokens(usage_row.total_tokens()),
                         format!(
                             "{}{}",
                             features::format_usd(usage_row.cost_usd),
@@ -19184,7 +19185,7 @@ fn usage_view(s: &State, t: Tokens) -> El {
                 sections = sections.child(
                     label(
                         &format!(
-                            "Tokens = input + output. Input includes cache writes. Cached shows reads only. ≈ includes estimates at standard API rates; + marks partial costs. Cache writes recorded before the one-hour split price at the 5-minute rate. Fast turns show as (fast) and estimate at standard rates. Your prices override reported costs. Missing Pi prices use list rates. Antigravity default and Neon Orchestrator use Gemini 4 Neon as a reference, not an exact model split.{}",
+                            "Tokens = input + output + cached. Input includes cache writes. Cached shows reads only. ≈ includes estimates at standard API rates; + marks partial costs. Cache writes recorded before the one-hour split price at the 5-minute rate. Fast turns show as (fast) and estimate at standard rates. Your prices override reported costs. Missing Pi prices use list rates. Antigravity default and Neon Orchestrator use Gemini 4 Neon as a reference, not an exact model split.{}",
                             total.cache_saved_usd.filter(|v| *v > 0.0).map_or_else(
                                 String::new,
                                 |saved| format!(
@@ -19219,6 +19220,7 @@ fn usage_view(s: &State, t: Tokens) -> El {
         .border(0.6, t.card_edge)
         .child(
             row()
+                .key("usage-viewport")
                 .justify_center()
                 .child(sections)
                 .scroll(ScrollSpec::default())
@@ -20138,6 +20140,18 @@ fn apply_clipboard_paste(s: &mut State) -> bool {
     clippy::cast_possible_truncation,
     reason = "spinner angle in [0, TAU); f32 paint precision is enough"
 )]
+/// Seeded usage-profile scene: center Most active
+/// like the scrolled v1 ref frame, once. Real Usage
+/// opens never set the flag, so the page top paints.
+fn take_usage_profile_reveal(s: &mut State, tx: &mut Tx) -> bool {
+    if std::mem::take(&mut s.features.usage_profile_reveal) {
+        tx.scroll_center_unless_visible_in("usage-viewport", "usage-profile");
+        true
+    } else {
+        false
+    }
+}
+
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // Startup recovery: a Try-again settle lands here;
     // success also cuts the client backoff so the fresh
@@ -20572,6 +20586,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // sidebar list (v1 `focusRow`).
     if let Some(key) = s.projects_ui.pill_scroll.take() {
         tx.scroll_into_view_in("row-list", key);
+        changed = true;
+    }
+    if take_usage_profile_reveal(s, tx) {
         changed = true;
     }
     // A pinned-message jump reveals once its turn is
@@ -22501,8 +22518,13 @@ fn seed_usage_profile(s: &mut State, mode: Mode) {
     s.features.usage_profile_days = Some(days);
     // By day so the seeded scene exercises the
     // calendar in its Activity home (v1 default is
-    // By hour; the snap still opens chart-first).
+    // By hour).
     s.features.usage_activity_days = true;
+    // The v1 v052 ref frame is scrolled to Most
+    // active (capture wheels past chart + breakdown);
+    // reveal it once so the snap paints the same
+    // section instead of the page top (72.42 frame).
+    s.features.usage_profile_reveal = true;
     // Hand-set plan costs so Subscription value paints
     // its combined multiple in the seeded scene.
     s.features.plan_costs = vec![
@@ -27921,6 +27943,21 @@ mod tests {
         assert!(rt.find("usage-activity-view").is_some(), "activity toggle");
         assert!(rt.find("usage-calendar").is_some(), "calendar paints");
         assert!(rt.find("usage-day-2026-12-28").is_some());
+        // Seeded reveal: Most active centers in the
+        // viewport like the scrolled v1 ref frame,
+        // instead of painting the page top; one-shot.
+        let (_, top_y) = rt.find("usage-profile").expect("profile");
+        assert!(top_y > 820.0, "profile below fold pre-reveal: {top_y}");
+        rt.update(|s: &mut State, tx: &mut Tx| {
+            assert!(take_usage_profile_reveal(s, tx), "reveal pending");
+            assert!(!take_usage_profile_reveal(s, tx), "reveal one-shot");
+        });
+        rt.frame(0.0);
+        let (_, profile_y) = rt.find("usage-profile").expect("profile");
+        assert!(
+            (0.0..820.0).contains(&profile_y),
+            "most active in frame: {profile_y}"
+        );
 
         // Skill insert-as-text (#857): the seeded `$`
         // list paints its rows (own skills sorted,
