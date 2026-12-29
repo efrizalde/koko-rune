@@ -9,7 +9,11 @@
 //! already ride their own file
 //! (`crate::quote`); the queued-edit ref v1
 //! stores beside the text rides here too
-//! (r46), attachments are not ported yet.
+//! (r46), and so do the draft's attachments
+//! (r60): v1 keeps a draft while any part is
+//! non-empty, so an attachment-only draft
+//! survives a switch and a restart instead of
+//! leaking into the next thread's composer.
 //! Persisted in
 //! own-KokoRune `composer-drafts.json`;
 //! seeded scenes never read or write it. A
@@ -94,26 +98,36 @@ pub struct StoredDraft {
     /// Queued follow-up being edited (v1
     /// `queuedEdit`), restored with the draft.
     pub queued_edit: Option<QueuedEditRef>,
+    /// Attachment chips held with the draft
+    /// (v1 `StoredDraft.attachments`), in chip
+    /// order; an upload still in flight rides
+    /// name-only and restores as a failed chip,
+    /// never faked ready (stash precedent).
+    pub attachments: Vec<crate::stash::StashedAttachment>,
 }
 
-/// Keeps `text` under `key`, or forgets the
-/// key when the text is empty (v1 `keep`: the
-/// queued-edit ref alone never keeps a draft,
-/// clearing the text forgets the edit with it).
-/// A kept draft moves to the newest end, so
-/// the cap drops the stalest first.
+/// Keeps the draft under `key`, or forgets
+/// the key when every part is empty (v1
+/// `keep`: text, attachments or quotes hold
+/// a draft — quotes ride their own file here;
+/// the queued-edit ref alone never keeps one,
+/// clearing the draft forgets the edit with
+/// it). A kept draft moves to the newest
+/// end, so the cap drops the stalest first.
 pub fn keep(
     drafts: &mut Vec<StoredDraft>,
     key: &str,
     text: &str,
+    attachments: &[crate::stash::StashedAttachment],
     queued_edit: Option<&QueuedEditRef>,
 ) {
     drafts.retain(|draft| draft.key != key);
-    if !text.is_empty() {
+    if !text.is_empty() || !attachments.is_empty() {
         drafts.push(StoredDraft {
             key: key.to_owned(),
             text: text.to_owned(),
             queued_edit: queued_edit.cloned(),
+            attachments: attachments.to_vec(),
         });
     }
     if drafts.len() > LIMIT {
@@ -137,6 +151,17 @@ pub fn queued_edit_for(drafts: &[StoredDraft], key: &str) -> Option<QueuedEditRe
         .and_then(|draft| draft.queued_edit.clone())
 }
 
+/// The attachment chips stored under `key`.
+pub fn attachments_for<'a>(
+    drafts: &'a [StoredDraft],
+    key: &str,
+) -> &'a [crate::stash::StashedAttachment] {
+    drafts
+        .iter()
+        .find(|draft| draft.key == key)
+        .map_or(&[], |draft| draft.attachments.as_slice())
+}
+
 /// Drafts read back at live startup, with the
 /// corrupt-file outcome named like the stash
 /// file's (v1 `readStateFile`).
@@ -158,6 +183,15 @@ pub fn drafts_json(drafts: &[StoredDraft]) -> serde_json::Value {
             .iter()
             .map(|draft| {
                 let mut row = serde_json::json!({ "key": draft.key, "text": draft.text });
+                if !draft.attachments.is_empty() {
+                    row["attachments"] = serde_json::Value::Array(
+                        draft
+                            .attachments
+                            .iter()
+                            .map(crate::stash::attachment_json)
+                            .collect(),
+                    );
+                }
                 if let Some(edit) = &draft.queued_edit {
                     row["queuedEdit"] = serde_json::json!({
                         "id": edit.id,
@@ -171,9 +205,10 @@ pub fn drafts_json(drafts: &[StoredDraft]) -> serde_json::Value {
 }
 
 /// Drafts from a persisted document: malformed
-/// rows and empty text are skipped, a repeated
-/// key keeps its last row, and only the newest
-/// [`LIMIT`] survive.
+/// rows and wholly empty drafts are skipped
+/// (an attachment-only draft is kept, v1
+/// `keep`), a repeated key keeps its last
+/// row, and only the newest [`LIMIT`] survive.
 pub fn parse_drafts(value: &serde_json::Value) -> Vec<StoredDraft> {
     let mut drafts: Vec<StoredDraft> = Vec::new();
     for row in value.as_array().into_iter().flatten() {
@@ -183,7 +218,19 @@ pub fn parse_drafts(value: &serde_json::Value) -> Vec<StoredDraft> {
         ) else {
             continue;
         };
-        if key.is_empty() || text.is_empty() {
+        if key.is_empty() {
+            continue;
+        }
+        let attachments: Vec<crate::stash::StashedAttachment> = row
+            .get("attachments")
+            .and_then(serde_json::Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(crate::stash::parse_attachment)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if text.is_empty() && attachments.is_empty() {
             continue;
         }
         let edit = row.get("queuedEdit").and_then(|edit| {
@@ -196,7 +243,7 @@ pub fn parse_drafts(value: &serde_json::Value) -> Vec<StoredDraft> {
                 fingerprint: fingerprint.to_owned(),
             })
         });
-        keep(&mut drafts, key, text, edit.as_ref());
+        keep(&mut drafts, key, text, &attachments, edit.as_ref());
     }
     drafts
 }
@@ -277,15 +324,21 @@ mod tests {
     #[test]
     fn keep_forgets_empty_and_caps_at_newest() {
         let mut drafts = Vec::new();
-        keep(&mut drafts, &thread_key("t1"), "half-written", None);
-        keep(&mut drafts, FREE_KEY, "new chat words", None);
+        keep(&mut drafts, &thread_key("t1"), "half-written", &[], None);
+        keep(&mut drafts, FREE_KEY, "new chat words", &[], None);
         assert_eq!(text_for(&drafts, "thread:t1"), Some("half-written"));
-        keep(&mut drafts, &thread_key("t1"), "half-written, more", None);
+        keep(
+            &mut drafts,
+            &thread_key("t1"),
+            "half-written, more",
+            &[],
+            None,
+        );
         assert_eq!(drafts[1].key, "thread:t1");
-        keep(&mut drafts, &thread_key("t1"), "", None);
+        keep(&mut drafts, &thread_key("t1"), "", &[], None);
         assert_eq!(text_for(&drafts, "thread:t1"), None);
         for id in 0..LIMIT + 5 {
-            keep(&mut drafts, &thread_key(&format!("t{id}")), "x", None);
+            keep(&mut drafts, &thread_key(&format!("t{id}")), "x", &[], None);
         }
         assert_eq!(drafts.len(), LIMIT);
         assert_eq!(text_for(&drafts, "thread:t0"), None);
@@ -324,7 +377,13 @@ mod tests {
             fingerprint_message(r#"{"parts":[{"type":"text","text":"changed"}]}"#)
         );
         let mut drafts = Vec::new();
-        keep(&mut drafts, &thread_key("t1"), "edited words", Some(&edit));
+        keep(
+            &mut drafts,
+            &thread_key("t1"),
+            "edited words",
+            &[],
+            Some(&edit),
+        );
         assert_eq!(queued_edit_for(&drafts, "thread:t1"), Some(edit.clone()));
         // The ref survives the persisted round trip.
         let rows = drafts_json(&drafts);
@@ -332,7 +391,7 @@ mod tests {
         // Clearing the text forgets the edit too
         // (v1 keep), and a malformed ref parses away
         // without losing the text.
-        keep(&mut drafts, &thread_key("t1"), "", Some(&edit));
+        keep(&mut drafts, &thread_key("t1"), "", &[], Some(&edit));
         assert!(drafts.is_empty());
         let rows = serde_json::json!([
             { "key": "thread:t2", "text": "words",
@@ -341,6 +400,44 @@ mod tests {
         let drafts = parse_drafts(&rows);
         assert_eq!(text_for(&drafts, "thread:t2"), Some("words"));
         assert_eq!(queued_edit_for(&drafts, "thread:t2"), None);
+    }
+
+    #[test]
+    fn attachment_only_draft_is_kept_and_round_trips() {
+        // v1 keep: attachments alone hold a draft;
+        // clearing every part forgets it.
+        let chip = crate::stash::StashedAttachment {
+            name: "shot.png".into(),
+            image: true,
+            asset_id: "a1".into(),
+            media_type: "image/png".into(),
+            size: 42,
+            borrowed: true,
+        };
+        let mut drafts = Vec::new();
+        keep(
+            &mut drafts,
+            &thread_key("t1"),
+            "",
+            std::slice::from_ref(&chip),
+            None,
+        );
+        assert_eq!(attachments_for(&drafts, "thread:t1"), [chip]);
+        assert_eq!(parse_drafts(&drafts_json(&drafts)), drafts);
+        keep(&mut drafts, &thread_key("t1"), "", &[], None);
+        assert!(drafts.is_empty());
+        // A persisted attachment-only row parses
+        // back; a malformed chip drops alone.
+        let rows = serde_json::json!([
+            { "key": "free", "text": "", "attachments": [
+                { "name": "a.txt", "image": false, "asset_id": "a2",
+                  "media_type": "text/plain", "size": 3 },
+                { "image": true },
+            ] },
+        ]);
+        let drafts = parse_drafts(&rows);
+        assert_eq!(attachments_for(&drafts, FREE_KEY).len(), 1);
+        assert_eq!(attachments_for(&drafts, FREE_KEY)[0].name, "a.txt");
     }
 
     #[test]
@@ -361,6 +458,7 @@ mod tests {
                 "q1",
                 r#"{"parts":[{"type":"text","text":"later"}]}"#,
             )),
+            attachments: Vec::new(),
         }];
         save_to(&path, &drafts).expect("save");
         assert_eq!(load_from_at(&path, 1_700_000_000).drafts, drafts);

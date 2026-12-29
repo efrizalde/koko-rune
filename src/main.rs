@@ -4583,6 +4583,14 @@ struct State {
     /// text across restarts, synced from the
     /// live/per-thread drafts each poll.
     stored_drafts: Vec<drafts::StoredDraft>,
+    /// Attachment chips parked per draft key
+    /// while another surface holds the composer
+    /// (v1 `StoredDraft.attachments`): exact
+    /// chips in-session, upload state included;
+    /// `stored_drafts` carries them across
+    /// restarts. Without this the chips leaked
+    /// into the arriving thread (r60).
+    draft_attachments: Vec<(String, Vec<Attachment>)>,
     /// Serialized drafts as last persisted (or
     /// loaded), so a frame saves only on change.
     drafts_saved: String,
@@ -4822,6 +4830,7 @@ impl Default for State {
             quotes_blocked: false,
             free_draft: String::new(),
             stored_drafts: Vec::new(),
+            draft_attachments: Vec::new(),
             drafts_saved: "[]".to_owned(),
             drafts_blocked: false,
             draft_pals_seen: Vec::new(),
@@ -5089,8 +5098,13 @@ impl State {
         }
         // Leaving a Pal chat stashes its draft on the
         // Pal and clears the card selection.
+        let mut attachments_stashed = false;
         if current_pal(self).is_some() {
             let leaving = current_thread_id(self);
+            if !leaving.is_empty() {
+                stash_draft_attachments(self, &drafts::thread_key(&leaving));
+                attachments_stashed = true;
+            }
             if let Some(pal) = self
                 .pals_ui
                 .pals
@@ -5116,9 +5130,17 @@ impl State {
             }
             let text = std::mem::take(&mut self.draft.text);
             self.free_draft = if held { String::new() } else { text };
+            if !attachments_stashed {
+                stash_draft_attachments(self, drafts::FREE_KEY);
+            }
             if let Some(th) = self.thread_at_mut(idx) {
                 self.draft = TextEdit::new(std::mem::take(&mut th.draft));
             }
+            let arriving = self
+                .thread_at(idx)
+                .map(|th| drafts::thread_key(&th.id))
+                .unwrap_or_default();
+            load_draft_attachments(self, &arriving);
             self.secret_seen_draft = self.draft.text.clone();
         } else if idx != self.selected {
             let leaving = self.selected;
@@ -5135,10 +5157,30 @@ impl State {
             if let Some(th) = self.thread_at_mut(leaving) {
                 th.draft = if held { String::new() } else { text };
             }
+            if !attachments_stashed {
+                let leaving_key = self
+                    .thread_at(leaving)
+                    .map(|th| drafts::thread_key(&th.id))
+                    .unwrap_or_default();
+                stash_draft_attachments(self, &leaving_key);
+            }
             if let Some(th) = self.thread_at_mut(idx) {
                 self.draft = TextEdit::new(std::mem::take(&mut th.draft));
             }
+            let arriving = self
+                .thread_at(idx)
+                .map(|th| drafts::thread_key(&th.id))
+                .unwrap_or_default();
+            load_draft_attachments(self, &arriving);
             self.secret_seen_draft = self.draft.text.clone();
+        } else if attachments_stashed {
+            // Returning from a Pal to the same
+            // thread: its parked chips come back.
+            let arriving = self
+                .thread_at(idx)
+                .map(|th| drafts::thread_key(&th.id))
+                .unwrap_or_default();
+            load_draft_attachments(self, &arriving);
         }
         if !quiet {
             self.record_nav();
@@ -19767,7 +19809,14 @@ pub(crate) fn enter_new_chat(s: &mut State) {
     } else if let Some(th) = s.thread_at_mut(s.selected) {
         th.draft = text;
     }
+    let leaving_id = current_thread_id(s);
+    if !leaving_id.is_empty() {
+        stash_draft_attachments(s, &drafts::thread_key(&leaving_id));
+    } else {
+        s.attachments.clear();
+    }
     s.draft = TextEdit::new(std::mem::take(&mut s.free_draft));
+    load_draft_attachments(s, drafts::FREE_KEY);
     s.secret_seen_draft = s.draft.text.clone();
     s.new_chat = true;
 }
@@ -19786,11 +19835,91 @@ pub(crate) fn leave_new_chat(s: &mut State) {
     }
     let text = std::mem::take(&mut s.draft.text);
     s.free_draft = if held { String::new() } else { text };
+    stash_draft_attachments(s, drafts::FREE_KEY);
     if let Some(th) = s.thread_at_mut(s.selected) {
         s.draft = TextEdit::new(std::mem::take(&mut th.draft));
     }
+    let arriving = s
+        .thread_at(s.selected)
+        .map(|th| drafts::thread_key(&th.id))
+        .unwrap_or_default();
+    load_draft_attachments(s, &arriving);
     s.secret_seen_draft = s.draft.text.clone();
     s.new_chat = false;
+}
+
+/// Live chips in stored form (stash shape): a
+/// ready chip keeps its asset, an uploading or
+/// failed one rides name-only and restores as
+/// a failed chip, never faked ready.
+fn stored_attachments(s: &State) -> Vec<stash::StashedAttachment> {
+    s.attachments
+        .iter()
+        .map(|a| match &a.state {
+            AttachState::Ready {
+                asset_id,
+                media_type,
+                size,
+            } => stash::StashedAttachment {
+                name: a.name.clone(),
+                image: a.image,
+                asset_id: asset_id.clone(),
+                media_type: media_type.clone(),
+                size: *size,
+                borrowed: a.borrowed,
+            },
+            _ => stash::StashedAttachment {
+                name: a.name.clone(),
+                image: a.image,
+                asset_id: String::new(),
+                media_type: media_type_for(&a.name).to_owned(),
+                size: 0,
+                borrowed: a.borrowed,
+            },
+        })
+        .collect()
+}
+
+/// Park the live chips under the leaving
+/// draft's key (v1 draft `keep` on unmount).
+fn stash_draft_attachments(s: &mut State, key: &str) {
+    let chips = std::mem::take(&mut s.attachments);
+    s.draft_attachments.retain(|(held, _)| held != key);
+    if !chips.is_empty() {
+        s.draft_attachments.push((key.to_owned(), chips));
+    }
+}
+
+/// Restore the arriving draft's chips: the
+/// parked exact chips in-session, else the
+/// persisted ones (restart, v1 draft `get`).
+fn load_draft_attachments(s: &mut State, key: &str) {
+    if let Some(at) = s.draft_attachments.iter().position(|(held, _)| held == key) {
+        s.attachments = s.draft_attachments.remove(at).1;
+        return;
+    }
+    s.attachments = drafts::attachments_for(&s.stored_drafts, key)
+        .iter()
+        .map(|a| {
+            let key = s.next_attach_key;
+            s.next_attach_key += 1;
+            Attachment {
+                key,
+                name: a.name.clone(),
+                image: a.image,
+                state: if a.asset_id.is_empty() {
+                    AttachState::Failed("Attachment upload failed.".to_owned())
+                } else {
+                    AttachState::Ready {
+                        asset_id: a.asset_id.clone(),
+                        media_type: a.media_type.clone(),
+                        size: a.size,
+                    }
+                },
+                borrowed: a.borrowed,
+            }
+        })
+        .collect();
 }
 
 /// Sync the stored draft store from the live,
@@ -19819,7 +19948,18 @@ fn sync_stored_drafts(s: &mut State) {
     } else {
         s.free_draft.clone()
     };
-    drafts::keep(&mut s.stored_drafts, drafts::FREE_KEY, &free, None);
+    let free_attachments = if s.new_chat {
+        stored_attachments(s)
+    } else {
+        drafts::attachments_for(&s.stored_drafts, drafts::FREE_KEY).to_vec()
+    };
+    drafts::keep(
+        &mut s.stored_drafts,
+        drafts::FREE_KEY,
+        &free,
+        &free_attachments,
+        None,
+    );
     let pal_open = current_pal(s).map(|pal| pal.id.clone());
     // The live thread's draft carries the edit
     // lock; a non-live thread keeps whatever ref
@@ -19852,12 +19992,26 @@ fn sync_stored_drafts(s: &mut State) {
         }
     }
     for (key, text) in visited {
-        let edit = if live_key.as_deref() == Some(key.as_str()) {
+        let live = live_key.as_deref() == Some(key.as_str());
+        let edit = if live {
             live_edit.clone()
         } else {
             drafts::queued_edit_for(&s.stored_drafts, &key)
         };
-        drafts::keep(&mut s.stored_drafts, &key, &text, edit.as_ref());
+        // Non-live keys keep their stored chips;
+        // only the live composer rewrites them.
+        let attachments = if live {
+            stored_attachments(s)
+        } else {
+            drafts::attachments_for(&s.stored_drafts, &key).to_vec()
+        };
+        drafts::keep(
+            &mut s.stored_drafts,
+            &key,
+            &text,
+            &attachments,
+            edit.as_ref(),
+        );
     }
     let pals: Vec<(String, Option<String>, String)> = s
         .pals_ui
@@ -19879,7 +20033,14 @@ fn sync_stored_drafts(s: &mut State) {
         if pal_open.as_deref() == Some(pal_id.as_str()) {
             let text = s.draft.text.clone();
             let edit = drafts::queued_edit_for(&s.stored_drafts, &key);
-            drafts::keep(&mut s.stored_drafts, &key, &text, edit.as_ref());
+            let attachments = stored_attachments(s);
+            drafts::keep(
+                &mut s.stored_drafts,
+                &key,
+                &text,
+                &attachments,
+                edit.as_ref(),
+            );
             if !s.draft_pals_seen.contains(&pal_id) {
                 s.draft_pals_seen.push(pal_id);
             }
@@ -19893,7 +20054,14 @@ fn sync_stored_drafts(s: &mut State) {
             }
         } else {
             let edit = drafts::queued_edit_for(&s.stored_drafts, &key);
-            drafts::keep(&mut s.stored_drafts, &key, &held, edit.as_ref());
+            let attachments = drafts::attachments_for(&s.stored_drafts, &key).to_vec();
+            drafts::keep(
+                &mut s.stored_drafts,
+                &key,
+                &held,
+                &attachments,
+                edit.as_ref(),
+            );
         }
     }
 }
@@ -26532,6 +26700,74 @@ mod tests {
             Some("free words, more"),
             "unvisited-by-clear free draft survives"
         );
+    }
+
+    #[test]
+    fn draft_attachments_swap_with_thread_and_survive_sync() {
+        // r60: chips belong to their draft (v1
+        // StoredDraft.attachments) — switching
+        // threads must not leak them into the
+        // arriving composer, and an
+        // attachment-only draft persists.
+        let chip = |key: u64, name: &str| Attachment {
+            key,
+            name: name.into(),
+            image: true,
+            state: AttachState::Ready {
+                asset_id: format!("asset-{key}"),
+                media_type: "image/png".into(),
+                size: 7,
+            },
+            borrowed: false,
+        };
+        let mut s = State {
+            selected: 0,
+            attachments: vec![chip(1, "thread.png")],
+            ..State::default()
+        };
+        if let Some(th) = s.thread_at_mut(0) {
+            th.id = "t1".into();
+        }
+        if let Some(th) = s.thread_at_mut(1) {
+            th.id = "t2".into();
+        }
+        // Attachment-only live draft syncs to the
+        // store under its thread key.
+        sync_stored_drafts(&mut s);
+        assert_eq!(
+            drafts::attachments_for(&s.stored_drafts, "thread:t1").len(),
+            1
+        );
+        // Switch: arriving composer starts clean,
+        // its own chip parks under t2.
+        s.select_thread(1);
+        assert!(s.attachments.is_empty(), "no leak into t2");
+        s.attachments = vec![chip(2, "other.png")];
+        s.select_thread(0);
+        assert_eq!(s.attachments.len(), 1);
+        assert_eq!(s.attachments[0].name, "thread.png");
+        // New chat parks/restores the same way.
+        enter_new_chat(&mut s);
+        assert!(s.attachments.is_empty(), "no leak into free draft");
+        s.select_thread(0);
+        assert_eq!(s.attachments[0].name, "thread.png");
+        // Restart shape: persisted chips reload
+        // into a fresh state on arrival.
+        sync_stored_drafts(&mut s);
+        let mut fresh = State {
+            selected: 1,
+            stored_drafts: s.stored_drafts.clone(),
+            ..State::default()
+        };
+        if let Some(th) = fresh.thread_at_mut(0) {
+            th.id = "t1".into();
+        }
+        if let Some(th) = fresh.thread_at_mut(1) {
+            th.id = "t2".into();
+        }
+        fresh.select_thread(0);
+        assert_eq!(fresh.attachments.len(), 1);
+        assert_eq!(fresh.attachments[0].name, "thread.png");
     }
 
     #[test]
