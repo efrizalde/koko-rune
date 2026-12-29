@@ -2725,7 +2725,7 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
                 .on_press(|_: &mut State, tx: &mut rune::Tx| {
                     tx.scroll_to_bottom("transcript-scroll");
                 })
-                .child(icon(ARROW_DOWN, 14.0).color(t.text))
+                .child(icon(&ARROW_DOWN, 14.0).color(t.text))
                 .absolute_frac(0.5, 1.0)
                 .ml(-16.0)
                 .mt(-180.0),
