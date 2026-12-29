@@ -6374,6 +6374,17 @@ pub struct Features {
     pub queued_hold: Option<QueueHold>,
     /// Queue fetch requested for the open thread.
     pub queue_requested: bool,
+    /// Optimistic follow-ups whose `queue.add` has
+    /// not answered yet, by id (v1 `queueing`): a
+    /// queue reload keeps their row instead of
+    /// blinking them out.
+    pub queueing: Vec<String>,
+    /// Local accounts for the composer model-chip
+    /// account tip (v1 `props.accounts`); read once
+    /// when a non-default instance is picked.
+    pub composer_accounts: Vec<LimitAccount>,
+    /// That read is out / landed.
+    pub composer_accounts_requested: bool,
     /// Last queue action failure, named above the tray.
     pub queue_error: Option<String>,
     /// Reader's tray open choice; `None` = v1 default
@@ -6538,6 +6549,9 @@ impl Default for Features {
             queued_thread: String::new(),
             queued_hold: None,
             queue_requested: false,
+            queueing: Vec::new(),
+            composer_accounts: Vec::new(),
+            composer_accounts_requested: false,
             queue_error: None,
             tray_open: None,
             queue_hover: None,
@@ -9033,7 +9047,18 @@ impl Features {
             }
             (Call::QueueList { thread_id }, Ok(value)) => {
                 if *thread_id == self.queued_thread {
-                    let (rows, hold) = parse_queue(&value, thread_id);
+                    let (mut rows, hold) = parse_queue(&value, thread_id);
+                    // Follow-ups still on their way to
+                    // `queue.add` keep their place (v1
+                    // loadQueue): a reload must not
+                    // blink the optimistic row out.
+                    for local in std::mem::take(&mut self.queued) {
+                        if self.queueing.contains(&local.id)
+                            && !rows.iter().any(|row| row.id == local.id)
+                        {
+                            rows.push(local);
+                        }
+                    }
                     self.queued = rows;
                     self.queued_hold = hold;
                     // A remembered edit settles against
@@ -9178,6 +9203,9 @@ impl Features {
                     .unwrap_or_default();
                 let accounts: Vec<LimitAccount> =
                     rows.iter().filter_map(parse_limit_account).collect();
+                if machine.is_none() {
+                    self.composer_accounts.clone_from(&accounts);
+                }
                 for row in &mut self.account_machines {
                     let row_target = if row.local {
                         None
@@ -10563,6 +10591,43 @@ mod tests {
         );
         assert!(f.queued_editing.is_none());
         assert!(note.is_some_and(|n| n.notice.contains("left the queue")));
+    }
+
+    #[test]
+    fn queue_reload_keeps_delivering_optimistic_rows() {
+        // v1 loadQueue: a follow-up still on its way
+        // to `queue.add` keeps its place across a
+        // reload; once listed it is not duplicated.
+        let mut f = Features {
+            queued_thread: "t1".into(),
+            queued: vec![QueuedItem {
+                id: "q-new".into(),
+                thread_id: "t1".into(),
+                message: r#"{"parts":[{"type":"text","text":"soon"}]}"#.into(),
+                paused: false,
+                blocked_reason: None,
+            }],
+            queueing: vec!["q-new".into()],
+            ..Features::default()
+        };
+        let call = Call::QueueList {
+            thread_id: "t1".into(),
+        };
+        f.apply(
+            &call,
+            Ok(json!({ "messages": [] })),
+            &NotifyPrefs::default(),
+        );
+        assert_eq!(f.queued.len(), 1, "optimistic row survives reload");
+        f.apply(
+            &call,
+            Ok(json!({ "messages": [
+                { "id": "q-new", "thread_id": "t1",
+                  "message": { "parts": [{ "type": "text", "text": "soon" }] } },
+            ] })),
+            &NotifyPrefs::default(),
+        );
+        assert_eq!(f.queued.len(), 1, "listed row not duplicated");
     }
 
     #[test]

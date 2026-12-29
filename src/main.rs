@@ -38,6 +38,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod agent_toasts;
+mod attachment_name;
 mod attention;
 mod background;
 mod bundle;
@@ -1169,6 +1170,51 @@ pub(crate) fn agent_instance(s: &State, agent: usize) -> String {
         .unwrap_or_else(|| "default".to_owned())
 }
 
+/// Full account name for the model-chip hover tip
+/// (v1 `triggerAccount` + `accountTip`): only a
+/// non-default instance has one, and only when the
+/// accounts read named it — never guessed from the
+/// instance slug.
+fn account_tip(s: &State) -> Option<String> {
+    let instance = s
+        .instance
+        .clone()
+        .unwrap_or_else(|| agent_instance(s, s.agent));
+    if instance == "default" {
+        return None;
+    }
+    let kind = agent_kind(s, s.agent);
+    s.features
+        .composer_accounts
+        .iter()
+        .find(|account| {
+            account.kind == kind && account.instance.as_deref() == Some(instance.as_str())
+        })
+        .map(|account| account.name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+}
+
+/// Read the local accounts once when a non-default
+/// instance is picked, so the model chip can name
+/// it on hover (v1 loads `props.accounts` with the
+/// composer). Seeded scenes never fetch.
+fn account_tip_tick(s: &mut State) {
+    if s.client.is_none() || s.features.composer_accounts_requested {
+        return;
+    }
+    let instance = s
+        .instance
+        .clone()
+        .unwrap_or_else(|| agent_instance(s, s.agent));
+    if instance == "default" {
+        return;
+    }
+    s.features.composer_accounts_requested = true;
+    s.features
+        .outbox
+        .push(features::Call::AccountList { machine: None });
+}
+
 /// One picker model row: selector, display name, description.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ModelChoice {
@@ -1250,10 +1296,14 @@ fn current_quotes(s: &State) -> Vec<&quote::TerminalQuote> {
 /// ready attachment, or a staged quote chip.
 fn can_send(s: &State) -> bool {
     // A Pal with no chosen model runs on the computer
-    // default (9f61367): no model gate on send.
+    // default (9f61367): no model gate on send. A
+    // queued follow-up returns at once (v1
+    // `chainQueued`), so an earlier send still in
+    // flight never blocks queueing the next one;
+    // the daemon command FIFO delivers in order.
     current_problem(s).is_none()
         && s.secret_queue.is_empty()
-        && !s.send_busy
+        && (!s.send_busy || composer_would_queue(s))
         && !s.target_busy
         && s.attachments
             .iter()
@@ -1706,6 +1756,20 @@ fn composer_delivery(
     } else {
         daemon::Delivery::Queue
     }
+}
+
+/// Whether Enter would queue a follow-up right now
+/// (the non-mutating twin of [`composer_delivery`]
+/// with no chord override): running thread, no
+/// effective Steer pick.
+fn composer_would_queue(s: &State) -> bool {
+    let thread_id = current_thread_id(s);
+    !thread_id.is_empty()
+        && composer_running(s)
+        && !(current_pal(s).is_none()
+            && s.delivery_thread == thread_id
+            && s.delivery_steer
+            && features::can_steer(agent_kind(s, s.agent)))
 }
 
 /// Pick Queue/Steer from the delivery menu (v1
@@ -2497,6 +2561,33 @@ fn send_with(s: &mut State, steer_once: Option<DeliveryPick>) {
         ),
         expected_turn_id,
     };
+    // A steer/plain send still waits for the earlier
+    // non-queue send's settle (its payload rides the
+    // single-flight fields); only queueing returns
+    // at once, chained behind it in command order.
+    if delivery != daemon::Delivery::Queue && s.send_busy {
+        return;
+    }
+    let queued_id = req.message_id.clone();
+    let queued_message = {
+        let mut parts: Vec<serde_json::Value> = req
+            .attachments
+            .iter()
+            .map(|a| {
+                serde_json::json!({
+                    "type": "attachment",
+                    "asset_id": a.asset_id,
+                    "name": a.name,
+                    "media_type": a.media_type,
+                    "size": a.size,
+                })
+            })
+            .collect();
+        if !req.text.is_empty() {
+            parts.push(serde_json::json!({ "type": "text", "text": req.text }));
+        }
+        serde_json::json!({ "parts": parts }).to_string()
+    };
     let Some(client) = &s.client else {
         s.send_error = Some("Not connected to kokod — message not sent.".to_owned());
         return;
@@ -2513,8 +2604,50 @@ fn send_with(s: &mut State, steer_once: Option<DeliveryPick>) {
         s.send_error = Some("Daemon client stopped — message not sent.".to_owned());
         return;
     }
-    s.send_busy = true;
+    s.send_order.push_back(delivery);
     s.send_error = None;
+    if delivery == daemon::Delivery::Queue {
+        // Return at once (v1 `sendToThread` queue
+        // arm): the optimistic row joins the tray
+        // now, the composer clears for the next
+        // follow-up, and delivery runs behind the
+        // thread's earlier sends in command order.
+        let item = features::QueuedItem {
+            id: queued_id.clone(),
+            thread_id: thread_id.clone(),
+            message: queued_message,
+            paused: false,
+            blocked_reason: None,
+        };
+        if s.features.queued_thread == thread_id {
+            s.features.queued.push(item);
+        } else {
+            s.features.queued_thread.clone_from(&thread_id);
+            s.features.queued = vec![item];
+            s.features.queue_requested = true;
+        }
+        s.features.queueing.push(queued_id.clone());
+        s.queued_pending.push_back(PendingQueued {
+            id: queued_id,
+            thread_id: thread_id.clone(),
+            text: s.draft.text.clone(),
+            attachments: s.attachments.clone(),
+            quotes: current_quotes(s).into_iter().cloned().collect(),
+        });
+        s.draft = TextEdit::default();
+        s.attachments.clear();
+        let quote_ids: Vec<u64> = s
+            .queued_pending
+            .back()
+            .map(|pending| pending.quotes.iter().map(|quote| quote.id).collect())
+            .unwrap_or_default();
+        s.quotes.retain(|quote| !quote_ids.contains(&quote.id));
+        if s.quote_editing.is_some_and(|id| quote_ids.contains(&id)) {
+            s.quote_editing = None;
+        }
+        return;
+    }
+    s.send_busy = true;
     s.send_text = s.draft.text.trim().to_owned();
     s.send_keys = s.attachments.iter().map(|a| a.key).collect();
     s.send_quote_ids = current_quotes(s).iter().map(|quote| quote.id).collect();
@@ -4518,6 +4651,21 @@ enum SelectChat {
     BehindPage,
 }
 
+/// One queued follow-up still delivering in the
+/// background (v1 `queueing` + optimistic row).
+struct PendingQueued {
+    /// Client message id naming the queue row.
+    id: String,
+    /// Owning thread.
+    thread_id: String,
+    /// Draft as typed, restored on failure.
+    text: String,
+    /// Chips it carried, restored on failure.
+    attachments: Vec<Attachment>,
+    /// Quote chips it carried, restored on failure.
+    quotes: Vec<quote::TerminalQuote>,
+}
+
 struct State {
     mode: Mode,
     selected: usize,
@@ -4640,8 +4788,20 @@ struct State {
     catalog: Vec<daemon::ProviderRow>,
     /// Ask the client for a force-refresh on the next poll.
     pub(crate) pending_catalog_refresh: bool,
-    /// A send is in flight until its settle event.
+    /// A non-queue send is in flight until its
+    /// settle event. Queued follow-ups return at
+    /// once and never set this (v1 `chainQueued`).
     send_busy: bool,
+    /// Deliveries submitted, settle order (the
+    /// daemon command FIFO settles in submission
+    /// order, so a plain send behind queued
+    /// follow-ups cannot jump them — v1
+    /// `queueChain` + `inflight`).
+    send_order: std::collections::VecDeque<daemon::Delivery>,
+    /// Queued follow-ups still delivering, for the
+    /// optimistic row's settle (drop + restore on
+    /// failure, never overwrite a newer draft).
+    queued_pending: std::collections::VecDeque<PendingQueued>,
     /// Running-turn delivery pick (v1 #249): false = Queue
     /// (the default), true = Steer. Resets to Queue when
     /// the composer moves to another thread.
@@ -4855,6 +5015,8 @@ impl Default for State {
             catalog: Vec::new(),
             pending_catalog_refresh: false,
             send_busy: false,
+            send_order: std::collections::VecDeque::new(),
+            queued_pending: std::collections::VecDeque::new(),
             delivery_steer: false,
             delivery_thread: String::new(),
             delivery_menu_open: false,
@@ -5441,40 +5603,102 @@ impl State {
                 self.send_error = Some(format!("Providers failed: {reason}"));
             }
             daemon::Event::SendSettled(result) => {
-                self.send_busy = false;
-                match result {
-                    Ok(outcome) => {
-                        self.sent.push(std::mem::take(&mut self.send_text));
-                        // Typing while busy is the next draft.
-                        if self.draft.text.trim() == self.sent.last().map_or("", String::as_str) {
-                            self.draft = TextEdit::default();
-                        }
-                        let sent_keys = std::mem::take(&mut self.send_keys);
-                        self.attachments.retain(|a| !sent_keys.contains(&a.key));
-                        let sent_quotes = std::mem::take(&mut self.send_quote_ids);
-                        self.quotes.retain(|q| !sent_quotes.contains(&q.id));
-                        if self
-                            .quote_editing
-                            .is_some_and(|id| sent_quotes.contains(&id))
-                        {
-                            self.quote_editing = None;
-                        }
-                        self.send_error = None;
-                        self.new_chat = false;
-                        if outcome.queued {
-                            // Landed in the queue: re-read it
-                            // so the tray shows the row (v1
-                            // loadQueue after queue.add).
+                // Settles land in submission order
+                // (daemon command FIFO): the head
+                // delivery owns this settle, so a
+                // queued follow-up settling never
+                // clears a later plain send's state
+                // or yanks the open thread.
+                let delivery = self.send_order.pop_front();
+                if delivery == Some(daemon::Delivery::Queue) {
+                    let pending = self.queued_pending.pop_front();
+                    if let Some(pending) = &pending {
+                        self.features.queueing.retain(|id| id != &pending.id);
+                    }
+                    match result {
+                        Ok(_) => {
+                            if let Some(pending) = pending {
+                                self.sent.push(pending.text.trim().to_owned());
+                            }
+                            // Landed: re-read the queue so
+                            // the tray shows the daemon's
+                            // row (v1 loadQueue after
+                            // queue.add).
                             self.features.queue_requested = false;
+                            self.send_error = None;
                         }
-                        if outcome.thread_id != self.open_thread {
-                            self.open_thread = outcome.thread_id.clone();
-                            self.pending_open = Some(outcome.thread_id);
-                            self.transcript.clear();
+                        Err(reason) => {
+                            // The optimistic row drops and
+                            // the words come back appended,
+                            // so a draft typed meanwhile
+                            // stays whole (v1 failed
+                            // follow-up stays recoverable;
+                            // its Not-sent block + Retry
+                            // is not ported — named delta).
+                            if let Some(pending) = pending {
+                                if self.features.queued_thread == pending.thread_id {
+                                    self.features.queued.retain(|row| row.id != pending.id);
+                                }
+                                if !pending.text.trim().is_empty() {
+                                    if self.draft.text.trim().is_empty() {
+                                        self.draft = TextEdit::new(&pending.text);
+                                    } else {
+                                        let merged =
+                                            format!("{}\n\n{}", self.draft.text, pending.text);
+                                        self.draft = TextEdit::new(&merged);
+                                    }
+                                }
+                                for attachment in pending.attachments {
+                                    if !self.attachments.iter().any(|a| a.key == attachment.key) {
+                                        self.attachments.push(attachment);
+                                    }
+                                }
+                                for quote in pending.quotes {
+                                    if !self.quotes.iter().any(|q| q.id == quote.id) {
+                                        self.quotes.push(quote);
+                                    }
+                                }
+                            }
+                            self.send_error = Some(format!("Send failed: {reason}"));
                         }
                     }
-                    Err(reason) => {
-                        self.send_error = Some(format!("Send failed: {reason}"));
+                } else {
+                    self.send_busy = false;
+                    match result {
+                        Ok(outcome) => {
+                            self.sent.push(std::mem::take(&mut self.send_text));
+                            // Typing while busy is the next draft.
+                            if self.draft.text.trim() == self.sent.last().map_or("", String::as_str)
+                            {
+                                self.draft = TextEdit::default();
+                            }
+                            let sent_keys = std::mem::take(&mut self.send_keys);
+                            self.attachments.retain(|a| !sent_keys.contains(&a.key));
+                            let sent_quotes = std::mem::take(&mut self.send_quote_ids);
+                            self.quotes.retain(|q| !sent_quotes.contains(&q.id));
+                            if self
+                                .quote_editing
+                                .is_some_and(|id| sent_quotes.contains(&id))
+                            {
+                                self.quote_editing = None;
+                            }
+                            self.send_error = None;
+                            self.new_chat = false;
+                            if outcome.queued {
+                                // Landed in the queue: re-read it
+                                // so the tray shows the row (v1
+                                // loadQueue after queue.add).
+                                self.features.queue_requested = false;
+                            }
+                            if outcome.thread_id != self.open_thread {
+                                self.open_thread = outcome.thread_id.clone();
+                                self.pending_open = Some(outcome.thread_id);
+                                self.transcript.clear();
+                            }
+                        }
+                        Err(reason) => {
+                            self.send_error = Some(format!("Send failed: {reason}"));
+                        }
                     }
                 }
             }
@@ -9763,10 +9987,22 @@ fn attachments_row(s: &State, t: Tokens) -> El {
                 })
                 .child(
                     label(
+                        // v1 `fitAttachmentName`: the stem
+                        // truncates, a short extension
+                        // stays whole (202px chip budget
+                        // at 13px, the sent-chip cap).
                         &match &att.state {
-                            AttachState::Ready { .. } => chip_title(att).to_owned(),
-                            AttachState::Uploading => format!("{} · uploading", chip_title(att)),
-                            AttachState::Failed(_) => format!("{} · failed", chip_title(att)),
+                            AttachState::Ready { .. } => {
+                                attachment_name::fit_attachment_name(chip_title(att), 202.0, 13.0)
+                            }
+                            AttachState::Uploading => format!(
+                                "{} · uploading",
+                                attachment_name::fit_attachment_name(chip_title(att), 202.0, 13.0)
+                            ),
+                            AttachState::Failed(_) => format!(
+                                "{} · failed",
+                                attachment_name::fit_attachment_name(chip_title(att), 202.0, 13.0)
+                            ),
                         },
                         13.0,
                         400.0,
@@ -10139,8 +10375,13 @@ fn queued_row(
     let row_steer = steerable && !item.paused;
     // v1 0bd4050: no pin, no at-rest Steer — hover or
     // keyboard focus is the only reveal, lone row too.
-    let reveal = f.queue_hover.as_deref() == Some(item.id.as_str())
-        || f.queue_focus.as_deref() == Some(item.id.as_str());
+    // A follow-up still delivering offers no tray
+    // actions yet (v1 waits for its delivery
+    // instead of racing it; here they reveal once
+    // `queue.add` has answered).
+    let reveal = !f.queueing.contains(&item.id)
+        && (f.queue_hover.as_deref() == Some(item.id.as_str())
+            || f.queue_focus.as_deref() == Some(item.id.as_str()));
     let thread_id = item.thread_id.clone();
     let id = item.id.clone();
     let btn = |key: String,
@@ -11193,10 +11434,25 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         .child(el().w(4.0))
         .child(tab_permission);
     let model_label = s.model.as_deref().unwrap_or_else(|| agent_name(s, s.agent));
+    // v1 `accountTip`: hover names the account the
+    // coloured dot stands for; the accessible label
+    // joins account / model / effort. The tip is
+    // disabled while the picker is open.
+    let account_name = account_tip(s);
+    let chip_label = match &account_name {
+        Some(account) => {
+            let mut parts = vec![account.clone(), model_label.to_owned()];
+            if let Some(effort) = &s.effort {
+                parts.push(effort_label(effort));
+            }
+            parts.join(", ")
+        }
+        None => model_label.to_owned(),
+    };
     let mut model_chip = row()
         .key("model-chip")
         .role("button")
-        .label(model_label.to_owned())
+        .label(chip_label)
         .h(28.0)
         .items_center()
         .gap(5.0)
@@ -11226,6 +11482,11 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         // Switch in flight until its settle; picks/send wait.
         model_chip =
             model_chip.child(label("\u{2026}", 13.0, 500.0, t.dim(0.55)).key("target-busy"));
+    }
+    if !s.picker_open
+        && let Some(account) = &account_name
+    {
+        model_chip = model_chip.help(account.clone()).help_side(rune::Side::Top);
     }
     tab = tab.child(model_chip.child(if narrow {
         el().size(0.0, 0.0)
@@ -20711,6 +20972,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // calls (#857). A stopped client settles
     // named, never a held Send or spinner.
     skill_list_tick(s);
+    account_tip_tick(s);
     if !s.skills.outbox.is_empty() {
         let outbox = std::mem::take(&mut s.skills.outbox);
         for call in outbox {
@@ -24754,6 +25016,124 @@ mod tests {
         })));
         assert!(!s.features.queue_requested, "tray re-reads");
         assert!(s.draft.text.is_empty());
+    }
+
+    #[test]
+    fn queue_follow_up_returns_at_once_and_chains_in_order() {
+        // v1 `chainQueued`: queueing clears the
+        // composer immediately with an optimistic
+        // tray row; the next follow-up (and a plain
+        // send after the turn ends) chains behind
+        // it in submission order, never jumping it.
+        let mut s = State::default();
+        s.projects.clear();
+        s.recents.truncate(1);
+        s.recents[0].id = "t-run".to_owned();
+        s.recents[0].status = Status::Running;
+        s.selected = 0;
+        s.open_thread = "t-run".to_owned();
+        s.new_chat = false;
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        s.draft = TextEdit::new("first follow-up");
+        send(&mut s);
+        assert!(!s.send_busy, "queueing never busies the composer");
+        assert!(s.draft.text.is_empty(), "composer clears at once");
+        assert_eq!(s.features.queued.len(), 1, "optimistic row joins tray");
+        assert_eq!(s.features.queueing.len(), 1);
+        // Second follow-up queues behind the first
+        // while its delivery is still out.
+        s.draft = TextEdit::new("second follow-up");
+        assert!(can_send(&s));
+        send(&mut s);
+        assert_eq!(s.features.queued.len(), 2);
+        let first = commands_rx.try_recv().unwrap();
+        let second = commands_rx.try_recv().unwrap();
+        let (daemon::Command::Send(first), daemon::Command::Send(second)) = (first, second) else {
+            unreachable!("expected send commands");
+        };
+        assert_eq!(first.text, "first follow-up");
+        assert_eq!(second.text, "second follow-up");
+        assert_eq!(first.delivery, daemon::Delivery::Queue);
+        assert_eq!(second.delivery, daemon::Delivery::Queue);
+        // First settle lands its row only; the second
+        // is still delivering and the draft typed
+        // meanwhile is untouched.
+        s.draft = TextEdit::new("typing meanwhile");
+        s.apply(daemon::Event::SendSettled(Ok(daemon::SendOutcome {
+            thread_id: "t-run".to_owned(),
+            queued: true,
+        })));
+        assert_eq!(s.sent, vec!["first follow-up".to_owned()]);
+        assert_eq!(s.draft.text, "typing meanwhile");
+        assert_eq!(s.features.queueing.len(), 1);
+        // Second delivery fails: its row drops and
+        // its words return appended, never
+        // overwriting the newer draft.
+        s.apply(daemon::Event::SendSettled(Err("queue refused".to_owned())));
+        assert_eq!(s.features.queued.len(), 1, "failed row drops");
+        assert!(s.features.queueing.is_empty());
+        assert_eq!(s.draft.text, "typing meanwhile\n\nsecond follow-up");
+        assert!(s.send_error.as_deref().unwrap().contains("queue refused"));
+        // A plain send submitted while a follow-up
+        // delivers chains behind it: settle order
+        // is submission order.
+        s.draft = TextEdit::new("third follow-up");
+        send(&mut s);
+        s.recents[0].status = Status::Idle;
+        s.draft = TextEdit::new("plain send");
+        send(&mut s);
+        assert!(s.send_busy, "plain send is single-flight");
+        let third = commands_rx.try_recv().unwrap();
+        let plain = commands_rx.try_recv().unwrap();
+        let (daemon::Command::Send(third), daemon::Command::Send(plain)) = (third, plain) else {
+            unreachable!("expected send commands");
+        };
+        assert_eq!(third.delivery, daemon::Delivery::Queue);
+        assert_eq!(plain.delivery, daemon::Delivery::Send);
+        s.apply(daemon::Event::SendSettled(Ok(daemon::SendOutcome {
+            thread_id: "t-run".to_owned(),
+            queued: true,
+        })));
+        assert!(s.send_busy, "queue settle does not clear the plain send");
+        s.apply(daemon::Event::SendSettled(Ok(daemon::SendOutcome {
+            thread_id: "t-run".to_owned(),
+            queued: false,
+        })));
+        assert!(!s.send_busy);
+    }
+
+    #[test]
+    fn account_tip_names_only_a_known_non_default_account() {
+        // v1 `triggerAccount`: default instance and
+        // unknown accounts show no tip; a named
+        // non-default account does.
+        let mut s = State::default();
+        assert_eq!(account_tip(&s), None, "default instance");
+        s.instance = Some("work".to_owned());
+        assert_eq!(account_tip(&s), None, "accounts not read yet");
+        s.features.composer_accounts = vec![features::LimitAccount {
+            key: None,
+            kind: agent_kind(&s, s.agent).to_owned(),
+            instance: Some("work".to_owned()),
+            name: "Work account".to_owned(),
+            plan: None,
+            color: None,
+            email: None,
+            is_default: false,
+            status: "signed_in".to_owned(),
+            managed: false,
+            broker_account: None,
+            broker_state: None,
+            projects: 0,
+        }];
+        assert_eq!(account_tip(&s).as_deref(), Some("Work account"));
+        s.instance = Some("default".to_owned());
+        assert_eq!(account_tip(&s), None);
     }
 
     #[test]

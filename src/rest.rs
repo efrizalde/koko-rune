@@ -1716,6 +1716,14 @@ pub enum PaletteCall {
         thread_id: String,
         /// RFC3339 deadline; None = indefinitely.
         until: Option<String>,
+        /// Client clock reading the deadline was
+        /// computed on (v1 `snooze_client_now`): the
+        /// daemon shifts by the clock difference so
+        /// a preset keeps its length under skew.
+        /// None for indefinitely (and never on
+        /// Wake/Undo, whose stored deadline returns
+        /// exact).
+        client_now: Option<String>,
     },
     /// `threads.update {thread_id, snoozed_until: null,
     /// snooze_indefinitely: false}` (v1 WAKE_PATCH).
@@ -8462,9 +8470,10 @@ fn commit_custom_snooze(s: &mut State) {
         s.rest.dialog = None;
         return;
     };
-    match parse_custom_snooze(&s.rest.dialog_input.text, crate::daemon::now_unix()) {
+    let now = crate::daemon::now_unix();
+    match parse_custom_snooze(&s.rest.dialog_input.text, now) {
         Some(until) => {
-            snooze_at(s, idx, until);
+            snooze_at(s, idx, until, now);
             s.rest.dialog = None;
             s.rest.dialog_error = None;
         }
@@ -8485,7 +8494,7 @@ fn commit_custom_snooze(s: &mut State) {
 /// wrapping (v1 `snoozeAdvanceTarget`); snoozing any
 /// other row leaves the selection alone. Seeded:
 /// local flags + notice.
-fn snooze_at(s: &mut State, idx: usize, until: Option<String>) {
+fn snooze_at(s: &mut State, idx: usize, until: Option<String>, now: i64) {
     let Some(th) = s.thread_at(idx) else { return };
     let (id, title) = (th.id.clone(), th.title.clone());
     if s.client.is_some() && id.is_empty() {
@@ -8500,6 +8509,7 @@ fn snooze_at(s: &mut State, idx: usize, until: Option<String>) {
     if s.client.is_some() {
         s.rest.palette_outbox.push(PaletteCall::Snooze {
             thread_id: id,
+            client_now: until.as_ref().map(|_| crate::daemon::rfc3339_utc(now)),
             until,
         });
     } else {
@@ -8526,8 +8536,9 @@ fn snooze_at(s: &mut State, idx: usize, until: Option<String>) {
 /// Apply a snooze preset to a specific row (menu /
 /// dialog pick).
 fn snooze_preset_at(s: &mut State, idx: usize, preset: usize) {
-    let until = snooze_until(preset, crate::daemon::now_unix());
-    snooze_at(s, idx, until);
+    let now = crate::daemon::now_unix();
+    let until = snooze_until(preset, now);
+    snooze_at(s, idx, until, now);
 }
 
 /// Wake a specific snoozed row (v1 `wakeThread`):
