@@ -2806,10 +2806,12 @@ impl Rest {
         self.machine_menu_open = false;
     }
 
-    /// Open find on `thread_id`, keeping the last criteria
-    /// (v1 `openFind`); opening on a new thread
-    /// re-searches them (a switch with the bar open
-    /// closes it instead — see `tick`).
+    /// Open find on `thread_id` (v1 `openFind`): the
+    /// open bar's criteria carry to a new thread and
+    /// re-search there at once; a closed bar starts
+    /// empty, its session deleted on close (a switch
+    /// with the bar open closes it instead — see
+    /// `tick`).
     pub fn open_find(&mut self, thread_id: &str) {
         let was_open = self.find_open;
         if !thread_id.is_empty() && thread_id != self.find_thread {
@@ -2826,6 +2828,11 @@ impl Rest {
             self.find_searched.clear();
             self.find_target = None;
             self.find_reveal = false;
+            // Carried criteria re-search on the new
+            // thread at once, not after a fresh
+            // debounce (v1 `openFind` searches
+            // immediately); the next tick queues it.
+            self.find_at = f64::NEG_INFINITY;
             // The saved position belongs to the old
             // thread's transcript; never restore it here.
             // (A closed bar switching threads freezes
@@ -2921,9 +2928,11 @@ impl Rest {
         self.find_query.focus = self.find_query.text.len();
     }
 
-    /// Close find; criteria stay for the next open (v1
-    /// session survives close in the bar's fields here).
-    /// Closing cancels a jump still probing (v1
+    /// Close find; the session is deleted with it
+    /// (v1 `closeFind`): criteria, results and target
+    /// go, so the next open starts empty rather than
+    /// repainting a stale page. Closing cancels a
+    /// jump still probing (v1
     /// `cancelSearchJump`) and returns the transcript
     /// to where the reader was when the bar opened,
     /// unless they scrolled meanwhile (v1
@@ -2944,19 +2953,42 @@ impl Rest {
         }
     }
 
-    /// Drop the open find session without restoring the
-    /// reader position: the bar's thread is no longer the
-    /// pane's (v1 `useFindJump`: "The bar on another
-    /// thread than the pane's closes"), so there is no
-    /// transcript here to return to. Criteria stay in the
-    /// fields for the next open, as on `close_find`.
+    /// Drop the find session without restoring the
+    /// reader position: the bar's thread is no longer
+    /// the pane's (v1 `useFindJump`: "The bar on
+    /// another thread than the pane's closes"), so
+    /// there is no transcript here to return to.
+    /// Either way the session itself is deleted (v1
+    /// `closeFind` clears its timer and request and
+    /// drops the session): criteria, held page,
+    /// index and target clear, and a queued find
+    /// fetch never sends; an answer already in flight
+    /// settles stale against the cleared key.
     fn drop_find_session(&mut self) {
         self.find_open = false;
+        self.find_query = TextEdit::default();
+        self.find_from = TextEdit::default();
+        self.find_to = TextEdit::default();
+        self.find_from_day.clear();
+        self.find_to_day.clear();
+        self.find_index = 0;
+        self.find = Load::Idle;
+        self.find_key = None;
+        self.find_render_cap = FIND_RENDER_PAGE;
         self.find_paging = false;
+        self.find_searched.clear();
+        self.find_target = None;
+        self.find_hits_offset = 0;
+        self.find_select_next = false;
+        self.find_select_prev = false;
+        self.find_replace = false;
         self.find_jump = None;
         self.find_reveal = false;
         self.find_restore = None;
         self.find_moved = false;
+        self.seen_find = (String::new(), String::new(), String::new());
+        self.pending
+            .retain(|queued| !matches!(queued, SearchFetch::Find { .. }));
     }
 
     /// Open a message-matched archived hit at its message
@@ -10686,11 +10718,17 @@ fn find_bar(s: &State, t: Tokens) -> El {
                                 .radius(8.0)
                                 .center()
                                 .fill(t.wash(0.12))
-                                .on_press(|s: &mut State| {
+                                .hover(t.wash(0.2))
+                                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                                    // v1 SearchField clear is
+                                    // onChange('') inside the
+                                    // field: criteria edit only
+                                    // (a date range left behind
+                                    // re-searches, the wash
+                                    // stands until it settles),
+                                    // focus stays in the field.
                                     s.rest.find_query = TextEdit::default();
-                                    s.rest.find_index = 0;
-                                    s.rest.find_searched.clear();
-                                    s.rest.find_target = None;
+                                    tx.focus("thread-find-field", false);
                                 })
                                 .child(icon(&FIND_X, 9.0).color(if t.dark {
                                     hue(0x0018_1818)
@@ -20784,20 +20822,80 @@ mod tests {
     fn find_closes_when_pane_thread_switches() {
         // v1 useFindJump: the bar on another thread than
         // the pane's closes; it does not follow the reader
-        // re-searching on the new thread. Criteria stay
-        // for the next open.
+        // re-searching on the new thread. The close
+        // deletes the session (v1 `closeFind`), criteria
+        // included: the next open starts empty.
         let mut rest = Rest::default();
         rest.open_find("t1");
         rest.find_query = TextEdit::new("swap");
         assert!(rest.tick(0.0, Link::Online, "t2"), "close is a view change");
         assert!(!rest.find_open);
-        assert_eq!(rest.find_query.text, "swap");
+        assert_eq!(rest.find_query.text, "");
         assert!(rest.take_pending().is_empty(), "no re-search queued");
         // Same-thread tick leaves an open bar alone.
         rest.open_find("t2");
         assert!(rest.find_open);
         rest.tick(1.0, Link::Online, "t2");
         assert!(rest.find_open);
+        assert!(
+            rest.take_pending().is_empty(),
+            "empty criteria search nothing"
+        );
+    }
+
+    #[test]
+    fn find_close_deletes_the_session_like_v1() {
+        // v1 `closeFind` deletes the session, clears its
+        // timer and request: reopening starts empty
+        // (no stale page, index, wash or count), a
+        // queued fetch never sends, and an answer
+        // already in flight settles stale.
+        let mut rest = Rest::default();
+        rest.open_find("t1");
+        rest.find_query = TextEdit::new("swap");
+        rest.find_from = TextEdit::new("2026-12-01");
+        rest.tick(0.0, Link::Online, "t1");
+        assert!(rest.tick(0.13, Link::Online, "t1"));
+        let pending = rest.take_pending();
+        assert_eq!(pending.len(), 1);
+        let hit = FindHit {
+            seq: 1,
+            item_id: None,
+            part: "message".to_owned(),
+            snippet: "swap".to_owned(),
+            role: Some("user".to_owned()),
+            at: None,
+        };
+        rest.apply(
+            &pending[0],
+            Ok(SearchData::Find(FindPage {
+                hits: vec![hit],
+                truncated: false,
+                total: Some(1),
+            })),
+        );
+        assert!(rest.find.data().is_some());
+        assert!(rest.find_target.is_some());
+        // A further page queued, then close: it drops.
+        rest.queue_find(500);
+        assert_eq!(rest.pending.len(), 1);
+        rest.close_find(&mut rune::Tx::default());
+        assert!(!rest.find_open);
+        assert!(rest.take_pending().is_empty(), "queued fetch dropped");
+        assert_eq!(rest.find_query.text, "");
+        assert_eq!(rest.find_from.text, "");
+        assert!(rest.find.data().is_none());
+        assert!(rest.find_target.is_none());
+        assert!(rest.find_mark().is_none());
+        // The in-flight answer lands stale.
+        rest.apply(&pending[0], Ok(SearchData::Find(FindPage::default())));
+        assert!(rest.find.data().is_none(), "stale settle dropped");
+        // Reopen: empty bar, nothing searches.
+        rest.open_find("t1");
+        assert!(rest.find_open);
+        assert_eq!(rest.find_query.text, "");
+        rest.tick(1.0, Link::Online, "t1");
+        assert!(rest.take_pending().is_empty());
     }
 
     #[test]
