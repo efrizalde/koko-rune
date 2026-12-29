@@ -9271,7 +9271,12 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         // real reset, consumed either way.
         "reset-color-theme" => {
             let sheet = s.settings.theme_sheet.take().is_some();
-            if s.settings.theme_studio.reset_to_default() || sheet {
+            let preview = if sheet {
+                crate::theme::PreviewDraft::Active
+            } else {
+                crate::theme::PreviewDraft::None
+            };
+            if s.settings.theme_studio.reset_to_default(preview) || sheet {
                 s.rest.notice = Some("Color theme reset to the default".to_owned());
             }
             true

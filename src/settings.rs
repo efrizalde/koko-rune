@@ -16997,9 +16997,8 @@ fn theme_sheet_view(s: &State, t: Tokens) -> Option<El> {
     let (title, desc) = if sheet.import {
         (
             "Import theme".to_owned(),
-            // Codex/VS Code/Zed/Ghostty/base16 importers are
-            // slice 5; the copy names only what parses today.
-            "Supports Koko and Codex codes, VS Code, Zed, Ghostty, and Base16 themes.".to_owned(),
+            "Supports Koko codes, Codex codes, VS Code JSON, Zed JSON, Ghostty, and Base16."
+                .to_owned(),
         )
     } else if sheet.is_new {
         (
@@ -17090,7 +17089,8 @@ fn theme_sheet_view(s: &State, t: Tokens) -> Option<El> {
                                 .label("Theme source".to_owned())
                                 .color(t.text)
                                 .placeholder(
-                                    "Paste koko-theme-v1:... or Koko theme JSON".to_owned(),
+                                    "Paste koko-theme-v1:..., codex-theme-v1:..., VS Code JSON, Zed JSON, or Ghostty config"
+                                        .to_owned(),
                                     t.dim(0.4),
                                 )
                                 .on_edit(|s: &mut State| match &mut s.settings.theme_sheet {
@@ -17110,45 +17110,52 @@ fn theme_sheet_view(s: &State, t: Tokens) -> Option<El> {
                 if !override_name.is_empty() {
                     preview.name = override_name.to_owned();
                 }
-                body = body.child(
-                    col()
-                        .gap(10.0)
+                // Low-contrast warnings (v1 import sheet):
+                // headline + per-token lines between the
+                // preview and the name row; import still
+                // commits.
+                let warnings = def.contrast_warnings();
+                let mut preview_col = col()
+                    .gap(10.0)
+                    .child(label(&imported.detected_line(), 12.0, 400.0, t.dim(0.62)))
+                    .child(theme_mini_preview(&preview));
+                if !warnings.is_empty() {
+                    let mut block = col()
+                        .key("theme-import-contrast")
+                        .role("status")
+                        .gap(2.0)
                         .child(label(
-                            &format!(
-                                "Detected {} {} theme{}",
-                                imported.format.to_uppercase(),
-                                def.variant.name(),
-                                if imported.background.is_some() {
-                                    " with background"
-                                } else {
-                                    ""
-                                }
-                            ),
+                            &crate::theme::contrast_warning_headline(warnings.len()),
                             12.0,
-                            400.0,
-                            t.dim(0.62),
-                        ))
-                        .child(theme_mini_preview(&preview))
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(12.0)
-                                .child(label("Name", 13.0, 500.0, t.text).grow(1.0))
-                                .child(theme_text(
-                                    &sheet.import_name,
-                                    "theme-import-name",
-                                    "Imported theme name",
-                                    &def.name,
-                                    240.0,
-                                    On::No,
-                                    On::No,
-                                    t,
-                                    |s: &mut State| match &mut s.settings.theme_sheet {
-                                        Some(sheet) => &mut sheet.import_name,
-                                        None => &mut s.settings.query,
-                                    },
-                                )),
-                        ),
+                            500.0,
+                            hue(0x00D9_7706),
+                        ));
+                    for warning in &warnings {
+                        block = block.child(label(&warning.line(), 12.0, 400.0, t.dim(0.62)));
+                    }
+                    preview_col = preview_col.child(block);
+                }
+                body = body.child(
+                    preview_col.child(
+                        row()
+                            .items_center()
+                            .gap(12.0)
+                            .child(label("Name", 13.0, 500.0, t.text).grow(1.0))
+                            .child(theme_text(
+                                &sheet.import_name,
+                                "theme-import-name",
+                                "Imported theme name",
+                                &def.name,
+                                240.0,
+                                On::No,
+                                On::No,
+                                t,
+                                |s: &mut State| match &mut s.settings.theme_sheet {
+                                    Some(sheet) => &mut sheet.import_name,
+                                    None => &mut s.settings.query,
+                                },
+                            )),
+                    ),
                 );
             }
             Some(Err(error)) => {

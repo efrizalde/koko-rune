@@ -10484,7 +10484,7 @@ fn editor_bar(key: &str, text: &str, t: Tokens, actions: Vec<El>) -> El {
         } else {
             hue(0x00BA_7800).alpha(0.08)
         })
-        .border_sides([0.0, 0.0, 0.6, 0.0], t.dim(0.08))
+        .border_sides([0.0, 0.0, 0.6, 0.0], t.border_light())
         .child(label(text, 12.0, 400.0, t.text).grow(1.0).wrap());
     for action in actions {
         bar = bar.child(action);
@@ -11000,6 +11000,23 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                 .shrink()
                 .truncate(),
         );
+    if let Some(encoding) = buffer.and_then(|b| b.encoding.as_deref()) {
+        header = header.child(label(encoding, 11.0, 400.0, t.dim(0.34)));
+    }
+    if let Some(buffer) = buffer
+        && (buffer.saving || buffer.dirty())
+    {
+        header = header.child(label(
+            if buffer.saving {
+                "Saving\u{2026}"
+            } else {
+                "Unsaved"
+            },
+            11.0,
+            400.0,
+            t.dim(0.34),
+        ));
+    }
     if !dock.seeded
         && let Some(kind) = preview_kind(&dock.file_path)
     {
@@ -11015,28 +11032,11 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                 "Preview"
             },
             t,
-            ButtonKind::Ghost,
+            ButtonKind::Secondary,
             |s: &mut State| {
                 s.dock.file_preview = !s.dock.file_preview;
                 s.dock.sync_fm();
             },
-        ));
-    }
-    if let Some(encoding) = buffer.and_then(|b| b.encoding.as_deref()) {
-        header = header.child(label(encoding, 11.0, 400.0, t.dim(0.34)));
-    }
-    if let Some(buffer) = buffer
-        && (buffer.saving || buffer.dirty())
-    {
-        header = header.child(label(
-            if buffer.saving {
-                "Saving\u{2026}"
-            } else {
-                "Unsaved"
-            },
-            11.0,
-            400.0,
-            t.dim(0.45),
         ));
     }
     if let Some(buffer) = buffer
@@ -11452,7 +11452,7 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                     .items_center()
                     .min_h(32.0)
                     .px(12.0)
-                    .border_sides([0.0, 0.0, 0.6, 0.0], t.dim(0.08))
+                    .border_sides([0.0, 0.0, 0.6, 0.0], t.border_light())
                     .child(
                         label(
                             &format!("Read-only. {reason}; open it in your editor to change it."),

@@ -825,6 +825,103 @@ fn imported_theme(def: ThemeDef, format: &'static str) -> ImportedTheme {
     }
 }
 
+/// v1 `FORMAT_LABEL` (ThemeStudioSheet): display name per
+/// detected import format id.
+pub fn format_label(format: &str) -> &'static str {
+    match format {
+        "codex" => "Codex",
+        "vscode" => "VS Code",
+        "zed" => "Zed",
+        "ghostty" => "Ghostty",
+        "base16" => "Base16",
+        _ => "Koko",
+    }
+}
+
+impl ImportedTheme {
+    /// The import sheet's detected line (v1 `detected`):
+    /// "Detected {format} {variant} theme{ with background}".
+    pub fn detected_line(&self) -> String {
+        format!(
+            "Detected {} {} theme{}",
+            format_label(self.format),
+            self.def.variant.name(),
+            if self.background.is_some() {
+                " with background"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+/// One seed color below its contrast minimum against the
+/// surface (v1 `ContrastWarning` in catalog.ts).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContrastWarning {
+    pub token: &'static str,
+    /// WCAG ratio floored to one decimal (v1
+    /// `Math.floor(ratio * 10) / 10`).
+    pub ratio: f32,
+    pub minimum: f32,
+}
+
+impl ContrastWarning {
+    /// Per-token sheet line (v1): "{token}: {ratio}:1,
+    /// needs {minimum}:1", JS number spelling (3, not 3.0).
+    pub fn line(&self) -> String {
+        let number = |value: f32| {
+            if value.fract() == 0.0 {
+                format!("{value:.0}")
+            } else {
+                format!("{value:.1}")
+            }
+        };
+        format!(
+            "{}: {}:1, needs {}:1",
+            self.token,
+            number(self.ratio),
+            number(self.minimum)
+        )
+    }
+}
+
+/// Warning headline (v1 import sheet), singular/plural.
+pub fn contrast_warning_headline(count: usize) -> String {
+    if count == 1 {
+        "One color is hard to read on this background".to_owned()
+    } else {
+        format!("{count} colors are hard to read on this background")
+    }
+}
+
+impl ThemeDef {
+    /// Per-token contrast check (v1 `themeContrastWarnings`):
+    /// Text needs 4.5:1 vs surface; Accent/Added/Removed/
+    /// Skills 3:1 (WCAG AA text / UI parts). Warnings only;
+    /// import still commits, like v1.
+    pub fn contrast_warnings(&self) -> Vec<ContrastWarning> {
+        let checks = [
+            ("Text", self.ink, 4.5),
+            ("Accent", self.accent, 3.0),
+            ("Added lines", self.diff_added, 3.0),
+            ("Removed lines", self.diff_removed, 3.0),
+            ("Skills", self.skill, 3.0),
+        ];
+        checks
+            .into_iter()
+            .filter_map(|(token, color, minimum)| {
+                let ratio = contrast(color, self.surface);
+                (ratio < minimum).then_some(ContrastWarning {
+                    token,
+                    ratio: (ratio * 10.0).floor() / 10.0,
+                    minimum,
+                })
+            })
+            .collect()
+    }
+}
+
 /// Import a theme from pasted text (v1
 /// `importThemeFromText`): Koko/Codex share codes, VS Code
 /// JSON, Zed JSON, Ghostty config, base16 JSON/YAML, and
@@ -2118,11 +2215,20 @@ fn atomic_write(path: &std::path::Path, text: &str) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
-/// Launch escape for a theme too broken to use the
-/// shortcut (v1 `theme/store.ts`): `--reset-theme`
-/// or `KOKO_RESET_THEME=1`.
-pub fn reset_requested(args: &[String], env_value: Option<&str>) -> bool {
-    args.iter().any(|arg| arg == "--reset-theme") || env_value == Some("1")
+/// Launch-flag half of the broken-theme escape (v1
+/// store.ts): `--reset-theme` in argv or
+/// `KOKO_RESET_THEME=1` exactly.
+pub fn reset_requested<'a>(args: impl IntoIterator<Item = &'a str>, env: Option<&str>) -> bool {
+    env == Some("1") || args.into_iter().any(|arg| arg == "--reset-theme")
+}
+
+/// Whether a studio-sheet draft preview is overlaying the
+/// active theme (v1 `previewThemes` non-empty), for
+/// [`ThemeState::reset_to_default`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewDraft {
+    Active,
+    None,
 }
 
 impl ThemeState {
@@ -2233,7 +2339,47 @@ impl ThemeState {
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .map_or_else(Self::default, |value| Self::parse(&value));
         state.custom = state.load_custom();
+        // Broken-theme escape (v1 store.ts): launching with
+        // `--reset-theme` or `KOKO_RESET_THEME=1` starts on
+        // the default theme in both modes and persists that
+        // choice, for a theme too broken to use the reset
+        // chord. Custom themes/backgrounds are kept.
+        let args: Vec<String> = std::env::args().collect();
+        if reset_requested(
+            args.iter().map(String::as_str),
+            std::env::var("KOKO_RESET_THEME").ok().as_deref(),
+        ) {
+            state.dark_id = DEFAULT_ID.to_owned();
+            state.light_id = DEFAULT_ID.to_owned();
+            state.error = state.save().err();
+        }
         state
+    }
+
+    /// Recovery from an unreadable theme (v1
+    /// `resetThemesToDefault`): default theme in both
+    /// modes, persisted; custom themes and backgrounds
+    /// are kept so the broken one can be fixed/deleted
+    /// after. `preview` is a live studio-sheet draft
+    /// overlaying the active theme. Returns false (and
+    /// writes nothing) when already default with no
+    /// preview, like v1. The reset chord clears the sheet
+    /// and passes Active when one was open.
+    pub fn reset_to_default(&mut self, preview: PreviewDraft) -> bool {
+        if self.dark_id == DEFAULT_ID
+            && self.light_id == DEFAULT_ID
+            && preview == PreviewDraft::None
+        {
+            return false;
+        }
+        self.dark_id = DEFAULT_ID.to_owned();
+        self.light_id = DEFAULT_ID.to_owned();
+        self.error = if self.persist {
+            self.save().err()
+        } else {
+            None
+        };
+        true
     }
 
     /// `themes/*.json` (v1 `loadCustomThemes`): bad files
@@ -2289,24 +2435,6 @@ impl ThemeState {
         };
     }
 
-    /// Back to the default theme in both modes (v1
-    /// `resetThemesToDefault`): the escape from an
-    /// unreadable custom theme. False when both
-    /// variants already stand on the default, so the
-    /// caller toasts only on a real reset.
-    pub fn reset_to_default(&mut self) -> bool {
-        if self.dark_id == DEFAULT_ID && self.light_id == DEFAULT_ID {
-            return false;
-        }
-        self.dark_id = DEFAULT_ID.to_owned();
-        self.light_id = DEFAULT_ID.to_owned();
-        self.error = if self.persist {
-            self.save().err()
-        } else {
-            None
-        };
-        true
-    }
 
     /// Active backdrop kind for a variant from the preserved
     /// `backgrounds` half (v1 `studio.backgrounds[v].kind`);
@@ -2821,6 +2949,107 @@ mod tests {
             import_text_full("background = #101010\nforeground = #eeeeee\n").expect("ghostty");
         assert_eq!(ghostty.format, "ghostty");
         assert!(ghostty.background.is_none());
+    }
+
+    #[test]
+    fn contrast_warnings_and_detected_lines_match_v1() {
+        // Every token at the surface color: ratio 1.0,
+        // v1 order and minimums (Text 4.5, the rest 3).
+        let mut def = ThemeDef::from(find("koko", Variant::Dark));
+        def.ink = def.surface;
+        def.accent = def.surface;
+        def.diff_added = def.surface;
+        def.diff_removed = def.surface;
+        def.skill = def.surface;
+        let warnings = def.contrast_warnings();
+        assert_eq!(
+            warnings.iter().map(|w| w.line()).collect::<Vec<_>>(),
+            [
+                "Text: 1:1, needs 4.5:1",
+                "Accent: 1:1, needs 3:1",
+                "Added lines: 1:1, needs 3:1",
+                "Removed lines: 1:1, needs 3:1",
+                "Skills: 1:1, needs 3:1",
+            ]
+        );
+        assert_eq!(
+            contrast_warning_headline(1),
+            "One color is hard to read on this background"
+        );
+        assert_eq!(
+            contrast_warning_headline(warnings.len()),
+            "5 colors are hard to read on this background"
+        );
+        // Ratio floors to one decimal, never rounds up
+        // past the minimum it failed.
+        def.ink = 0x777777;
+        def.surface = 0xFFFFFF;
+        let text = def.contrast_warnings()[0];
+        assert_eq!(text.token, "Text");
+        assert!(text.ratio < 4.5 && text.ratio >= 4.4, "{}", text.ratio);
+        // A readable seed warns about nothing.
+        def.surface = 0xFFFFFF;
+        def.ink = 0x000000;
+        def.accent = 0x000000;
+        def.diff_added = 0x000000;
+        def.diff_removed = 0x000000;
+        def.skill = 0x000000;
+        assert!(def.contrast_warnings().is_empty());
+        // Detected line per format (v1 FORMAT_LABEL),
+        // variant and background suffix included.
+        let line = |raw: &str| import_text_full(raw).expect("imports").detected_line();
+        assert_eq!(
+            line(
+                r##"{"name":"Mine","type":"dark","colors":{"editor.background":"#101010","editor.foreground":"#eeeeee"}}"##
+            ),
+            "Detected VS Code dark theme"
+        );
+        assert_eq!(
+            line(
+                r##"{"themes":[{"name":"Z","appearance":"light","style":{"background":"#ffffff","text":"#111111"}}]}"##
+            ),
+            "Detected Zed light theme"
+        );
+        assert_eq!(
+            line("background = #101010\nforeground = #eeeeee\n"),
+            "Detected Ghostty dark theme"
+        );
+        assert_eq!(
+            line("scheme: \"Mine\"\nbase00: \"101010\"\nbase05: \"eeeeee\"\n"),
+            "Detected Base16 dark theme"
+        );
+        assert_eq!(
+            line(
+                r##"codex-theme-v1:{"codeThemeId":"tokyo-night","variant":"dark","theme":{"surface":"#101010","ink":"#eeeeee","accent":"#ff0000"}}"##
+            ),
+            "Detected Codex dark theme"
+        );
+        let mut bg = crate::background::Config::default_for(Variant::Dark);
+        bg.kind = crate::background::Kind::Live;
+        let code = ThemeDef::from(find("koko", Variant::Dark)).share_string_with(Some(&bg));
+        assert_eq!(line(&code), "Detected Koko dark theme with background");
+    }
+
+    #[test]
+    fn reset_escape_matches_v1() {
+        assert!(reset_requested(["koko-rune", "--reset-theme"], None));
+        assert!(reset_requested(["koko-rune"], Some("1")));
+        assert!(!reset_requested(["koko-rune"], Some("true")));
+        assert!(!reset_requested(["koko-rune", "--reset"], None));
+        let mut state = ThemeState {
+            persist: false,
+            ..ThemeState::default()
+        };
+        // Already default, no preview: no-op, like v1.
+        assert!(!state.reset_to_default(PreviewDraft::None));
+        // A preview alone still resets (clears the draft
+        // overlay's claim on the window).
+        assert!(state.reset_to_default(PreviewDraft::Active));
+        state.dark_id = "dracula".to_owned();
+        state.light_id = "dracula".to_owned();
+        assert!(state.reset_to_default(PreviewDraft::None));
+        assert_eq!(state.dark_id, DEFAULT_ID);
+        assert_eq!(state.light_id, DEFAULT_ID);
     }
 
     fn unhex(text: &str) -> Vec<u8> {

@@ -20734,13 +20734,7 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // Active color themes (theme-studio.json) load live
     // only; seeded scenes keep the default Koko theme.
     s.settings.theme_studio = theme::ThemeState::load();
-    // Broken-theme launch escape (v1 theme/store.ts).
-    if theme::reset_requested(
-        &std::env::args().collect::<Vec<_>>(),
-        std::env::var("KOKO_RESET_THEME").ok().as_deref(),
-    ) {
-        s.settings.theme_studio.reset_to_default();
-    }
+    // Broken-theme launch escape lives in ThemeState::load.
     s.settings.backgrounds = background::BackgroundState::load();
     // Usage fill/tab prefs load live only; seeded scenes
     // keep remaining + Usage tab.
