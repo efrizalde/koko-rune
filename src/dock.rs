@@ -96,6 +96,14 @@ impl From<bool> for On {
     }
 }
 
+/// Hunk write scope (v1 `actOnHunk`): the whole hunk
+/// fragment, or only the picked lines.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HunkPick {
+    Whole,
+    Lines,
+}
+
 /// Fetch freshness: serve the painted answer, or re-read.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Refresh {
@@ -4508,7 +4516,7 @@ impl Dock {
         path: String,
         patch: String,
         what: String,
-        line_pick: bool,
+        pick: HunkPick,
     ) -> bool {
         if self.seeded || self.thread_id.is_empty() {
             return false;
@@ -4524,7 +4532,7 @@ impl Dock {
             path,
             patch,
             what,
-            line_pick,
+            line_pick: pick == HunkPick::Lines,
         });
         true
     }
@@ -9688,7 +9696,7 @@ fn hunk_button(dock: &Dock, file: &ChangeRow, patch: &str, index: usize, t: Toke
                     path.clone(),
                     fragment.clone(),
                     format!("hunk {}", index + 1),
-                    false,
+                    HunkPick::Whole,
                 );
             }
         },
@@ -9772,7 +9780,7 @@ fn picked_lines_row(
                         range.changed,
                         if range.changed == 1 { "line" } else { "lines" }
                     ),
-                    true,
+                    HunkPick::Lines,
                 );
             }
         },
@@ -16430,7 +16438,7 @@ mod tests {
             "src/a.ts".into(),
             fragment.clone(),
             "hunk 1".into(),
-            false,
+            HunkPick::Whole,
         );
         assert_eq!(
             dock.take_pending(),
@@ -16449,7 +16457,7 @@ mod tests {
             "src/a.ts".into(),
             fragment,
             "hunk 1".into(),
-            false,
+            HunkPick::Whole,
         );
         assert!(dock.take_pending().is_empty());
         dock.apply(
@@ -16517,7 +16525,7 @@ mod tests {
             "src/a.ts".into(),
             range.patch.clone(),
             "1 changed line".into(),
-            true,
+            HunkPick::Lines,
         ));
         assert_eq!(
             dock.take_pending(),
@@ -16535,7 +16543,7 @@ mod tests {
             "src/a.ts".into(),
             String::new(),
             "hunk 1".into(),
-            false
+            HunkPick::Whole
         ));
     }
 
