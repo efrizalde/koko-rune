@@ -709,6 +709,7 @@ mod tests {
             last_seq: 0,
             group_members: false,
             tags: Vec::new(),
+            recap: None,
         }
     }
 

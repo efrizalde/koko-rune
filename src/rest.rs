@@ -8303,7 +8303,7 @@ pub(crate) enum WakeUntil<'a> {
 }
 
 impl<'a> WakeUntil<'a> {
-    fn of(th: &'a Thread) -> Self {
+    pub(crate) fn of(th: &'a Thread) -> Self {
         if th.snoozed_indefinitely {
             Self::Indefinitely
         } else {
