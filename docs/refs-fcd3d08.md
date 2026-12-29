@@ -96,3 +96,21 @@ naming `fcd3d08`. Usage-profile light judged visually:
 real v1 paint (Most active strip, Activity By hour,
 Subscription value). Parity re-measure vs these frames
 owed before any new percentage.
+
+Parity re-measured 2026-12-29 vs reference-fcd3d08:
+seeded snaps from CI 52429639590 linux `snaps` artifact
+(head 032b233) vs the 48 non-v052 frames, Δ8/255
+whole-frame 1280x820, per-frame 2dp: **per-image mean
+96.1371% — 3.8629 behind** (vs 96.1965 vs
+reference-52d4680; -0.0594, delta paint moved under
+near-same Rune paint). Worst editor-dark 94.47,
+history-dark 94.86, notes-dark 94.94; best draft-light
+98.24, sidebar selected 97.75/97.95. Including the 12
+v052 frames: 93.3387 over 60 — NOT comparable: v052
+scenes are weak/misaligned (usage-profile 72.42/72.73
+is a scroll-position mismatch, Rune snap paints page
+top, v1 ref paints Most-active section; queued-tray
+74.10/78.19, settings-storage-dark 77.56,
+composer-skill-insert 78.21/83.40 are real gaps or
+seed drift to audit in r61/r62). Residual on the 48 is
+still glyph phase/weight AA; literal 100 unreachable.
