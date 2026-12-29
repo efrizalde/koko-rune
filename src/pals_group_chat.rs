@@ -707,9 +707,11 @@ fn actions_menu(group: &Group, t: Tokens) -> El {
             "Delete group\u{2026}",
             t.red,
             t,
-            move |s: &mut State, _tx: &mut rune::Tx| {
+            move |s: &mut State, tx: &mut rune::Tx| {
                 s.pals_ui.group_actions_open = false;
-                s.pals_ui.ask_delete_group(&delete_id);
+                s.pals_ui
+                    .ask_delete_group_from(&delete_id, Some("group-actions-button".to_owned()));
+                tx.focus_when_shown("delete-group-cancel", false);
             },
         ));
     row()

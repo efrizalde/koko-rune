@@ -789,6 +789,9 @@ pub struct GroupDeleteForm {
     pub group_id: String,
     pub name: String,
     pub busy: bool,
+    /// Opener key focus returns to on close (v1
+    /// AlertDialog `useReturnFocus`).
+    pub return_to: Option<String>,
 }
 
 /// Delete confirm state (v1 `DeletePalDialog`): keep
@@ -802,6 +805,9 @@ pub struct DeleteForm {
     pub keep_threads: bool,
     pub busy: bool,
     pub error: Option<String>,
+    /// Opener key focus returns to on close (v1
+    /// AlertDialog `useReturnFocus`).
+    pub return_to: Option<String>,
 }
 
 /// Card drag reorder state (v1 `palReorder.tsx`
@@ -942,6 +948,10 @@ pub struct PalsUi {
     /// pick, consumed when the intent opens the sheet
     /// (the pick itself only records the intent).
     pub group_settings_return: Option<String>,
+    /// Pending delete-confirm opener from a card/
+    /// group-menu Delete pick, consumed when the
+    /// intent asks (the pick records intent only).
+    pub delete_return: Option<String>,
     pub intent: Option<Intent>,
     /// Daemon calls queued for `poll` to drain.
     pub outbox: Vec<PalAction>,
@@ -1580,11 +1590,18 @@ impl PalsUi {
     /// regardless; only the delete call needs the
     /// daemon. The settings sheet stays under it.
     pub fn ask_delete_group(&mut self, group_id: &str) {
+        self.ask_delete_group_from(group_id, None);
+    }
+
+    /// `ask_delete_group` recording the opener key
+    /// focus returns to when the confirm closes.
+    pub fn ask_delete_group_from(&mut self, group_id: &str, return_to: Option<String>) {
         if let Some(group) = self.groups.iter().find(|group| group.id == group_id) {
             self.deleting_group = Some(GroupDeleteForm {
                 group_id: group.id.clone(),
                 name: group.name.clone(),
                 busy: false,
+                return_to,
             });
         }
     }
@@ -2028,7 +2045,12 @@ impl PalsUi {
             MenuItem::Duplicate => self.queue(PalAction::Duplicate { pal_id: pal.id }),
             MenuItem::Settings => self.intent = Some(Intent::OpenSettings(pal.id)),
             MenuItem::Export => self.intent = Some(Intent::ExportPal(pal.id)),
-            MenuItem::Delete => self.intent = Some(Intent::DeletePal(pal.id)),
+            MenuItem::Delete => {
+                // The menu row unmounts; focus returns
+                // to the card behind it.
+                self.delete_return = Some(format!("pal-card-{}", pal.id));
+                self.intent = Some(Intent::DeletePal(pal.id));
+            }
         }
     }
 
@@ -2067,6 +2089,7 @@ impl PalsUi {
                 self.intent = Some(Intent::OpenGroupSettings(group_id.to_owned()));
             }
             GroupMenuItem::Delete => {
+                self.delete_return = Some(format!("pal-group-row-{group_id}"));
                 self.intent = Some(Intent::DeleteGroup(group_id.to_owned()));
             }
         }
@@ -2218,6 +2241,18 @@ impl PalsUi {
     /// actions, settings Lifecycle) shares; keep
     /// defaults on.
     pub fn ask_delete(&mut self, pal_id: String, name: String, built_in: On) {
+        self.ask_delete_from(pal_id, name, built_in, None);
+    }
+
+    /// `ask_delete` recording the opener key focus
+    /// returns to when the confirm closes.
+    pub fn ask_delete_from(
+        &mut self,
+        pal_id: String,
+        name: String,
+        built_in: On,
+        return_to: Option<String>,
+    ) {
         self.deleting = Some(DeleteForm {
             pal_id,
             name,
@@ -2225,6 +2260,7 @@ impl PalsUi {
             keep_threads: true,
             busy: false,
             error: None,
+            return_to,
         });
     }
 
@@ -2584,10 +2620,11 @@ impl PalsUi {
                 // v1 `askDeletePal`: the dialog asks
                 // regardless; only the delete call
                 // needs the daemon.
+                let return_to = self.delete_return.take();
                 if let Some(pal) = self.pals.iter().find(|pal| pal.id == pal_id) {
                     let (id, name, built_in) =
                         (pal.id.clone(), pal.display_name().to_owned(), pal.built_in);
-                    self.ask_delete(id, name, built_in.into());
+                    self.ask_delete_from(id, name, built_in.into(), return_to);
                 }
                 None
             }
@@ -2604,7 +2641,8 @@ impl PalsUi {
                 Some(Effect::OpenGroupSettings { group_id })
             }
             Intent::DeleteGroup(group_id) => {
-                self.ask_delete_group(&group_id);
+                let return_to = self.delete_return.take();
+                self.ask_delete_group_from(&group_id, return_to);
                 None
             }
             Intent::AttachGroupFiles => {
@@ -4936,6 +4974,9 @@ fn card_menu(ui: &PalsUi, t: Tokens) -> Option<El> {
                 Key::Enter => {
                     if let Some(item) = menu.active.and_then(|at| items.get(at).copied()) {
                         s.pals_ui.pick_menu_item(&pal_id, item);
+                        if item == MenuItem::Delete {
+                            tx.focus_when_shown("delete-pal-cancel", false);
+                        }
                     }
                     true
                 }
@@ -4993,9 +5034,15 @@ fn card_menu(ui: &PalsUi, t: Tokens) -> Option<El> {
             .child(icon(glyph, 16.0).color(if danger && enabled { t.red } else { t.dim(0.8) }))
             .child(label(&text, 13.5, 400.0, ink).grow(1.0).truncate());
         if enabled {
-            row_el = row_el.hover(t.wash(0.05)).on_press(move |s: &mut State| {
-                s.pals_ui.pick_menu_item(&pal_id, item);
-            });
+            row_el =
+                row_el
+                    .hover(t.wash(0.05))
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.pals_ui.pick_menu_item(&pal_id, item);
+                        if item == MenuItem::Delete {
+                            tx.focus_when_shown("delete-pal-cancel", false);
+                        }
+                    });
         }
         panel = panel.child(row_el);
     }
@@ -5249,6 +5296,9 @@ fn group_menu(ui: &PalsUi, t: Tokens) -> Option<El> {
                             // sheet once the intent mounts it.
                             tx.focus_when_shown("group-settings-name-input", false);
                         }
+                        if item == GroupMenuItem::Delete {
+                            tx.focus_when_shown("delete-group-cancel", false);
+                        }
                     }
                     true
                 }
@@ -5289,6 +5339,9 @@ fn group_menu(ui: &PalsUi, t: Tokens) -> Option<El> {
                     if item == GroupMenuItem::Settings {
                         tx.focus_when_shown("group-settings-name-input", false);
                     }
+                    if item == GroupMenuItem::Delete {
+                        tx.focus_when_shown("delete-group-cancel", false);
+                    }
                 })
                 .child(icon(glyph, 16.0).color(if danger { t.red } else { t.dim(0.8) }))
                 .child(
@@ -5316,8 +5369,10 @@ fn group_menu(ui: &PalsUi, t: Tokens) -> Option<El> {
 /// Delete-group confirm (v1 `DeleteGroupDialog`,
 /// 448 wide): Cancel the safe press.
 fn delete_group_dialog(form: &GroupDeleteForm, t: Tokens) -> El {
-    let panel = col()
+    let mut panel = col()
         .key("delete-group")
+        .role("alertdialog")
+        .label(format!("Delete \u{201c}{}\u{201d}?", form.name))
         .w(448.0)
         .child(crate::spoken::announcer(
             "delete-group-announcer",
@@ -5380,6 +5435,9 @@ fn delete_group_dialog(form: &GroupDeleteForm, t: Tokens) -> El {
                     |s: &mut State, _tx: &mut rune::Tx| s.pals_ui.submit_delete_group(),
                 )),
         );
+    if let Some(opener) = &form.return_to {
+        panel = panel.focus_return(opener.clone());
+    }
     dialog_scrim("delete-group-scrim", panel, t)
 }
 
@@ -6020,10 +6078,15 @@ pub(crate) fn dialog_button(
         DialogKind::Destructive => (t.red, Color::WHITE),
         DialogKind::Ghost => (t.wash(if t.dark { 0.075 } else { 0.05 }), t.text),
     };
+    // v1 kit `Button`: tabIndex 0 (busy: -1),
+    // Enter/Space runs it.
+    let act = std::rc::Rc::new(act);
+    let key_act = act.clone();
     row()
         .key(key.to_owned())
         .role("button")
         .label(text.to_owned())
+        .focusable(busy == On::No)
         .h(32.0)
         .items_center()
         .px(14.0)
@@ -6031,7 +6094,16 @@ pub(crate) fn dialog_button(
         .fill(fill)
         .hover(t.wash(0.10))
         .opacity(if busy == On::Yes { 0.6 } else { 1.0 })
-        .on_press(act)
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| act(s, tx))
+        .on_key(
+            move |s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+                if busy == On::No && (ev.key == Key::Enter || ev.key == Key::Text(" ".into())) {
+                    key_act(s, tx);
+                    return true;
+                }
+                false
+            },
+        )
         .child(label(text, 13.0, 500.0, ink))
 }
 
@@ -6044,7 +6116,7 @@ pub(crate) fn dialog_scrim(key: &str, panel: El, t: Tokens) -> El {
         .fill(Color::BLACK.alpha(0.6))
         .child(
             panel
-                .radius(24.0)
+                .radius(22.0)
                 .fill(t.popover)
                 .border(1.0, t.border_light())
                 .shadow(
@@ -6052,7 +6124,7 @@ pub(crate) fn dialog_scrim(key: &str, panel: El, t: Tokens) -> El {
                     50.0,
                     Color::BLACK.alpha(if t.dark { 0.7 } else { 0.34 }),
                 )
-                .clip_rounded(24.0),
+                .clip_rounded(22.0),
         )
         .absolute(0.0, 0.0)
 }
@@ -6065,8 +6137,10 @@ fn delete_dialog(form: &DeleteForm, t: Tokens) -> El {
     } else {
         &form.name
     };
-    let panel = col()
+    let mut panel = col()
         .key("delete-pal")
+        .role("alertdialog")
+        .label(format!("Delete \u{201c}{name}\u{201d}?"))
         .w(448.0)
         .child(crate::spoken::announcer(
             "delete-pal-announcer",
@@ -6166,6 +6240,9 @@ fn delete_dialog(form: &DeleteForm, t: Tokens) -> El {
                     |s: &mut State, _tx: &mut rune::Tx| s.pals_ui.submit_delete(),
                 ))
         });
+    if let Some(opener) = &form.return_to {
+        panel = panel.focus_return(opener.clone());
+    }
     dialog_scrim("delete-pal-scrim", panel, t)
 }
 
@@ -6591,16 +6668,21 @@ fn group_settings_sheet(ui: &PalsUi, form: &GroupSettingsForm, t: Tokens) -> Opt
                     .key("group-settings-delete")
                     .role("button")
                     .label("Delete group\u{2026}")
+                    .focusable(true)
                     .items_center()
                     .gap(6.0)
                     .px(10.0)
                     .h(30.0)
                     .radius(8.0)
                     .hover(t.wash(0.05))
-                    .on_press(|s: &mut State| {
+                    .on_press(|s: &mut State, tx: &mut rune::Tx| {
                         if let Some(form) = &s.pals_ui.group_settings {
                             let group_id = form.group_id.clone();
-                            s.pals_ui.ask_delete_group(&group_id);
+                            s.pals_ui.ask_delete_group_from(
+                                &group_id,
+                                Some("group-settings-delete".to_owned()),
+                            );
+                            tx.focus_when_shown("delete-group-cancel", false);
                         }
                     })
                     .child(icon(&TRASH, 14.0).color(t.red))
@@ -9660,6 +9742,55 @@ mod tests {
         assert_eq!(ui.take_intent(Link::Online), None);
         assert!(ui.creating_group);
         assert_eq!(ui.create_group_return.as_deref(), Some("pal-groups-new"));
+    }
+
+    #[test]
+    fn delete_confirm_focus_returns_to_the_recorded_opener() {
+        let mut ui = PalsUi::seeded();
+        // Card-menu Delete: pending opener is the
+        // card, consumed into the confirm form.
+        ui.pick_menu_item("scout", MenuItem::Delete);
+        assert_eq!(ui.delete_return.as_deref(), Some("pal-card-scout"));
+        assert_eq!(ui.take_intent(Link::Online), None);
+        assert_eq!(ui.delete_return, None);
+        assert_eq!(
+            ui.deleting.as_ref().unwrap().return_to.as_deref(),
+            Some("pal-card-scout")
+        );
+        ui.deleting = None;
+        // Group-menu Delete: same through the row.
+        ui.pick_group_menu_item("group-release", GroupMenuItem::Delete);
+        assert_eq!(
+            ui.delete_return.as_deref(),
+            Some("pal-group-row-group-release")
+        );
+        assert_eq!(ui.take_intent(Link::Online), None);
+        assert_eq!(ui.delete_return, None);
+        assert_eq!(
+            ui.deleting_group.as_ref().unwrap().return_to.as_deref(),
+            Some("pal-group-row-group-release")
+        );
+        ui.deleting_group = None;
+        // Direct asks record their opener; a vanished
+        // target drops the pending opener with it.
+        ui.ask_delete_from(
+            "scout".into(),
+            "Scout".into(),
+            On::No,
+            Some("pal-lifecycle-delete".into()),
+        );
+        assert_eq!(
+            ui.deleting.as_ref().unwrap().return_to.as_deref(),
+            Some("pal-lifecycle-delete")
+        );
+        ui.deleting = None;
+        ui.delete_return = Some("pal-card-gone".into());
+        ui.intent = Some(Intent::DeletePal("gone".into()));
+        assert_eq!(ui.take_intent(Link::Online), None);
+        assert_eq!(ui.delete_return, None);
+        assert!(ui.deleting.is_none());
+        ui.ask_delete_group_from("nope", Some("group-actions-button".into()));
+        assert!(ui.deleting_group.is_none());
     }
 
     #[test]

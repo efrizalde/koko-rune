@@ -2203,7 +2203,12 @@ fn lifecycle_page(drawer: &Drawer, form: &Form, t: Tokens) -> El {
                             move |s: &mut State| {
                                 // v1 `askDeletePal`: the shared
                                 // AlertDialog, not an inline card.
-                                s.pals_ui.ask_delete(pal_id.clone(), name.clone(), built_in.into());
+                                s.pals_ui.ask_delete_from(
+                                    pal_id.clone(),
+                                    name.clone(),
+                                    built_in.into(),
+                                    Some("pal-lifecycle-delete".to_owned()),
+                                );
                             }
                         })),
                 ),
