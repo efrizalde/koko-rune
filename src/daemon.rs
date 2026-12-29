@@ -3058,6 +3058,7 @@ impl Client<'_> {
                     self.post(Event::Terminal(crate::terminal::In::Output {
                         terminal_id,
                         bytes,
+                        replay: params.get("replay").and_then(Value::as_bool) == Some(true),
                     }))?;
                 }
             }
@@ -3172,6 +3173,7 @@ impl Client<'_> {
                 self.post(Event::Terminal(crate::terminal::In::Output {
                     terminal_id,
                     bytes,
+                    replay: params.get("replay").and_then(Value::as_bool) == Some(true),
                 }))
             }
             "terminal.exited" => {
@@ -7896,6 +7898,7 @@ mod tests {
                         let note = json!({"method": "terminal.output", "params": {
                             "terminal_id": "term-1",
                             "data": crate::terminal::base64_encode(b"replayed\r\n"),
+                            "replay": true,
                         }});
                         ws.send(Message::Text(note.to_string().into())).unwrap();
                     }
@@ -7971,6 +7974,7 @@ mod tests {
             In::Output {
                 terminal_id: "term-1".into(),
                 bytes: b"replayed\r\n".to_vec(),
+                replay: true,
             }
         );
         send(
@@ -8032,6 +8036,7 @@ mod tests {
             In::Output {
                 terminal_id: "term-2".into(),
                 bytes: b"hi\r\n".to_vec(),
+                replay: false,
             }
         );
         assert_eq!(

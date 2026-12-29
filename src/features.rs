@@ -7978,8 +7978,12 @@ impl Features {
         };
         let id = session.info.id.clone();
         match incoming {
-            In::Output { terminal_id, bytes } if *terminal_id == id => {
-                let reply = session.feed(bytes);
+            In::Output {
+                terminal_id,
+                bytes,
+                replay,
+            } if *terminal_id == id => {
+                let reply = session.feed(bytes, *replay);
                 if !reply.is_empty() {
                     let machine = self.login_term_machine.clone();
                     self.login_term_outbox.push((
@@ -12123,11 +12127,13 @@ mod tests {
         assert!(f.apply_login_terminal(&crate::terminal::In::Output {
             terminal_id: "t1".into(),
             bytes: b"hello\r\n".to_vec(),
+            replay: false,
         }));
         assert!(
             !f.apply_login_terminal(&crate::terminal::In::Output {
                 terminal_id: "other".into(),
                 bytes: b"x".to_vec(),
+                replay: false,
             }),
             "dock terminal output is not the sheet's"
         );
