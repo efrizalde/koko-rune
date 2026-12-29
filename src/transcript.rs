@@ -191,6 +191,12 @@ pub struct Turn {
     /// `continuation`, segment > 0): a late report with its
     /// own fold. Idle, it never paints as running (93f0ef2).
     pub continuation: bool,
+    /// Structured Pal mentions this prompt carried (v1
+    /// `pal_mentions`): (pal id, display name).
+    pub pal_mentions: Vec<(String, String)>,
+    /// Pal consultations attached to this turn (v1
+    /// `group.consultations`, fcd3d08).
+    pub consultations: Vec<crate::pal_consult::Consultation>,
 }
 
 /// One running-turn checklist step (#1590).
@@ -2078,7 +2084,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
     } else {
         ThreadRun::Settled
     };
-    let live = turn_is_live(&s.transcript, idx, thread);
+    let live = turn_is_live(&s.transcript, idx, thread) && !crate::pal_consult::pal_only_turn(turn);
     if live {
         col_el = col_el
             .child(el().h(14.0))
@@ -2094,7 +2100,11 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
     // 59..194, bubble 235, body ink 323, card 371..610),
     // so Palette frames as Tail. The dock column sits its
     // own geometry (prev card 58, bubble 189, body 277).
-    let body_pt = if live {
+    let body_pt = if turn.assistant.is_empty() && !turn.consultations.is_empty() {
+        // Pal-only turn: the consultation row carries
+        // its own top padding under the bubble.
+        2.0
+    } else if live {
         // The answer follows the live work (v1 live-work
         // padding-bottom 8); no bubble-to-body seed pitch.
         if turn.assistant.is_empty() { 0.0 } else { 12.0 }
@@ -2110,6 +2120,11 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
         body = body.child(block_el(block, t, find));
     }
     col_el = col_el.child(body);
+    // Pal consultations under the answer (v1 Turn:
+    // visuals, pages, apps, then consultations).
+    for consultation in &turn.consultations {
+        col_el = col_el.child(crate::pal_consult::row_el(s, consultation, t));
+    }
     // Pal reply receipts under the answer (v1
     // TurnFooterPre: receipts first, then Stopped /
     // edited-files / footer); nothing outside Pal
@@ -6212,6 +6227,21 @@ fn epoch_now_ms() -> i64 {
         })
 }
 
+/// Header clock for a row that starts now (live Pal
+/// consultation): the reader's local hour/minute, v1
+/// `clockTime(new Date())`.
+#[must_use]
+pub fn clock_now() -> String {
+    let local = rune::LocalTime::at(epoch_now_ms());
+    let (hour12, suffix) = match local.hour {
+        0 => (12, "AM"),
+        1..=11 => (local.hour, "AM"),
+        12 => (12, "PM"),
+        hour => (hour - 12, "PM"),
+    };
+    format!("{hour12}:{:02} {suffix}", local.minute)
+}
+
 // ------------------------------------------------------------ daemon fold
 
 /// Whitespace-collapsed chip label (v1
@@ -6382,6 +6412,7 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or_default()
                         .to_owned(),
+                    pal_mentions: crate::pal_consult::mentions_of(entry),
                     started_ms: at_ms,
                     last_ms: at_ms,
                     ..Turn::default()
@@ -6571,6 +6602,12 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                         .map(serde_json::Value::to_string)
                         .unwrap_or_default(),
                 });
+            }
+            Some("pal_consultation") => {
+                // fcd3d08: a tagged Pal's answer rides the
+                // turn whose prompt named it.
+                let consultation = crate::pal_consult::from_entry(entry, &at);
+                crate::pal_consult::attach(&mut turns, consultation);
             }
             Some("turn_summary") => {
                 if let Some(turn) = turns.last_mut() {

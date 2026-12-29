@@ -772,6 +772,24 @@ pub enum Event {
         /// Resolved target, or the failure line.
         result: Result<TargetState, String>,
     },
+    /// A live Pal consultation event on the open thread
+    /// (`pal_mention_sent` / `pal_consultation_*`,
+    /// fcd3d08); raw so the UI folds it into turns.
+    PalConsultation {
+        /// Thread the event names.
+        thread_id: String,
+        /// The raw event payload.
+        event: Box<Value>,
+    },
+    /// A `threads.pal.stop` / `threads.pal.retry` settled.
+    PalConsultationSettled {
+        /// Consultation acted on.
+        consultation_id: String,
+        /// True for retry, false for stop.
+        retry: bool,
+        /// Answered, or the failure line.
+        result: Result<(), String>,
+    },
     /// A `threads.interrupt` settled (silence-notice Stop).
     InterruptSettled {
         /// Thread whose turn was interrupted.
@@ -1042,6 +1060,16 @@ pub enum Command {
     /// Switch model/effort inside an existing thread
     /// (`threads.target.set`).
     SetTarget(Box<TargetRequest>),
+    /// Stop or retry one Pal consultation
+    /// (`threads.pal.stop` / `threads.pal.retry`).
+    PalConsultation {
+        /// Thread holding the consultation.
+        thread_id: String,
+        /// Consultation to act on.
+        consultation_id: String,
+        /// True for retry, false for stop.
+        retry: bool,
+    },
     /// Interrupt the running turn (`threads.interrupt`;
     /// v1 silence-notice Stop).
     Interrupt {
@@ -2885,6 +2913,21 @@ impl Client<'_> {
                 if self.open_thread.as_deref() == event.get("thread_id").and_then(Value::as_str) {
                     self.transcript_dirty = true;
                 }
+                if matches!(
+                    kind.as_str(),
+                    "pal_mention_sent"
+                        | "pal_consultation_started"
+                        | "pal_consultation_delta"
+                        | "pal_consultation_completed"
+                ) && self.open_thread.as_deref()
+                    == event.get("thread_id").and_then(Value::as_str)
+                    && let Some(thread_id) = event.get("thread_id").and_then(Value::as_str)
+                {
+                    self.post(Event::PalConsultation {
+                        thread_id: thread_id.to_owned(),
+                        event: Box::new(event.clone()),
+                    })?;
+                }
                 if kind == "message_steered"
                     && let Some(thread_id) = event.get("thread_id").and_then(Value::as_str)
                 {
@@ -4090,6 +4133,30 @@ impl Client<'_> {
                     thread_id: req.thread_id.clone(),
                     from_set: true,
                     result: answered.map(|value| parse_target_state(&value)),
+                })
+            }
+            Command::PalConsultation {
+                thread_id,
+                consultation_id,
+                retry,
+            } => {
+                let method = if retry {
+                    "threads.pal.retry"
+                } else {
+                    "threads.pal.stop"
+                };
+                let answered = self.call_rpc(
+                    method,
+                    json!({
+                        "thread_id": thread_id,
+                        "consultation_id": consultation_id,
+                    }),
+                )?;
+                self.transcript_dirty = true;
+                self.post(Event::PalConsultationSettled {
+                    consultation_id,
+                    retry,
+                    result: answered.map(|_| ()),
                 })
             }
             Command::Interrupt { thread_id } => {
