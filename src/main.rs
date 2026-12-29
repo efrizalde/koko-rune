@@ -654,6 +654,12 @@ glyphs! {
     ARROW_L = r#"<path d="M19.5 12h-15M10 5.5 4.5 12l5.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     ARROW_R = r#"<path d="M4 12h15.5M14 5.5l6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     PANEL_R = r##"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M15 3v18" fill="none" stroke="currentColor" stroke-width="2"/>"##;
+    // v1 `A.threadDetails` at fa16153 (#2329): the Line
+    // sidebar outline (stroke 1.75) with the divider
+    // across the bottom third (M3 15H21), so Thread
+    // details no longer duplicates the right sidebar's
+    // vertical divider (M15 3v18).
+    THREAD_DETAILS = r##"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="1.75"/><path d="M3 15H21" fill="none" stroke="currentColor" stroke-width="1.75"/>"##;
     WINDOW = r##"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M15 3v18" fill="none" stroke="currentColor" stroke-width="2"/>"##;
     MARK = r#"<path d="M12 2.5v19M2.5 12h19M4.8 7.2l14.4 9.6M19.2 7.2 4.8 16.8M7.2 4.8l9.6 14.4M16.8 4.8 7.2 19.2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     STAR_O = r#"<path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
@@ -7466,6 +7472,18 @@ fn dock_toggle(t: Tokens) -> El {
         .child(icon(&PANEL_R, 16.0).color(hue(if t.dark { 0x00E7_FF9E } else { 0x0000_5FBC })))
 }
 
+/// Thread details toggle (v1 `EnvironmentTrigger`):
+/// bottom-divider glyph, left of the right-sidebar
+/// toggle in every titlebar cluster (#2329). The
+/// environment panel itself is not ported yet, so the
+/// button paints its rest state and takes no press,
+/// as the inert placeholder it replaces did.
+fn thread_details_button(t: Tokens) -> El {
+    chrome_button("tb-thread-details", &THREAD_DETAILS, t, t.panel_chrome())
+        .role("button")
+        .label("Thread details")
+}
+
 /// Notes title-bar strip (v1 `notes/EditorBar.tsx`):
 /// pinned gallery tab, divider, open note tabs
 /// (project dot, hollow ring for Global, save-error
@@ -7737,13 +7755,17 @@ fn titlebar(s: &State, t: Tokens) -> El {
                         .child(label("Hand off", 13.0, 400.0, t.dim(0.72))),
                 )
                 .child(thread_actions_button("tb-more", s, t))
+                // v1 `PanelToggles` order: Thread details
+                // (bottom divider) then right sidebar
+                // (vertical divider), fa16153 refs ink
+                // x1203-1216 then x1239-1252, y16-29.
+                .child(thread_details_button(t))
                 .child(
                     chrome_button("tb-dock", &PANEL_R, t, t.panel_chrome())
                         .role("button")
                         .label("Toggle right sidebar")
                         .on_press(|s: &mut State| s.dock.toggle()),
                 )
-                .child(chrome_button("tb-window", &WINDOW, t, t.panel_chrome()))
         }
     };
     if s.settings.open || s.settings.schedules_open || s.rest.page != rest::Page::Home {
@@ -7854,7 +7876,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 t.dim(if t.dark { 0.78 } else { 0.58 }),
             ))
             .child(thread_actions_button("tb-term", s, t))
-            .child(chrome_button("tb-split", &PANEL_R, t, t.panel_chrome()))
+            .child(thread_details_button(t))
             .child(dock_toggle(t));
         return row()
             .key("titlebar")
@@ -7900,7 +7922,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 t.dim(if t.dark { 0.78 } else { 0.58 }),
             ))
             .child(thread_actions_button("tb-term", s, t))
-            .child(chrome_button("tb-split", &PANEL_R, t, t.panel_chrome()))
+            .child(thread_details_button(t))
             .child(dock_toggle(t));
         // Notes in view: the pinned gallery + open
         // note tabs replace the thread pill (v1
@@ -28737,6 +28759,40 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("conn-unavailable").is_some());
         assert!(rt.find("reconnect").is_some());
+    }
+
+    #[test]
+    fn titlebar_thread_details_bottom_divider_left_of_right_sidebar() {
+        // v1 fa16153 #2329: Thread details divider runs
+        // across the bottom third, right sidebar keeps
+        // its vertical divider; the two never share a
+        // glyph body again.
+        assert!(THREAD_DETAILS.body.contains("M3 15H21"));
+        assert!(THREAD_DETAILS.body.contains("stroke-width=\"1.75\""));
+        assert!(!THREAD_DETAILS.body.contains("M15 3"));
+        assert!(PANEL_R.body.contains("M15 3v18"));
+        assert_ne!(THREAD_DETAILS.body, PANEL_R.body);
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(State::default(), view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        let (details_x, details_y) = rt.find("tb-thread-details").expect("thread details");
+        let (dock_x, _) = rt.find("tb-dock").expect("right sidebar toggle");
+        assert!(details_x < dock_x, "details left of sidebar toggle");
+        assert!((details_y - 23.0).abs() < 1.0, "centred in 46 titlebar");
+        // Right-sidebar press still toggles the dock, and
+        // the dock-open cluster keeps details left of the
+        // active sidebar toggle.
+        let (x, y) = rt.find("tb-dock").expect("dock toggle");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.dock.open, "dock opens");
+        let (details_x, _) = rt.find("tb-thread-details").expect("details, dock open");
+        let (dock_x, _) = rt.find("tb-dock").expect("active sidebar toggle");
+        assert!(details_x < dock_x, "details left of active toggle");
     }
 
     #[test]
