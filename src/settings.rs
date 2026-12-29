@@ -2351,6 +2351,25 @@ fn timing_days(timing: &serde_json::Value) -> Vec<u64> {
     }
 }
 
+/// `text` cut at the last whole word that fits `max`
+/// UTF-16 units, with "\u{2026}" (v1 schedules `fitWords`):
+/// words end at spaces and at the hyphens of names like
+/// "koko-website-redesign"; a separator never ends the
+/// line, and a character at the cut goes whole or not
+/// at all.
+pub fn fit_words(text: &str, max: usize) -> String {
+    if text.encode_utf16().count() <= max {
+        return text.to_owned();
+    }
+    let room = crate::text::grapheme_prefix_within_units(text, max.saturating_sub(1).max(1));
+    let end = room.rfind([' ', '-']).unwrap_or(0);
+    let cut = if end > 0 { &room[..end] } else { room };
+    format!(
+        "{}\u{2026}",
+        cut.trim_end_matches([' ', '\u{b7}', ',', '-'])
+    )
+}
+
 /// v1 `timingShort`: the list's second line.
 pub fn timing_short(timing: &serde_json::Value) -> String {
     let text = |key: &str| {
@@ -18122,6 +18141,10 @@ fn pairing_link(address: &str, code: &str, environment_id: &str) -> Option<Strin
         return None;
     }
     let url = normalize_daemon_url(address);
+    // Port zero names no daemon (v1 address.ts refuses it).
+    if !crate::daemon::usable_authority(&url) {
+        return None;
+    }
     let encode = |value: &str| {
         let mut out = String::new();
         for byte in value.bytes() {
@@ -22437,7 +22460,10 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                                 )
                                 .truncate(),
                             )
-                            .child(label(&sched.line, 12.0, 400.0, t.dim(0.45)).truncate()),
+                            .child(
+                                label(&fit_words(&sched.line, 31), 12.0, 400.0, t.dim(0.45))
+                                    .truncate(),
+                            ),
                     ),
             ),
         );
@@ -24466,6 +24492,9 @@ mod tests {
             )
         );
         assert_eq!(pairing_link("", "123456", "env-1"), None);
+        // Port zero is refused, never paired (v1 address.ts).
+        assert_eq!(pairing_link("https://host:0", "123456", "env-1"), None);
+        assert_eq!(pairing_link("host:0", "123456", "env-1"), None);
         assert!(is_loopback_address("http://127.0.0.1:4173"));
         assert!(!is_loopback_address("https://studio.example.ts.net"));
         let exposure = ExposureInfo {
@@ -25100,6 +25129,33 @@ mod tests {
             "Mondays at 7:30 AM"
         );
         assert_eq!(days_caption(&[1, 2, 3, 4, 5]), "Every weekday");
+        // fitWords (v1 schedules/format): whole words,
+        // and a character wider than the room left is
+        // dropped whole, never split into half a glyph.
+        assert_eq!(
+            fit_words("Weekdays at 9:00 AM \u{b7} acme-web", 40),
+            "Weekdays at 9:00 AM \u{b7} acme-web"
+        );
+        assert_eq!(
+            fit_words(
+                "Weekdays at 9:00 AM \u{b7} koko-website-redesign \u{b7} fedora",
+                40
+            ),
+            "Weekdays at 9:00 AM \u{b7} koko-website\u{2026}"
+        );
+        assert_eq!(
+            fit_words("Weekdays at 9:00 AM \u{b7} koko-website-redesign", 26),
+            "Weekdays at 9:00 AM\u{2026}"
+        );
+        assert_eq!(
+            fit_words("\u{1F680}\u{1F680}\u{1F680}", 4),
+            "\u{1F680}\u{2026}"
+        );
+        assert_eq!(
+            fit_words("\u{1F1EE}\u{1F1E9}\u{1F1EE}\u{1F1E9}", 5),
+            "\u{1F1EE}\u{1F1E9}\u{2026}"
+        );
+        assert_eq!(fit_words("cafe\u{301} bar", 5), "caf\u{2026}");
         assert_eq!(
             preset_of(&serde_json::json!({"kind": "cron", "expr": "0 9 * * *"})),
             "cron"

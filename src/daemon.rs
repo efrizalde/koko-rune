@@ -1311,7 +1311,7 @@ fn resolve() -> Result<Endpoint, String> {
 /// Whether a normalized URL names a dialable authority: non-empty
 /// host and, when spelled out, a real port. Whitespace/control
 /// anywhere makes the whole URL one no socket accepts.
-fn usable_authority(ws_url: &str) -> bool {
+pub(crate) fn usable_authority(ws_url: &str) -> bool {
     if ws_url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
@@ -6589,6 +6589,10 @@ mod tests {
         );
         assert_eq!(normalize_ws_url("  host  "), "ws://host:4173/ws");
         assert_eq!(normalize_ws_url(""), "");
+        // Port zero names no daemon (v1 address.ts).
+        assert!(!usable_authority(&normalize_ws_url("host:0")));
+        assert!(!usable_authority(&normalize_ws_url("https://host:0")));
+        assert!(usable_authority(&normalize_ws_url("host:4173")));
     }
 
     struct ScratchDir(PathBuf);

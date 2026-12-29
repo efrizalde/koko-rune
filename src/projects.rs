@@ -2393,6 +2393,7 @@ mod tests {
         assert_eq!(derive_name("/home/grope/koko-rune"), "koko-rune");
         assert_eq!(derive_name("/home/grope/koko-rune/"), "koko-rune");
         assert_eq!(derive_name(r"C:\dev\koko"), "koko");
+        assert_eq!(derive_name(r"C:\w\acme\"), "acme");
         assert_eq!(derive_name("  "), "");
     }
 
