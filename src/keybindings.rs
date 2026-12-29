@@ -66,6 +66,17 @@ pub const COMMANDS: &[Command] = &[
         "Everywhere",
         "mod+shift+a",
     ),
+    // Tab cycle (v1 `TAB_COMMANDS`): Control+Tab and
+    // Control+Shift+Tab on every platform; in the
+    // notes view they cycle note tabs instead
+    // (`nav/keys.ts` `tabShortcut`).
+    cmd("next-tab", "Next tab", "Thread tabs", "ctrl+tab"),
+    cmd(
+        "previous-tab",
+        "Previous tab",
+        "Thread tabs",
+        "ctrl+shift+tab",
+    ),
     cmd("reopen-tab", "Reopen tab", "Thread tabs", "mod+shift+t"),
     cmd("close-pane", "Close pane", "Thread tabs", "mod+shift+w"),
     cmd(
@@ -725,7 +736,7 @@ mod tests {
                 command.id
             );
         }
-        assert_eq!(COMMANDS.len(), 41);
+        assert_eq!(COMMANDS.len(), 43);
     }
 
     #[test]

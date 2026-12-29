@@ -11725,11 +11725,9 @@ fn keyboard_pane(s: &State, t: Tokens) -> Vec<El> {
     // Rows outside this lane's table stay listed
     // fixed, as before; their rebind rows ride
     // their own slices.
-    let fixed: [(&str, &str); 6] = [
+    let fixed: [(&str, &str); 4] = [
         ("Open settings", "Ctrl ,"),
         ("Toggle sidebar", "Ctrl B"),
-        ("Next tab", "Ctrl Tab"),
-        ("Previous tab", "Ctrl Shift Tab"),
         ("Quote selection", "Ctrl Shift Q"),
         ("Save selection to notes", "Ctrl Shift S"),
     ];

@@ -9153,59 +9153,105 @@ fn kb_record(s: &mut State, ev: &KeyEvent) -> bool {
 /// `terminalOwns`). Copy yields to a terminal
 /// selection the same way.
 /// Notes-tab chords (v1 `nav/keys.ts` routing to
-/// `notes/store.ts` when `notesTabsInView`):
-/// Ctrl+Tab/Ctrl+Shift+Tab cycle gallery + note
-/// tabs, mod+1..9 number (1 gallery, 9 last),
-/// mod+W closes the active note tab, and the
-/// rebindable Reopen tab chord reopens a closed
-/// note tab instead of a pane. Consumed only when
-/// a tab actually moves/closes (reopen is owned
-/// here so it never falls through to pane reopen).
+/// `notes/store.ts` when `notesTabsInView`): the
+/// rebindable Next/previous tab chords (Ctrl+Tab /
+/// Ctrl+Shift+Tab shipped) cycle gallery + note
+/// tabs, the rebindable Close tab chord (mod+W
+/// shipped) closes the active note tab, Reopen tab
+/// reopens a closed note tab, and fixed mod+1..9
+/// numbers the strip (1 gallery, 9 last; v1
+/// `shortcut` — rebinding Tab 1..9 does not move
+/// the notes numbers). Precedence over the dock:
+/// v1's notes surface is its own page, so a press
+/// that moves/closes nothing there (gallery
+/// active, number already selected or past the
+/// strip, no closed tab) still never reaches the
+/// thread/dock tab commands; the tab family
+/// (Tab 1..9 chords, Close pane) stands down here
+/// for the same reason. A custom binding on a
+/// fixed notes chord wins, as in v1's chain order.
 fn notes_key(s: &mut State, ev: &KeyEvent) -> bool {
     if !s.dock.notes_in_view()
         || s.settings.open
         || s.settings.schedules_open
         || s.rest.palette_open
         || s.rest.dialog.is_some()
-        || s.rest.term_focused
     {
         return false;
     }
-    if ev.key == Key::Tab && ev.mods.ctrl && !ev.mods.alt {
-        return s.dock.cycle_note_tabs(if ev.mods.shift { -1 } else { 1 });
-    }
-    if s.settings
-        .keybindings
-        .command_for(ev)
-        .is_some_and(|command| command.id == "reopen-tab")
+    let command = s.settings.keybindings.command_for(ev);
+    // A bare hand-edited chord never steals typing
+    // from the note editor/search (v1 editable
+    // guard; no editable-focus state here, so typing
+    // wins on this surface, as in `kb_dispatch`).
+    if let Some(command) = command
+        && s.settings
+            .keybindings
+            .chord(command)
+            .is_some_and(|chord| chord.bare_printable())
     {
-        s.dock.reopen_note_tab();
-        return true;
+        return false;
     }
-    // mod is Cmd on macOS, Ctrl elsewhere; Alt/Shift
-    // chords are other commands (spaces, close pane).
+    // The cycle chords reach the app from a focused
+    // terminal too (v1 `terminalOwns` tab exemption);
+    // every other notes chord yields to it here.
+    match command.map(|command| command.id) {
+        Some("next-tab") => {
+            s.dock.cycle_note_tabs(1);
+            return true;
+        }
+        Some("previous-tab") => {
+            s.dock.cycle_note_tabs(-1);
+            return true;
+        }
+        _ if s.rest.term_focused => return false,
+        Some("reopen-tab") => {
+            s.dock.reopen_note_tab();
+            return true;
+        }
+        Some("close-tab") => {
+            s.dock.close_active_note_tab();
+            return true;
+        }
+        _ => {}
+    }
+    // A custom binding on the fixed number chord is
+    // that command's press, not a notes number.
+    if let Some(command) = command
+        && !command.id.starts_with("tab-")
+        && s.settings.keybindings.customized(command.id)
+    {
+        return false;
+    }
+    // mod is Cmd on macOS, Ctrl elsewhere, the other
+    // command key excluded (v1 `isPrimaryChord`);
+    // Alt/Shift chords are other commands.
     let primary = if crate::keybindings::is_mac() {
         ev.mods.cmd && !ev.mods.ctrl
     } else {
-        ev.mods.ctrl
+        ev.mods.ctrl && !ev.mods.logo
     };
-    if !primary || ev.mods.alt || ev.mods.shift {
-        return false;
-    }
-    if ev.is_command('w') {
-        return s.dock.close_active_note_tab();
-    }
-    let digit = match &ev.key {
-        Key::Command(c) => c.to_digit(10),
-        Key::Text(text) if text.chars().count() == 1 => {
-            text.chars().next().and_then(|c| c.to_digit(10))
+    if primary && !ev.mods.alt && !ev.mods.shift {
+        let digit = match &ev.key {
+            Key::Command(c) => c.to_digit(10),
+            Key::Text(text) if text.chars().count() == 1 => {
+                text.chars().next().and_then(|c| c.to_digit(10))
+            }
+            _ => None,
+        };
+        if let Some(n @ 1..=9) = digit {
+            s.dock.number_note_tab(n);
+            return true;
         }
-        _ => None,
-    };
-    match digit {
-        Some(n @ 1..=9) => s.dock.number_note_tab(n),
-        _ => false,
     }
+    // Tab-number and close-pane chords stand down
+    // on the notes surface (v1 home-page guards):
+    // owned here so they never pick/close a dock
+    // tab from under the notes strip.
+    matches!(
+        command.map(|command| command.id),
+        Some(id) if id.starts_with("tab-") || id == "close-pane"
+    )
 }
 
 fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
@@ -9253,7 +9299,12 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         && !crate::keybindings::is_mac()
         && !matches!(
             command.id,
-            "zoom-in" | "zoom-out" | "actual-size" | "reset-color-theme"
+            "zoom-in"
+                | "zoom-out"
+                | "actual-size"
+                | "reset-color-theme"
+                | "next-tab"
+                | "previous-tab"
         )
     {
         let shell_chord = ((chord.primary || chord.ctrl) && !chord.shift)
@@ -9324,6 +9375,18 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             }
             let digit = id[4..].parse::<usize>().unwrap_or(0);
             number_tab(s, digit)
+        }
+        // Tab cycle (v1 `tabShortcut` off the notes
+        // surface): chat, then the dock chips,
+        // wrapping; the palette keeps Ctrl+Tab for
+        // its status tabs (the `home` guard), and a
+        // cycle that cannot move is not consumed.
+        "next-tab" | "previous-tab" => {
+            if !home || s.rest.dialog.is_some() {
+                return false;
+            }
+            s.dock
+                .cycle_tab(if command.id == "next-tab" { 1 } else { -1 })
         }
         "new-chat" => {
             s.rest.close_palette();
@@ -22034,6 +22097,128 @@ mod tests {
     }
 
     #[test]
+    fn notes_tab_chords_win_over_dock_tabs() {
+        use rune::Mods;
+        let mut s = State::default();
+        let mut tx = rune::Tx::default();
+        s.dock.open_note("n1", "One");
+        s.dock.open_note("n2", "Two");
+        let primary = |key: Key, shift: bool| KeyEvent {
+            key,
+            mods: Mods {
+                cmd: true,
+                ctrl: !crate::keybindings::is_mac(),
+                shift,
+                ..Mods::default()
+            },
+        };
+        let alt = |c: char| KeyEvent {
+            key: Key::Text(c.to_string()),
+            mods: Mods {
+                alt: true,
+                ..Mods::default()
+            },
+        };
+        // Gallery active: mod+W closes nothing and
+        // never falls through to the dock tab; the
+        // already-selected gallery number and a
+        // number past the strip are owned the same
+        // way (no collapse to chat, no dock chip).
+        assert!(key(&mut s, &primary(Key::Command('1'), false), &mut tx));
+        assert_eq!(s.dock.note_tabs().active(), None);
+        assert!(key(&mut s, &primary(Key::Command('w'), false), &mut tx));
+        assert!(s.dock.notes_in_view(), "dock Notes tab survives");
+        assert_eq!(s.dock.note_tabs().tabs(), ["n1", "n2"]);
+        assert!(key(&mut s, &primary(Key::Command('1'), false), &mut tx));
+        assert!(s.dock.notes_in_view(), "mod+1 is the gallery, not chat");
+        assert!(key(&mut s, &primary(Key::Command('8'), false), &mut tx));
+        assert!(s.dock.notes_in_view());
+        assert_eq!(s.dock.note_tabs().active(), None);
+        // Close pane (mod+Shift+W) stands down on
+        // the notes surface too.
+        assert!(key(&mut s, &primary(Key::Command('w'), true), &mut tx));
+        assert!(s.dock.notes_in_view());
+        // Rebinding Close tab moves the notes close
+        // with it: shipped mod+W dies, Alt+W closes
+        // the active note tab only.
+        assert!(key(&mut s, &primary(Key::Command('9'), false), &mut tx));
+        s.settings
+            .keybindings
+            .set("close-tab", crate::keybindings::parse_chord("alt+w"));
+        assert!(!key(&mut s, &primary(Key::Command('w'), false), &mut tx));
+        assert_eq!(s.dock.note_tabs().tabs(), ["n1", "n2"]);
+        assert!(key(&mut s, &alt('w'), &mut tx));
+        assert_eq!(s.dock.note_tabs().tabs(), ["n1"]);
+        assert!(s.dock.notes_in_view(), "dock tab still open");
+        s.settings.keybindings.reset("close-tab");
+        // Rebinding Tab 2 does not move the fixed
+        // notes numbers, and its chord picks no dock
+        // chip from the notes surface.
+        s.settings
+            .keybindings
+            .set("tab-2", crate::keybindings::parse_chord("alt+2"));
+        assert!(key(&mut s, &alt('2'), &mut tx), "owned, stands down");
+        assert!(s.dock.notes_in_view());
+        assert_eq!(s.dock.note_tabs().active(), Some("n1"));
+        assert!(key(&mut s, &primary(Key::Command('1'), false), &mut tx));
+        assert!(key(&mut s, &primary(Key::Command('2'), false), &mut tx));
+        assert_eq!(s.dock.note_tabs().active(), Some("n1"), "fixed mod+2");
+        s.settings.keybindings.reset("tab-2");
+        // Rebinding Next tab moves the notes cycle:
+        // shipped Ctrl+Tab dies, the recorded chord
+        // cycles note tabs, never dock chips.
+        s.settings
+            .keybindings
+            .set("next-tab", crate::keybindings::parse_chord("mod+shift+y"));
+        let ctrl_tab = KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        };
+        assert!(!key(&mut s, &ctrl_tab, &mut tx));
+        assert_eq!(s.dock.note_tabs().active(), Some("n1"));
+        assert!(key(&mut s, &primary(Key::Command('y'), true), &mut tx));
+        assert_eq!(s.dock.note_tabs().active(), None, "cycled to gallery");
+        assert!(s.dock.notes_in_view());
+        // A bare recorded cycle chord is typing on
+        // this surface, never a cycle (v1 editable
+        // guard).
+        s.settings
+            .keybindings
+            .set("next-tab", crate::keybindings::parse_chord("y"));
+        assert!(!key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Text("y".to_owned()),
+                mods: Mods::default(),
+            },
+            &mut tx
+        ));
+        assert_eq!(s.dock.note_tabs().active(), None);
+        s.settings.keybindings.reset("next-tab");
+        // Off the notes surface the shipped cycle
+        // walks chat + dock chips, wrapping.
+        s.dock.open_links();
+        assert!(!s.dock.notes_in_view());
+        assert!(key(&mut s, &ctrl_tab, &mut tx));
+        assert!(!s.dock.open, "last chip wraps to the chat");
+        let ctrl_shift_tab = KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                ctrl: true,
+                shift: true,
+                ..Mods::default()
+            },
+        };
+        assert!(key(&mut s, &ctrl_shift_tab, &mut tx));
+        assert!(s.dock.open && !s.dock.notes_in_view(), "chat wraps back");
+        assert!(key(&mut s, &ctrl_tab, &mut tx));
+        assert!(!s.dock.open, "and forward to the chat again");
+    }
+
+    #[test]
     fn select_popover_typeahead_matches_v1() {
         use rune::Mods;
         // v1 kit Select `typeahead`: single char
@@ -22242,8 +22427,10 @@ mod tests {
         s.settings.keybindings.reset("zoom-in");
         // Tab numbers: 1 is the chat, 2 the first
         // dock chip, 9 the last; close tab closes
-        // the active dock tab, then nothing.
-        s.dock.open_notes_tab();
+        // the active dock tab, then nothing. (A
+        // non-notes chip: on the notes surface these
+        // chords route to note tabs instead.)
+        s.dock.open_links();
         assert!(s.dock.open);
         assert!(key(&mut s, &cmd('1'), &mut tx));
         assert!(!s.dock.open, "tab 1 collapses to chat");

@@ -2173,7 +2173,9 @@ impl Dock {
         self.add_open = false;
     }
 
-    pub fn activate_number(&mut self, digit: usize) -> bool {
+    /// Strip chips in order: one per open tab, the
+    /// File slot expanded to its file tabs as painted.
+    fn chips(&self) -> Vec<(Tab, Option<String>)> {
         let mut chips: Vec<(Tab, Option<String>)> = Vec::new();
         for tab in &self.tabs {
             if *tab == Tab::File && !self.file_tabs.is_empty() {
@@ -2184,19 +2186,60 @@ impl Dock {
                 chips.push((*tab, None));
             }
         }
+        chips
+    }
+
+    fn pick_chip(&mut self, chip: &(Tab, Option<String>)) {
+        self.choose(chip.0);
+        if let Some(path) = &chip.1
+            && *path != self.file_path
+        {
+            self.switch_file(path.clone());
+        }
+    }
+
+    pub fn activate_number(&mut self, digit: usize) -> bool {
+        let chips = self.chips();
         let picked = if digit == 9 {
             chips.last()
         } else {
             digit.checked_sub(2).and_then(|at| chips.get(at))
         };
-        let Some((tab, file)) = picked.cloned() else {
+        let Some(chip) = picked.cloned() else {
             return false;
         };
-        self.choose(tab);
-        if let Some(path) = file
-            && path != self.file_path
-        {
-            self.switch_file(path);
+        self.pick_chip(&chip);
+        true
+    }
+
+    /// Next/previous tab (v1 `cycleTabs`): the chat
+    /// first, then the strip chips, wrapping both
+    /// ways. True when the cycle actually moves (no
+    /// open chips, no move).
+    pub fn cycle_tab(&mut self, delta: i32) -> bool {
+        let chips = self.chips();
+        if chips.is_empty() {
+            return false;
+        }
+        // Index 0 is the chat (dock collapsed); the
+        // active chip sits at its strip place + 1.
+        let at = if self.open {
+            chips
+                .iter()
+                .position(|(tab, file)| {
+                    Some(*tab) == self.active
+                        && file.as_ref().is_none_or(|path| *path == self.file_path)
+                })
+                .map_or(0, |index| index + 1)
+        } else {
+            0
+        };
+        let order_len = chips.len() + 1;
+        let next = (isize::try_from(at).unwrap_or(0) + isize::try_from(delta).unwrap_or(0))
+            .rem_euclid(isize::try_from(order_len).unwrap_or(1)) as usize;
+        match next.checked_sub(1) {
+            Some(index) => self.pick_chip(&chips[index].clone()),
+            None => self.collapse_to_chat(),
         }
         true
     }
