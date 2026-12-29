@@ -86,3 +86,13 @@ re-measure, r61 port lanes (agent browser, Pal
 tagging, grapheme batch, behaviors-r60 gaps), Grope
 device/scroll retest. Not release-ready: unsigned,
 no device test.
+
+Re-capture done 2026-12-29: refs-dock/r2/r4/r5/sidebar
+workflows green on `feat/pin-fcd3d08` (runs 52429639460,
+52429639506, 52429639508, 52429639477, 52429639544) and
+refs-v052 dispatched green (52429858277); 60 frames
+landed under `parity/*/reference-fcd3d08/` with manifests
+naming `fcd3d08`. Usage-profile light judged visually:
+real v1 paint (Most active strip, Activity By hour,
+Subscription value). Parity re-measure vs these frames
+owed before any new percentage.

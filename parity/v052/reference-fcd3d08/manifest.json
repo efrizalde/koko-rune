@@ -1,0 +1,73 @@
+{
+  "v1_repo": "efrizalde/koko",
+  "v1_rev": "fcd3d085dfb9362fca12b9713cb0e4eb4f1eea8f",
+  "surface": "v052",
+  "size": [
+    1280,
+    820
+  ],
+  "seed": "fakedaemon v052 profile, Transcript parity fixture thread; startup-failed from a no-daemon launch",
+  "material": "solid",
+  "files": {
+    "projects-worktrees-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 208875
+    },
+    "projects-worktrees-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 211298
+    },
+    "settings-storage-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 195361
+    },
+    "settings-storage-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 197236
+    },
+    "usage-profile-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 149565
+    },
+    "usage-profile-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 152777
+    },
+    "queued-tray-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 208875
+    },
+    "queued-tray-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 211298
+    },
+    "composer-skill-insert-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 232301
+    },
+    "composer-skill-insert-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 233818
+    },
+    "startup-failed-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 70611
+    },
+    "startup-failed-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 70570
+    }
+  }
+}
