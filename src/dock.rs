@@ -46,6 +46,7 @@ use crate::file_preview::{
 };
 use crate::front_matter::{self, EntryKind as FmKind};
 use crate::markdown_preview::{self, Expected, MoveKey, Segment};
+use crate::notes_tabs::NotesTabs;
 use crate::spoken::{
     NotesPane, NotesPaneGroup, notes_pane_spoken, notes_pane_spoken_key, notes_pane_spoken_sections,
 };
@@ -1014,6 +1015,13 @@ pub struct Dock {
     /// `notes.list` `history_since` (Undated snippets).
     notes_history_since: Option<String>,
     note_editor: Option<NoteEditor>,
+    /// Open note tabs behind the pinned gallery
+    /// (v1 `notes/tabs.ts`); the full editor follows
+    /// the active tab, gallery shows the list.
+    note_tabs: NotesTabs,
+    /// `device-prefs.json` once tabs loaded live;
+    /// `None` seeded/tests, so nothing persists.
+    note_tabs_path: Option<std::path::PathBuf>,
     quick_note: Option<QuickNote>,
     note_notice: Option<String>,
     note_saved: Option<String>,
@@ -1193,6 +1201,8 @@ impl Default for Dock {
             notes: Load::Idle,
             notes_history_since: None,
             note_editor: None,
+            note_tabs: NotesTabs::default(),
+            note_tabs_path: None,
             quick_note: None,
             note_notice: None,
             note_saved: None,
@@ -1276,6 +1286,216 @@ impl Dock {
     /// pane until a Notes page lands).
     pub fn open_notes_tab(&mut self) {
         self.choose(Tab::Notes);
+        self.sync_note_editor();
+    }
+
+    /// Notes tabs are the surface in view (v1
+    /// `notesTabsInView`, dock form): Notes pane open
+    /// and active, no quick capture over it. The root
+    /// key router adds settings/palette guards.
+    pub fn notes_in_view(&self) -> bool {
+        // Seeded scenes paint the strip too (gallery
+        // pinned, no note tabs): v1's title bar swaps
+        // the thread pill for NotesBar whenever the
+        // notes surface is in view, seeded or live.
+        self.open && self.active == Some(Tab::Notes) && self.quick_note.is_none()
+    }
+
+    /// Open note tab ids + active (title-bar strip).
+    pub fn note_tabs(&self) -> &NotesTabs {
+        &self.note_tabs
+    }
+
+    /// One strip row: id, label, global scope (hollow
+    /// ring), save-error dot. Labels read the live
+    /// rows/editor so a rename renames its tab (v1
+    /// EditorBar); unknown ids wait for the list.
+    pub fn note_tab_rows(&self) -> Vec<(String, String, bool, bool)> {
+        self.note_tabs
+            .tabs()
+            .iter()
+            .filter_map(|id| {
+                let row = self.notes_rows().iter().find(|note| &note.id == id);
+                let editor = self
+                    .note_editor
+                    .as_ref()
+                    .filter(|editor| &editor.id == id && !editor.compact);
+                if row.is_none() && editor.is_none() && self.notes.data().is_some() {
+                    return None;
+                }
+                let title = editor
+                    .map(|editor| editor.title.text.trim().to_owned())
+                    .filter(|title| !title.is_empty())
+                    .or_else(|| row.map(|note| note.title.trim().to_owned()))
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| "Note".to_owned());
+                let global = row.map_or_else(
+                    || editor.is_some_and(|editor| editor.scope == "global"),
+                    |note| note.scope == "global",
+                );
+                let error = editor.is_some_and(|editor| editor.error.is_some());
+                Some((id.clone(), title, global, error))
+            })
+            .collect()
+    }
+
+    /// Persist the tab strip (v1 `commitTabs` writes
+    /// `koko.notes.tabs` on every change).
+    fn save_note_tabs(&self) {
+        let Some(path) = &self.note_tabs_path else {
+            return;
+        };
+        let mut doc = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert("koko.notes.tabs".to_owned(), self.note_tabs.to_stored());
+        }
+        if let Some(root) = path.parent()
+            && std::fs::create_dir_all(root).is_ok()
+        {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, doc.to_string()).is_ok() {
+                drop(std::fs::rename(&tmp, path));
+            }
+        }
+    }
+
+    /// Read the persisted strip once, live only (v1
+    /// store init, incl. legacy last-open migration).
+    fn load_note_tabs(&mut self) {
+        if self.note_tabs_path.is_some() {
+            return;
+        }
+        let path = crate::bundle::app_root().join("device-prefs.json");
+        self.load_note_tabs_from(path);
+    }
+
+    fn load_note_tabs_from(&mut self, path: std::path::PathBuf) {
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            self.note_tabs = NotesTabs::read(
+                value.get("koko.notes.tabs"),
+                value.get("koko.notes.lastOpenId").and_then(|v| v.as_str()),
+            );
+        }
+        self.note_tabs_path = Some(path);
+    }
+
+    /// Point the full editor at the active tab: a note
+    /// tab loads its editor, the gallery returns to
+    /// the list (compact thread editor reloads on the
+    /// next list settle, as after Back).
+    fn sync_note_editor(&mut self) {
+        match self.note_tabs.active().map(str::to_owned) {
+            Some(id) => {
+                if self
+                    .note_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.id == id && !editor.compact)
+                {
+                    return;
+                }
+                self.flush_editor();
+                let title = self
+                    .notes_rows()
+                    .iter()
+                    .find(|note| note.id == id)
+                    .map_or("", |note| note.title.as_str())
+                    .to_owned();
+                self.note_editor = Some(NoteEditor::loading(&id, &title, On::No));
+                self.queue(DockFetch::NoteGet { id });
+            }
+            None => {
+                if self
+                    .note_editor
+                    .as_ref()
+                    .is_some_and(|editor| !editor.compact)
+                {
+                    self.flush_editor();
+                    self.note_editor = None;
+                    self.queue_notes(Refresh::Force);
+                }
+            }
+        }
+    }
+
+    /// Commit a tab-strip change: persist + editor
+    /// follows. True when anything changed.
+    fn commit_note_tabs(&mut self, changed: bool) -> bool {
+        if changed {
+            self.save_note_tabs();
+            self.sync_note_editor();
+        }
+        changed
+    }
+
+    /// Select the pinned gallery / an open note tab
+    /// (title-bar strip press).
+    pub fn select_note_tab(&mut self, id: Option<&str>) -> bool {
+        let changed = self.note_tabs.select(id);
+        self.commit_note_tabs(changed)
+    }
+
+    /// Close one note tab (strip x); remembered for
+    /// reopen.
+    pub fn close_note_tab(&mut self, id: &str) -> bool {
+        let changed = self.note_tabs.close(id);
+        self.commit_note_tabs(changed)
+    }
+
+    /// mod+W on the notes surface.
+    pub fn close_active_note_tab(&mut self) -> bool {
+        let changed = self.note_tabs.close_active();
+        self.commit_note_tabs(changed)
+    }
+
+    /// Ctrl+Tab / Ctrl+Shift+Tab on the notes surface.
+    pub fn cycle_note_tabs(&mut self, delta: i32) -> bool {
+        let changed = self.note_tabs.cycle(delta);
+        self.commit_note_tabs(changed)
+    }
+
+    /// mod+1..9 on the notes surface.
+    pub fn number_note_tab(&mut self, n: u32) -> bool {
+        let changed = self.note_tabs.number(n);
+        self.commit_note_tabs(changed)
+    }
+
+    /// mod+Shift+T on the notes surface: reopen the
+    /// last closed tab whose note still exists.
+    pub fn reopen_note_tab(&mut self) -> bool {
+        let valid: std::collections::HashSet<String> = self
+            .notes_rows()
+            .iter()
+            .filter(|note| !note.deleted)
+            .map(|note| note.id.clone())
+            .collect();
+        let changed = self.note_tabs.reopen(&valid);
+        self.commit_note_tabs(changed)
+    }
+
+    /// Tab context menu: close every note tab except
+    /// `keep` (gallery keep closes all).
+    pub fn close_other_note_tabs(&mut self, keep: Option<&str>) -> bool {
+        let changed = self.note_tabs.close_others(keep);
+        self.commit_note_tabs(changed)
+    }
+
+    /// Tab context menu: close the note tabs right
+    /// of `id`.
+    pub fn close_right_note_tabs(&mut self, id: &str) -> bool {
+        let changed = self.note_tabs.close_right(id);
+        self.commit_note_tabs(changed)
+    }
+
+    /// Tab context menu: close every note tab.
+    pub fn close_all_note_tabs(&mut self) -> bool {
+        let changed = self.note_tabs.close_all();
+        self.commit_note_tabs(changed)
     }
 
     /// Loaded notes rows for the palette group (v1 palette
@@ -1295,14 +1515,16 @@ impl Dock {
 
     /// Open one note in the editor (v1 `openNote`): select
     /// the Notes tab and read the full note.
-    pub fn open_note(&mut self, id: &str, title: &str) {
+    pub fn open_note(&mut self, id: &str, _title: &str) {
         if self.seeded || id.is_empty() {
             return;
         }
-        self.flush_editor();
-        self.note_editor = Some(NoteEditor::loading(id, title, On::No));
+        // v1 `openNote`: a tab beside the pinned
+        // gallery, reselecting when already open.
+        self.note_tabs.open(id);
+        self.save_note_tabs();
         self.choose(Tab::Notes);
-        self.queue(DockFetch::NoteGet { id: id.to_owned() });
+        self.sync_note_editor();
     }
 
     /// Palette/dock New note (v1 `newNote`): create an
@@ -1493,9 +1715,13 @@ impl Dock {
     /// Back from the full editor to the notes list,
     /// flushing unsaved edits first.
     pub fn close_editor(&mut self) {
-        self.flush_editor();
-        self.note_editor = None;
-        self.queue_notes(Refresh::Force);
+        // Back selects the pinned gallery; the note
+        // tab stays open in the strip (v1).
+        if !self.select_note_tab(None) {
+            self.flush_editor();
+            self.note_editor = None;
+            self.queue_notes(Refresh::Force);
+        }
     }
 
     fn choose(&mut self, tab: Tab) {
@@ -2004,6 +2230,8 @@ impl Dock {
         }
         self.load_comments();
         self.load_diff_settings();
+        #[cfg(not(test))]
+        self.load_note_tabs();
         let mut changed = false;
         if thread_id != self.thread_id || project_id != self.project_id {
             self.reset_live();
@@ -3453,6 +3681,14 @@ impl Dock {
                 }),
             ) => {
                 self.notes_history_since = history_since;
+                // Reconcile the strip with the live list
+                // (v1 `reconcileNoteTabs`): deleted/gone
+                // tabs drop, active hands over.
+                let valid: std::collections::HashSet<String> =
+                    rows.iter().map(|note| note.id.clone()).collect();
+                if self.note_tabs.prune(&valid) {
+                    self.save_note_tabs();
+                }
                 if let Some(own) = rows
                     .iter()
                     .find(|note| note.thread_id.as_deref() == Some(self.thread_id.as_str()))
@@ -3469,6 +3705,9 @@ impl Dock {
                     }
                 }
                 self.notes = Load::Ready(rows);
+                if self.active == Some(Tab::Notes) {
+                    self.sync_note_editor();
+                }
             }
             (DockFetch::Notes, Err(reason)) => self.notes.fail(reason),
             (DockFetch::NoteSave { thread_id, .. }, Ok(DockData::Note(detail)))
@@ -3489,7 +3728,10 @@ impl Dock {
             }
             (DockFetch::NoteCreate { open, .. }, Ok(DockData::Note(detail))) => {
                 if *open {
-                    // v1 newNote: open the fresh note's editor.
+                    // v1 newNote: open the fresh note as
+                    // a tab, editor already in hand.
+                    self.note_tabs.open(&detail.id);
+                    self.save_note_tabs();
                     self.note_editor = Some(NoteEditor::loaded(&detail, On::No));
                 } else {
                     self.quick_note = None;
@@ -16343,6 +16585,61 @@ mod tests {
         );
         assert!(dock.quick_note().is_none());
         assert_eq!(dock.take_note_notice().as_deref(), Some("Note saved"));
+    }
+
+    #[test]
+    fn note_tabs_gallery_close_reopen_and_persist() {
+        let mut dock = live_dock();
+        dock.open_notes_tab();
+        dock.take_pending();
+        // Two notes open as tabs beside the gallery;
+        // the editor follows the active tab.
+        dock.open_note("n1", "One");
+        dock.open_note("n2", "Two");
+        assert_eq!(dock.note_tabs().tabs(), ["n1", "n2"]);
+        assert_eq!(dock.note_tabs().active(), Some("n2"));
+        assert_eq!(dock.note_editor.as_ref().unwrap().id, "n2");
+        dock.take_pending();
+        // mod+1 selects the pinned gallery (list),
+        // tabs stay open; mod+9 the last note.
+        assert!(dock.number_note_tab(1));
+        assert!(dock.note_editor.is_none(), "gallery shows the list");
+        assert_eq!(dock.note_tabs().tabs(), ["n1", "n2"]);
+        dock.take_pending();
+        assert!(dock.number_note_tab(9));
+        assert_eq!(dock.note_editor.as_ref().unwrap().id, "n2");
+        dock.take_pending();
+        // Ctrl+Tab cycles through the gallery.
+        assert!(dock.cycle_note_tabs(1));
+        assert_eq!(dock.note_tabs().active(), None);
+        dock.take_pending();
+        assert!(dock.cycle_note_tabs(1));
+        assert_eq!(dock.note_tabs().active(), Some("n1"));
+        dock.take_pending();
+        // mod+W closes n1, neighbour n2 activates;
+        // reopen restores n1 at its index once the
+        // list knows it.
+        assert!(dock.close_active_note_tab());
+        assert_eq!(dock.note_tabs().tabs(), ["n2"]);
+        assert_eq!(dock.note_editor.as_ref().unwrap().id, "n2");
+        dock.set_notes_for_test(vec![
+            note_row("n1", "project", None),
+            note_row("n2", "project", None),
+        ]);
+        dock.take_pending();
+        assert!(dock.reopen_note_tab());
+        assert_eq!(dock.note_tabs().tabs(), ["n1", "n2"]);
+        assert_eq!(dock.note_editor.as_ref().unwrap().id, "n1");
+        // Persisted strip round-trips through prefs.
+        let dir = std::env::temp_dir().join(format!("koko-rune-note-tabs-{}", std::process::id()));
+        let path = dir.join("device-prefs.json");
+        dock.note_tabs_path = Some(path.clone());
+        dock.save_note_tabs();
+        let mut restored = live_dock();
+        restored.load_note_tabs_from(path.clone());
+        assert_eq!(restored.note_tabs().tabs(), ["n1", "n2"]);
+        assert_eq!(restored.note_tabs().active(), Some("n1"));
+        drop(std::fs::remove_dir_all(dir));
     }
 
     #[test]

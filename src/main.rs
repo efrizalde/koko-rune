@@ -65,6 +65,7 @@ mod machines_rpc;
 mod markdown_preview;
 mod merged;
 mod network_intro;
+mod notes_tabs;
 mod notify;
 mod onboarding;
 mod onboarding_hero;
@@ -6874,6 +6875,126 @@ fn dock_toggle(t: Tokens) -> El {
         .child(icon(&PANEL_R, 16.0).color(hue(if t.dark { 0x00E7_FF9E } else { 0x0000_5FBC })))
 }
 
+/// Notes title-bar strip (v1 `notes/EditorBar.tsx`):
+/// pinned gallery tab, divider, open note tabs
+/// (project dot, hollow ring for Global, save-error
+/// dot, close x), trailing + only while a note tab
+/// is active. Painted in place of the thread pill
+/// while the dock Notes pane is in view.
+fn notes_tab_strip(s: &State, t: Tokens) -> El {
+    let active = s.dock.note_tabs().active().map(str::to_owned);
+    let pill = |key: String, label_text: &str, is_active: bool| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label_text.to_owned())
+            .h(28.0)
+            .items_center()
+            .gap(6.0)
+            .px(8.0)
+            .radius(8.0)
+            .fill(if is_active { t.wash(0.05) } else { t.wash(0.0) })
+            .hover(t.wash(0.037))
+    };
+    let mut strip = row()
+        .key("notes-tabs")
+        .items_center()
+        .gap(2.0)
+        .ml(19.0)
+        .min_w(0.0)
+        .child(
+            pill("tab-notes-gallery".to_owned(), "Notes", active.is_none())
+                .child(icon(&FEATHER, 14.0).color(t.chrome()))
+                .child(label(
+                    "Notes",
+                    13.0,
+                    if active.is_none() { 500.0 } else { 400.0 },
+                    if active.is_none() {
+                        t.text
+                    } else {
+                        t.dim(0.72)
+                    },
+                ))
+                .on_press(|s: &mut State| {
+                    s.dock.select_note_tab(None);
+                })
+                .on_secondary_press_local(
+                    |s: &mut State, e: rune::PointerEvent, _tx: &mut rune::Tx| {
+                        rest::open_note_tab_menu(s, None, e.window_x, e.window_y);
+                    },
+                ),
+        )
+        .child(el().size(1.0, 16.0).fill(t.dim(0.10)).ml(4.0).mr(4.0));
+    for (id, title, global, error) in s.dock.note_tab_rows() {
+        let is_active = active.as_deref() == Some(id.as_str());
+        let select_id = id.clone();
+        let close_id = id.clone();
+        let dot = if global {
+            el().size(7.0, 7.0).radius(3.5).border(1.0, t.dim(0.45))
+        } else {
+            el().size(7.0, 7.0).radius(3.5).fill(hue(if t.dark {
+                0x00B0_9DE9
+            } else {
+                0x008C_74CC
+            }))
+        };
+        let mut tab = pill(format!("tab-note-{id}"), &title, is_active)
+            .max_w(180.0)
+            .child(dot)
+            .child(
+                label(
+                    &title,
+                    13.0,
+                    if is_active { 500.0 } else { 400.0 },
+                    if is_active { t.text } else { t.dim(0.72) },
+                )
+                .truncate()
+                .shrink(),
+            );
+        if error {
+            tab = tab.child(el().size(6.0, 6.0).radius(3.0).fill(t.red));
+        }
+        tab = tab
+            .child(
+                el().key(format!("tab-note-close-{id}"))
+                    .role("button")
+                    .label(format!("Close {title}"))
+                    .size(16.0, 16.0)
+                    .radius(4.0)
+                    .center()
+                    .hover(t.wash(0.08))
+                    .child(label("\u{d7}", 12.0, 400.0, t.dim(0.55)))
+                    .on_press(move |s: &mut State| {
+                        s.dock.close_note_tab(&close_id);
+                    }),
+            )
+            .on_press(move |s: &mut State| {
+                s.dock.select_note_tab(Some(&select_id));
+            })
+            .on_secondary_press_local(
+                move |s: &mut State, e: rune::PointerEvent, _tx: &mut rune::Tx| {
+                    rest::open_note_tab_menu(s, Some(&id), e.window_x, e.window_y);
+                },
+            );
+        strip = strip.child(tab);
+    }
+    if active.is_some() {
+        strip = strip.child(
+            el().key("notes-tabs-add")
+                .role("button")
+                .label("New note")
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .ml(2.0)
+                .hover(t.wash(0.06))
+                .child(icon(&PLUS, 14.0).color(t.chrome()))
+                .on_press(|s: &mut State| s.dock.new_note()),
+        );
+    }
+    strip
+}
+
 fn titlebar(s: &State, t: Tokens) -> El {
     // v1 order: sidebar toggle, app menu (88 wide, logo + 17/700
     // wordmark + chevron), back/forward arrows (disabled: dimmed).
@@ -7185,6 +7306,22 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .child(thread_actions_button("tb-term", s, t))
             .child(chrome_button("tb-split", &PANEL_R, t, t.panel_chrome()))
             .child(dock_toggle(t));
+        // Notes in view: the pinned gallery + open
+        // note tabs replace the thread pill (v1
+        // NotesBar in the title bar).
+        if s.dock.notes_in_view() {
+            return row()
+                .key("titlebar")
+                .h(46.0)
+                .w_full()
+                .items_center()
+                .fill(t.frame)
+                .child(left)
+                .child(divider)
+                .child(notes_tab_strip(s, t))
+                .child(el().grow(1.0))
+                .child(cluster);
+        }
         return row()
             .key("titlebar")
             .h(46.0)
