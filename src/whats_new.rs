@@ -832,10 +832,7 @@ mod tests {
         // 0.5.3 stays in history, second; an upgrade
         // from it shows the 0.5.4 notes exactly once.
         assert_eq!(h.get(1).map(|e| e.version.as_str()), Some("0.5.3"));
-        assert!(
-            h[1].summary
-                .starts_with("Keyboard chords for Close tab")
-        );
+        assert!(h[1].summary.starts_with("Keyboard chords for Close tab"));
         let prefs = serde_json::json!({ SEEN_KEY: "0.5.3" });
         assert!(matches!(
             decide(APP_VERSION, Some(&prefs), h),
