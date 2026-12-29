@@ -184,7 +184,7 @@ async function captureTranscript(theme: 'light' | 'dark') {
     // pointer would paint a turn hover footer into the reference.
     await app.mouse.move({ x: 700, y: 23 })
     await sleep(1500)
-    const dir = path.join(out, 'transcript', 'reference-e8bec33')
+    const dir = path.join(out, 'transcript', 'reference-fa16153')
     mkdirSync(dir, { recursive: true })
     const file = path.join(dir, `rich-bottom-${theme}-1280x820.png`)
     await app.screenshot({ path: file })
@@ -227,7 +227,7 @@ async function captureComposer(theme: 'light' | 'dark') {
     await cleanFrame(app, theme)
     await app.mouse.move({ x: 1200, y: 700 })
     await sleep(1500)
-    const dir = path.join(out, 'composer', 'reference-e8bec33')
+    const dir = path.join(out, 'composer', 'reference-fa16153')
     mkdirSync(dir, { recursive: true })
     const draft = path.join(dir, `draft-${theme}-1280x820.png`)
     await app.screenshot({ path: draft })
