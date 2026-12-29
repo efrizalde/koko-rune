@@ -824,7 +824,11 @@ mod tests {
         let h = history();
         assert_eq!(h.first().map(|e| e.version.as_str()), Some(APP_VERSION));
         let first = &h[0];
-        assert!(first.summary.starts_with("Agents can now use a private browser"));
+        assert!(
+            first
+                .summary
+                .starts_with("Agents can now use a private browser")
+        );
         assert_eq!(
             eyebrow(first),
             "What\u{2019}s new \u{b7} v0.5.4 \u{b7} Dec 29, 2026"

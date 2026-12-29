@@ -850,9 +850,18 @@ fn posed(s: &State, key: &str, glyph: &'static Icon, size: f32, color: Color) ->
         "copy" => el.offset(1.5, -1.5).scale(1.06),
         _ => el.scale(1.12),
     };
-    el.scale_motion(rune::Anim::new(rune::Curve::ease_out(0.15)))
-        .rotate_motion(rune::Anim::new(rune::Curve::ease_out(0.15)))
-        .offset_motion(rune::Anim::new(rune::Curve::ease_out(0.15)))
+    el.scale_motion(rune::Anim::new(rune::Curve::tween(
+        0.15,
+        rune::Easing::cubic(0.0, 0.0, 0.58, 1.0),
+    )))
+    .rotate_motion(rune::Anim::new(rune::Curve::tween(
+        0.15,
+        rune::Easing::cubic(0.0, 0.0, 0.58, 1.0),
+    )))
+    .offset_motion(rune::Anim::new(rune::Curve::tween(
+        0.15,
+        rune::Easing::cubic(0.0, 0.0, 0.58, 1.0),
+    )))
 }
 
 fn hover_track(key: String) -> impl Fn(&mut State, bool, &mut rune::Tx) {
@@ -1128,7 +1137,10 @@ pub fn stack_el(s: &State, t: Tokens) -> Option<El> {
     // Regular threads only: never the new-chat surface
     // (stale transcript) or a subagent child (v1 hides
     // the stack there; Pal/group have their own chrome).
-    if s.new_chat || s.thread_at(s.selected).is_some_and(|thread| thread.subagent) {
+    if s.new_chat
+        || s.thread_at(s.selected)
+            .is_some_and(|thread| thread.subagent)
+    {
         return None;
     }
     let held = participants(&s.transcript);

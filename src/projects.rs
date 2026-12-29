@@ -1644,7 +1644,7 @@ pub fn hover_second(th: &crate::Thread, form: RowForm) -> HoverSecond {
 /// less than the hover actions' own width
 /// (`actionInset`: right 2 + 24px buttons + gap 4).
 pub fn activity_trailing_reserve(has_glyph_or_pinned: bool, second_action: bool) -> f32 {
-    let actions = 2.0 + if second_action { 48.0 } else { 24.0 } + 4.0;
+    let actions: f32 = 2.0 + if second_action { 48.0 } else { 24.0 } + 4.0;
     actions.max(if has_glyph_or_pinned { 60.0 } else { 40.0 })
 }
 
@@ -1817,7 +1817,6 @@ pub fn working_mark_el(mark: WorkingMark, t: Tokens) -> El {
         }
     }
 }
-
 
 fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tokens) -> El {
     let selected = idx == s.selected && !s.new_chat;
@@ -2440,7 +2439,6 @@ mod tests {
         assert_eq!(working_mark(true), WorkingMark::Wave);
         assert_eq!(working_mark(false), WorkingMark::Ring);
     }
-
 
     #[test]
     fn activity_fold_prefs_remember_all_but_settled() {

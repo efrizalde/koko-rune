@@ -8053,8 +8053,7 @@ pub(crate) fn close_tab(s: &mut State) -> bool {
 /// on the home surface even out of range, as v1.
 pub(crate) fn number_tab(s: &mut State, digit: usize) -> bool {
     if digit == 1 {
-        s.dock.open = false;
-        s.dock.add_open = false;
+        s.dock.collapse_to_chat();
         return true;
     }
     s.dock.activate_number(digit);
@@ -17215,7 +17214,7 @@ fn host_key_question(problem: &crate::ssh_host_keys::HostKeyProblem, busy: bool,
         return col()
             .key("host-key-revoked")
             .gap(4.0)
-            .p(12.0)
+            .padding(12.0)
             .radius(10.0)
             .border(1.0, Color::srgb(0x00DC_2626).alpha(0.45))
             .fill(Color::srgb(0x00DC_2626).alpha(0.08))
@@ -17253,7 +17252,7 @@ fn host_key_question(problem: &crate::ssh_host_keys::HostKeyProblem, busy: bool,
     let mut card = col()
         .key("host-key-question")
         .gap(10.0)
-        .p(12.0)
+        .padding(12.0)
         .radius(10.0)
         .border(
             1.0,
@@ -20326,6 +20325,7 @@ fn sidebar_menu_view(s: &State, t: Tokens) -> Option<El> {
             SidebarMenuKind::Thread { .. } => "thread-menu",
             SidebarMenuKind::Project { .. } => "project-menu",
             SidebarMenuKind::Space { .. } => "space-menu",
+            SidebarMenuKind::NoteTab { .. } => "note-tab-menu",
         })
         .w(224.0)
         .padding(4.0)
@@ -22003,10 +22003,8 @@ mod tests {
         s.dock.open_note("n2", "Two");
         s.dock.open_note("n3", "Three");
         open_note_tab_menu(&mut s, Some("n2"), 40.0, 40.0);
-        let labels: Vec<&str> = sidebar_menu_rows(&s)
-            .iter()
-            .map(|row| row.label.as_str())
-            .collect();
+        let rows = sidebar_menu_rows(&s);
+        let labels: Vec<&str> = rows.iter().map(|row| row.label.as_str()).collect();
         assert_eq!(
             labels,
             [
@@ -22019,10 +22017,8 @@ mod tests {
         pick_sidebar_menu(&mut s, &mut tx, 2);
         assert_eq!(s.dock.note_tabs().tabs(), ["n1", "n2"], "right closed");
         open_note_tab_menu(&mut s, None, 40.0, 40.0);
-        let labels: Vec<&str> = sidebar_menu_rows(&s)
-            .iter()
-            .map(|row| row.label.as_str())
-            .collect();
+        let rows = sidebar_menu_rows(&s);
+        let labels: Vec<&str> = rows.iter().map(|row| row.label.as_str()).collect();
         assert_eq!(labels, ["Close other tabs", "Close all tabs"]);
         pick_sidebar_menu(&mut s, &mut tx, 1);
         assert!(s.dock.note_tabs().tabs().is_empty());
@@ -22195,7 +22191,7 @@ mod tests {
         s.settings.keybindings.reset("space-2");
         assert!(key(&mut s, &press('2', shipped), &mut tx));
         s.rest.spaces.truncate(1);
-        assert!(!key(&mut s, &press('1', recorded), &mut tx));
+        assert!(!key(&mut s, &press('1', recorded.mods), &mut tx));
     }
 
     #[test]

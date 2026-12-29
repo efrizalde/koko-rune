@@ -537,7 +537,7 @@ fn joined(events: &mut Vec<Input>, next: Input) {
 // --- keys.ts ---------------------------------------------
 
 /// What a key press on the page becomes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum KeyAction {
     /// Ask for the clipboard's text (primary+V).
     Paste,
@@ -718,21 +718,25 @@ impl Store {
         if thread_id.is_empty() {
             return;
         }
-        let entry = self.entry(thread_id);
-        if enabled && !entry.enabled && !entry.peeked {
-            entry.peeked = true;
-            if !entry.frame_in_flight {
+        let peek = {
+            let entry = self.entry(thread_id);
+            let peek = enabled && !entry.enabled && !entry.peeked && !entry.frame_in_flight;
+            if peek {
+                entry.peeked = true;
                 entry.frame_in_flight = true;
-                self.outbox.push(Call::Frame {
-                    thread_id: thread_id.to_owned(),
-                    after: None,
-                    rev: None,
-                    wait_ms: None,
-                    edge: 0,
-                });
             }
+            entry.enabled = enabled;
+            peek
+        };
+        if peek {
+            self.outbox.push(Call::Frame {
+                thread_id: thread_id.to_owned(),
+                after: None,
+                rev: None,
+                wait_ms: None,
+                edge: 0,
+            });
         }
-        entry.enabled = enabled;
         if enabled && !self.status_asked {
             self.status_asked = true;
             self.outbox.push(Call::Status);
@@ -978,7 +982,7 @@ fn decode_picture(data: &str) -> Option<Pixels> {
     let bytes = crate::terminal::base64_decode(data)?;
     let cache = ImageCache::new(Arc::new(|| {}));
     let image = cache.load(Arc::<[u8]>::from(bytes));
-    image.wait().ok().map(|()| image.pixels().clone())
+    image.wait().ok().map(|_| image.pixels().clone())
 }
 
 // --- Panel.tsx / View.tsx / CornerView.tsx paint --------
@@ -1228,7 +1232,7 @@ fn address(store: &Store, thread_id: &str, view: &View, t: Tokens) -> El {
                             .browser
                             .address_draft
                             .as_ref()
-                            .map_or_else(String::new, |d| d.text().trim().to_owned());
+                            .map_or_else(String::new, |d| d.text.trim().to_owned());
                         s.dock.browser.address_draft = None;
                         if !next.is_empty() {
                             s.dock.browser.command(&tid, Command::Go(next));
@@ -1652,7 +1656,7 @@ fn dialog_card(store: &Store, thread_id: &str, dialog: &Dialog, can_answer: bool
                 .color(t.text)
                 .on_edit(|s: &mut State| &mut s.dock.browser.dialog_text)
                 .on_submit(move |s: &mut State, _tx: &mut rune::Tx| {
-                    let text = s.dock.browser.dialog_text.text().to_owned();
+                    let text = s.dock.browser.dialog_text.text.clone();
                     s.dock.browser.dialog_text = TextEdit::default();
                     s.dock.browser.command(
                         &tid,
@@ -1693,7 +1697,7 @@ fn dialog_card(store: &Store, thread_id: &str, dialog: &Dialog, can_answer: bool
                     t,
                     BarKind::Secondary,
                     move |s: &mut State| {
-                        let text = prompt.then(|| s.dock.browser.dialog_text.text().to_owned());
+                        let text = prompt.then(|| s.dock.browser.dialog_text.text.clone());
                         s.dock.browser.dialog_text = TextEdit::default();
                         s.dock
                             .browser

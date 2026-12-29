@@ -2163,6 +2163,12 @@ impl Dock {
     /// to its file tabs as painted. True when a chip
     /// actually opened. Digit 1 (the chat) is the
     /// caller's.
+    /// Digit 1: collapse the dock to the chat.
+    pub fn collapse_to_chat(&mut self) {
+        self.open = false;
+        self.add_open = false;
+    }
+
     pub fn activate_number(&mut self, digit: usize) -> bool {
         let mut chips: Vec<(Tab, Option<String>)> = Vec::new();
         for tab in &self.tabs {
@@ -3003,7 +3009,7 @@ impl Dock {
                 Tab::Changes | Tab::Diff | Tab::Artifacts | Tab::Explorer | Tab::File => {
                     self.fetch_pane(tab, Refresh::Force);
                 }
-                Tab::Links | Tab::Notes => {}
+                Tab::Links | Tab::Notes | Tab::AgentBrowser => {}
             }
         }
     }

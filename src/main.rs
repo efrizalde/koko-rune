@@ -137,7 +137,7 @@ mod wt_merge;
 use rune::{
     App, AppSpec, ClipboardContent, Color, Cx, El, Family, FontSmoothing, Icon, Key, KeyEvent,
     Pixels, ScrollSpec, Span, SurfaceFit, TextEdit, TextStyle, Tx, auto_grow, col, el, icon, rich,
-    row, text, text_input,
+    row, text as text_el, text_input,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -7403,7 +7403,7 @@ fn reconnect(s: &mut State) {
 }
 
 pub(crate) fn label(s: &str, size: f32, weight: f32, color: Color) -> El {
-    text(s.to_owned()).font(font(size, weight)).color(color)
+    text_el(s.to_owned()).font(font(size, weight)).color(color)
 }
 
 /// 24px icon-button, glyph 15 (v1 sm icon-button,

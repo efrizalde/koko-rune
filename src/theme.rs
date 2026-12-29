@@ -2435,7 +2435,6 @@ impl ThemeState {
         };
     }
 
-
     /// Active backdrop kind for a variant from the preserved
     /// `backgrounds` half (v1 `studio.backgrounds[v].kind`);
     /// `None` when unset or `"none"`. Backdrops themselves

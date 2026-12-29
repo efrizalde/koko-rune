@@ -307,7 +307,7 @@ pub fn token_kind(path: &str) -> &'static str {
 /// Token icon kind (v1 `tokenIcon` Pal arm: the
 /// spark glyph).
 #[must_use]
-pub fn token_icon_kind(kind: &str) -> &'static str {
+pub fn token_icon_kind<'a>(kind: &'a str) -> &'a str {
     match kind {
         "pal" => "spark",
         other => other,
@@ -454,22 +454,19 @@ pub fn structured_parts(text: &str, references: &[Reference]) -> Vec<Value> {
         return vec![serde_json::json!({ "type": "text", "text": value })];
     }
     let mut parts: Vec<Value> = Vec::new();
-    let mut push_text = |parts: &mut Vec<Value>, run: &str| {
+    fn push_text(parts: &mut Vec<Value>, run: &str) {
         if run.is_empty() {
             return;
         }
         if let Some(last) = parts.last_mut()
             && last.get("type").and_then(Value::as_str) == Some("text")
-            && let Some(held) = last
-                .get_mut("text")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
+            && let Some(held) = last.get("text").and_then(Value::as_str).map(str::to_owned)
         {
             last["text"] = Value::String(format!("{held}{run}"));
             return;
         }
         parts.push(serde_json::json!({ "type": "text", "text": run }));
-    };
+    }
     let mut last = 0;
     for (start, end, reference) in hits {
         push_text(&mut parts, &value[last..start]);
