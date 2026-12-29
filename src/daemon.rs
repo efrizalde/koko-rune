@@ -5267,10 +5267,11 @@ impl Client<'_> {
                 verb,
                 path,
                 patch,
-                index,
+                what,
+                ..
             } => {
                 let verb = *verb;
-                let notice = format!("{} hunk {} in {}", verb.done(), index + 1, path);
+                let notice = format!("{} {} in {}", verb.done(), what, path);
                 self.call_rpc(
                     verb.method(),
                     json!({ "thread_id": thread_id, "paths": [path], "patch": patch }),

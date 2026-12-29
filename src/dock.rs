@@ -34,11 +34,12 @@ use crate::dock_rpc::{
     append_timeline_page, base_matches, batch_verb_label, binary_status_label, commit_date,
     diff_file_open, diff_range_for, discard_batch_warning, discard_warning, find_count_text,
     find_in_visible_patches, format_byte_delta, format_bytes, format_hex_rows, git_write_blocker,
-    hide_whitespace_only, hunk_patch, hunk_stageable, issue_matches, next_file_selection,
-    parse_hex, parse_patch_rows, patch_copy_verdict, prune_file_selection, pull_matches,
-    relative_time, repo_label, save_conflicted, save_convert_encoding, selected_batch_paths,
-    selection_blocker_line, set_all_diff_files_open, sort_linked_pulls, staging_blocker,
-    title_from_text, toggle_diff_file_open, whitespace_hidden_label,
+    hide_whitespace_only, hunk_patch, hunk_stageable, issue_matches, line_range_patch,
+    next_file_selection, parse_hex, parse_patch_rows, patch_copy_verdict, picked_rows,
+    prune_file_selection, pull_matches, relative_time, repo_label, save_conflicted,
+    save_convert_encoding, selected_batch_paths, selection_blocker_line, set_all_diff_files_open,
+    sort_linked_pulls, staging_blocker, title_from_text, toggle_diff_file_open,
+    whitespace_hidden_label,
 };
 use crate::file_preview::{
     CellSelection, HtmlBlock, PreviewKind, SortDir, TABLE_PAGE_ROWS, parse_html_preview,
@@ -3927,10 +3928,24 @@ impl Dock {
                 self.file_busy = None;
                 self.action_error = Some(reason);
             }
-            (DockFetch::GitHunk { thread_id, .. }, Ok(DockData::Notice(text)))
-                if *thread_id == self.thread_id =>
-            {
+            (
+                DockFetch::GitHunk {
+                    thread_id,
+                    path,
+                    line_pick,
+                    ..
+                },
+                Ok(DockData::Notice(text)),
+            ) if *thread_id == self.thread_id => {
                 self.file_busy = None;
+                if *line_pick
+                    && self
+                        .comment_draft
+                        .as_ref()
+                        .is_some_and(|draft| &draft.path == path)
+                {
+                    self.comment_draft = None;
+                }
                 self.notice = Some(text);
                 self.action_error = None;
                 self.queue_changes(Refresh::Force);
@@ -4444,12 +4459,19 @@ impl Dock {
     /// unstages; the daemon validates the fragment and
     /// applies it to the index only. Busy/blocked is a
     /// silent no-op, as v1 (the control paints disabled).
-    fn act_on_hunk(&mut self, verb: FileVerb, path: String, patch: String, index: usize) {
+    fn act_on_hunk(
+        &mut self,
+        verb: FileVerb,
+        path: String,
+        patch: String,
+        what: String,
+        line_pick: bool,
+    ) -> bool {
         if self.seeded || self.thread_id.is_empty() {
-            return;
+            return false;
         }
         if self.file_busy.is_some() || self.busy.is_some() || self.file_blocked(verb).is_some() {
-            return;
+            return false;
         }
         self.file_busy = Some(verb);
         self.action_error = None;
@@ -4458,8 +4480,10 @@ impl Dock {
             verb,
             path,
             patch,
-            index,
+            what,
+            line_pick,
         });
+        true
     }
 
     /// Which way hunks move in this source (v1
@@ -7575,7 +7599,13 @@ fn comment_card_chrome(key: String, t: Tokens) -> El {
 
 /// One file's queued comments + editor / Comment button
 /// (v1 `DiffCommentCards` + `DiffCommentEditor`).
-fn comment_section(dock: &Dock, path: &str, start: On, t: Tokens) -> El {
+fn comment_section(
+    dock: &Dock,
+    path: &str,
+    start: On,
+    line_verb: Option<FileVerb>,
+    t: Tokens,
+) -> El {
     let mut section = col()
         .key(format!("diff-comments-{path}"))
         .mx(6.0)
@@ -7605,10 +7635,15 @@ fn comment_section(dock: &Dock, path: &str, start: On, t: Tokens) -> El {
                 .gap(6.0)
                 .child(
                     label(
-                        if starting {
-                            "Loading that diff\u{2026}"
+                        &if starting {
+                            "Loading that diff\u{2026}".to_owned()
+                        } else if let Some(verb) = line_verb {
+                            format!(
+                                "Click lines to comment, or to {} part of a hunk.",
+                                verb.label().to_lowercase()
+                            )
                         } else {
-                            "Comment on a line in this diff."
+                            "Click a line to comment on it.".to_owned()
                         },
                         11.0,
                         400.0,
@@ -8758,7 +8793,17 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                 // so they sit under the file row instead.
                 // Binary files carry no comment surface (v1).
                 if !change.binary {
-                    list = list.child(comment_section(dock, &change.path, On::Yes, t));
+                    list = list.child(comment_section(
+                        dock,
+                        &change.path,
+                        On::Yes,
+                        if staging && status_of(&change.path).is_some() && hunk_stageable(change) {
+                            dock.hunk_verb()
+                        } else {
+                            None
+                        },
+                        t,
+                    ));
                 }
             }
             pane.child(
@@ -9139,7 +9184,7 @@ fn diff_file_card(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
             kept == &file.path && matches!(state, DiffPatchState::Ready { .. })
         });
         if ready {
-            card = card.child(comment_section(dock, &file.path, On::No, t));
+            card = card.child(comment_section(dock, &file.path, On::No, None, t));
         }
         return card;
     }
@@ -9212,7 +9257,22 @@ fn diff_file_card(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
                     .wrap(),
                 );
             }
-            card = card.child(comment_section(dock, &file.path, On::Yes, t));
+            if status.is_some()
+                && let Some(row_) = picked_lines_row(dock, file, patch, *truncated, t)
+            {
+                card = card.child(row_);
+            }
+            card = card.child(comment_section(
+                dock,
+                &file.path,
+                On::Yes,
+                if status.is_some() && hunk_stageable(file) {
+                    dock.hunk_verb()
+                } else {
+                    None
+                },
+                t,
+            ));
         }
     }
     card
@@ -9566,7 +9626,7 @@ fn diff_layout(dock: &Dock) -> (bool, bool) {
 fn hunk_button(dock: &Dock, file: &ChangeRow, patch: &str, index: usize, t: Tokens) -> El {
     let verb = dock.hunk_verb().unwrap_or(FileVerb::Stage);
     let fragment = hunk_patch(patch, index);
-    let busy = dock.file_busy.is_some() || dock.busy.is_some();
+    let busy = dock.file_busy.is_some() || dock.busy.is_some() || dock.file_blocked(verb).is_some();
     let path = file.path.clone();
     verb_button_labelled(
         format!("{}-hunk-{}-{index}", verb.label().to_lowercase(), file.path),
@@ -9580,11 +9640,100 @@ fn hunk_button(dock: &Dock, file: &ChangeRow, patch: &str, index: usize, t: Toke
         },
         move |s: &mut State| {
             if let Some(fragment) = &fragment {
-                s.dock
-                    .act_on_hunk(verb, path.clone(), fragment.clone(), index);
+                s.dock.act_on_hunk(
+                    verb,
+                    path.clone(),
+                    fragment.clone(),
+                    format!("hunk {}", index + 1),
+                    false,
+                );
             }
         },
     )
+}
+
+/// Stage/unstage just the picked lines (v1 FileDiff
+/// line staging, #109): rides the comment pick — click
+/// a line, click another to extend. A refused pick
+/// paints v1's reason beside the disabled control,
+/// never stages in part. `None` where line staging
+/// does not apply (no draft here, no staging source,
+/// whitespace-filtered or truncated patch: both
+/// renumber or drop lines the fragment needs).
+fn picked_lines_row(
+    dock: &Dock,
+    file: &ChangeRow,
+    patch: &str,
+    truncated: Truncated,
+    t: Tokens,
+) -> Option<El> {
+    let verb = dock.hunk_verb()?;
+    if !hunk_stageable(file) || truncated == Truncated::Yes || dock.diff_settings.hide_whitespace {
+        return None;
+    }
+    let draft = dock
+        .comment_draft
+        .as_ref()
+        .filter(|draft| draft.path == file.path)?;
+    let start: u64 = draft.start.text.trim().parse().ok()?;
+    let end: u64 = draft.end.text.trim().parse().ok()?;
+    let verdict = line_range_patch(patch, draft.side, start, end);
+    let busy = dock.file_busy.is_some() || dock.busy.is_some() || dock.file_blocked(verb).is_some();
+    let (text, kind) = match &verdict {
+        Ok(range) => (
+            format!(
+                "{} {} {}",
+                verb.label(),
+                range.changed,
+                if range.changed == 1 { "line" } else { "lines" }
+            ),
+            if busy {
+                ButtonKind::Disabled
+            } else {
+                ButtonKind::Secondary
+            },
+        ),
+        Err(_) => (format!("{} lines", verb.label()), ButtonKind::Disabled),
+    };
+    let path = file.path.clone();
+    let mut row_ = row()
+        .key(format!("picked-lines-{}", file.path))
+        .items_center()
+        .justify_end()
+        .gap(6.0)
+        .mx(8.0)
+        .pt(6.0);
+    if let Err(reason) = &verdict {
+        row_ = row_.child(
+            label(reason, 11.0, 400.0, t.dim(0.62))
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        );
+    }
+    Some(row_.child(button(
+        &format!("{}-lines-{}", verb.label().to_lowercase(), file.path),
+        &text,
+        t,
+        kind,
+        move |s: &mut State| {
+            // The pick closes when the write lands (v1
+            // `onActLines`); a failed write keeps it.
+            if let Ok(range) = &verdict {
+                s.dock.act_on_hunk(
+                    verb,
+                    path.clone(),
+                    range.patch.clone(),
+                    format!(
+                        "{} changed {}",
+                        range.changed,
+                        if range.changed == 1 { "line" } else { "lines" }
+                    ),
+                    true,
+                );
+            }
+        },
+    )))
 }
 
 /// One row per hunk with its stage/unstage control
@@ -9723,6 +9872,19 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On,
         }
         flush(&mut hunk, &mut segments);
     }
+    // Picked range highlight (v1 `pickedRows`): the
+    // comment pick paints accent wash + accent gutter
+    // numbers over the add/del tint, both layouts.
+    let picked: Vec<bool> = dock
+        .comment_draft
+        .as_ref()
+        .filter(|draft| draft.path == file.path)
+        .and_then(|draft| {
+            let start: u64 = draft.start.text.trim().parse().ok()?;
+            let end: u64 = draft.end.text.trim().parse().ok()?;
+            Some(picked_rows(&rows, draft.side, start, end))
+        })
+        .unwrap_or_else(|| vec![false; rows.len()]);
     let ink_of = |kind: FindLineKind| match kind {
         FindLineKind::Add => add_ink,
         FindLineKind::Del => del_ink,
@@ -9808,7 +9970,19 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On,
                     }
                     budget -= 1;
                     let cell = |side_at: Option<usize>, side: Side| {
-                        let cell = row().grow(1.0).shrink().items_center();
+                        let is_picked = side_at.is_some_and(|at| picked[start + at]);
+                        let cell = row().grow(1.0).shrink().items_center().border_sides(
+                            if side == Side::Old {
+                                [0.0, 0.0, 0.0, 3.0]
+                            } else {
+                                [0.0; 4]
+                            },
+                            if is_picked {
+                                t.accent()
+                            } else {
+                                Color::TRANSPARENT
+                            },
+                        );
                         let Some(side_at) = side_at else {
                             return cell.child(el().size(0.0, 19.8));
                         };
@@ -9834,7 +10008,9 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On,
                         ))
                         .role("button")
                         .label(format!("Comment on line {line_no} in {}", file.path))
-                        .fill(if find_lit(text, &needle) {
+                        .fill(if is_picked {
+                            t.accent().alpha(0.32)
+                        } else if find_lit(text, &needle) {
                             elevated_secondary(t)
                         } else {
                             bg_of(*kind)
@@ -9851,8 +10027,12 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On,
                                 }
                                 .map_or_else(String::new, |no| no.to_string()),
                                 11.0,
-                                400.0,
-                                t.dim(0.40),
+                                if is_picked { 600.0 } else { 400.0 },
+                                if is_picked {
+                                    t.accent_fg()
+                                } else {
+                                    t.dim(0.40)
+                                },
                             )
                             .w(36.0)
                             .pr(6.0),
@@ -9891,6 +10071,13 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On,
                     (None, None) => (Side::New, 0),
                 };
                 let click_path = file.path.clone();
+                let is_picked = picked[at];
+                let gutter = if is_picked {
+                    t.accent_fg()
+                } else {
+                    t.dim(0.40)
+                };
+                let gutter_weight = if is_picked { 600.0 } else { 400.0 };
                 body = body.child(
                     row()
                         .key(format!(
@@ -9902,7 +10089,19 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On,
                         .role("button")
                         .label(format!("Comment on line {line_no} in {}", file.path))
                         .items_center()
-                        .fill(bg_of(*kind))
+                        .border_sides(
+                            [0.0, 0.0, 0.0, 3.0],
+                            if is_picked {
+                                t.accent()
+                            } else {
+                                Color::TRANSPARENT
+                            },
+                        )
+                        .fill(if is_picked {
+                            t.accent().alpha(0.32)
+                        } else {
+                            bg_of(*kind)
+                        })
                         .hover(t.wash(0.05))
                         .on_press(move |s: &mut State| {
                             s.dock.pick_diff_line(&click_path, side, line_no)
@@ -9911,8 +10110,8 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On,
                             label(
                                 &old_no.map_or_else(String::new, |no| no.to_string()),
                                 11.0,
-                                400.0,
-                                t.dim(0.40),
+                                gutter_weight,
+                                gutter,
                             )
                             .w(36.0)
                             .pr(6.0),
@@ -9921,8 +10120,8 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On,
                             label(
                                 &new_no.map_or_else(String::new, |no| no.to_string()),
                                 11.0,
-                                400.0,
-                                t.dim(0.40),
+                                gutter_weight,
+                                gutter,
                             )
                             .w(36.0)
                             .pr(6.0),
@@ -16183,7 +16382,13 @@ mod tests {
         let _ = dock.take_pending();
         assert_eq!(dock.hunk_verb(), Some(FileVerb::Stage));
         let fragment = crate::dock_rpc::hunk_patch(COMMENT_PATCH, 0).expect("fragment");
-        dock.act_on_hunk(FileVerb::Stage, "src/a.ts".into(), fragment.clone(), 0);
+        dock.act_on_hunk(
+            FileVerb::Stage,
+            "src/a.ts".into(),
+            fragment.clone(),
+            "hunk 1".into(),
+            false,
+        );
         assert_eq!(
             dock.take_pending(),
             vec![DockFetch::GitHunk {
@@ -16191,11 +16396,18 @@ mod tests {
                 verb: FileVerb::Stage,
                 path: "src/a.ts".into(),
                 patch: fragment.clone(),
-                index: 0,
+                what: "hunk 1".into(),
+                line_pick: false,
             }]
         );
         // Second hunk while one runs: nothing queued.
-        dock.act_on_hunk(FileVerb::Stage, "src/a.ts".into(), fragment, 0);
+        dock.act_on_hunk(
+            FileVerb::Stage,
+            "src/a.ts".into(),
+            fragment,
+            "hunk 1".into(),
+            false,
+        );
         assert!(dock.take_pending().is_empty());
         dock.apply(
             &DockFetch::GitHunk {
@@ -16203,7 +16415,8 @@ mod tests {
                 verb: FileVerb::Stage,
                 path: "src/a.ts".into(),
                 patch: String::new(),
-                index: 0,
+                what: "hunk 1".into(),
+                line_pick: false,
             },
             Ok(DockData::Notice("Staged hunk 1 in src/a.ts".into())),
         );
@@ -16214,6 +16427,73 @@ mod tests {
         assert_eq!(dock.hunk_verb(), Some(FileVerb::Unstage));
         dock.pick_source(Source::Branch);
         assert_eq!(dock.hunk_verb(), None);
+    }
+
+    #[test]
+    fn picked_lines_row_gates_on_staging_pick() {
+        // v1 line staging (#109): the row mounts only
+        // where staging applies to a stageable file with
+        // an unfiltered, untruncated patch and a pick on
+        // that file; the fragment queues through the same
+        // GitHunk write as a whole hunk.
+        let mut dock = live_dock();
+        dock.choose(Tab::Diff);
+        dock.pick_source(Source::Uncommitted);
+        let _ = dock.take_pending();
+        let file = ChangeRow {
+            path: "src/a.ts".into(),
+            old_path: None,
+            additions: 1,
+            deletions: 1,
+            generated: false,
+            binary: false,
+            status: "modified".into(),
+            repo: None,
+        };
+        let t = Tokens::of(crate::Mode::Light);
+        // No pick yet: no row.
+        assert!(picked_lines_row(&dock, &file, COMMENT_PATCH, Truncated::No, t).is_none());
+        dock.pick_diff_line("src/a.ts", Side::New, 2);
+        assert!(picked_lines_row(&dock, &file, COMMENT_PATCH, Truncated::No, t).is_some());
+        // Truncated / whitespace-filtered patches refuse.
+        assert!(picked_lines_row(&dock, &file, COMMENT_PATCH, Truncated::Yes, t).is_none());
+        dock.diff_settings.hide_whitespace = true;
+        assert!(picked_lines_row(&dock, &file, COMMENT_PATCH, Truncated::No, t).is_none());
+        dock.diff_settings.hide_whitespace = false;
+        // A non-staging source drops the row whole.
+        dock.pick_source(Source::Branch);
+        assert!(picked_lines_row(&dock, &file, COMMENT_PATCH, Truncated::No, t).is_none());
+        dock.pick_source(Source::Uncommitted);
+        let _ = dock.take_pending();
+        // The picked fragment queues as one GitHunk write
+        // and a busy second press queues nothing.
+        let range = crate::dock_rpc::line_range_patch(COMMENT_PATCH, Side::New, 2, 2)
+            .expect("picked addition");
+        assert!(dock.act_on_hunk(
+            FileVerb::Stage,
+            "src/a.ts".into(),
+            range.patch.clone(),
+            "1 changed line".into(),
+            true,
+        ));
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::GitHunk {
+                thread_id: "t1".into(),
+                verb: FileVerb::Stage,
+                path: "src/a.ts".into(),
+                patch: range.patch,
+                what: "1 changed line".into(),
+                line_pick: true,
+            }]
+        );
+        assert!(!dock.act_on_hunk(
+            FileVerb::Stage,
+            "src/a.ts".into(),
+            String::new(),
+            "hunk 1".into(),
+            false
+        ));
     }
 
     #[test]
