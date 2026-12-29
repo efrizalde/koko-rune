@@ -535,6 +535,17 @@ pub struct UsageRow {
     pub partial_turns: u64,
 }
 
+impl UsageRow {
+    /// Token total (v1 `amount(row, 'tokens')` at
+    /// fcd3d08): input (incl. cache writes) + output +
+    /// cache reads.
+    pub fn total_tokens(&self) -> u64 {
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cached)
+    }
+}
+
 /// Parsed `usage.summary` result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageSummary {
@@ -593,7 +604,8 @@ pub fn parse_usage(value: &Value) -> Option<UsageSummary> {
     })
 }
 
-/// Compact token count (v1 `tokens`): 950, 12.4K, 3.1M.
+/// Compact token count (v1 `tokens`): 950, 12.4K, 3.1M,
+/// 1.00B from 999.95M up (never rounds to 1000M).
 pub fn format_tokens(n: u64) -> String {
     #[expect(clippy::cast_precision_loss, reason = "display rounding only")]
     let f = n as f64;
@@ -601,6 +613,8 @@ pub fn format_tokens(n: u64) -> String {
         n.to_string()
     } else if n < 1_000_000 {
         format!("{:.1}K", f / 1000.0).replace(".0K", "K")
+    } else if n >= 999_950_000 {
+        format!("{:.2}B", f / 1_000_000_000.0)
     } else {
         format!("{:.1}M", f / 1_000_000.0).replace(".0M", "M")
     }
@@ -753,11 +767,11 @@ pub const USAGE_METRICS: [(&str, &str); 3] =
     [("cost", "Cost"), ("tokens", "Tokens"), ("turns", "Turns")];
 
 /// Row amount for a metric (v1 `amount`); tokens =
-/// input (incl. cache writes) + output.
+/// input (incl. cache writes) + output + cache reads.
 #[expect(clippy::cast_precision_loss, reason = "chart display scale")]
 pub fn usage_amount(row: &UsageRow, metric: usize) -> f64 {
     match metric {
-        1 => (row.input + row.output) as f64,
+        1 => row.total_tokens() as f64,
         2 => row.turns as f64,
         _ => row.cost_usd,
     }
@@ -1034,7 +1048,8 @@ pub struct HourCell {
     pub hour: usize,
     /// Turns in the cell.
     pub turns: u64,
-    /// Input + output tokens reported.
+    /// Total tokens incl. cache reads/writes (v1
+    /// `HourCell.tokens` at fcd3d08).
     pub tokens: u64,
     /// Turns with no usage measurement.
     pub unmeasured: u64,
@@ -1103,7 +1118,7 @@ pub fn hour_grid(rows: &[UsageRow], week_start_days: i64) -> HourGrid {
             let row = rows.iter().find(|r| r.key == key).cloned();
             let turns = row.as_ref().map_or(0, |r| r.turns);
             let unmeasured = row.as_ref().map_or(0, |r| r.unmeasured_turns.min(r.turns));
-            let tokens = row.as_ref().map_or(0, |r| r.input + r.output);
+            let tokens = row.as_ref().map_or(0, UsageRow::total_tokens);
             max_tokens = max_tokens.max(tokens);
             if let Some(total) = totals.get_mut(hour) {
                 *total += turns;
@@ -1286,7 +1301,8 @@ pub struct DayCell {
     pub day: String,
     /// Turns that day.
     pub turns: u64,
-    /// Input + output tokens of turns that reported.
+    /// Total tokens incl. cache reads/writes of
+    /// turns that reported usage.
     pub tokens: u64,
     /// Turns with no usage reported.
     pub unmeasured: u64,
@@ -1339,7 +1355,7 @@ pub fn token_calendar(
             continue;
         }
         let day = row.key.get(..10).unwrap_or_default().to_owned();
-        let tokens = row.input + row.output;
+        let tokens = row.total_tokens();
         let unmeasured = row.unmeasured_turns.min(row.turns);
         if let Some(entry) = by_day.iter_mut().find(|(d, ..)| *d == day) {
             entry.1 += row.turns;
@@ -6265,6 +6281,12 @@ pub struct Features {
     /// true = By day calendar (v1 `usage.activity-view`;
     /// persistence owed).
     pub usage_activity_days: bool,
+    /// One-shot: reveal the Most active section on the
+    /// next poll. Only the seeded usage-profile scene
+    /// sets it — the v1 v052 ref frame is scrolled to
+    /// Most active, while a real Usage open stays at
+    /// the page top like v1.
+    pub usage_profile_reveal: bool,
     /// Profile project breakdown; `None` = not loaded.
     pub usage_profile_projects: Option<Vec<UsageRow>>,
     /// Profile model breakdown (also feeds Top agent).
@@ -6477,6 +6499,7 @@ impl Default for Features {
             usage_hours_requested: None,
             usage_hours_hover: None,
             usage_activity_days: false,
+            usage_profile_reveal: false,
             usage_profile_projects: None,
             usage_profile_models: None,
             usage_profile_days: None,
@@ -10097,11 +10120,20 @@ mod tests {
         .expect("parses");
         assert_eq!(summary.rows[0].input, 2000);
         assert_eq!(summary.rows[0].cached, 2000);
+        // Cache reads count in the token total (v1
+        // fcd3d08): 2000 in + 950 out + 2000 cached.
+        assert_eq!(summary.rows[0].total_tokens(), 4950);
+        assert_eq!(usage_amount(&summary.rows[0], 1), 4950.0);
         assert_eq!(summary.unreadable_turns, 2);
         assert_eq!(parse_usage(&json!({})), None);
         assert_eq!(format_tokens(950), "950");
         assert_eq!(format_tokens(12_400), "12.4K");
         assert_eq!(format_tokens(3_000_000), "3M");
+        // v1 activity.test.ts billions cases.
+        assert_eq!(format_tokens(280_600_000), "280.6M");
+        assert_eq!(format_tokens(999_950_000), "1.00B");
+        assert_eq!(format_tokens(1_000_000_000), "1.00B");
+        assert_eq!(format_tokens(2_543_100_000), "2.54B");
         assert_eq!(format_usd(3.456), "$3.46");
         assert_eq!(format_usd(123.4), "$123");
     }
