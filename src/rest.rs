@@ -9078,6 +9078,62 @@ fn kb_record(s: &mut State, ev: &KeyEvent) -> bool {
 /// a custom binding is the explicit override (v1
 /// `terminalOwns`). Copy yields to a terminal
 /// selection the same way.
+/// Notes-tab chords (v1 `nav/keys.ts` routing to
+/// `notes/store.ts` when `notesTabsInView`):
+/// Ctrl+Tab/Ctrl+Shift+Tab cycle gallery + note
+/// tabs, mod+1..9 number (1 gallery, 9 last),
+/// mod+W closes the active note tab, and the
+/// rebindable Reopen tab chord reopens a closed
+/// note tab instead of a pane. Consumed only when
+/// a tab actually moves/closes (reopen is owned
+/// here so it never falls through to pane reopen).
+fn notes_key(s: &mut State, ev: &KeyEvent) -> bool {
+    if !s.dock.notes_in_view()
+        || s.settings.open
+        || s.settings.schedules_open
+        || s.rest.palette_open
+        || s.rest.dialog.is_some()
+        || s.rest.term_focused
+    {
+        return false;
+    }
+    if ev.key == Key::Tab && ev.mods.ctrl && !ev.mods.alt {
+        return s.dock.cycle_note_tabs(if ev.mods.shift { -1 } else { 1 });
+    }
+    if s.settings
+        .keybindings
+        .command_for(ev)
+        .is_some_and(|command| command.id == "reopen-tab")
+    {
+        s.dock.reopen_note_tab();
+        return true;
+    }
+    // mod is Cmd on macOS, Ctrl elsewhere; Alt/Shift
+    // chords are other commands (spaces, close pane).
+    let primary = if crate::keybindings::is_mac() {
+        ev.mods.cmd && !ev.mods.ctrl
+    } else {
+        ev.mods.ctrl
+    };
+    if !primary || ev.mods.alt || ev.mods.shift {
+        return false;
+    }
+    if ev.is_command('w') {
+        return s.dock.close_active_note_tab();
+    }
+    let digit = match &ev.key {
+        Key::Command(c) => c.to_digit(10),
+        Key::Text(text) if text.chars().count() == 1 => {
+            text.chars().next().and_then(|c| c.to_digit(10))
+        }
+        _ => None,
+    };
+    match digit {
+        Some(n @ 1..=9) => s.dock.number_note_tab(n),
+        _ => false,
+    }
+}
+
 fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     let Some(command) = s.settings.keybindings.command_for(ev) else {
         return false;
@@ -9599,6 +9655,9 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     // page keeps its own Cmd+N quick-add over the
     // new-chat chord.
     if tasks_key(s, ev) {
+        return true;
+    }
+    if notes_key(s, ev) {
         return true;
     }
     // Rebindable long tail (src/keybindings.rs):
@@ -18941,9 +19000,22 @@ pub(crate) fn flat_thread_index(s: &State, thread_id: &str) -> Option<usize> {
 /// seeded row, the index is the identity.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SidebarMenuKind {
-    Thread { idx: usize, id: String },
-    Project { pi: usize, id: String },
-    Space { id: String },
+    Thread {
+        idx: usize,
+        id: String,
+    },
+    Project {
+        pi: usize,
+        id: String,
+    },
+    Space {
+        id: String,
+    },
+    /// Notes title-bar tab; `None` is the pinned
+    /// gallery (v1 EditorBar tab context menu).
+    NoteTab {
+        id: Option<String>,
+    },
 }
 
 /// Open sidebar context menu at a window point.
@@ -19142,6 +19214,25 @@ pub fn open_project_menu(s: &mut State, pi: usize, x: f32, y: f32) {
     let id = p.id.clone();
     s.rest.sidebar_menu = Some(SidebarMenu {
         kind: SidebarMenuKind::Project { pi, id },
+        x,
+        y,
+        active: None,
+    });
+}
+
+/// Raise the notes-tab context menu (v1 EditorBar
+/// right-click: Close tab / others / to the right /
+/// all; the pinned gallery offers others/all only).
+pub fn open_note_tab_menu(s: &mut State, id: Option<&str>, x: f32, y: f32) {
+    if let Some(id) = id
+        && !s.dock.note_tabs().tabs().iter().any(|tab| tab == id)
+    {
+        return;
+    }
+    s.rest.sidebar_menu = Some(SidebarMenu {
+        kind: SidebarMenuKind::NoteTab {
+            id: id.map(str::to_owned),
+        },
         x,
         y,
         active: None,
@@ -19353,6 +19444,35 @@ fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
                     )
                 });
             }
+            rows
+        }
+        SidebarMenuKind::NoteTab { id } => {
+            let tabs = s.dock.note_tabs().tabs();
+            let at = id
+                .as_ref()
+                .and_then(|id| tabs.iter().position(|tab| tab == id));
+            if id.is_some() && at.is_none() {
+                return Vec::new();
+            }
+            let mut rows = Vec::new();
+            if id.is_some() {
+                rows.push(menu_row("note-tab-menu-close", "Close tab", &X));
+            }
+            rows.push(SidebarMenuRow {
+                enabled: tabs.len() > usize::from(id.is_some()),
+                ..menu_row("note-tab-menu-others", "Close other tabs", &X)
+            });
+            if let Some(at) = at {
+                rows.push(SidebarMenuRow {
+                    enabled: at + 1 < tabs.len(),
+                    ..menu_row("note-tab-menu-right", "Close tabs to the right", &X)
+                });
+            }
+            rows.push(SidebarMenuRow {
+                enabled: !tabs.is_empty(),
+                separator_before: id.is_some(),
+                ..menu_row("note-tab-menu-all", "Close all tabs", &X)
+            });
             rows
         }
     }
@@ -19744,6 +19864,25 @@ fn pick_sidebar_menu(s: &mut State, tx: &mut rune::Tx, at: usize) {
             "space-menu-delete" => {
                 s.rest.dialog_error = None;
                 s.rest.dialog = Some(Dialog::DeleteSpace { space_id: id });
+            }
+            _ => {}
+        },
+        SidebarMenuKind::NoteTab { id } => match key {
+            "note-tab-menu-close" => {
+                if let Some(id) = &id {
+                    s.dock.close_note_tab(id);
+                }
+            }
+            "note-tab-menu-others" => {
+                s.dock.close_other_note_tabs(id.as_deref());
+            }
+            "note-tab-menu-right" => {
+                if let Some(id) = &id {
+                    s.dock.close_right_note_tabs(id);
+                }
+            }
+            "note-tab-menu-all" => {
+                s.dock.close_all_note_tabs();
             }
             _ => {}
         },
@@ -21427,6 +21566,76 @@ mod tests {
             mods: Mods::default(),
         };
         assert!(!key(&mut s, &plain, &mut tx));
+    }
+
+    #[test]
+    fn notes_tab_chords_route_only_in_view() {
+        use rune::Mods;
+        let mut s = State::default();
+        let mut tx = rune::Tx::default();
+        // Notes pane in view with two open note tabs.
+        s.dock.open_note("n1", "One");
+        s.dock.open_note("n2", "Two");
+        assert!(s.dock.notes_in_view());
+        let primary = |key: Key, shift: bool| KeyEvent {
+            key,
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                shift,
+                ..Mods::default()
+            },
+        };
+        // mod+1 gallery, mod+9 last note, Ctrl+Tab cycle.
+        assert!(key(&mut s, &primary(Key::Command('1'), false), &mut tx));
+        assert_eq!(s.dock.note_tabs().active(), None);
+        assert!(key(&mut s, &primary(Key::Command('9'), false), &mut tx));
+        assert_eq!(s.dock.note_tabs().active(), Some("n2"));
+        assert!(key(&mut s, &primary(Key::Tab, false), &mut tx));
+        assert_eq!(s.dock.note_tabs().active(), None, "cycle wraps");
+        assert!(key(&mut s, &primary(Key::Tab, true), &mut tx));
+        assert_eq!(s.dock.note_tabs().active(), Some("n2"));
+        // mod+W closes the active note tab only.
+        assert!(key(&mut s, &primary(Key::Command('w'), false), &mut tx));
+        assert_eq!(s.dock.note_tabs().tabs(), ["n1"]);
+        // Palette open: chords belong to the palette.
+        s.rest.palette_open = true;
+        assert!(!notes_key(&mut s, &primary(Key::Command('1'), false)));
+        s.rest.palette_open = false;
+        // Dock closed: not in view, nothing consumed.
+        s.dock.open = false;
+        assert!(!notes_key(&mut s, &primary(Key::Command('w'), false)));
+        assert_eq!(s.dock.note_tabs().tabs(), ["n1"]);
+        // Tab context menu: close others from the
+        // gallery, then all from the last note tab.
+        s.dock.open = true;
+        s.dock.open_note("n2", "Two");
+        s.dock.open_note("n3", "Three");
+        open_note_tab_menu(&mut s, Some("n2"), 40.0, 40.0);
+        let labels: Vec<&str> = sidebar_menu_rows(&s)
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Close tab",
+                "Close other tabs",
+                "Close tabs to the right",
+                "Close all tabs"
+            ]
+        );
+        pick_sidebar_menu(&mut s, &mut tx, 2);
+        assert_eq!(s.dock.note_tabs().tabs(), ["n1", "n2"], "right closed");
+        open_note_tab_menu(&mut s, None, 40.0, 40.0);
+        let labels: Vec<&str> = sidebar_menu_rows(&s)
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect();
+        assert_eq!(labels, ["Close other tabs", "Close all tabs"]);
+        pick_sidebar_menu(&mut s, &mut tx, 1);
+        assert!(s.dock.note_tabs().tabs().is_empty());
+        assert_eq!(s.dock.note_tabs().active(), None);
     }
 
     #[test]
