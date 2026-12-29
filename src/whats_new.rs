@@ -66,7 +66,7 @@ static CHEVRON: Icon = glyph(
 pub(crate) const SEEN_KEY: &str = "koko.whatsNew.seenVersion";
 /// The running release (v1 `desktopVersion`): rune
 /// tracks the v1 release it ports; bump with the pin.
-pub(crate) const APP_VERSION: &str = "0.5.2";
+pub(crate) const APP_VERSION: &str = "0.5.3";
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ReleaseLink {
@@ -820,27 +820,29 @@ mod tests {
     }
 
     #[test]
-    fn bundled_history_is_clone_release_first() {
+    fn bundled_history_is_latest_release_first() {
         let h = history();
         assert_eq!(h.first().map(|e| e.version.as_str()), Some(APP_VERSION));
         let first = &h[0];
         assert!(
             first
                 .summary
-                .starts_with("Clone a repository straight into a new project")
+                .starts_with("Keyboard chords for Close tab")
         );
         assert_eq!(
             eyebrow(first),
-            "What\u{2019}s new \u{b7} v0.5.2 \u{b7} Dec 27, 2026"
+            "What\u{2019}s new \u{b7} v0.5.3 \u{b7} Dec 28, 2026"
         );
-        // 0.5.1 stays in history, second; an upgrade
-        // from it shows the 0.5.2 notes exactly once.
-        assert_eq!(h.get(1).map(|e| e.version.as_str()), Some("0.5.1"));
-        assert!(h[1].summary.starts_with("Pals can take a message"));
-        let prefs = serde_json::json!({ SEEN_KEY: "0.5.1" });
+        // 0.5.2 stays in history, second; an upgrade
+        // from it shows the 0.5.3 notes exactly once.
+        assert_eq!(h.get(1).map(|e| e.version.as_str()), Some("0.5.2"));
+        assert!(h[1]
+            .summary
+            .starts_with("Clone a repository straight into a new project"));
+        let prefs = serde_json::json!({ SEEN_KEY: "0.5.2" });
         assert!(matches!(
             decide(APP_VERSION, Some(&prefs), h),
-            Decision::Show(entry) if entry.version == "0.5.2"
+            Decision::Show(entry) if entry.version == "0.5.3"
         ));
         assert_eq!(format_release_date("2026-01-05"), "Jan 5, 2026");
         assert_eq!(format_release_date("junk"), "junk");
