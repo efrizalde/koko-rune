@@ -8549,6 +8549,7 @@ fn seed_machines_footer(s: &mut State) {
         version: None,
         update: None,
         update_progress: false,
+        online_ratio_7d: None,
     };
     s.rest.machines = vec![
         machine("m-self", "This computer", "Online", true, false),
@@ -20080,6 +20081,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     providers: None,
                     accounts: Vec::new(),
                     accounts_read: false,
+                    online_ratio_7d: m.online_ratio_7d,
                 })
                 .collect()
         } else {
@@ -20087,7 +20089,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         };
         let same = s.features.account_machines.len() == rows.len()
             && s.features.account_machines.iter().zip(&rows).all(|(a, b)| {
-                a.id == b.id && a.name == b.name && a.local == b.local && a.online == b.online
+                a.id == b.id
+                    && a.name == b.name
+                    && a.local == b.local
+                    && a.online == b.online
+                    && a.online_ratio_7d == b.online_ratio_7d
             });
         if !same && !rows.is_empty() {
             // Account reads survive a rename/online flip:
@@ -25683,6 +25689,7 @@ mod tests {
             version: None,
             update: None,
             update_progress: false,
+            online_ratio_7d: None,
         };
         s.rest.machines = vec![machine("m-self", true), machine("m-studio", false)];
         let project = |id: &str, root: &str| daemon::ProjectRow {
@@ -25807,6 +25814,7 @@ mod tests {
             version: None,
             update: None,
             update_progress: false,
+            online_ratio_7d: None,
         };
         s.rest.machines = vec![machine("m-self", true), machine("m-studio", false)];
         let project = |id: &str, root: &str| daemon::ProjectRow {
@@ -25918,6 +25926,7 @@ mod tests {
             version: None,
             update: None,
             update_progress: false,
+            online_ratio_7d: None,
         };
         let paints = |online: bool, shown: projects::View| {
             let mut state = State {

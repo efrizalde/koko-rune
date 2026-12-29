@@ -3712,6 +3712,13 @@ pub const ACCOUNTS_SHARED_FEATURE: &str = "accounts.shared.v1";
 pub const ACCOUNTS_WRITE_FEATURE: &str = "accounts.write.v1";
 /// Feature: authorize-only redirect handoff.
 pub const LOGIN_HANDOFF_FEATURE: &str = "accounts.login.handoff.v1";
+/// Sign-in sharing (v1 `LOGIN_SHARING_FEATURE`): the
+/// daemon can lend one machine's sign-ins to the others.
+pub const LOGIN_SHARING_FEATURE: &str = "login.broker.v1";
+/// Per-agent lenders (v1 `LOGIN_BROKER_PER_KIND_FEATURE`):
+/// `login.broker.status` carries `lenders_by_kind` and
+/// `login.broker.set` takes `provider`.
+pub const LOGIN_BROKER_PER_KIND_FEATURE: &str = "login.broker.per_kind.v1";
 /// Feature: named Antigravity accounts.
 pub const ANTIGRAVITY_ACCOUNTS_FEATURE: &str = "antigravity.accounts.v1";
 
@@ -3744,6 +3751,9 @@ pub struct SheetMachine {
     /// An account list has landed (empty then means
     /// none, not unread; offers never guess).
     pub accounts_read: bool,
+    /// Reachable share of the last week (v1
+    /// `MachineCard.online_ratio_7d`), lender fallback.
+    pub online_ratio_7d: Option<f64>,
 }
 
 impl SheetMachine {
@@ -3765,6 +3775,7 @@ impl SheetMachine {
             providers: None,
             accounts: Vec::new(),
             accounts_read: false,
+            online_ratio_7d: None,
         }
     }
 }
@@ -3971,7 +3982,14 @@ pub struct AccountOffer {
 }
 
 /// Agents an offer can set up (v1 `OFFER_KINDS`).
-pub const OFFER_KINDS: [&str; 4] = ["claude-code", "codex", "cursor", "antigravity"];
+pub const OFFER_KINDS: [&str; 6] = [
+    "claude-code",
+    "codex",
+    "cursor",
+    "antigravity",
+    "grok-build",
+    "muse",
+];
 
 /// Setup offers from per-machine account reads: an
 /// account signed in on one machine and missing (no
@@ -5580,6 +5598,23 @@ pub enum Call {
         /// Lender account, or `None` to stop.
         broker_account: Option<String>,
     },
+    /// `login.broker.status {}` on this computer's
+    /// daemon (v1 sharing read, Accounts entry).
+    BrokerStatus,
+    /// `login.broker.set {machine_id, sign_out_old:
+    /// false, provider?}`: choose the sharing machine,
+    /// or clear it with `None` (v1 `setSharing`).
+    BrokerSet {
+        /// Lending machine; `None` stops sharing.
+        machine_id: Option<String>,
+        /// Agent kind, per-kind daemons only.
+        provider: Option<String>,
+        /// Lender name for the settle announcement.
+        name: String,
+        /// Last leg of a multi-call clear: announce and
+        /// re-read only when it settles.
+        last: bool,
+    },
     /// `providers.accounts.login.handoff {machine_id,
     /// login_id}` on this computer's daemon: catch the
     /// redirect for another machine's sign-in.
@@ -5907,6 +5942,23 @@ impl Call {
                     "broker_account": broker_account,
                 }),
             ),
+            Self::BrokerStatus => ("login.broker.status", json!({})),
+            Self::BrokerSet {
+                machine_id,
+                provider,
+                ..
+            } => {
+                let mut body = json!({
+                    "machine_id": machine_id,
+                    "sign_out_old": false,
+                });
+                if let Some(provider) = provider
+                    && let Some(obj) = body.as_object_mut()
+                {
+                    obj.insert("provider".into(), json!(provider));
+                }
+                ("login.broker.set", body)
+            }
             Self::Handoff {
                 machine_id,
                 login_id,
@@ -6321,6 +6373,17 @@ pub struct Features {
     pub account_machines: Vec<SheetMachine>,
     /// This computer's daemon features, synced by poll.
     pub local_features: Vec<String>,
+    /// Last `login.broker.status` read (v1 sharing /
+    /// lenders / options); `None` until one lands, and
+    /// a failed read keeps the last good one.
+    pub broker: Option<crate::machines_rpc::BrokerStatus>,
+    /// A `login.broker.set` is in flight.
+    pub broker_busy: bool,
+    /// Stop-sharing confirm pending: outer `Some` =
+    /// asking, inner = the agent kind (`None` = all).
+    pub sharing_stop_confirm: Option<Option<String>>,
+    /// Sharing refusal words, painted on the section.
+    pub sharing_error: Option<String>,
     /// Embedded login terminal session (sheet-owned).
     pub login_term: Option<crate::terminal::Session>,
     /// Machine the login terminal runs on.
@@ -6450,6 +6513,10 @@ impl Default for Features {
             open_url_pending: None,
             account_machines: Vec::new(),
             local_features: Vec::new(),
+            broker: None,
+            broker_busy: false,
+            sharing_stop_confirm: None,
+            sharing_error: None,
             login_term: None,
             login_term_machine: None,
             login_term_outbox: Vec::new(),
@@ -7266,6 +7333,72 @@ impl Features {
         for machine in targets {
             self.outbox.push(Call::AccountList { machine });
         }
+        if self
+            .local_features
+            .iter()
+            .any(|f| f == LOGIN_SHARING_FEATURE)
+        {
+            self.outbox.push(Call::BrokerStatus);
+        }
+    }
+    /// Lend sign-ins from `machine_id`, or stop with
+    /// `None` (v1 `shareSignIns` / `setSharing`): for
+    /// every agent, or only `provider`'s. Neither signs
+    /// the previous lender out of its own accounts
+    /// (`sign_out_old: false`). Clearing one agent while
+    /// a network-wide lender exists pins every other
+    /// agent to its current lender, clears that default,
+    /// then clears this agent's own — the daemon reads a
+    /// cleared agent as "follow the network-wide lender"
+    /// (v1 adapter). Busy refuses a second choice.
+    pub fn share_sign_ins(
+        &mut self,
+        machine_id: Option<String>,
+        name: String,
+        provider: Option<String>,
+    ) {
+        if self.broker_busy {
+            return;
+        }
+        self.sharing_error = None;
+        self.sharing_stop_confirm = None;
+        let mut legs: Vec<(Option<String>, Option<String>)> = Vec::new();
+        if machine_id.is_none()
+            && let Some(kind) = &provider
+            && let Some(broker) = &self.broker
+            && broker.sharing.is_some()
+        {
+            for other in LENDABLE_KINDS {
+                if other != kind
+                    && let Some(lender) = broker.lender_of(other)
+                {
+                    legs.push((Some(lender.machine_id.clone()), Some(other.to_owned())));
+                }
+            }
+            legs.push((None, None));
+        }
+        legs.push((machine_id, provider));
+        self.broker_busy = true;
+        let last = legs.len() - 1;
+        for (index, (machine_id, provider)) in legs.into_iter().enumerate() {
+            self.outbox.push(Call::BrokerSet {
+                machine_id,
+                provider,
+                name: name.clone(),
+                last: index == last,
+            });
+        }
+    }
+
+    /// "Each machine signs in" chosen while a lender is
+    /// set: v1 asks first (stop-sharing confirm).
+    pub fn request_stop_sharing(&mut self, provider: Option<String>) {
+        self.sharing_stop_confirm = Some(provider);
+    }
+
+    /// Stop-sharing confirm dismissed; sharing stands.
+    pub fn cancel_stop_sharing(&mut self) {
+        self.sharing_stop_confirm = None;
     }
 
     /// Opens the queue directly (v1 `signIn(items)`:
@@ -9053,6 +9186,88 @@ impl Features {
                         ));
                     }
                 }
+                None
+            }
+            (Call::BrokerStatus, Ok(value)) => {
+                let members: Vec<(String, String, Option<f64>)> = self
+                    .account_machines
+                    .iter()
+                    .map(|m| (m.id.clone(), m.name.clone(), m.online_ratio_7d))
+                    .collect();
+                self.broker = Some(crate::machines_rpc::parse_broker_status(&value, &members));
+                None
+            }
+            (Call::BrokerStatus, Err(_)) => {
+                // A failed read keeps the last good sharing
+                // (v1 store #786); never flash nobody.
+                None
+            }
+            (
+                Call::BrokerSet {
+                    machine_id,
+                    provider,
+                    name,
+                    last,
+                },
+                Ok(_),
+            ) => {
+                if !last {
+                    return None;
+                }
+                self.broker_busy = false;
+                // v1 shareSignIns: refresh accounts, then
+                // say who lends now.
+                self.read_account_offers();
+                let agent = provider.as_deref().map(provider_name);
+                let words = match (agent, machine_id) {
+                    (Some(agent), Some(_)) => {
+                        format!("Your machines use {name}\u{2019}s {agent} sign-ins")
+                    }
+                    (Some(agent), None) => {
+                        format!("Each machine signs in to {agent} itself")
+                    }
+                    (None, Some(_)) => {
+                        format!("Your machines can use {name}\u{2019}s sign-ins")
+                    }
+                    (None, None) => {
+                        format!("{name} stopped sharing its sign-ins")
+                    }
+                };
+                Some(crate::notify::Announce::plain(words))
+            }
+            (
+                Call::BrokerSet {
+                    machine_id,
+                    provider,
+                    name,
+                    ..
+                },
+                Err(reason),
+            ) => {
+                self.broker_busy = false;
+                // Refusal named on the section, never a
+                // faked lender (v1 toastProblem action).
+                let agent = provider.as_deref().map(provider_name);
+                let action = match (agent, machine_id) {
+                    (Some(agent), Some(_)) => {
+                        format!("share {name}\u{2019}s {agent} sign-ins")
+                    }
+                    (Some(agent), None) => {
+                        format!("stop sharing {agent} sign-ins")
+                    }
+                    (None, Some(_)) => {
+                        format!("share {name}\u{2019}s sign-ins")
+                    }
+                    (None, None) => {
+                        format!("stop sharing {name}\u{2019}s sign-ins")
+                    }
+                };
+                self.sharing_error = Some(format!("Couldn\u{2019}t {action}. {reason}"));
+                // Later legs of a multi-call clear must not
+                // run past a refusal (v1 awaits each).
+                self.outbox
+                    .retain(|call| !matches!(call, Call::BrokerSet { .. }));
+                self.outbox.push(Call::BrokerStatus);
                 None
             }
             (Call::MachineInfo { machine }, Ok(value)) => {
@@ -11641,6 +11856,7 @@ mod tests {
             ]),
             accounts: Vec::new(),
             accounts_read: false,
+            online_ratio_7d: None,
         }
     }
 
@@ -11709,6 +11925,85 @@ mod tests {
         let offers = account_offers(&[here, there]);
         assert_eq!(offers[0].items.len(), 1);
         assert_eq!(offers[0].items[0].kind, "claude-code");
+    }
+
+    #[test]
+    fn share_sign_ins_legs_and_refusal() {
+        let prefs = NotifyPrefs::default();
+        let mut f = Features::default();
+        // Choose a lender for every agent: one set call,
+        // sign_out_old false, no provider.
+        f.share_sign_ins(Some("m-here".into()), "Here".into(), None);
+        assert!(f.broker_busy);
+        assert_eq!(f.outbox.len(), 1);
+        let (method, params) = f.outbox[0].rpc();
+        assert_eq!(method, "login.broker.set");
+        assert_eq!(params["machine_id"], "m-here");
+        assert_eq!(params["sign_out_old"], false);
+        assert!(params.get("provider").is_none());
+        // Busy refuses a second choice.
+        f.share_sign_ins(Some("m-there".into()), "There".into(), None);
+        assert_eq!(f.outbox.len(), 1);
+        let call = f.outbox.remove(0);
+        let note = f.apply(&call, Ok(json!({})), &prefs);
+        assert!(!f.broker_busy);
+        assert!(
+            note.is_some_and(|n| n.notice.contains("can use Here")),
+            "settle says who lends"
+        );
+        // Clearing one agent under a network-wide lender
+        // pins the other agent, clears the default, then
+        // clears this agent (v1 setSharing).
+        f.broker = Some(crate::machines_rpc::parse_broker_status(
+            &json!({
+                "broker": {"machine_id": "m-here", "name": "Here"},
+                "lenders_by_kind": {
+                    "codex": {"machine_id": "m-here", "name": "Here"},
+                    "omp": {"machine_id": "m-there", "name": "There"},
+                },
+            }),
+            &[],
+        ));
+        f.outbox.clear();
+        f.share_sign_ins(None, "Here".into(), Some("codex".into()));
+        let legs: Vec<(Value, Value)> = f
+            .outbox
+            .iter()
+            .map(|call| {
+                let (_, params) = call.rpc();
+                (params["machine_id"].clone(), params["provider"].clone())
+            })
+            .collect();
+        assert_eq!(
+            legs,
+            vec![
+                (json!("m-there"), json!("omp")),
+                (Value::Null, Value::Null),
+                (Value::Null, json!("codex")),
+            ]
+        );
+        // A refusal names itself, drops later legs, and
+        // re-reads the status; no lender is faked. The
+        // pin leg settles silent; the clear leg refuses.
+        let pin = f.outbox.remove(0);
+        assert!(f.apply(&pin, Ok(json!({})), &prefs).is_none());
+        assert!(f.broker_busy);
+        let call = f.outbox.remove(0);
+        let note = f.apply(&call, Err("daemon said no".into()), &prefs);
+        assert!(note.is_none());
+        assert!(!f.broker_busy);
+        assert!(
+            f.sharing_error
+                .as_deref()
+                .is_some_and(|e| e.contains("stop sharing Here\u{2019}s sign-ins")
+                    && e.contains("daemon said no"))
+        );
+        assert_eq!(f.outbox.len(), 1);
+        assert!(matches!(f.outbox[0], Call::BrokerStatus));
+        // Status settle keeps the last good read on error.
+        let before = f.broker.clone();
+        f.apply(&Call::BrokerStatus, Err("offline".into()), &prefs);
+        assert_eq!(f.broker, before);
     }
 
     #[test]

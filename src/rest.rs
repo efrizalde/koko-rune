@@ -1333,6 +1333,9 @@ pub struct Machine {
     pub update: Option<crate::update_run::DaemonUpdate>,
     /// `update.progress.v1` reported by this member.
     pub update_progress: bool,
+    /// Reachable share of the last week (v1
+    /// `MachineCard.online_ratio_7d`).
+    pub online_ratio_7d: Option<f64>,
 }
 
 /// Modal dialog kinds (v1 `dialogs/Dialogs.tsx` subset).
@@ -3948,6 +3951,7 @@ impl Rest {
                 version: row.version,
                 update: row.update,
                 update_progress: row.update_progress,
+                online_ratio_7d: row.online_ratio_7d,
             })
             .collect();
         self.assign_machine_glyphs();
@@ -4617,6 +4621,7 @@ impl Rest {
                 version: None,
                 update: None,
                 update_progress: false,
+                online_ratio_7d: None,
             },
             Machine {
                 id: "seed-studio".to_owned(),
@@ -4629,6 +4634,7 @@ impl Rest {
                 version: None,
                 update: None,
                 update_progress: false,
+                online_ratio_7d: None,
             },
         ];
         self.machines_loaded = true;
@@ -22617,6 +22623,7 @@ mod tests {
                 ts_name: None,
                 update: None,
                 update_progress: false,
+                online_ratio_7d: None,
             }],
             found: Vec::new(),
             tailscale_note: None,
@@ -22734,6 +22741,7 @@ mod tests {
                     ts_name: None,
                     update: None,
                     update_progress: false,
+                    online_ratio_7d: None,
                 }],
                 found: Vec::new(),
                 tailscale_note: None,
@@ -22944,6 +22952,7 @@ mod tests {
             version: None,
             update: None,
             update_progress: false,
+            online_ratio_7d: None,
         };
         let mut rest = Rest {
             machines: vec![
@@ -23010,6 +23019,7 @@ mod tests {
                     ts_name: None,
                     update: None,
                     update_progress: false,
+                    online_ratio_7d: None,
                 }],
                 found: Vec::new(),
                 tailscale_note: None,
@@ -23060,6 +23070,7 @@ mod tests {
             version: Some("0.5.1".into()),
             update: None,
             update_progress: progress,
+            online_ratio_7d: None,
         };
         let mut rest = Rest {
             update_error: Some("old refusal".into()),
@@ -23184,6 +23195,7 @@ mod tests {
             version: Some("0.5.1".into()),
             update: None,
             update_progress: true,
+            online_ratio_7d: None,
         }];
         assert!(rest.queue_machine(MachineAction::UpdateAll));
         let mut reloaded = Rest::default();
@@ -23209,6 +23221,7 @@ mod tests {
             version: None,
             update: None,
             update_progress: false,
+            online_ratio_7d: None,
         };
         let mut rest = Rest {
             machines: vec![
@@ -23279,6 +23292,7 @@ mod tests {
             ts_name: None,
             update: None,
             update_progress: false,
+            online_ratio_7d: None,
         };
         let status = |machines: Vec<MachineRow>| NetworkStatus {
             enabled: true,
@@ -25799,6 +25813,7 @@ mod tests {
             version: None,
             update: None,
             update_progress: false,
+            online_ratio_7d: None,
         };
         let mut s = State::default();
         let mut tx = rune::Tx::default();

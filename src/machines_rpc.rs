@@ -53,6 +53,10 @@ pub struct MachineRow {
     /// `update.progress.v1` in the member's features:
     /// started updates stream phases, not one-shot.
     pub update_progress: bool,
+    /// Reachable share of the last week (v1
+    /// `MachineCard.online_ratio_7d`): the always-on
+    /// lender fallback when the daemon gives no verdict.
+    pub online_ratio_7d: Option<f64>,
 }
 
 /// One machine found on the tailnet, not yet a member
@@ -1032,6 +1036,169 @@ fn status_word(raw: &str) -> (&'static str, bool) {
     }
 }
 
+/// Reachable at least this share of the last week counts
+/// as always on (v1 `ALWAYS_ON_RATIO`).
+pub const ALWAYS_ON_RATIO: f64 = 0.9;
+
+/// Whether a machine being set up may borrow from the
+/// sharing machine (v1 `lenderUsable`): the daemon's
+/// word, else only an always-on one.
+pub fn lender_usable(said: Option<bool>, online_ratio: Option<f64>) -> bool {
+    said.unwrap_or_else(|| online_ratio.unwrap_or(0.0) >= ALWAYS_ON_RATIO)
+}
+
+/// The machine whose sign-ins the others can use (v1
+/// `Sharing`, from `login.broker.status`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sharing {
+    /// Lending machine id.
+    pub machine_id: String,
+    /// Lending machine name.
+    pub machine: String,
+    /// A machine being set up may borrow from it;
+    /// existing borrowers keep borrowing either way.
+    pub usable: bool,
+    /// The daemon's sentence for why it is not usable.
+    pub reason: Option<String>,
+}
+
+/// One machine "Shared sign-ins" can pick (v1
+/// `LenderOption`, `login.broker.status` `lenders`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LenderOption {
+    /// Candidate machine id.
+    pub machine_id: String,
+    /// Candidate machine name.
+    pub name: String,
+    /// It can share now (or already is the lender).
+    pub can_share: bool,
+    /// Why it cannot, when the daemon says.
+    pub reason: Option<String>,
+}
+
+/// Parsed `login.broker.status` (v1 `sharingFrom` /
+/// `lendersByKind` / `lenderOptions`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BrokerStatus {
+    /// Network-wide lender; `None` = nobody shares.
+    pub sharing: Option<Sharing>,
+    /// Per-agent lenders (`lenders_by_kind`); `None`
+    /// from a daemon that lends every agent from one
+    /// machine. A kind missing from the list has no
+    /// lender: each machine signs in itself.
+    pub lenders_by_kind: Option<Vec<(String, Option<Sharing>)>>,
+    /// Pickable lenders (`lenders`); `None` from older
+    /// daemons, which fall back to online members
+    /// carrying the sharing feature.
+    pub options: Option<Vec<LenderOption>>,
+}
+
+impl BrokerStatus {
+    /// The machine that lends `kind`'s sign-ins (v1
+    /// `lenderOf`): its own lender, else the one for
+    /// every agent.
+    pub fn lender_of(&self, kind: &str) -> Option<&Sharing> {
+        match &self.lenders_by_kind {
+            Some(lenders) => lenders
+                .iter()
+                .find(|(k, _)| k == kind)
+                .and_then(|(_, lender)| lender.as_ref()),
+            None => self.sharing.as_ref(),
+        }
+    }
+}
+
+/// One lender entry (`broker` / `lenders_by_kind[kind]`)
+/// as a `Sharing`; members are `(id, name, ratio)`.
+fn sharing_entry(
+    entry: Option<&Value>,
+    verdict: Option<&Value>,
+    members: &[(String, String, Option<f64>)],
+) -> Option<Sharing> {
+    let entry = entry?;
+    let machine_id = entry.get("machine_id").and_then(Value::as_str)?;
+    if machine_id.is_empty() {
+        return None;
+    }
+    let member = members.iter().find(|(id, _, _)| id == machine_id);
+    let name = entry
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .or_else(|| member.map(|(_, name, _)| name.clone()))
+        .unwrap_or_else(|| "your other machine".to_owned());
+    // Per-kind entries carry their own verdict; the
+    // network-wide one rides `lender` beside `broker`.
+    let said = entry
+        .get("usable_for_new")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            verdict
+                .and_then(|v| v.get("usable_for_new"))
+                .and_then(Value::as_bool)
+        });
+    let reason = entry
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|reason| !reason.is_empty())
+        .or_else(|| {
+            verdict
+                .and_then(|v| v.get("reason"))
+                .and_then(Value::as_str)
+                .filter(|reason| !reason.is_empty())
+        })
+        .map(str::to_owned);
+    Some(Sharing {
+        machine_id: machine_id.to_owned(),
+        machine: name,
+        usable: lender_usable(said, member.and_then(|(_, _, ratio)| *ratio)),
+        reason,
+    })
+}
+
+/// Parses `login.broker.status`; members are
+/// `(id, name, online_ratio_7d)` from `network.status`.
+/// Anything unreadable reads as nobody sharing, never
+/// an invented lender.
+pub fn parse_broker_status(
+    result: &Value,
+    members: &[(String, String, Option<f64>)],
+) -> BrokerStatus {
+    let sharing = sharing_entry(result.get("broker"), result.get("lender"), members);
+    let lenders_by_kind = result
+        .get("lenders_by_kind")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .map(|(kind, entry)| (kind.clone(), sharing_entry(Some(entry), None, members)))
+                .collect()
+        });
+    let options = result.get("lenders").and_then(Value::as_array).map(|rows| {
+        rows.iter()
+            .filter(|row| bool_field(row, "supported") || bool_field(row, "is_lender"))
+            .filter_map(|row| {
+                let machine_id = canonical_id(str_field(row, "machine_id"))?;
+                Some(LenderOption {
+                    machine_id,
+                    name: str_field(row, "name").to_owned(),
+                    can_share: bool_field(row, "can_share") || bool_field(row, "is_lender"),
+                    reason: row
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .filter(|reason| !reason.is_empty())
+                        .map(str::to_owned),
+                })
+            })
+            .collect()
+    });
+    BrokerStatus {
+        sharing,
+        lenders_by_kind,
+        options,
+    }
+}
+
 /// Parses a `network.status`/mutation answer. An answer
 /// naming no member list is unreadable, not an empty network
 /// (the caller keeps its cache under the problem, v1/v2).
@@ -1105,6 +1272,10 @@ pub fn parse_status(result: &Value) -> Result<NetworkStatus, String> {
                 ts_name,
                 update,
                 update_progress,
+                online_ratio_7d: member
+                    .get("online_ratio_7d")
+                    .and_then(Value::as_f64)
+                    .filter(|ratio| ratio.is_finite()),
                 id,
             })
         })
@@ -1765,6 +1936,69 @@ pub fn project_visible(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broker_status_parses_sharing_lenders_options() {
+        let members = vec![
+            ("m-here".to_owned(), "Here".to_owned(), Some(0.95)),
+            ("m-there".to_owned(), "There".to_owned(), Some(0.5)),
+        ];
+        // Daemon verdict wins; per-kind lenders, options
+        // filtered to supported/current lender.
+        let status = parse_broker_status(
+            &json!({
+                "broker": {"machine_id": "m-there", "name": "There"},
+                "lender": {"usable_for_new": false, "reason": "There is often off."},
+                "lenders_by_kind": {
+                    "codex": {"machine_id": "m-here", "usable_for_new": true},
+                    "omp": null,
+                },
+                "lenders": [
+                    {"machine_id": "m-here", "name": "Here", "supported": true, "can_share": true},
+                    {"machine_id": "m-there", "name": "There", "supported": false, "is_lender": true, "can_share": false},
+                    {"machine_id": "m-old", "name": "Old", "supported": false, "can_share": false},
+                ],
+            }),
+            &members,
+        );
+        let sharing = status.sharing.as_ref().expect("sharing");
+        assert_eq!(sharing.machine, "There");
+        assert!(!sharing.usable);
+        assert_eq!(sharing.reason.as_deref(), Some("There is often off."));
+        assert_eq!(
+            status.lender_of("codex").map(|l| l.machine.as_str()),
+            Some("Here")
+        );
+        assert!(
+            status.lender_of("omp").is_none(),
+            "missing kind signs in itself"
+        );
+        let options = status.options.expect("options");
+        assert_eq!(options.len(), 2);
+        assert!(options[0].can_share);
+        assert!(options[1].can_share, "current lender stays pickable");
+        // No verdict: always-on ratio decides (v1
+        // lenderUsable); unreadable reads as nobody.
+        assert!(lender_usable(None, Some(0.9)));
+        assert!(!lender_usable(None, Some(0.89)));
+        assert!(!lender_usable(None, None));
+        assert!(lender_usable(Some(true), Some(0.1)));
+        let status = parse_broker_status(&json!({"broker": {"machine_id": "m-here"}}), &members);
+        assert!(status.sharing.expect("sharing").usable);
+        assert!(status.lenders_by_kind.is_none());
+        assert!(status.options.is_none());
+        assert_eq!(
+            parse_broker_status(&json!({}), &members),
+            BrokerStatus::default()
+        );
+        // Ratio rides network.status members.
+        let parsed = parse_status(&json!({
+            "members": [{"machine_id": "m-here", "name": "Here", "is_self": true,
+                         "status": "online", "online_ratio_7d": 0.95}],
+        }))
+        .unwrap();
+        assert_eq!(parsed.machines[0].online_ratio_7d, Some(0.95));
+    }
 
     #[test]
     fn status_parses_members_found_and_tailscale() {
