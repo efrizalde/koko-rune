@@ -2068,6 +2068,11 @@ pub struct Rest {
     /// scroll (0 until first report): a find jump places
     /// the match a third down it (v1 `useFindJump`).
     transcript_viewport_h: f32,
+    /// Whether the live transcript stands scrolled up
+    /// off its tail, by thread (v1 `atTail`): drives
+    /// the scroll-to-bottom button. A report for
+    /// another thread never shows it here.
+    transcript_scrolled_up: Option<(String, bool)>,
     /// Search fetches the main poll drains into daemon
     /// commands (the dock's pending pattern).
     pending: Vec<SearchFetch>,
@@ -2558,6 +2563,7 @@ impl Default for Rest {
             find_restore: None,
             find_moved: false,
             transcript_viewport_h: 0.0,
+            transcript_scrolled_up: None,
             pending: Vec::new(),
             seen_palette_query: String::new(),
             palette_query_at: 0.0,
@@ -2872,6 +2878,28 @@ impl Rest {
             let tail = pos.offset[1] >= pos.max[1] - 1.0;
             self.find_reader = Some((thread_id.to_owned(), pos.offset[1], tail));
         }
+    }
+
+    /// Tail-gap report from the transcript viewport
+    /// (v1 `atTail`): true when the note changed the
+    /// button's visibility, so the caller rebuilds
+    /// only on the flip, never per scroll frame.
+    pub fn note_transcript_tail_gap(&mut self, thread_id: &str, scrolled_up: bool) -> bool {
+        let next = Some((thread_id.to_owned(), scrolled_up));
+        let changed = self.transcript_scrolled_up != next;
+        self.transcript_scrolled_up = next;
+        changed
+    }
+
+    /// Whether `thread_id`'s transcript is scrolled up
+    /// off the tail (v1 scroll-to-bottom visibility);
+    /// no report yet means the tail it opens on.
+    #[must_use]
+    pub fn transcript_scrolled_up(&self, thread_id: &str) -> bool {
+        matches!(
+            &self.transcript_scrolled_up,
+            Some((thread, true)) if thread == thread_id
+        )
     }
 
     /// A turn entered/left the transcript viewport
@@ -20778,6 +20806,17 @@ mod tests {
         rest.note_transcript_scroll("t2", pos(120.0, rune::ScrollSource::Direct));
         rest.open_find("t1");
         assert_eq!(rest.find_restore, None);
+        // Scroll-to-bottom visibility (v1 atTail): no
+        // report = tail, a flip reports a change once,
+        // another thread's scroll-up never shows here.
+        let mut rest = Rest::default();
+        assert!(!rest.transcript_scrolled_up("t1"));
+        assert!(rest.note_transcript_tail_gap("t1", true));
+        assert!(rest.transcript_scrolled_up("t1"));
+        assert!(!rest.note_transcript_tail_gap("t1", true));
+        assert!(!rest.transcript_scrolled_up("t2"));
+        assert!(rest.note_transcript_tail_gap("t1", false));
+        assert!(!rest.transcript_scrolled_up("t1"));
     }
 
     #[test]
