@@ -174,6 +174,11 @@ static EYE: Icon = glyph(
     "eye",
     r#"<path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7-9.5-7-9.5-7Z" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2.1"/>"#,
 );
+/// Browser-use nav mark: globe (v1 `N.agentBrowser`).
+static GLOBE: Icon = glyph(
+    "globe",
+    r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M3 12h18M12 3c2.7 2.6 4 5.6 4 9s-1.3 6.4-4 9c-2.7-2.6-4-5.6-4-9s1.3-6.4 4-9Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
+);
 /// Back-to-workspace mark: straight left arrow
 /// (04b022b ref), not a curved return arrow.
 static ARROW_L: Icon = glyph(
@@ -299,6 +304,14 @@ const TABS: &[Tab] = &[
         keywords: "cursor keyboard apps permission",
     },
     Tab {
+        id: "browser",
+        label: "Browser use",
+        desc: "Let agents open and use web pages.",
+        group: "Coding",
+        glyph: &GLOBE,
+        keywords: "web pages chrome permission sites allowed blocked sign in password",
+    },
+    Tab {
         id: "machines",
         label: "Machines",
         desc: "Your network: the machines you code on, and which ones can run agents for you.",
@@ -347,7 +360,8 @@ pub const MEMORY_TAB: usize = 4;
 pub const AGENTS_TAB: usize = 5;
 pub const ACCOUNTS_TAB: usize = 6;
 pub const TOOLS_TAB: usize = 8;
-pub const DEVICES_TAB: usize = 14;
+pub const DEVICES_TAB: usize = 15;
+pub const BROWSER_TAB: usize = 13;
 pub const COMPUTER_TAB: usize = 12;
 pub const PROJECTS_TAB: usize = 11;
 
@@ -596,13 +610,13 @@ fn search_entries(query: &str) -> Vec<&'static SearchEntry> {
 
 /// Index of the Machines tab in `TABS` (v1 order); the
 /// machines surface is this settings pane, not a page.
-pub const MACHINES_TAB: usize = 13;
+pub const MACHINES_TAB: usize = 14;
 
 /// Index of the Storage tab in `TABS` (v1 order); entering
 /// it re-asks the terminal-history total (v1 Storage.tsx
 /// `useResource('terminals.history.list', { limit: 1 })`).
-pub const STORAGE_TAB: usize = 16;
-pub const ABOUT_TAB: usize = 17;
+pub const STORAGE_TAB: usize = 17;
+pub const ABOUT_TAB: usize = 18;
 
 /// One queued request card (v1 approval/question shapes).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -633,6 +647,35 @@ pub struct Request {
     pub prefill: String,
     /// Summary line for the returned-answer prefix.
     pub summary: String,
+    /// Password / browser-consent card extras (v1
+    /// requests/Prompt.tsx + browserTools consent copy);
+    /// `None` on ordinary approval/question cards.
+    pub card: Option<CardNote>,
+}
+
+/// The lines a password or browser-consent card paints
+/// beyond title/well/rows. Copy is v1-exact
+/// (requestCards.ts `passwordCopy`/`passwordMeta`/
+/// `passwordWarning`/`promptCaption`/`lockLine`,
+/// browserTools.ts `browserConsentCopy`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardNote {
+    /// Line under the title.
+    pub meta: String,
+    /// Shield warning (embedded frame / unencrypted).
+    pub warning: Option<String>,
+    /// (label, quoted prompt) caption line.
+    pub caption: Option<(String, String)>,
+    /// Lock line: who never sees the value.
+    pub lock: Option<String>,
+    /// Field placeholder; empty = no field (consent).
+    pub placeholder: String,
+    /// Send button word ("Sign in"/"Fill in"/"Send").
+    pub send: String,
+    /// Hint under the field.
+    pub hint: String,
+    /// Wrong-answer error (attempt >= 2).
+    pub error: Option<String>,
 }
 
 /// Seeded queue: command approval, edit approval, question —
@@ -662,6 +705,7 @@ pub fn seed_requests() -> Vec<Request> {
             custom: false,
             prefill: String::new(),
             summary: String::new(),
+            card: None,
         },
         Request {
             id: "r4-approval-2".to_owned(),
@@ -686,6 +730,7 @@ pub fn seed_requests() -> Vec<Request> {
             custom: false,
             prefill: String::new(),
             summary: String::new(),
+            card: None,
         },
         Request {
             id: "r4-approval-3".to_owned(),
@@ -707,6 +752,7 @@ pub fn seed_requests() -> Vec<Request> {
             custom: false,
             prefill: String::new(),
             summary: String::new(),
+            card: None,
         },
     ]
 }
@@ -1267,7 +1313,286 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
         "Decline and tell Claude what to do instead".to_owned(),
         "decline".to_owned(),
     );
-    let (title, well, mono, options) = if tool == "Bash" || tool == "bash" || tool == "shell" {
+    let mut card: Option<CardNote> = None;
+    let (title, well, mono, options) = if tool == "koko_browser_use" {
+        // v1 browserTools browserConsentCopy, exact.
+        let ask = input
+            .get("ask")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("site");
+        let site = input
+            .get("site")
+            .and_then(serde_json::Value::as_str)
+            .filter(|site| !site.is_empty() && *site != "localhost")
+            .map(str::to_owned);
+        let action = input
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let where_ = site
+            .clone()
+            .unwrap_or_else(|| "pages on this computer".to_owned());
+        let here = if site.is_some() {
+            "this site"
+        } else {
+            "these pages"
+        };
+        let (title, meta, options) = match ask {
+            "hand_over" => (
+                "Take over the browser?".to_owned(),
+                if action.is_empty() {
+                    "The agent waits until you hand it back.".to_owned()
+                } else {
+                    format!(
+                        "{}. The agent waits until you hand it back.",
+                        action.trim_end_matches(['.', ' ', '\t'])
+                    )
+                },
+                vec![
+                    ("Take control".to_owned(), "allow_once".to_owned()),
+                    ("Not now".to_owned(), "decline".to_owned()),
+                ],
+            ),
+            "act" => (
+                match &site {
+                    Some(site) => format!("{action} on {site}?"),
+                    None => format!("{action}?"),
+                },
+                "This may send, change or delete something there.".to_owned(),
+                vec![
+                    ("Allow once".to_owned(), "allow_once".to_owned()),
+                    (
+                        format!("Allow on {here} in this chat"),
+                        "allow_always".to_owned(),
+                    ),
+                    decline.clone(),
+                ],
+            ),
+            "upload" => (
+                match &site {
+                    Some(site) => format!("{action} to {site}?"),
+                    None => format!("{action}?"),
+                },
+                "The page gets the file's contents.".to_owned(),
+                vec![
+                    ("Allow once".to_owned(), "allow_once".to_owned()),
+                    (
+                        format!("Allow uploads to {here} in this chat"),
+                        "allow_always".to_owned(),
+                    ),
+                    decline.clone(),
+                ],
+            ),
+            _ => (
+                format!("Let this chat open {where_}?"),
+                if input.get("on_network").and_then(serde_json::Value::as_bool) == Some(true) {
+                    "It is on your own network. The browser is private to this chat and has none of your sign-ins.".to_owned()
+                } else {
+                    "The browser is private to this chat and has none of your sign-ins.".to_owned()
+                },
+                vec![
+                    ("Allow for this turn".to_owned(), "allow_once".to_owned()),
+                    ("Allow in this chat".to_owned(), "allow_always".to_owned()),
+                    (format!("Always allow {where_}"), "submit_always".to_owned()),
+                    decline.clone(),
+                ],
+            ),
+        };
+        card = Some(CardNote {
+            meta,
+            warning: None,
+            caption: None,
+            lock: None,
+            placeholder: String::new(),
+            send: String::new(),
+            hint: String::new(),
+            error: None,
+        });
+        (title, String::new(), false, options)
+    } else if tool == "koko_askpass" {
+        // v1 requests/Prompt.tsx + requestCards copy.
+        let purpose = input
+            .get("purpose")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("other");
+        let confirm = input.get("confirm").and_then(serde_json::Value::as_bool) == Some(true);
+        let host = input
+            .get("host")
+            .and_then(serde_json::Value::as_str)
+            .filter(|host| !host.is_empty())
+            .map(str::to_owned);
+        let harness = input
+            .get("harness")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("The agent");
+        let web = purpose == "web_password" || purpose == "web_code";
+        let submits = input.get("submits").and_then(serde_json::Value::as_bool) == Some(true);
+        let attempt = input
+            .get("attempt")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1);
+        let (title, placeholder, noun, hint, send) = match purpose {
+            "sudo" => (
+                "Enter your Mac password for sudo".to_owned(),
+                "Password",
+                "password",
+                "Cancel makes the command fail.",
+                "Send",
+            ),
+            "ssh_passphrase" => (
+                "Enter the passphrase for your SSH key".to_owned(),
+                "Passphrase",
+                "passphrase",
+                "Cancel makes the command fail.",
+                "Send",
+            ),
+            "git_username" => (
+                host.as_ref().map_or_else(
+                    || "Sign in to the git server".to_owned(),
+                    |host| format!("Sign in to {host}"),
+                ),
+                "Username",
+                "username",
+                "For GitHub, Koko offers the sign-in card instead.",
+                "Send",
+            ),
+            "git_password" => (
+                host.as_ref().map_or_else(
+                    || "Sign in to the git server".to_owned(),
+                    |host| format!("Sign in to {host}"),
+                ),
+                "Password or token",
+                "password",
+                "For GitHub, Koko offers the sign-in card instead.",
+                "Send",
+            ),
+            "web_password" => (
+                format!(
+                    "Your password for {}",
+                    host.as_deref().unwrap_or("this page")
+                ),
+                "Password",
+                "password",
+                "",
+                if submits { "Sign in" } else { "Fill in" },
+            ),
+            "web_code" => (
+                format!("Your code for {}", host.as_deref().unwrap_or("this page")),
+                "One-time code",
+                "code",
+                "",
+                if submits { "Continue" } else { "Fill in" },
+            ),
+            _ if confirm => ("Trust this server?".to_owned(), "", "host key", "", "Send"),
+            _ => (
+                "Answer the command's prompt".to_owned(),
+                "Answer",
+                "answer",
+                "Cancel makes the command fail.",
+                "Send",
+            ),
+        };
+        let prompt = input
+            .get("prompt")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let caption = if prompt.is_empty() {
+            None
+        } else if web {
+            let lower = prompt.to_lowercase();
+            let bare = lower.trim_end_matches(['*', ':', ' ']);
+            let bare = bare
+                .strip_prefix("your ")
+                .or_else(|| bare.strip_prefix("enter "))
+                .unwrap_or(bare);
+            if matches!(
+                bare,
+                "password" | "passcode" | "code" | "one-time code" | "one time code"
+            ) {
+                None
+            } else {
+                Some(("The page calls it".to_owned(), prompt.clone()))
+            }
+        } else {
+            Some(("The prompt says".to_owned(), prompt.clone()))
+        };
+        let warning = if web {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(embedded) = input
+                .get("embedded_in")
+                .and_then(serde_json::Value::as_str)
+                .filter(|embedded| !embedded.is_empty())
+            {
+                parts.push(format!(
+                    "The field is part of {embedded}, but your {noun} goes to {}.",
+                    host.as_deref().unwrap_or_default()
+                ));
+            }
+            if input
+                .get("unencrypted")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                parts.push(format!(
+                    "The connection to {} isn't encrypted. Others on your network could read your {noun}.",
+                    host.as_deref().unwrap_or_default()
+                ));
+            }
+            (!parts.is_empty()).then(|| parts.join(" "))
+        } else {
+            None
+        };
+        let who = if harness == "The agent" {
+            "the agent"
+        } else {
+            harness
+        };
+        card = Some(CardNote {
+            meta: if web {
+                format!("{harness} asked. Koko types it into the page for you.")
+            } else {
+                format!("{harness} asked. Koko never answers this on its own, even in Full access.")
+            },
+            warning,
+            caption,
+            lock: Some(if web {
+                format!(
+                    "Used once for this page. Koko never saves or logs it, and keeps it out of what {who} sees."
+                )
+            } else {
+                format!(
+                    "Used once for this command, then dropped. Koko never stores or logs it, and {who} never sees it."
+                )
+            }),
+            placeholder: placeholder.to_owned(),
+            send: send.to_owned(),
+            hint: hint.to_owned(),
+            error: (attempt >= 2).then(|| {
+                if web {
+                    "The page asks for it again. Check it and try once more.".to_owned()
+                } else if purpose == "sudo" {
+                    "That password didn't work. Check it and try again.".to_owned()
+                } else {
+                    "That didn't work. Try again.".to_owned()
+                }
+            }),
+        });
+        let options = if confirm {
+            vec![
+                ("Trust and connect".to_owned(), "submit_confirm".to_owned()),
+                ("Don\u{2019}t connect".to_owned(), "decline".to_owned()),
+            ]
+        } else {
+            vec![
+                ("Cancel".to_owned(), "decline".to_owned()),
+                (send.to_owned(), "submit_secret".to_owned()),
+            ]
+        };
+        (title, String::new(), false, options)
+    } else if tool == "Bash" || tool == "bash" || tool == "shell" {
         let command = input
             .get("command")
             .and_then(serde_json::Value::as_str)
@@ -1376,8 +1701,14 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
                 .any(|key| spec.get(key).and_then(serde_json::Value::as_bool) == Some(true))
         })
     };
-    let secret = flag(&["secret", "isSecret"]);
-    let custom = if tool == "ui_input" || tool == "ui_editor" {
+    let secret = flag(&["secret", "isSecret"])
+        || (tool == "koko_askpass"
+            && input.get("secret").and_then(serde_json::Value::as_bool) == Some(true));
+    let custom = if tool == "koko_askpass" {
+        // Closed form: field paints, value never kept.
+        card.as_ref()
+            .is_some_and(|card| !card.placeholder.is_empty())
+    } else if tool == "ui_input" || tool == "ui_editor" {
         !secret
     } else if tool == "AskUserQuestion" {
         !secret
@@ -1409,17 +1740,24 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
             .unwrap_or_default()
             .to_owned(),
         summary: get("summary").to_owned(),
+        card,
     }
 }
 
 /// A daemon write a control queued; `poll` drains these into
 /// daemon commands (no client = recorded only, never faked).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Out {
     /// Whole-document `settings.update` from the stored doc.
     SettingsDoc,
     /// `approvals.respond` for one answered request.
-    Respond { id: String, decision: String },
+    /// `response` rides a `submit` decision (password
+    /// value / `{scope:"always"}`); never logged.
+    Respond {
+        id: String,
+        decision: String,
+        response: Option<serde_json::Value>,
+    },
     /// `threads.interrupt` for the front request's thread
     /// (v1 requests/actions.ts `cancelTurn`).
     Interrupt { thread_id: String },
@@ -1549,6 +1887,12 @@ pub enum Call {
     /// `computer.status {}`: Computer use driver status
     /// (v1 Computer.tsx poll on tab entry).
     ComputerStatus,
+    /// `browser.status {}`: agent-browser install state
+    /// (v1 settings/Browser.tsx poll).
+    BrowserStatus,
+    /// `browser.setup {action:"install"}`: download the
+    /// pinned Chrome for Testing (v1 Download press).
+    BrowserSetup,
     /// Pals saved memories (v1 `pals/memory.ts`):
     /// scopes/list/search/read/update/delete.
     Memory(crate::pals_memory::MemCall),
@@ -1663,6 +2007,8 @@ impl Call {
             }
             Self::WorktreeUsage(path) => ("cleanup.worktree.usage", json!({ "path": path })),
             Self::ComputerStatus => ("computer.status", json!({})),
+            Self::BrowserStatus => ("browser.status", json!({})),
+            Self::BrowserSetup => ("browser.setup", json!({ "action": "install" })),
             Self::Memory(call) => call.rpc(),
         }
     }
@@ -1688,6 +2034,7 @@ impl Call {
                 | Self::StorageWorktrees
                 | Self::WorktreeUsage(_)
                 | Self::ComputerStatus
+                | Self::BrowserStatus
         )
     }
 }
@@ -3188,6 +3535,22 @@ pub struct Settings {
     pub computer: Option<crate::computer_rpc::ComputerStatus>,
     /// The status read refused with nothing held.
     pub computer_error: bool,
+    /// Last `browser.status` answer; `None` = checking.
+    pub browser_status: Option<BrowserStatus>,
+    /// Status read refused with nothing held (v1
+    /// ProblemLine in the Access section).
+    pub browser_error: Option<String>,
+    /// A `browser.setup` install press is in flight.
+    pub browser_busy: bool,
+    /// Next installing-poll time (v1 1s timer).
+    pub browser_poll_due: f64,
+    /// Site add fields (v1 Sites local state).
+    pub browser_allowed_input: TextEdit,
+    pub browser_blocked_input: TextEdit,
+    pub browser_allowed_invalid: bool,
+    pub browser_blocked_invalid: bool,
+    /// Password field revealed (v1 PromptField eye).
+    pub prompt_revealed: bool,
     /// Pals saved memories + Settings > Memory
     /// (v1 6b5042c; src/pals_memory.rs).
     pub memory: crate::pals_memory::MemoryState,
@@ -3504,6 +3867,15 @@ impl Default for Settings {
             reset_error: None,
             computer: None,
             computer_error: false,
+            browser_status: None,
+            browser_error: None,
+            browser_busy: false,
+            browser_poll_due: 0.0,
+            browser_allowed_input: TextEdit::default(),
+            browser_blocked_input: TextEdit::default(),
+            browser_allowed_invalid: false,
+            browser_blocked_invalid: false,
+            prompt_revealed: false,
             daemon_version: String::new(),
             daemon_protocol: 0,
             daemon_host: String::new(),
@@ -6129,6 +6501,26 @@ impl Settings {
                 // word only shows while nothing was read.
                 self.computer_error = true;
             }
+            (Call::BrowserStatus, Ok(value)) => {
+                self.browser_status = Some(BrowserStatus::parse(&value));
+                self.browser_error = None;
+            }
+            (Call::BrowserStatus, Err(reason)) => {
+                if self.browser_status.is_none() {
+                    self.browser_error = Some(reason);
+                }
+            }
+            (Call::BrowserSetup, Ok(value)) => {
+                self.browser_busy = false;
+                self.browser_status = Some(BrowserStatus::parse(&value));
+                self.browser_error = None;
+                // v1 re-polls after setup (round bump).
+                self.queue_call(Call::BrowserStatus);
+            }
+            (Call::BrowserSetup, Err(reason)) => {
+                self.browser_busy = false;
+                self.browser_error = Some(reason);
+            }
             (Call::Registry, Ok(value)) => {
                 self.registry = Some(parse_registry(&value));
                 self.registry_error = None;
@@ -6488,6 +6880,25 @@ impl Settings {
                     self.queue_call(Call::Memory(call));
                 }
             }
+            "browser" => {
+                // v1 Browser.tsx: status on entry, then
+                // 1s poll while installing.
+                let installing = self
+                    .browser_status
+                    .as_ref()
+                    .is_some_and(|status| status.install == "installing");
+                let asked = self
+                    .outbox
+                    .iter()
+                    .any(|out| matches!(out, Out::Call(Call::BrowserStatus)));
+                if !asked
+                    && (self.browser_status.is_none()
+                        || (installing && now >= self.browser_poll_due))
+                {
+                    self.browser_poll_due = now + 1.0;
+                    self.queue_call(Call::BrowserStatus);
+                }
+            }
             "tools" => {
                 if !self.tools_requested {
                     self.tools_requested = true;
@@ -6682,6 +7093,12 @@ impl Settings {
             return;
         }
         self.request_custom_for = front.id.clone();
+        if front.secret {
+            // Password value starts empty, never restored.
+            self.request_custom = TextEdit::default();
+            self.prompt_revealed = false;
+            return;
+        }
         let kept = self
             .question_drafts
             .iter()
@@ -6763,19 +7180,42 @@ impl Settings {
             return None;
         }
         self.sync_request_custom();
+        let kind_probe = self
+            .requests
+            .first()
+            .and_then(|front| front.options.get(i))
+            .map(|(_, kind)| kind.clone())
+            .unwrap_or_default();
+        if kind_probe == "submit_secret" && self.request_custom.text.is_empty() {
+            // v1 Send disabled with no value.
+            return None;
+        }
         let front = self.requests.remove(0);
         let kind = front
             .options
             .get(i)
             .map_or("decline", |(_, kind)| kind.as_str())
             .to_owned();
+        let (decision, response) = match kind.as_str() {
+            "decline" => ("deny".to_owned(), None),
+            "submit_always" => (
+                "submit".to_owned(),
+                Some(serde_json::json!({ "scope": "always" })),
+            ),
+            "submit_confirm" => (
+                "submit".to_owned(),
+                Some(serde_json::json!({ "confirmed": true })),
+            ),
+            "submit_secret" => (
+                "submit".to_owned(),
+                Some(serde_json::json!({ "secret": self.request_custom.text })),
+            ),
+            _ => (kind.clone(), None),
+        };
         self.outbox.push(Out::Respond {
             id: front.id.clone(),
-            decision: if kind == "decline" {
-                "deny".to_owned()
-            } else {
-                kind.clone()
-            },
+            decision,
+            response,
         });
         self.answered.push(kind.clone());
         if self.requests.is_empty() {
@@ -6786,6 +7226,7 @@ impl Settings {
             front.custom && !front.secret && !typed.is_empty() && typed != front.prefill.trim();
         self.request_custom = TextEdit::default();
         self.request_custom_for = String::new();
+        self.prompt_revealed = false;
         if kind != "decline" {
             self.clear_question_draft(&front.id);
             return None;
@@ -8496,6 +8937,18 @@ fn nav(s: &State, t: Tokens) -> El {
                             .any(|out| matches!(out, Out::Call(Call::StorageWorktrees)));
                         if s.client.is_some() && s.settings.worktrees_supported && !wt_asked {
                             s.settings.queue_call(Call::StorageWorktrees);
+                        }
+                    }
+                    if i == BROWSER_TAB {
+                        // v1 Browser.tsx mounts: refresh
+                        // settings + browser.status.
+                        let asked = s
+                            .settings
+                            .outbox
+                            .iter()
+                            .any(|out| matches!(out, Out::Call(Call::BrowserStatus)));
+                        if s.client.is_some() && !asked {
+                            s.settings.queue_call(Call::BrowserStatus);
                         }
                     }
                     if i == COMPUTER_TAB {
@@ -14528,6 +14981,498 @@ fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
     sections
 }
 
+/// `browser.status` answer (v1 `BrowserStatus`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserStatus {
+    pub enabled: bool,
+    /// missing/installing/installed/failed/unsupported.
+    pub install: String,
+    pub version: String,
+    pub download_bytes: u64,
+    pub progress: Option<u64>,
+    pub error: Option<String>,
+    pub ready: bool,
+    pub open_chats: u64,
+}
+
+impl BrowserStatus {
+    pub fn parse(value: &serde_json::Value) -> Self {
+        let text = |key: &str| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        Self {
+            enabled: value.get("enabled").and_then(serde_json::Value::as_bool) == Some(true),
+            install: text("install"),
+            version: text("version"),
+            download_bytes: value
+                .get("download_bytes")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            progress: value.get("progress").and_then(serde_json::Value::as_u64),
+            error: value
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .filter(|error| !error.is_empty())
+                .map(str::to_owned),
+            ready: value.get("ready").and_then(serde_json::Value::as_bool) == Some(true),
+            open_chats: value
+                .get("open_chats")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        }
+    }
+}
+
+/// v1 `browserInstallCopy`, exact: (description, status, action).
+pub fn browser_install_copy(
+    status: Option<&BrowserStatus>,
+) -> (String, Option<String>, Option<&'static str>) {
+    let Some(status) = status else {
+        return ("Checking\u{2026}".to_owned(), None, None);
+    };
+    let name = format!("Chrome for Testing {}", status.version);
+    let megabytes = (status.download_bytes as f64 / 1_000_000.0).round() as u64;
+    match status.install.as_str() {
+        "unsupported" => (
+            "Google makes no Chrome for this kind of computer, so agents can\u{2019}t use a browser here. Agents on your other machines can.".to_owned(),
+            None,
+            None,
+        ),
+        "installing" => (
+            format!("{name}, {megabytes} MB."),
+            Some(match status.progress {
+                Some(progress) => format!("Downloading, {progress}%"),
+                None => "Downloading\u{2026}".to_owned(),
+            }),
+            None,
+        ),
+        "installed" => (
+            format!("{name}. Koko keeps it apart from your own browser, bookmarks and sign-ins."),
+            None,
+            None,
+        ),
+        "failed" => (
+            format!("{name}, {megabytes} MB."),
+            Some(status.error.clone().unwrap_or_else(|| "The download failed.".to_owned())),
+            Some("Try again"),
+        ),
+        _ => (
+            format!("{name}, {megabytes} MB. Koko downloads it when you turn this on."),
+            None,
+            Some("Download"),
+        ),
+    }
+}
+
+/// The daemon document's `browser_use` section (v1
+/// `BrowserUseSettings`), defaults when absent.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BrowserUse {
+    pub enabled: bool,
+    pub allowed_sites: Vec<String>,
+    pub blocked_sites: Vec<String>,
+}
+
+pub fn browser_use_doc(doc: Option<&serde_json::Value>) -> BrowserUse {
+    let section = doc.and_then(|doc| doc.get("browser_use"));
+    let sites = |key: &str| {
+        section
+            .and_then(|section| section.get(key))
+            .and_then(serde_json::Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    BrowserUse {
+        enabled: section
+            .and_then(|section| section.get("enabled"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        allowed_sites: sites("allowed_sites"),
+        blocked_sites: sites("blocked_sites"),
+    }
+}
+
+/// Merge a patch into `browser_use` and queue the
+/// whole-document `settings.update` (v1 `updateSettings`
+/// with latest section spread). False with no document.
+fn patch_browser(s: &mut State, patch: serde_json::Value) -> bool {
+    let Some(doc) = &mut s.settings.doc else {
+        return false;
+    };
+    let Some(obj) = doc.as_object_mut() else {
+        return false;
+    };
+    let section = obj
+        .entry("browser_use".to_owned())
+        .or_insert_with(|| serde_json::json!({ "enabled": false }));
+    let Some(section) = section.as_object_mut() else {
+        return false;
+    };
+    section
+        .entry("enabled".to_owned())
+        .or_insert_with(|| serde_json::Value::Bool(false));
+    if let Some(patch) = patch.as_object() {
+        for (key, value) in patch {
+            section.insert(key.clone(), value.clone());
+        }
+    }
+    s.settings.outbox.push(Out::SettingsDoc);
+    true
+}
+
+/// Browser-use enable flip (Pal detail Device tab).
+pub fn patch_browser_enabled(s: &mut State, enabled: On) -> bool {
+    patch_browser(s, serde_json::json!({ "enabled": enabled == On::Yes }))
+}
+
+/// Drop one allowed site (Pal detail Device tab).
+pub fn patch_browser_allowed(s: &mut State, site: &str) -> bool {
+    let sites: Vec<String> = browser_use_doc(s.settings.doc.as_ref())
+        .allowed_sites
+        .into_iter()
+        .filter(|held| held != site)
+        .collect();
+    patch_browser(s, serde_json::json!({ "allowed_sites": sites }))
+}
+
+/// v1 `siteEntry`: a typed site/address as settings keep
+/// it (`example.com`, `*.example.com`), null when no site.
+pub fn site_entry(text: &str) -> Option<String> {
+    let mut typed = text.trim().to_lowercase();
+    if let Some(at) = typed.find("://") {
+        let scheme = &typed[..at];
+        let mut chars = scheme.chars();
+        if chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        {
+            typed = typed[at + 3..].to_owned();
+        }
+    }
+    if let Some(at) = typed.find(['/', '?', '#']) {
+        typed.truncate(at);
+    }
+    let (wide, rest) = match typed.strip_prefix("*.") {
+        Some(rest) => ("*.", rest.to_owned()),
+        None => ("", typed),
+    };
+    let mut host = rest;
+    if let Some(at) = host.rfind(':')
+        && !host[at + 1..].is_empty()
+        && host[at + 1..].chars().all(|c| c.is_ascii_digit())
+    {
+        host.truncate(at);
+    }
+    if host.ends_with('.') {
+        host.pop();
+    }
+    if let Some(stripped) = host.strip_prefix("www.")
+        && stripped.contains('.')
+    {
+        host = stripped.to_owned();
+    }
+    let valid = host.chars().count() <= 253
+        && !host.contains("..")
+        && host.chars().next().is_some_and(|c| c.is_alphanumeric())
+        && host.chars().last().is_some_and(|c| c.is_alphanumeric())
+        && host
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '.' || c == '-');
+    if !valid || (host != "localhost" && !host.contains('.')) {
+        return None;
+    }
+    Some(format!("{wide}{host}"))
+}
+
+/// Add/remove one site on a list, sorted, deduped (v1
+/// Sites add/remove through `update`).
+fn browser_sites_patch(s: &mut State, kind: &str, sites: Vec<String>) {
+    patch_browser(s, serde_json::json!({ kind: sites }));
+}
+
+fn sites_control(s: &State, kind: &'static str, sites: &[String], t: Tokens) -> El {
+    let st = &s.settings;
+    let allowed = kind == "allowed_sites";
+    let draft = if allowed {
+        &st.browser_allowed_input
+    } else {
+        &st.browser_blocked_input
+    };
+    let invalid = if allowed {
+        st.browser_allowed_invalid
+    } else {
+        st.browser_blocked_invalid
+    };
+    let label_text = if allowed {
+        "Site to allow"
+    } else {
+        "Site to block"
+    };
+    let test_kind = if allowed { "allowed" } else { "blocked" };
+    let mut col_ = col().w(300.0).gap(8.0).items_end();
+    let add = move |s: &mut State| {
+        let text = if allowed {
+            s.settings.browser_allowed_input.text.clone()
+        } else {
+            s.settings.browser_blocked_input.text.clone()
+        };
+        if text.trim().is_empty() {
+            return;
+        }
+        let Some(site) = site_entry(&text) else {
+            if allowed {
+                s.settings.browser_allowed_invalid = true;
+            } else {
+                s.settings.browser_blocked_invalid = true;
+            }
+            return;
+        };
+        if allowed {
+            s.settings.browser_allowed_input = TextEdit::default();
+            s.settings.browser_allowed_invalid = false;
+        } else {
+            s.settings.browser_blocked_input = TextEdit::default();
+            s.settings.browser_blocked_invalid = false;
+        }
+        let current = browser_use_doc(s.settings.doc.as_ref());
+        let mut next = if allowed {
+            current.allowed_sites
+        } else {
+            current.blocked_sites
+        };
+        if !next.contains(&site) {
+            next.push(site);
+            next.sort();
+            browser_sites_patch(s, kind, next);
+        }
+    };
+    let submit = add;
+    col_ = col_.child(
+        row()
+            .w(300.0)
+            .items_center()
+            .gap(6.0)
+            .child(
+                row()
+                    .h(28.0)
+                    .items_center()
+                    .px(10.0)
+                    .radius(8.0)
+                    .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+                    .border(
+                        1.0,
+                        if invalid {
+                            hue(0x00E0_2E2A)
+                        } else {
+                            t.wash(0.09)
+                        },
+                    )
+                    .grow(1.0)
+                    .child(
+                        text_input(draft, font(13.0, 400.0))
+                            .key(format!("browser-{test_kind}-input"))
+                            .label(label_text.to_owned())
+                            .color(t.text)
+                            .single_line()
+                            .placeholder("example.com".to_owned(), t.dim(0.5))
+                            .on_edit(move |s: &mut State| {
+                                if allowed {
+                                    s.settings.browser_allowed_invalid = false;
+                                    &mut s.settings.browser_allowed_input
+                                } else {
+                                    s.settings.browser_blocked_invalid = false;
+                                    &mut s.settings.browser_blocked_input
+                                }
+                            })
+                            .on_submit(move |s: &mut State, _: &mut rune::Tx| submit(s))
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            )
+            .child(if draft.text.trim().is_empty() {
+                disabled_button(&format!("browser-{test_kind}-add"), "Add", t)
+            } else {
+                button(&format!("browser-{test_kind}-add"), "Add", t, add)
+            }),
+    );
+    if invalid {
+        col_ = col_.child(
+            label(
+                "Enter a site, like example.com",
+                12.0,
+                400.0,
+                hue(0x00E0_2E2A),
+            )
+            .font(font(12.0, 400.0).lh(16.0)),
+        );
+    }
+    for site in sites {
+        let remove_site = site.clone();
+        col_ = col_.child(
+            row()
+                .key(format!("browser-{test_kind}-chip-{site}"))
+                .h(24.0)
+                .items_center()
+                .gap(4.0)
+                .pl(9.0)
+                .pr(4.0)
+                .radius(12.0)
+                .fill(t.wash(if t.dark { 0.08 } else { 0.06 }))
+                .child(label(site, 12.5, 500.0, t.text))
+                .child(
+                    row()
+                        .key(format!("browser-{test_kind}-{site}"))
+                        .role("button")
+                        .label(if allowed {
+                            format!("Stop allowing {site}")
+                        } else {
+                            format!("Unblock {site}")
+                        })
+                        .size(18.0, 18.0)
+                        .center()
+                        .radius(9.0)
+                        .hover(t.wash(0.08))
+                        .on_press(move |s: &mut State| {
+                            let current = browser_use_doc(s.settings.doc.as_ref());
+                            let next: Vec<String> = (if allowed {
+                                current.allowed_sites
+                            } else {
+                                current.blocked_sites
+                            })
+                            .into_iter()
+                            .filter(|held| held != &remove_site)
+                            .collect();
+                            browser_sites_patch(s, kind, next);
+                        })
+                        .child(label("\u{00d7}", 13.0, 500.0, t.dim(0.62))),
+                ),
+        );
+    }
+    col_
+}
+
+/// Settings > Browser use (v1 settings/Browser.tsx):
+/// Access + Sites, exact copy, daemon round-trip.
+fn browser_pane(s: &State, t: Tokens) -> Vec<El> {
+    let st = &s.settings;
+    if st.browser_status.is_none()
+        && let Some(error) = &st.browser_error
+    {
+        return vec![section(
+            "Access",
+            vec![setting_row(
+                "Browser",
+                &format!("Couldn\u{2019}t check the browser. {error}"),
+                button("browser-problem-retry", "Try again", t, |s: &mut State| {
+                    s.settings.browser_error = None;
+                    s.settings.queue_call(Call::BrowserStatus);
+                }),
+                t,
+            )],
+            t,
+        )];
+    }
+    let browser = browser_use_doc(st.doc.as_ref());
+    let enabled = browser.enabled;
+    let unsupported = st
+        .browser_status
+        .as_ref()
+        .is_some_and(|status| status.install == "unsupported");
+    let (desc, status_line, action) = browser_install_copy(st.browser_status.as_ref());
+    let browser_desc = match &status_line {
+        Some(line) => format!("{desc}\n{line}"),
+        None => desc,
+    };
+    let install_control = if st
+        .browser_status
+        .as_ref()
+        .is_some_and(|status| status.install == "installed")
+    {
+        row()
+            .items_center()
+            .gap(6.0)
+            .child(icon(&CHECK, 14.0).color(hue(0x0030_A46C)))
+            .child(label("Installed", 12.0, 400.0, t.dim(0.62)))
+    } else if let Some(action) = action {
+        if st.browser_busy {
+            disabled_button("browser-install", action, t)
+        } else {
+            button("browser-install", action, t, |s: &mut State| {
+                if !s.settings.browser_busy {
+                    s.settings.browser_busy = true;
+                    s.settings.queue_call(Call::BrowserSetup);
+                }
+            })
+        }
+    } else {
+        el()
+    };
+    let allowed_desc = if browser.allowed_sites.is_empty() {
+        "None yet. Choose \u{201c}Always allow\u{201d} when an agent asks to open a site, or add one here."
+    } else {
+        "Agents open these without asking. Steps that send or delete something still ask."
+    };
+    vec![
+        section(
+            "Access",
+            vec![
+                setting_row(
+                    "Let agents use a browser",
+                    "Agents can open web pages, read them, and click and type in them. Each chat gets its own private browser, which you can watch, take over or stop.",
+                    switch(
+                        "browser-enabled",
+                        (enabled && !unsupported).into(),
+                        t,
+                        move |s: &mut State| {
+                            if unsupported {
+                                return;
+                            }
+                            let on = browser_use_doc(s.settings.doc.as_ref()).enabled;
+                            patch_browser(s, serde_json::json!({ "enabled": !on }));
+                        },
+                    )
+                    .opacity(if unsupported { 0.5 } else { 1.0 }),
+                    t,
+                ),
+                setting_row("Browser", &browser_desc, install_control, t),
+                setting_row(
+                    "When agents ask first",
+                    "This follows each chat\u{2019}s permission mode. Full access never asks. Approve for me asks before a step that sends, publishes or deletes something. Other modes also ask before the first page of each site. When a page needs a password, you type it into Koko and the agent never sees it. Card numbers and payments are always left to you.",
+                    el(),
+                    t,
+                ),
+            ],
+            t,
+        ),
+        section(
+            "Sites",
+            vec![
+                setting_row(
+                    "Sites allowed without asking",
+                    allowed_desc,
+                    sites_control(s, "allowed_sites", &browser.allowed_sites, t),
+                    t,
+                ),
+                setting_row(
+                    "Blocked sites",
+                    "No page opens or loads anything from these sites or their subdomains, in any permission mode.",
+                    sites_control(s, "blocked_sites", &browser.blocked_sites, t),
+                    t,
+                ),
+            ],
+            t,
+        ),
+    ]
+}
+
 fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
     let st = &s.settings;
     // Live = a daemon settings document is held. The
@@ -16287,6 +17232,7 @@ fn pane(s: &State, t: Tokens) -> Vec<El> {
         "accounts" => accounts_pane(s, t),
         "tools" => tools_pane(s, t),
         "projects" => projects_pane(s, t),
+        "browser" => browser_pane(s, t),
         "machines" => machines_sections(s, t),
         "storage" => storage_pane(s, t),
         id => generic_pane(s, t, id),
@@ -20375,7 +21321,11 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
                 .fill(t.wash(0.06))
                 .child(
                     icon(
-                        if front.title.contains("edit") {
+                        if front.tool == "koko_browser_use" {
+                            &GLOBE
+                        } else if front.tool == "koko_askpass" {
+                            &LOCK
+                        } else if front.title.contains("edit") {
                             &PENCIL
                         } else if front.mono_well {
                             &TERM
@@ -20422,6 +21372,59 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
             .child(label(&front.chip, 12.0, 500.0, t.dim(0.68)).truncate()),
     );
     body = body.child(header);
+    if let Some(card) = &front.card {
+        body = body.child(
+            label(&card.meta, 12.5, 400.0, t.dim(0.62))
+                .font(font(12.5, 400.0).lh(17.0))
+                .wrap()
+                .mt(6.0)
+                .ml(34.0),
+        );
+        if let Some(warning) = &card.warning {
+            body = body.child(
+                row()
+                    .key("prompt-warning")
+                    .items_start()
+                    .gap(6.0)
+                    .mt(10.0)
+                    .ml(2.0)
+                    .child(icon(&SHIELD, 12.0).color(hue(0x00B2_6A00)))
+                    .child(
+                        label(warning, 12.0, 400.0, hue(0x00B2_6A00))
+                            .font(font(12.0, 400.0).lh(17.0))
+                            .wrap()
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            );
+        }
+        if let Some((caption_label, quote)) = &card.caption {
+            body = body.child(
+                row()
+                    .key("prompt-caption")
+                    .items_center()
+                    .gap(4.0)
+                    .mt(8.0)
+                    .ml(2.0)
+                    .child(label(caption_label, 12.0, 400.0, t.dim(0.62)))
+                    .child(
+                        label(quote, 11.5, 400.0, t.dim(0.62))
+                            .font(font(11.5, 400.0).mono().lh(17.0))
+                            .wrap()
+                            .shrink(),
+                    ),
+            );
+        }
+        if let Some(error) = &card.error {
+            body = body.child(
+                label(error, 12.0, 400.0, t.red)
+                    .key("prompt-error")
+                    .wrap()
+                    .mt(8.0)
+                    .ml(2.0),
+            );
+        }
+    }
     // Content well: command mono with $ gutter, else plain.
     let well_text = if front.mono_well {
         row()
@@ -20442,32 +21445,43 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
                 .shrink(),
         )
     };
-    body = body.child(
-        col()
-            .key("request-well")
-            .mt(10.0)
-            .pl(10.0)
-            .pr(12.0)
-            .pt(11.0)
-            .pb(10.0)
-            .radius(9.0)
-            .fill(if t.dark {
-                hue(0x0023_2323)
-            } else {
-                hue(0x00EA_E9E4)
-            })
-            .border(1.0, t.wash(0.06))
-            .child(well_text),
-    );
+    if front.card.is_none() {
+        body = body.child(
+            col()
+                .key("request-well")
+                .mt(10.0)
+                .pl(10.0)
+                .pr(12.0)
+                .pt(11.0)
+                .pb(10.0)
+                .radius(9.0)
+                .fill(if t.dark {
+                    hue(0x0023_2323)
+                } else {
+                    hue(0x00EA_E9E4)
+                })
+                .border(1.0, t.wash(0.06))
+                .child(well_text),
+        );
+    }
     // Typed answer (v1 QuestionCard custom field /
     // ui_input form): declining returns it to the composer.
     if front.custom {
+        let prompt_card = front
+            .card
+            .as_ref()
+            .filter(|card| !card.placeholder.is_empty());
         body = body.child(
             col()
                 .key("request-custom")
                 .mt(10.0)
                 .gap(6.0)
-                .child(label("Your answer", 12.0, 500.0, t.dim(0.62)))
+                .child(label(
+                    prompt_card.map_or("Your answer", |card| card.placeholder.as_str()),
+                    12.0,
+                    500.0,
+                    t.dim(0.62),
+                ))
                 .child(
                     row()
                         .h(32.0)
@@ -20477,21 +21491,123 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
                         .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
                         .border(1.0, t.wash(0.08))
                         .child(
-                            text_input(&st.request_custom, font(13.5, 400.0))
-                                .key("request-custom-input")
-                                .label("Your answer")
-                                .color(t.text)
-                                .placeholder("Type your answer".to_owned(), t.dim(0.5))
-                                .on_edit(|s: &mut State| &mut s.settings.request_custom)
-                                .grow(1.0)
-                                .shrink(),
+                            {
+                                let mut input = text_input(&st.request_custom, font(13.5, 400.0))
+                                    .key("request-custom-input")
+                                    .label(
+                                        prompt_card
+                                            .map_or("Your answer", |card| card.placeholder.as_str())
+                                            .to_owned(),
+                                    )
+                                    .color(t.text)
+                                    .single_line()
+                                    .placeholder(
+                                        prompt_card.map_or_else(
+                                            || "Type your answer".to_owned(),
+                                            |card| card.placeholder.clone(),
+                                        ),
+                                        t.dim(0.5),
+                                    )
+                                    .on_edit(|s: &mut State| &mut s.settings.request_custom)
+                                    .on_submit(|s: &mut State, _: &mut rune::Tx| {
+                                        if s.settings
+                                            .requests
+                                            .first()
+                                            .is_some_and(|front| front.tool == "koko_askpass")
+                                        {
+                                            crate::answer_request(s, 1);
+                                        }
+                                    });
+                                if front.secret && !st.prompt_revealed {
+                                    input = input.secure();
+                                }
+                                input
+                            }
+                            .grow(1.0)
+                            .shrink(),
                         ),
                 ),
+        );
+    }
+    if let Some(card) = front
+        .card
+        .as_ref()
+        .filter(|card| !card.placeholder.is_empty())
+    {
+        if front.secret {
+            body = body.child(
+                row().justify_end().mt(4.0).child(
+                    row()
+                        .key("prompt-reveal")
+                        .role("button")
+                        .label(if st.prompt_revealed { "Hide" } else { "Show" })
+                        .h(22.0)
+                        .items_center()
+                        .px(8.0)
+                        .radius(7.0)
+                        .hover(t.wash(0.045))
+                        .on_press(|s: &mut State| {
+                            s.settings.prompt_revealed = !s.settings.prompt_revealed;
+                        })
+                        .child(label(
+                            if st.prompt_revealed { "Hide" } else { "Show" },
+                            12.0,
+                            500.0,
+                            t.dim(0.62),
+                        )),
+                ),
+            );
+        }
+        if let Some(lock) = &card.lock {
+            body = body.child(
+                row()
+                    .key("prompt-lock-line")
+                    .items_start()
+                    .gap(6.0)
+                    .mt(8.0)
+                    .ml(2.0)
+                    .child(icon(&LOCK, 12.0).color(t.dim(0.45)))
+                    .child(
+                        label(lock, 11.5, 400.0, t.dim(0.45))
+                            .font(font(11.5, 400.0).lh(17.0))
+                            .wrap()
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            );
+        }
+        let has_value = !st.request_custom.text.is_empty();
+        body = body.child(
+            row()
+                .mt(10.0)
+                .items_center()
+                .gap(8.0)
+                .child(label(&card.hint, 12.0, 400.0, t.dim(0.5)).wrap().shrink())
+                .child(el().grow(1.0))
+                .child(ghost_button(
+                    "prompt-cancel",
+                    "Cancel",
+                    t,
+                    |s: &mut State| {
+                        crate::answer_request(s, 0);
+                    },
+                ))
+                .child(if has_value {
+                    primary_btn("prompt-send", &card.send, t, |s: &mut State| {
+                        crate::answer_request(s, 1);
+                    })
+                } else {
+                    disabled_button("prompt-send", &card.send, t)
+                }),
         );
     }
     // Numbered rows, bled 8 into the gutter. Ref pitch:
     // highlighted fill 32 tall, plain rows 36, no gap —
     // badges land y577/611/647.
+    let is_prompt = front
+        .card
+        .as_ref()
+        .is_some_and(|card| !card.placeholder.is_empty());
     let mut rows = col().mt(10.0).mx(-8.0);
     for (i, (name, _kind)) in front.options.iter().enumerate() {
         let highlighted = i == 0;
@@ -20547,7 +21663,9 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
                 }),
         );
     }
-    body = body.child(rows);
+    if !is_prompt {
+        body = body.child(rows);
+    }
     // Hint line + Cancel turn.
     let kbd = |keys: &str| {
         row()
@@ -20559,42 +21677,44 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
             .child(label(keys, 11.0, 500.0, t.dim(0.50)))
     };
     let hint = |text: &str| label(text, 12.0, 400.0, t.dim(0.36));
-    body = body.child(
-        row()
-            .mt(6.0)
-            .min_h(22.0)
-            .items_center()
-            .gap(5.0)
-            .child(kbd("↑"))
-            .child(kbd("↓"))
-            .child(hint("to move"))
-            .child(hint("·"))
-            .child(kbd("1"))
-            .child(hint("–"))
-            .child(kbd(&front.options.len().to_string()))
-            .child(hint("or"))
-            .child(kbd("Enter"))
-            .child(hint("to choose"))
-            .child(el().grow(1.0))
-            .child(
-                row()
-                    .key("request-cancel")
-                    .role("button")
-                    .label("Cancel turn")
-                    .h(22.0)
-                    .items_center()
-                    .gap(6.0)
-                    .pl(8.0)
-                    .pr(6.0)
-                    .radius(7.0)
-                    .hover(t.wash(0.06))
-                    .on_press(|s: &mut State| {
-                        s.settings.cancel_turn();
-                    })
-                    .child(label("Cancel turn", 12.0, 500.0, t.dim(0.50)))
-                    .child(kbd("esc")),
-            ),
-    );
+    if !is_prompt {
+        body = body.child(
+            row()
+                .mt(6.0)
+                .min_h(22.0)
+                .items_center()
+                .gap(5.0)
+                .child(kbd("↑"))
+                .child(kbd("↓"))
+                .child(hint("to move"))
+                .child(hint("·"))
+                .child(kbd("1"))
+                .child(hint("–"))
+                .child(kbd(&front.options.len().to_string()))
+                .child(hint("or"))
+                .child(kbd("Enter"))
+                .child(hint("to choose"))
+                .child(el().grow(1.0))
+                .child(
+                    row()
+                        .key("request-cancel")
+                        .role("button")
+                        .label("Cancel turn")
+                        .h(22.0)
+                        .items_center()
+                        .gap(6.0)
+                        .pl(8.0)
+                        .pr(6.0)
+                        .radius(7.0)
+                        .hover(t.wash(0.06))
+                        .on_press(|s: &mut State| {
+                            s.settings.cancel_turn();
+                        })
+                        .child(label("Cancel turn", 12.0, 500.0, t.dim(0.50)))
+                        .child(kbd("esc")),
+                ),
+        );
+    }
     card = card.child(body);
     column.child(card)
 }
@@ -23005,6 +24125,7 @@ mod tests {
             Some(&Out::Respond {
                 id: "r4-approval-1".to_owned(),
                 decision: "deny".to_owned(),
+                response: None,
             })
         );
     }
@@ -25910,5 +27031,186 @@ mod tests {
         assert_eq!(st.max_active_children, 16);
         assert_eq!(st.patches, ["max_active_children=16"]);
         assert_eq!(st.select_menu, None);
+    }
+
+    #[test]
+    fn browser_install_copy_matches_v1() {
+        assert_eq!(browser_install_copy(None).0, "Checking\u{2026}");
+        let status = |install: &str| BrowserStatus {
+            enabled: true,
+            install: install.to_owned(),
+            version: "154.0".to_owned(),
+            download_bytes: 118_000_000,
+            progress: None,
+            error: None,
+            ready: true,
+            open_chats: 0,
+        };
+        assert_eq!(browser_install_copy(Some(&status("installed"))).2, None);
+        assert_eq!(
+            browser_install_copy(Some(&status("missing"))).2,
+            Some("Download")
+        );
+        assert_eq!(
+            browser_install_copy(Some(&status("installing")))
+                .1
+                .as_deref(),
+            Some("Downloading\u{2026}")
+        );
+        let mut failed = status("failed");
+        failed.error = Some("No connection.".to_owned());
+        let copy = browser_install_copy(Some(&failed));
+        assert_eq!(copy.1.as_deref(), Some("No connection."));
+        assert_eq!(copy.2, Some("Try again"));
+        assert_eq!(browser_install_copy(Some(&status("unsupported"))).2, None);
+        assert_eq!(TABS[BROWSER_TAB].id, "browser");
+        assert_eq!(TABS[BROWSER_TAB].label, "Browser use");
+    }
+
+    #[test]
+    fn site_entry_normalizes_like_v1() {
+        assert_eq!(site_entry("Example.COM").as_deref(), Some("example.com"));
+        assert_eq!(
+            site_entry("https://www.docs.rs/rune?x=1").as_deref(),
+            Some("docs.rs")
+        );
+        assert_eq!(
+            site_entry("*.example.com:8443").as_deref(),
+            Some("*.example.com")
+        );
+        assert_eq!(site_entry("localhost:3000").as_deref(), Some("localhost"));
+        assert_eq!(site_entry("not a site"), None);
+        assert_eq!(site_entry("example"), None);
+        assert_eq!(site_entry("a..b.com"), None);
+    }
+
+    #[test]
+    fn browser_use_doc_defaults_and_reads() {
+        assert_eq!(browser_use_doc(None), BrowserUse::default());
+        let doc = serde_json::json!({
+            "browser_use": {"enabled": true, "allowed_sites": ["docs.rs"], "blocked_sites": ["ads.example"]}
+        });
+        let read = browser_use_doc(Some(&doc));
+        assert!(read.enabled);
+        assert_eq!(read.allowed_sites, ["docs.rs"]);
+        assert_eq!(read.blocked_sites, ["ads.example"]);
+    }
+
+    #[test]
+    fn browser_consent_card_rows_match_v1() {
+        let site = request_from_approval(
+            &serde_json::json!({
+                "id": "a1", "tool_name": "koko_browser_use", "thread_id": "t1",
+                "input": {"ask": "site", "site": "example.com"}
+            }),
+            "/seed",
+        );
+        assert_eq!(site.title, "Let this chat open example.com?");
+        let labels: Vec<&str> = site
+            .options
+            .iter()
+            .map(|(label, _)| label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Allow for this turn",
+                "Allow in this chat",
+                "Always allow example.com",
+                "Decline and tell Claude what to do instead"
+            ]
+        );
+        let mut st = Settings::default();
+        st.requests = vec![site];
+        st.answer(2);
+        assert_eq!(
+            st.outbox.last(),
+            Some(&Out::Respond {
+                id: "a1".to_owned(),
+                decision: "submit".to_owned(),
+                response: Some(serde_json::json!({"scope": "always"})),
+            })
+        );
+        let hand = request_from_approval(
+            &serde_json::json!({
+                "id": "a2", "tool_name": "koko_browser_use",
+                "input": {"ask": "hand_over", "action": "Sign in"}
+            }),
+            "/seed",
+        );
+        let labels: Vec<&str> = hand
+            .options
+            .iter()
+            .map(|(label, _)| label.as_str())
+            .collect();
+        assert_eq!(labels, ["Take control", "Not now"]);
+    }
+
+    #[test]
+    fn web_password_card_never_keeps_value() {
+        let req = request_from_approval(
+            &serde_json::json!({
+                "id": "p1", "tool_name": "koko_askpass", "thread_id": "t1",
+                "input": {
+                    "purpose": "web_password", "prompt": "Password", "secret": true,
+                    "harness": "Claude Code", "host": "bank.example",
+                    "embedded_in": "shop.example", "unencrypted": false,
+                    "submits": true, "attempt": 1, "wait_seconds": 300
+                }
+            }),
+            "/seed",
+        );
+        assert_eq!(req.title, "Your password for bank.example");
+        assert!(req.secret && req.custom);
+        let card = req.card.as_ref().expect("card");
+        assert_eq!(card.send, "Sign in");
+        assert_eq!(
+            card.warning.as_deref(),
+            Some("The field is part of shop.example, but your password goes to bank.example.")
+        );
+        assert!(card.caption.is_none());
+        assert!(
+            card.lock
+                .as_deref()
+                .is_some_and(|lock| lock.contains("never saves or logs"))
+        );
+        let mut st = Settings::default();
+        st.requests = vec![req];
+        st.sync_request_custom();
+        // Empty send refuses, card stays.
+        st.answer(1);
+        assert_eq!(st.requests.len(), 1);
+        st.request_custom = TextEdit::new("hunter2");
+        st.answer(1);
+        assert!(st.requests.is_empty());
+        assert_eq!(st.request_custom.text, "");
+        assert_eq!(
+            st.outbox.last(),
+            Some(&Out::Respond {
+                id: "p1".to_owned(),
+                decision: "submit".to_owned(),
+                response: Some(serde_json::json!({"secret": "hunter2"})),
+            })
+        );
+        // Decline returns nothing typed.
+        let req2 = request_from_approval(
+            &serde_json::json!({
+                "id": "p2", "tool_name": "koko_askpass", "thread_id": "t1",
+                "input": {"purpose": "web_code", "prompt": "One-time code", "secret": true,
+                          "harness": "Claude Code", "host": "bank.example", "attempt": 2}
+            }),
+            "/seed",
+        );
+        assert_eq!(req2.title, "Your code for bank.example");
+        assert_eq!(
+            req2.card.as_ref().and_then(|card| card.error.as_deref()),
+            Some("The page asks for it again. Check it and try once more.")
+        );
+        st.requests = vec![req2];
+        st.sync_request_custom();
+        st.request_custom = TextEdit::new("123456");
+        assert!(st.answer(0).is_none());
+        assert_eq!(st.request_custom.text, "");
+        assert!(st.question_drafts.is_empty());
     }
 }

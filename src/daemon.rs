@@ -1137,8 +1137,10 @@ pub enum Command {
     RespondApproval {
         /// Approval id.
         id: String,
-        /// Decision word (`allow_once`/`allow_always`/`deny`).
+        /// Decision word (`allow_once`/`allow_always`/`deny`/`submit`).
         decision: String,
+        /// Submit payload (password value stays out of logs).
+        response: Option<Value>,
     },
     /// Run one search fetch (`crate::search_rpc`).
     Search(Box<SearchFetch>),
@@ -4334,7 +4336,15 @@ impl Client<'_> {
                 }
                 Ok(())
             }
-            Command::RespondApproval { id, decision } => {
+            Command::RespondApproval {
+                id,
+                decision,
+                response,
+            } => {
+                let decision = match response {
+                    Some(response) => json!({"decision": decision, "response": response}),
+                    None => json!(decision),
+                };
                 drop(self.call_rpc(
                     "approvals.respond",
                     json!({"approval_id": id, "decision": decision}),
@@ -8670,6 +8680,7 @@ mod tests {
             .send(Command::RespondApproval {
                 id: "a1".to_owned(),
                 decision: "allow_once".to_owned(),
+                response: None,
             })
             .unwrap();
         handle

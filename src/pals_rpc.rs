@@ -477,6 +477,8 @@ pub struct PalCapabilities {
     pub automations: bool,
     /// May save methods as its own skills when asked.
     pub own_skills: bool,
+    /// May use the browser tools while Browser use is on.
+    pub browser: bool,
     /// Its model choice.
     pub model: PalModel,
 }
@@ -488,6 +490,7 @@ impl Default for PalCapabilities {
             tasks: true,
             automations: true,
             own_skills: true,
+            browser: true,
             model: PalModel::default(),
         }
     }
@@ -504,6 +507,7 @@ impl PalCapabilities {
             tasks: bool_default_true(value, "tasks"),
             automations: bool_default_true(value, "automations"),
             own_skills: bool_default_true(value, "own_skills"),
+            browser: bool_default_true(value, "browser"),
             model: PalModel::parse(value.get("model")),
         }
     }
@@ -517,6 +521,7 @@ impl PalCapabilities {
             "tasks": self.tasks,
             "automations": self.automations,
             "own_skills": self.own_skills,
+            "browser": self.browser,
             "model": self.model.to_json(),
         })
     }
@@ -1345,6 +1350,9 @@ pub struct PalGroupRound {
     pub responders: Vec<String>,
     /// Pals whose turn is running now.
     pub speaking: Vec<String>,
+    /// Conversation each speaking Pal answers in, same
+    /// order: where it waits / whose browser it uses.
+    pub speaking_threads: Vec<String>,
     /// Pal messages posted so far this round.
     pub posted: u32,
     /// Round start (ISO).
@@ -1363,6 +1371,7 @@ impl PalGroupRound {
             id: str_field(value, "id").to_owned(),
             responders: str_list(value, "responders"),
             speaking: str_list(value, "speaking"),
+            speaking_threads: str_list(value, "speaking_threads"),
             posted: u32_field(value, "posted"),
             started_at: str_field(value, "started_at").to_owned(),
             auto_round: u32_field(value, "auto_round"),
