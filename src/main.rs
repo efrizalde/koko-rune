@@ -71,6 +71,7 @@ mod onboarding;
 mod onboarding_hero;
 mod onboarding_style;
 mod orbital;
+mod pal_consult;
 mod pals_create;
 mod pals_detail;
 mod pals_group_chat;
@@ -4934,6 +4935,9 @@ struct State {
     /// Pal detail pane (src/pals_detail.rs): the dock
     /// content inside a Pal chat.
     pals_detail: Box<pals_detail::Detail>,
+    /// Pal consultation rows + participants popover
+    /// state (src/pal_consult.rs, fcd3d08).
+    pal_consult: pal_consult::Ui,
     /// Last poll frame clock (toast timers).
     toast_clock: f64,
     /// What's new dialog (src/whats_new.rs).
@@ -5070,6 +5074,7 @@ impl Default for State {
             pals_ui: pals_ui::PalsUi::default(),
             pals_settings: None,
             pals_detail: Box::default(),
+            pal_consult: pal_consult::Ui::default(),
             toast_clock: 0.0,
             whats_new: whats_new::WhatsNew::default(),
             network_intro: network_intro::Intro::default(),
@@ -5546,6 +5551,19 @@ impl State {
                     self.interaction = next;
                     self.interaction_open = false;
                 }
+            }
+            daemon::Event::PalConsultation { thread_id, event } => {
+                if thread_id == self.open_thread {
+                    let clock = transcript::clock_now();
+                    pal_consult::apply_event(&mut self.transcript, &event, &clock);
+                }
+            }
+            daemon::Event::PalConsultationSettled {
+                consultation_id,
+                retry,
+                result,
+            } => {
+                pal_consult::settled(self, &consultation_id, retry, &result);
             }
             daemon::Event::SettingsDoc(doc) => {
                 self.features.untracked = untracked_of(&doc);
@@ -7136,27 +7154,32 @@ fn titlebar(s: &State, t: Tokens) -> El {
             )
             .child(chrome_button("tb-window", &WINDOW, t, t.panel_chrome()))
     } else {
-        row()
-            .key("titlebar-right")
-            .items_center()
-            .gap(8.0)
-            .pr(20.0)
-            .child(
-                row()
-                    .items_center()
-                    .gap(7.0)
-                    .mr(12.0)
-                    .child(icon(&SWAP, 16.0).color(t.dim(if t.dark { 0.78 } else { 0.58 })))
-                    .child(label("Hand off", 13.0, 400.0, t.dim(0.72))),
-            )
-            .child(thread_actions_button("tb-more", s, t))
-            .child(
-                chrome_button("tb-dock", &PANEL_R, t, t.panel_chrome())
-                    .role("button")
-                    .label("Toggle right sidebar")
-                    .on_press(|s: &mut State| s.dock.toggle()),
-            )
-            .child(chrome_button("tb-window", &WINDOW, t, t.panel_chrome()))
+        {
+            let mut cluster = row().key("titlebar-right").items_center().gap(8.0).pr(20.0);
+            // Participant stack leads the right cluster
+            // on regular threads (v1 ThreadParticipants,
+            // hidden on Pal/group/subagent threads above).
+            if let Some(stack) = pal_consult::stack_el(s, t) {
+                cluster = cluster.child(stack);
+            }
+            cluster
+                .child(
+                    row()
+                        .items_center()
+                        .gap(7.0)
+                        .mr(12.0)
+                        .child(icon(&SWAP, 16.0).color(t.dim(if t.dark { 0.78 } else { 0.58 })))
+                        .child(label("Hand off", 13.0, 400.0, t.dim(0.72))),
+                )
+                .child(thread_actions_button("tb-more", s, t))
+                .child(
+                    chrome_button("tb-dock", &PANEL_R, t, t.panel_chrome())
+                        .role("button")
+                        .label("Toggle right sidebar")
+                        .on_press(|s: &mut State| s.dock.toggle()),
+                )
+                .child(chrome_button("tb-window", &WINDOW, t, t.panel_chrome()))
+        }
     };
     if s.settings.open || s.settings.schedules_open || s.rest.page != rest::Page::Home {
         let crumb = if s.settings.open {
@@ -20029,6 +20052,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(menu) = thread_actions_menu(s, t) {
         root = root.child(menu);
     }
+    if let Some(popover) = pal_consult::popover_el(s, t) {
+        root = root.child(popover);
+    }
     if let Some(menu) = bell_menu(s, t) {
         root = root.child(menu);
     }
@@ -23692,6 +23718,21 @@ fn main() {
             ("transcript-rtl-dark", |s: &mut State| {
                 seed_transcript_ref(s, Mode::Dark, transcript::Slice::Top);
                 s.transcript = transcript::seed_rtl();
+            }),
+            ("pal-consultations", |s: &mut State| {
+                seed_transcript_ref(s, Mode::Light, transcript::Slice::Live);
+                s.transcript = pal_consult::seed_turns();
+                s.pal_consult.tools_open = vec!["c-1".to_owned()];
+            }),
+            ("pal-consultations-dark", |s: &mut State| {
+                seed_transcript_ref(s, Mode::Dark, transcript::Slice::Live);
+                s.transcript = pal_consult::seed_turns();
+                s.pal_consult.tools_open = vec!["c-1".to_owned()];
+            }),
+            ("pal-participants", |s: &mut State| {
+                seed_transcript_ref(s, Mode::Light, transcript::Slice::Live);
+                s.transcript = pal_consult::seed_turns();
+                s.pal_consult.participants_open = Some(current_thread_id(s));
             }),
             ("sidebar-unavailable", |s: &mut State| {
                 seed_pals_empty(s);
