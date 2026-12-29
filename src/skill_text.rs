@@ -770,7 +770,17 @@ mod tests {
         };
         let (method, params) = call.rpc();
         assert_eq!(method, "skills.list");
-        assert_eq!(params["include_other_agents"], true);
-        assert_eq!(params["skills_only"], true);
+        // Exact encode: both flags, nothing else
+        // invented beside the chat context.
+        assert_eq!(
+            params,
+            serde_json::json!({
+                "project_id": "p",
+                "provider": "claude-code",
+                "instance": "default",
+                "include_other_agents": true,
+                "skills_only": true,
+            })
+        );
     }
 }

@@ -2768,14 +2768,28 @@ fn lagged_resyncs(named: Option<&str>, mine: Option<&str>) -> bool {
 }
 
 /// The `subscription_id` an `events.subscribe`
-/// answer carries, when it names one.
+/// answer carries, when it names one. Exact: v1
+/// compares ids as-is, so no trimming here or in
+/// the lagged decode below.
 fn subscription_id_of(answer: &Value) -> Option<String> {
     answer
         .get("subscription_id")
         .and_then(Value::as_str)
-        .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
+}
+
+/// The subscription an `events.lagged` names:
+/// absent/null is unnamed (older daemon, resync
+/// all); a string names that one exactly (empty
+/// names a gone one, never all); any other JSON
+/// type is a name no socket here holds.
+fn lagged_named(params: &Value) -> Option<&str> {
+    match params.get("subscription_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) => Some(id),
+        Some(_) => Some(""),
+    }
 }
 
 struct Client<'a> {
@@ -3160,11 +3174,7 @@ impl Client<'_> {
                 // nothing to resync. Unnamed (older
                 // daemon) resyncs this socket and
                 // refreshes the lists to close the gap.
-                let named = params
-                    .get("subscription_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty());
+                let named = lagged_named(params);
                 if lagged_resyncs(named, self.subscription_id.as_deref()) {
                     let after = self.last_seq;
                     let answer =
@@ -3360,11 +3370,7 @@ impl Client<'_> {
                 // (`fetch_remote_lists`). A lag naming
                 // another/gone subscription, or the
                 // local socket, touches nothing here.
-                let named = params
-                    .get("subscription_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty());
+                let named = lagged_named(params);
                 let mine = self
                     .remotes
                     .get(machine)
@@ -10304,11 +10310,35 @@ mod tests {
         assert!(!lagged_resyncs(Some("s1"), None));
         assert!(lagged_resyncs(None, Some("s1")));
         assert!(lagged_resyncs(None, None));
+        // Decode is exact (v1 string compare):
+        // ids keep their spelling, empty/non-string
+        // answers name no subscription to store.
         assert_eq!(
             subscription_id_of(&json!({"subscription_id": " s1 "})).as_deref(),
-            Some("s1")
+            Some(" s1 ")
         );
         assert_eq!(subscription_id_of(&json!({})), None);
+        assert_eq!(subscription_id_of(&json!({"subscription_id": ""})), None);
+        assert_eq!(subscription_id_of(&json!({"subscription_id": 7})), None);
+        // Lagged decode: absent/null = unnamed (all),
+        // a string names exactly that one (empty =
+        // gone, not all), junk names a gone one.
+        assert_eq!(lagged_named(&json!({"dropped": 1})), None);
+        assert_eq!(lagged_named(&json!({"subscription_id": null})), None);
+        assert_eq!(lagged_named(&json!({"subscription_id": "s1"})), Some("s1"));
+        assert_eq!(lagged_named(&json!({"subscription_id": ""})), Some(""));
+        assert!(!lagged_resyncs(
+            lagged_named(&json!({"subscription_id": ""})),
+            Some("s1")
+        ));
+        assert!(!lagged_resyncs(
+            lagged_named(&json!({"subscription_id": 7})),
+            Some("s1")
+        ));
+        assert!(lagged_resyncs(
+            lagged_named(&json!({"dropped": 1})),
+            Some("s1")
+        ));
     }
 
     #[test]
@@ -10340,10 +10370,22 @@ mod tests {
             palette_call_rpc(&indefinite).1,
             json!({"thread_id": "t1", "snooze_indefinitely": true})
         );
+        // Even a stray clock reading never rides an
+        // indefinite snooze (v1 sends it timed-only).
+        let indefinite_clocked = PaletteCall::Snooze {
+            thread_id: "t1".into(),
+            until: None,
+            client_now: Some("2026-12-29T00:30:00Z".into()),
+        };
+        assert_eq!(
+            palette_call_rpc(&indefinite_clocked).1,
+            json!({"thread_id": "t1", "snooze_indefinitely": true})
+        );
         let wake = PaletteCall::Wake {
             thread_id: "t1".into(),
         };
         assert!(palette_call_rpc(&wake).1.get("snooze_client_now").is_none());
+        assert!(palette_call_rpc(&wake).1.get("snoozed_until").is_some());
     }
 
     #[test]
