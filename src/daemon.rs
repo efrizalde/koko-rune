@@ -920,6 +920,14 @@ pub enum Event {
         /// Answered spaces, or the daemon's error line.
         result: Result<PaletteOutcome, String>,
     },
+    /// An agent-browser call settled
+    /// (`crate::agent_browser::Call`); `call` echoes it.
+    BrowserCall {
+        /// The call that settled.
+        call: Box<crate::agent_browser::Call>,
+        /// Raw daemon result, or its error line.
+        result: Result<Value, String>,
+    },
     /// A settings-pane call settled (registry / paired
     /// devices / harness check, `crate::settings::Call`);
     /// `call` echoes the request.
@@ -1122,6 +1130,8 @@ pub enum Command {
     Palette(Box<PaletteCall>),
     /// Run one settings-pane call (`crate::settings::Call`).
     SettingsCall(Box<crate::settings::Call>),
+    /// Run one agent-browser call (`browser.*`).
+    BrowserCall(Box<crate::agent_browser::Call>),
     /// Run one lane-C feature call (`crate::features::Call`).
     Feature(Box<crate::features::Call>),
     /// Run one sessions picker call (`crate::sessions::Call`).
@@ -4319,6 +4329,11 @@ impl Client<'_> {
                 let (method, params) = call.rpc();
                 let result = self.call_rpc(method, params)?;
                 self.post(Event::SettingsCall { call, result })
+            }
+            Command::BrowserCall(call) => {
+                let (method, params) = call.rpc();
+                let result = self.call_rpc(method, params)?;
+                self.post(Event::BrowserCall { call, result })
             }
             Command::Feature(call) => self.run_feature(*call),
             Command::Pals(action) => {
