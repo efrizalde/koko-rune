@@ -1,5 +1,5 @@
 /**
- * Capture the v1 (`52d4680`, v0.5.2) reference scenes the
+ * Capture the v1 (`fcd3d08`, v0.5.2) reference scenes the
  * 48-frame denominator does not cover yet, light + dark:
  * sidebar group-by-worktree, Settings > Storage worktrees,
  * Usage Profile, composer queued tray, skill
@@ -151,7 +151,7 @@ async function shot(app: App, theme: string, scene: string) {
   // paint must not enter the reference.
   await app.mouse.move({ x: 700, y: 23 })
   await sleep(1500)
-  const dir = path.join(out, 'v052', 'reference-52d4680')
+  const dir = path.join(out, 'v052', 'reference-fcd3d08')
   mkdirSync(dir, { recursive: true })
   const file = path.join(dir, `${scene}-${theme}-1280x820.png`)
   await app.screenshot({ path: file })
@@ -208,7 +208,7 @@ async function capture(theme: 'light' | 'dark') {
     await shot(app, theme, 'composer-skill-insert')
     await app.getByTestId('app-ready').press('escape')
 
-    // Usage Profile (#293): rail Usage page. At 52d4680
+    // Usage Profile (#293): rail Usage page. At fcd3d08
     // the profile ("Most active" highlight tiles) is a
     // section below chart + breakdown in a virtual list,
     // and there is no usage-calendar testid in v1

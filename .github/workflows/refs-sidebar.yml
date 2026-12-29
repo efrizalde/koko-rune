@@ -1,12 +1,12 @@
 name: refs-sidebar
 # Re-capture v1 sidebar reference snaps at efrizalde/koko
-# 52d4680 (docs/refs-52d4680.md). Manual + on harness changes
-# on main / feat/pin-52d4680; the PNGs land in the repo from a
+# fcd3d08 (docs/refs-fcd3d08.md). Manual + on harness changes
+# on main / feat/pin-fcd3d08; the PNGs land in the repo from a
 # reviewed artifact download, not straight from CI.
 on:
   workflow_dispatch:
   push:
-    branches: [main, feat/pin-52d4680]
+    branches: [main, feat/pin-fcd3d08]
     paths:
       - tools/refs/**
       - xtask/**
@@ -39,7 +39,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
-          key: refs-addon-52d4680-v1
+          key: refs-addon-fcd3d08-v1
       - name: Capture seeded sidebar refs (light + dark)
         run: bash tools/refs/capture-v1-sidebar.sh "$GITHUB_WORKSPACE/refs-out"
       # actions/cache's post-save is skipped on job failure;
@@ -49,9 +49,9 @@ jobs:
         if: always()
         with:
           path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
-          key: refs-addon-52d4680-v1
+          key: refs-addon-fcd3d08-v1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sidebar-refs-52d4680
+          name: sidebar-refs-fcd3d08
           path: refs-out/

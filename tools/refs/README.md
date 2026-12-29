@@ -6,7 +6,7 @@ built into or shipped with the Windows exe/installer (CI
 gates both), and exists for one reason: recording the v1
 judge.
 
-koko v1 (`efrizalde/koko` 52d4680, v0.5.3) is a TypeScript/gpuix
+koko v1 (`efrizalde/koko` fcd3d08, v0.5.3) is a TypeScript/gpuix
 app. Its automation API (`@gpuix/react/automation`) is
 TypeScript and only resolves inside the v1 checkout, so the
 drivers that launch v1, seed it, click through a scene and
@@ -35,13 +35,13 @@ dev-only, also never shipped):
 - `cargo run -p xtask -- manifest-sidebar|manifest-r2|manifest-dock|manifest-r4|manifest-r5|manifest-v052 ...` —
   PNG verification + `manifest.json` for a capture.
 
-Method, seeds and judging bars: `docs/refs-a29d4c6.md + docs/refs-52d4680.md`
+Method, seeds and judging bars: `docs/refs-a29d4c6.md + docs/refs-fcd3d08.md`
 (capture record + visual notes; scene/seed definitions in
 the `docs/refs-*-b482d8f.md` set). The v052 capture (the
 v0.5.2 surfaces outside the 48-frame denominator) is
 wired in `.github/workflows/refs-v052.yml`; dispatch it,
 review the artifact, and only then land PNGs under
-`parity/v052/reference-52d4680/` (docs/seed052-r58.md). CI enforces the boundary: no
+`parity/v052/reference-fcd3d08/` (docs/seed052-r58.md). CI enforces the boundary: no
 JS/TS outside this directory, no Python anywhere, and the
 shipped Windows zips contain only `koko-rune.exe` /
 `koko-rune-setup.exe`.
