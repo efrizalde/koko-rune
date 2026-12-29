@@ -497,6 +497,10 @@ pub enum In {
         terminal_id: String,
         /// PTY bytes, may split a UTF-8 char across chunks.
         bytes: Vec<u8>,
+        /// Retained scrollback replayed on subscribe (v1
+        /// `TerminalOutputNotification.replay`): query
+        /// answers stay muted, focus reports do not.
+        replay: bool,
     },
     /// `terminals.visibility` settled; a failure rolls
     /// the applied vote back so the next sync retries
@@ -1304,6 +1308,9 @@ pub struct Session {
     /// Pane focus as last told by the view (the `?1004h`
     /// enable reply names it, v1 `model.focused`).
     focused: bool,
+    /// True while retained scrollback is folding (v1
+    /// `replaying`): program queries in it go unanswered.
+    replaying: bool,
     /// Current text selection (v1 `selection` state).
     pub selection: Option<Selection>,
     /// A selection drag is in flight (v1 `selecting`).
@@ -1546,9 +1553,13 @@ impl Session {
 
     /// Folds PTY bytes; returns reply bytes to write back
     /// (DA/DSR/focus answers ride the input stream).
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+    /// Replayed scrollback answers no queries (v1
+    /// `write(text, replay)`).
+    pub fn feed(&mut self, bytes: &[u8], replay: bool) -> Vec<u8> {
         self.focused = true;
+        self.replaying = replay;
         self.push_bytes(bytes);
+        self.replaying = false;
         std::mem::take(&mut self.pending_reply)
     }
 
@@ -1614,6 +1625,7 @@ impl Session {
             pending_escape: String::new(),
             pending_reply: Vec::new(),
             focused: false,
+            replaying: false,
             selection: None,
             selecting: false,
             find_match: None,
@@ -3628,6 +3640,18 @@ impl Session {
         self.pending_reply.extend_from_slice(text.as_bytes());
     }
 
+    /// Answer a program query (DA, DSR, DECRQM, colours).
+    /// Replayed scrollback never answers: the program
+    /// that asked may be gone, and a stale reply lands
+    /// as stray input at whatever runs now (v1
+    /// `answer`). Focus reports are not answers and
+    /// keep [`Self::reply`].
+    fn answer(&mut self, text: &str) {
+        if !self.replaying {
+            self.reply(text);
+        }
+    }
+
     /// Applies one complete escape sequence (without the
     /// leading ESC) to the grid (v1 `vt.ts` dispatch).
     fn apply_escape(&mut self, sequence: &str) {
@@ -3704,27 +3728,55 @@ impl Session {
             },
         };
         let (raw, decrqm) = match raw.strip_suffix('$') {
-            Some(stripped) if final_byte == 'p' && prefix == '?' => (stripped, true),
+            Some(stripped) if final_byte == 'p' && (prefix == '?' || prefix == '\0') => {
+                (stripped, true)
+            }
             _ => (raw, false),
         };
         let params = csi_params(raw);
         if decrqm {
+            // v1 `requestMode`: flag = 1 set / 2 reset,
+            // 3 permanently set, 4 permanently reset,
+            // 0 unrecognised; ANSI `$p` has no `?`.
             let mode = param_at(&params, 0, 0);
-            let state = match mode {
-                1 => i64::from(self.application_cursor),
-                6 => i64::from(self.grid.origin),
-                7 => i64::from(self.grid.wrap),
-                12 => i64::from(self.grid.blink_option),
-                25 => i64::from(self.grid.cursor_visible),
-                47 | 1047 | 1049 => i64::from(self.grid.alternate),
-                1004 => i64::from(self.focus_reporting),
-                1006 => i64::from(self.grid.mouse_sgr),
-                1016 => i64::from(self.grid.mouse_pixels),
-                2004 => i64::from(self.bracketed_paste),
-                2026 => i64::from(self.grid.synchronized),
-                _ => 0,
+            let flag = |on: bool| if on { 1 } else { 2 };
+            let state = if prefix == '\0' {
+                match mode {
+                    2 => 4,
+                    4 => flag(self.grid.insert),
+                    12 => 3,
+                    20 => flag(self.grid.newline),
+                    _ => 0,
+                }
+            } else {
+                match mode {
+                    1 => flag(self.application_cursor),
+                    6 => flag(self.grid.origin),
+                    7 => flag(self.grid.wrap),
+                    8 => 3,
+                    9 => flag(self.grid.mouse_tracking == 9),
+                    12 => flag(self.grid.blink_option),
+                    25 => flag(self.grid.cursor_visible),
+                    45 => flag(self.grid.reverse_wrap),
+                    47 | 1047 | 1049 => flag(self.grid.alternate),
+                    66 => flag(self.grid.application_keypad),
+                    67 => 4,
+                    1000 => flag(self.grid.mouse_tracking == 1000),
+                    1002 => flag(self.grid.mouse_tracking == 1002),
+                    1003 => flag(self.grid.mouse_tracking == 1003),
+                    1004 => flag(self.focus_reporting),
+                    1005 => 4,
+                    1006 => flag(self.grid.mouse_sgr),
+                    1015 => 4,
+                    1016 => flag(self.grid.mouse_pixels),
+                    1048 => 1,
+                    2004 => flag(self.bracketed_paste),
+                    2026 => flag(self.grid.synchronized),
+                    _ => 0,
+                }
             };
-            self.reply(&format!("\u{1b}[?{mode};{state}$y"));
+            let mark = if prefix == '?' { "?" } else { "" };
+            self.answer(&format!("\u{1b}[{mark}{mode};{state}$y"));
             return;
         }
         match (prefix, final_byte) {
@@ -3771,18 +3823,9 @@ impl Session {
                     self.grid.cursor_blink = Some(style % 2 == 1);
                 }
             }
-            ('$', 'p') => {
-                let mode = param_at(&params, 0, 0);
-                let state = match mode {
-                    4 => i64::from(self.grid.insert),
-                    20 => i64::from(self.grid.newline),
-                    _ => 0,
-                };
-                self.reply(&format!("\u{1b}[{mode};{state}$y"));
-            }
             ('?', '$') => {}
-            ('>', 'c') => self.reply("\u{1b}[>0;276;0c"),
-            ('\0', 'c') => self.reply("\u{1b}[?1;2c"),
+            ('>', 'c') => self.answer("\u{1b}[>0;276;0c"),
+            ('\0', 'c') => self.answer("\u{1b}[?1;2c"),
             ('\0', '@') => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 let (x, y) = (self.grid.x.min(self.grid.cols - 1), self.grid.y);
@@ -3938,15 +3981,22 @@ impl Session {
                 }
             }
             ('\0', 'm') => self.grid.sgr(&sgr_params(raw)),
+            // DECXCPR (v1 `?n`): cursor position, raw
+            // grid coordinates, `?` in the answer.
+            ('?', 'n') => {
+                if params.first().copied().unwrap_or(0) == 6 {
+                    self.answer(&format!("\u{1b}[?{};{}R", self.grid.y + 1, self.grid.x + 1));
+                }
+            }
             ('\0', 'n') => match params.first().copied().unwrap_or(0) {
-                5 => self.reply("\u{1b}[0n"),
+                5 => self.answer("\u{1b}[0n"),
                 6 => {
                     let (row, col) = if self.grid.origin {
                         (self.grid.y + 1 - self.grid.top(), self.grid.x + 1)
                     } else {
                         (self.grid.y + 1, self.grid.x + 1)
                     };
-                    self.reply(&format!("\u{1b}[{row};{col}R"));
+                    self.answer(&format!("\u{1b}[{row};{col}R"));
                 }
                 _ => {}
             },
@@ -3999,7 +4049,7 @@ impl Session {
                 {
                     if spec == "?" {
                         let (r, g, b) = self.grid.resolve(TermColor::Indexed(index));
-                        self.reply(&format!(
+                        self.answer(&format!(
                             "\u{1b}]4;{index};rgb:{r:02x}/{g:02x}/{b:02x}\u{7}"
                         ));
                     } else if let Some(rgb) = parse_xcolor(spec) {
@@ -4033,7 +4083,7 @@ impl Session {
                         "11" => (0, 0, 0),
                         _ => (255, 255, 255),
                     });
-                    self.reply(&format!("\u{1b}]{code};rgb:{r:02x}/{g:02x}/{b:02x}\u{7}"));
+                    self.answer(&format!("\u{1b}]{code};rgb:{r:02x}/{g:02x}/{b:02x}\u{7}"));
                 } else if let Some(rgb) = parse_xcolor(arg) {
                     *slot = Some(rgb);
                 }
@@ -4430,6 +4480,7 @@ impl Terminals {
             pending_escape: String::new(),
             pending_reply: Vec::new(),
             focused: false,
+            replaying: false,
             selection: None,
             selecting: false,
             find_match: None,
@@ -5595,12 +5646,18 @@ impl Terminals {
                 self.history_error = Some(format!("Command history clear failed: {reason}"));
                 None
             }
-            In::Output { terminal_id, bytes } => {
+            In::Output {
+                terminal_id,
+                bytes,
+                replay,
+            } => {
                 let focused = self.focused && self.active.as_deref() == Some(&terminal_id);
                 let reply = match self.sessions.iter_mut().find(|s| s.info.id == terminal_id) {
                     Some(session) => {
                         session.focused = focused;
+                        session.replaying = replay;
                         session.push_bytes(&bytes);
+                        session.replaying = false;
                         std::mem::take(&mut session.pending_reply)
                     }
                     None => Vec::new(),
@@ -6186,6 +6243,7 @@ mod tests {
             terminal_id: "term-1".into(),
             bytes: b"\x1b]0;title\x07\x1b[32mok\x1b[0m\r\n10%\r20%\x08\x08\x08done\nprompt % "
                 .to_vec(),
+            replay: false,
         });
         let session = term.active_session().unwrap();
         assert_eq!(session.lines, ["ok", "done"]);
@@ -6195,10 +6253,12 @@ mod tests {
         term.apply(In::Output {
             terminal_id: "term-1".into(),
             bytes: bytes[..4].to_vec(),
+            replay: false,
         });
         term.apply(In::Output {
             terminal_id: "term-1".into(),
             bytes: bytes[4..].to_vec(),
+            replay: false,
         });
         let session = term.active_session().unwrap();
         assert_eq!(session.lines.last().unwrap(), "prompt % caf\u{e9}");
@@ -6206,6 +6266,7 @@ mod tests {
         term.apply(In::Output {
             terminal_id: "nope".into(),
             bytes: b"boo\n".to_vec(),
+            replay: false,
         });
         assert_eq!(term.sessions.len(), 1);
     }
@@ -6580,6 +6641,7 @@ mod tests {
             term.apply(In::Output {
                 terminal_id: "term-1".into(),
                 bytes: bytes.to_vec(),
+                replay: false,
             });
         };
         out(&mut term, b"$ ls");
@@ -6745,6 +6807,7 @@ mod tests {
         term.apply(In::Output {
             terminal_id: "term-1".into(),
             bytes: b"hello\n".to_vec(),
+            replay: false,
         });
         term.disconnected();
         term.relist();
@@ -6905,6 +6968,7 @@ mod tests {
         term.apply(In::Output {
             terminal_id: "term-1".into(),
             bytes: b"\x1b[?1h\x1b[?25l".to_vec(),
+            replay: false,
         });
         assert!(term.active_session().unwrap().application_cursor);
         assert!(term.send_key(&ev(rune::Key::Up, rune::Mods::default())));
@@ -6916,6 +6980,7 @@ mod tests {
         term.apply(In::Output {
             terminal_id: "term-1".into(),
             bytes: b"\x1bc".to_vec(),
+            replay: false,
         });
         assert!(!term.active_session().unwrap().application_cursor);
         // Exited session takes no keys.
@@ -7029,6 +7094,7 @@ mod tests {
             term.apply(In::Output {
                 terminal_id: "term-1".into(),
                 bytes: bytes.to_vec(),
+                replay: false,
             });
         };
         let sent = |term: &Terminals| -> Vec<u8> {
@@ -7087,6 +7153,7 @@ mod tests {
             term.apply(In::Output {
                 terminal_id: "term-1".into(),
                 bytes: bytes.to_vec(),
+                replay: false,
             });
         };
         let sent = |term: &Terminals| -> Vec<u8> {
@@ -7215,6 +7282,67 @@ mod tests {
     }
 
     #[test]
+    fn replayed_scrollback_answers_no_queries() {
+        // v1 52d4680 `answer`: DA/DSR/DECRQM/colour
+        // queries in replayed scrollback stay silent (a
+        // stale reply lands as stray input); live output
+        // answers, and the focus report keeps its path
+        // even in replay.
+        let mut term = Terminals::default();
+        term.open(Some("t1".into()));
+        term.apply(In::Listed(Ok(vec![info("term-1")])));
+        term.outbox.clear();
+        let queries: &[u8] =
+            b"\x1b[c\x1b[>c\x1b[5n\x1b[6n\x1b[?6n\x1b[?25$p\x1b[4$p\x1b]4;1;?\x07\x1b]11;?\x07";
+        term.apply(In::Output {
+            terminal_id: "term-1".into(),
+            bytes: queries.to_vec(),
+            replay: true,
+        });
+        let sent = |term: &Terminals| -> Vec<u8> {
+            term.outbox
+                .iter()
+                .flat_map(|out| match out {
+                    Out::Input { bytes, .. } => bytes.clone(),
+                    _ => Vec::new(),
+                })
+                .collect()
+        };
+        assert!(sent(&term).is_empty(), "replay silent: {:?}", sent(&term));
+        // Focus reporting enabled inside replay still
+        // reports (v1: not an answer).
+        term.apply(In::Output {
+            terminal_id: "term-1".into(),
+            bytes: b"\x1b[?1004h".to_vec(),
+            replay: true,
+        });
+        assert_eq!(sent(&term), b"\x1b[O", "replay focus report");
+        term.outbox.clear();
+        term.apply(In::Output {
+            terminal_id: "term-1".into(),
+            bytes: queries.to_vec(),
+            replay: false,
+        });
+        let live = sent(&term);
+        assert!(
+            live.starts_with(b"\x1b[?1;2c\x1b[>0;276;0c\x1b[0n"),
+            "{live:?}"
+        );
+        assert!(
+            live.windows(4).any(|w| w == b"\x1b[?1;"),
+            "DECXCPR: {live:?}"
+        );
+        assert!(
+            live.windows(8).any(|w| w == b"\x1b[?25;1$y"),
+            "DECRQM set: {live:?}"
+        );
+        assert!(
+            live.windows(7).any(|w| w == b"\x1b[4;2$y"),
+            "ANSI DECRQM reset: {live:?}"
+        );
+    }
+
+    #[test]
     fn selection_copy_find_and_mouse_wiring() {
         let mut term = Terminals::default();
         term.apply(In::Listed(Ok(vec![info("term-1")])));
@@ -7223,6 +7351,7 @@ mod tests {
             term.apply(In::Output {
                 terminal_id: "term-1".into(),
                 bytes: bytes.to_vec(),
+                replay: false,
             });
         };
         let sent = |term: &Terminals| -> Vec<u8> {
@@ -7419,6 +7548,7 @@ mod tests {
             term.apply(In::Output {
                 terminal_id: "term-1".into(),
                 bytes: bytes.to_vec(),
+                replay: false,
             });
         };
         // SGR-pixels (1016): pixel point, not the
@@ -7577,6 +7707,7 @@ mod tests {
             term.apply(In::Output {
                 terminal_id: id.into(),
                 bytes: b"$ ls\r\nfile\r\n$ ".to_vec(),
+                replay: false,
             });
         };
         output(&mut term, "term-1");

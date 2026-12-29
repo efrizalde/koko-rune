@@ -22630,6 +22630,7 @@ mod tests {
         s.rest.term.apply(In::Output {
             terminal_id: "term-1".into(),
             bytes: b"alpha line\r\nbeta line".to_vec(),
+            replay: false,
         });
         // Select-all chord selects (exact ⌘A on macOS,
         // Ctrl+Shift+A elsewhere), copy chord claims with
@@ -25746,6 +25747,7 @@ mod tests {
         s.rest.term.apply(In::Output {
             terminal_id: "term-1".into(),
             bytes: b"error: boom\r\nsecond".to_vec(),
+            replay: false,
         });
         // Blank selection: explain does nothing.
         assert!(terminal_key(
@@ -25817,6 +25819,7 @@ mod tests {
         s.rest.term.apply(In::Output {
             terminal_id: "term-1".into(),
             bytes: format!("\r\n{key}").into_bytes(),
+            replay: false,
         });
         s.rest.term.select_all();
         ask_term(&mut s, crate::quote::Intent::Fix);
