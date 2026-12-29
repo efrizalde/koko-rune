@@ -530,6 +530,16 @@ pub struct SendRequest {
     /// Draft text (trimmed by the caller; may be empty when
     /// attachments carry the message).
     pub text: String,
+    /// Structured text parts when picked tokens stand in
+    /// the draft (Pal mentions, v1
+    /// `buildStructuredTextParts`): replaces the plain
+    /// text part in order. Empty = plain text.
+    pub structured_parts: Vec<Value>,
+    /// Tagged Pals for a regular-thread send (v1
+    /// `ThreadsSendParams.pal_mentions`, #2266): rides
+    /// `threads.send` only, omitted when empty so an
+    /// older daemon sees no unknown field.
+    pub pal_mentions: Vec<crate::pal_mentions::Mention>,
     /// Ready uploaded attachments, chip order.
     pub attachments: Vec<AttachmentPart>,
     /// How the message reaches the thread (v1 composer
@@ -2424,7 +2434,9 @@ fn message_parts(req: &SendRequest) -> Value {
             })
         })
         .collect();
-    if !req.text.is_empty() {
+    if !req.structured_parts.is_empty() {
+        parts.extend(req.structured_parts.iter().cloned());
+    } else if !req.text.is_empty() {
         parts.push(json!({ "type": "text", "text": req.text }));
     }
     json!({ "parts": parts })
@@ -2472,6 +2484,14 @@ fn send_call(req: &SendRequest) -> (&'static str, Value) {
                     && let Some(object) = params.as_object_mut()
                 {
                     object.insert("interaction_mode".into(), json!(mode));
+                }
+                if !req.pal_mentions.is_empty()
+                    && let Some(object) = params.as_object_mut()
+                {
+                    object.insert(
+                        "pal_mentions".into(),
+                        Value::Array(req.pal_mentions.iter().map(|m| m.json()).collect()),
+                    );
                 }
                 ("threads.send", params)
             }
@@ -6963,6 +6983,8 @@ mod tests {
             delivery: Delivery::Send,
             message_id: "m-1".to_owned(),
             expected_turn_id: None,
+            structured_parts: Vec::new(),
+            pal_mentions: Vec::new(),
         };
         let (method, params) = send_call(&req);
         assert_eq!(method, "threads.send");
@@ -7019,6 +7041,42 @@ mod tests {
         let (method, params) = send_call(&queued_mode);
         assert_eq!(method, "queue.add");
         assert!(params.get("interaction_mode").is_none());
+        // Tagged Pal send (#2266): the mention part
+        // rides in place and `pal_mentions` names the
+        // consultation; queue/create omit the field.
+        let pal_id = "01950000-0000-7000-8000-000000000042";
+        let reference = crate::pal_mentions::create_reference(pal_id, "Reviewer", &[]);
+        let parts = crate::pal_mentions::structured_parts(
+            &format!("{} review", reference.token),
+            &[reference],
+        );
+        let tagged = SendRequest {
+            text: "@\"Reviewer\" review".to_owned(),
+            pal_mentions: crate::pal_mentions::sendable_mentions(&parts),
+            structured_parts: parts,
+            ..plain.clone()
+        };
+        let tagged = SendRequest {
+            thread_id: Some("t1".to_owned()),
+            ..tagged
+        };
+        let (method, params) = send_call(&tagged);
+        assert_eq!(method, "threads.send");
+        assert_eq!(
+            params["pal_mentions"],
+            json!([{ "pal_id": pal_id, "display_name": "Reviewer" }])
+        );
+        assert_eq!(params["message"]["parts"][1]["type"], "mention");
+        assert_eq!(
+            params["message"]["parts"][1]["path"],
+            format!("koko://pal/{pal_id}")
+        );
+        let queued_tagged = SendRequest {
+            delivery: Delivery::Queue,
+            ..tagged
+        };
+        let (_, params) = send_call(&queued_tagged);
+        assert!(params.get("pal_mentions").is_none());
     }
 
     #[test]
@@ -8470,6 +8528,8 @@ mod tests {
                 delivery: Delivery::Send,
                 message_id: "m-1".to_owned(),
                 expected_turn_id: None,
+                structured_parts: Vec::new(),
+                pal_mentions: Vec::new(),
             })))
             .unwrap();
         let Event::SendSettled(created) = next(&handle) else {
@@ -8497,6 +8557,8 @@ mod tests {
                 delivery: Delivery::Send,
                 message_id: "m-1".to_owned(),
                 expected_turn_id: None,
+                structured_parts: Vec::new(),
+                pal_mentions: Vec::new(),
             })))
             .unwrap();
         let Event::SendSettled(busy) = next(&handle) else {
@@ -8522,6 +8584,8 @@ mod tests {
                 delivery,
                 message_id: "m-q".to_owned(),
                 expected_turn_id: (delivery == Delivery::Steer).then(|| "turn-9".to_owned()),
+                structured_parts: Vec::new(),
+                pal_mentions: Vec::new(),
             }))
         };
         handle
@@ -8721,6 +8785,8 @@ mod tests {
                 delivery: Delivery::Send,
                 message_id: "m-1".to_owned(),
                 expected_turn_id: None,
+                structured_parts: Vec::new(),
+                pal_mentions: Vec::new(),
             })))
             .unwrap();
         let Event::SendSettled(lost) = next(&handle) else {

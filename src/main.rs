@@ -81,6 +81,7 @@ mod pals_square_png;
 // Pals/memory RPC data layer; pub keeps the not-yet-
 // surfaced actions (create/settings/channels/…) out
 // of the dead-code gate until their lanes consume them.
+mod pal_mentions;
 pub mod pals_rpc;
 mod pals_transfer;
 mod pals_ui;
@@ -1753,6 +1754,7 @@ pub(crate) fn escape_stops_turn(s: &State) -> bool {
         && !s.add_menu_open
         && !s.delivery_menu_open
         && skill_menu(s).is_none()
+        && pal_menu(s).is_none()
         && s.secret_queue.is_empty()
         && s.features.queued_editing.is_none()
         && !(s.settings.requests_open && !s.settings.requests.is_empty())
@@ -2049,6 +2051,528 @@ fn skill_menu_key(s: &mut State, ev: &KeyEvent) -> bool {
         }
         _ => false,
     }
+}
+
+/// Draft key the composer's Pal references ride
+/// (v1 `draftKey`): the thread's, else the free
+/// draft's.
+fn pal_draft_key(s: &State) -> String {
+    let thread_id = current_thread_id(s);
+    if thread_id.is_empty() {
+        drafts::FREE_KEY.to_owned()
+    } else {
+        drafts::thread_key(&thread_id)
+    }
+}
+
+/// The thread machine's Pals (v1 `useMachinePals`):
+/// a remote thread lists that computer's Pals,
+/// never a mix with this one's.
+fn machine_pals(s: &State) -> &[pals_ui::Pal] {
+    let machine = skill_context(s).machine;
+    match machine.as_deref() {
+        None => &s.pals_ui.pals,
+        Some(id) if Some(id) == s.pals_ui.local_machine_id.as_deref() => &s.pals_ui.pals,
+        Some(id) => s
+            .pals_ui
+            .remotes
+            .iter()
+            .find(|remote| remote.machine_id == id)
+            .and_then(|remote| remote.pals.as_deref())
+            .unwrap_or(&[]),
+    }
+}
+
+/// Whether Pal tagging is offered here (v1
+/// `palMentionsEnabled`): a regular thread (not a
+/// Pal's own, not a new chat) on a daemon
+/// advertising `threads.pal_mentions.v1`.
+fn pal_mentions_enabled(s: &State) -> bool {
+    let thread_id = current_thread_id(s);
+    if thread_id.is_empty()
+        || machine_pals(s)
+            .iter()
+            .any(|pal| pal.owns_thread(&thread_id))
+    {
+        return false;
+    }
+    let machine = skill_context(s).machine;
+    let features: &[String] = match machine.as_deref() {
+        None => &s.features.local_features,
+        Some(id) if Some(id) == s.pals_ui.local_machine_id.as_deref() => &s.features.local_features,
+        Some(id) => s
+            .pals_ui
+            .machine_features
+            .iter()
+            .find(|(held, _)| held == id)
+            .map_or(&[], |(_, features)| features.as_slice()),
+    };
+    pal_mentions::supports(features)
+}
+
+/// The open Pal mention list, if the caret stands
+/// in an `@` trigger on the plain composer surface
+/// (v1 `mentionPals`): trigger, ranked rows,
+/// highlighted row, and the search term. Other
+/// kinds' `@note:` prefixes close it (their lists
+/// are not ported yet, skill-list precedent).
+fn pal_menu(
+    s: &State,
+) -> Option<(
+    pal_mentions::Trigger,
+    Vec<pal_mentions::PalRow>,
+    usize,
+    String,
+)> {
+    if s.rest.page != rest::Page::Home
+        || s.rest.dialog.is_some()
+        || s.rest.palette_open
+        || s.rest.find_open
+        || s.sessions.open
+        || s.settings.open
+        || s.picker_open
+        || s.perm_open
+        || s.interaction_open
+        || s.add_menu_open
+        || s.delivery_menu_open
+        || s.pals_ui.open_group.is_some()
+        || current_problem(s).is_some()
+        || !pal_mentions_enabled(s)
+    {
+        return None;
+    }
+    let trigger =
+        pal_mentions::mention_at_caret(&s.draft.text, s.draft.focus, s.pal_mentions.continuation)?;
+    // A picked token standing in the draft is not a
+    // trigger (`@"Name"`), however the caret sits.
+    if trigger.query.starts_with('"')
+        || s.pal_mentions.dismissed.as_deref() == Some(trigger.menu_key().as_str())
+    {
+        return None;
+    }
+    let (kind, term) = pal_mentions::parse_query(&trigger.query);
+    if kind.is_some_and(|kind| kind != "pal") {
+        return None;
+    }
+    let rows: Vec<pal_mentions::PalRow> = machine_pals(s)
+        .iter()
+        .map(|pal| pal_mentions::PalRow {
+            id: pal.id.clone(),
+            name: pal.name.clone(),
+            description: pal.description.clone(),
+            active: pal.status == pals_rpc::PalStatus::Active,
+            hidden: pal.hidden,
+            pinned: pal.pinned,
+            last_activity_at: pal.last_activity_at.clone(),
+        })
+        .collect();
+    let any =
+        rows.iter().any(|pal| pal.active && !pal.hidden) || !term.is_empty() || kind == Some("pal");
+    if !any {
+        return None;
+    }
+    let ranked = pal_mentions::rank_pals(
+        &rows,
+        &term,
+        &s.pal_mentions.recent,
+        pal_mentions::KIND_LIMIT,
+    );
+    let sig = format!(
+        "{}:{}",
+        trigger.menu_key(),
+        ranked
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>()
+            .join("|")
+    );
+    let index = s.pal_mentions.index(&sig, ranked.len());
+    Some((trigger, ranked, index, term))
+}
+
+/// Record mentioned Pals in the MRU, persisted
+/// live (v1 `recordPalMentions`).
+fn record_pal_mentions(s: &mut State, ids: &[String]) {
+    if s.client.is_some() {
+        s.pal_mentions.load_recent();
+    }
+    if pal_mentions::record_recent(&mut s.pal_mentions.recent, ids) && s.client.is_some() {
+        s.pal_mentions.save_recent();
+    }
+}
+
+/// Pick a Pal row (v1 `pick` Pal arm): the trigger
+/// gives way to the `@"Name"` token plus its
+/// trailing space, the reference is held beside
+/// the draft, and the Pal joins the recent MRU.
+fn pick_pal(s: &mut State, trigger: &pal_mentions::Trigger, pal: &pal_mentions::PalRow) {
+    if s.client.is_some() {
+        s.pal_mentions.load_refs();
+    }
+    let key = pal_draft_key(s);
+    let reference =
+        pal_mentions::create_reference(&pal.id, &pal.name, s.pal_mentions.refs_for(&key));
+    let caret = s.draft.focus.min(s.draft.text.len());
+    let mut token = format!("{} ", reference.token);
+    let mut end = caret;
+    match s.draft.text[caret..].chars().next() {
+        Some(ch) if ch.is_whitespace() => {
+            end = caret + ch.len_utf8();
+            token = format!("{}{ch}", reference.token);
+        }
+        Some(ch) if "，。．、；：？！｡､)]}）］｝】」』》〉〕〗〙〛｠".contains(ch) =>
+        {
+            token = reference.token.clone();
+        }
+        _ => {}
+    }
+    s.draft.set_selection(trigger.start, end);
+    s.draft.insert(&token);
+    s.pal_mentions.hold(&key, reference);
+    if s.client.is_some() {
+        s.pal_mentions.save_refs();
+    }
+    s.pal_mentions.continuation = None;
+    record_pal_mentions(s, std::slice::from_ref(&pal.id));
+}
+
+/// Keys the composer editor forwards while the Pal
+/// list is up (v1 `onKey` mention arms): ↑/↓ move,
+/// Enter/Tab pick, Escape dismisses that trigger.
+/// True = consumed; an empty list claims only
+/// Escape, so Enter still sends.
+fn pal_menu_key(s: &mut State, ev: &KeyEvent) -> bool {
+    let Some((trigger, rows, index, _term)) = pal_menu(s) else {
+        return false;
+    };
+    if ev.key == Key::Escape && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+        s.pal_mentions.dismissed = Some(trigger.menu_key());
+        s.pal_mentions.continuation = None;
+        return true;
+    }
+    if rows.is_empty() {
+        return false;
+    }
+    let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+    match ev.key {
+        Key::Down | Key::Up if plain => {
+            let step = if ev.key == Key::Down {
+                1
+            } else {
+                rows.len() - 1
+            };
+            let sig = format!(
+                "{}:{}",
+                trigger.menu_key(),
+                rows.iter()
+                    .map(|row| row.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            );
+            s.pal_mentions.sel_sig = sig;
+            s.pal_mentions.sel_index = (index + step) % rows.len();
+            true
+        }
+        Key::Enter | Key::Tab if plain => {
+            pick_pal(s, &trigger, &rows[index]);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Keep the spaced-query continuation on the open
+/// `@` (v1 `mentionContinuation` effect) and land
+/// picks waiting for this thread's composer (v1
+/// `waitingChips`); called from poll. Seeded scenes
+/// never read the persisted files.
+fn pal_mention_tick(s: &mut State) {
+    if s.client.is_some() {
+        s.pal_mentions.load_recent();
+        s.pal_mentions.load_refs();
+    }
+    s.pal_mentions.continuation = pal_menu(s).map(|(trigger, _, _, _)| trigger.start);
+    let thread_id = current_thread_id(s);
+    if thread_id.is_empty() || s.pal_mentions.waiting.is_empty() {
+        return;
+    }
+    let waiting: Vec<(String, String, String)> = s
+        .pal_mentions
+        .waiting
+        .extract_if(.., |(thread, _, _)| thread == &thread_id)
+        .collect();
+    for (_, pal_id, name) in waiting {
+        insert_pal_token(s, &pal_id, &name);
+    }
+}
+
+/// Insert a Pal token at the caret (v1
+/// `insertChipIntoComposer`): a separating space
+/// before it when the draft does not end in one,
+/// the token, then a trailing space.
+fn insert_pal_token(s: &mut State, pal_id: &str, name: &str) {
+    let key = pal_draft_key(s);
+    let reference = pal_mentions::create_reference(pal_id, name, s.pal_mentions.refs_for(&key));
+    let caret = s.draft.focus.min(s.draft.text.len());
+    let before = s.draft.text[..caret].chars().next_back();
+    let lead = if before.is_some_and(|ch| !ch.is_whitespace()) {
+        " "
+    } else {
+        ""
+    };
+    s.draft.set_selection(caret, caret);
+    s.draft.insert(&format!("{lead}{} ", reference.token));
+    s.pal_mentions.hold(&key, reference);
+    if s.client.is_some() {
+        s.pal_mentions.save_refs();
+    }
+}
+
+/// Insert a Pal mention chip into a thread's
+/// composer (v1 `requestInsertPalMention`, the
+/// participants popover / consultation reply entry
+/// the sibling lane calls): lands at once when
+/// that thread's composer shows, else waits for it.
+/// True when it landed now.
+#[expect(
+    dead_code,
+    reason = "entry point for the r61 transcript lane's participants popover and consultation reply; wired there"
+)]
+pub(crate) fn request_insert_pal_mention(
+    s: &mut State,
+    thread_id: &str,
+    pal_id: &str,
+    name: &str,
+) -> bool {
+    record_pal_mentions(s, &[pal_id.to_owned()]);
+    if current_thread_id(s) == thread_id && !thread_id.is_empty() {
+        insert_pal_token(s, pal_id, name);
+        true
+    } else {
+        s.pal_mentions
+            .waiting
+            .push((thread_id.to_owned(), pal_id.to_owned(), name.to_owned()));
+        false
+    }
+}
+
+/// The draft's structured parts + sendable Pal
+/// mentions (v1 `buildParts` + `extractPalMentions`
+/// at submit): picked tokens become mention parts
+/// in place; plain text stays one text part.
+fn draft_pal_parts(s: &State, text: &str) -> (Vec<serde_json::Value>, Vec<pal_mentions::Mention>) {
+    let refs = s.pal_mentions.refs_for(&pal_draft_key(s));
+    if refs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let parts = pal_mentions::structured_parts(text, refs);
+    let mentions = pal_mentions::sendable_mentions(&parts);
+    if mentions.is_empty() && !parts.iter().any(|part| part["type"] == "mention") {
+        return (Vec::new(), Vec::new());
+    }
+    (parts, mentions)
+}
+
+/// Picked Pal tokens standing in the draft, painted
+/// as chips above the editor (v1 inline token
+/// paint: spark glyph + the Pal's name unwrapped;
+/// the token text itself stays in the draft, the
+/// skill-token precedent). Pressing a chip removes
+/// its token from the draft.
+fn pal_token_chips(s: &State, t: Tokens) -> Option<El> {
+    let refs = s.pal_mentions.refs_for(&pal_draft_key(s));
+    let active = pal_mentions::active_references(&s.draft.text, refs);
+    if active.is_empty() {
+        return None;
+    }
+    let mut list = row()
+        .key("pal-token-chips")
+        .w_full()
+        .gap(6.0)
+        .pb(8.0)
+        .items_center();
+    for reference in active {
+        let token = reference.token.clone();
+        let label_text = pal_mentions::inline_token_label("pal", &reference.token);
+        list = list.child(
+            row()
+                .key(format!("pal-token-{}", reference.pal_id))
+                .role("button")
+                .label(format!("Remove mention of {label_text}"))
+                .items_center()
+                .gap(5.0)
+                .h(24.0)
+                .px(8.0)
+                .radius(7.0)
+                .fill(t.wash(0.06))
+                .border(1.0, t.wash(0.09))
+                .hover(t.wash(0.09))
+                .on_press(move |s: &mut State| {
+                    if let Some(at) = s.draft.text.find(&token) {
+                        let mut end = at + token.len();
+                        if s.draft.text[end..].starts_with(' ') {
+                            end += 1;
+                        }
+                        s.draft.text.replace_range(at..end, "");
+                        s.draft.anchor = s.draft.anchor.min(s.draft.text.len());
+                        s.draft.focus = s.draft.focus.min(s.draft.text.len());
+                    }
+                })
+                .child(icon(&SPARKLE, 12.0).color(t.dim(0.85)))
+                .child(label(&label_text, 12.5, 500.0, t.text).truncate()),
+        );
+    }
+    Some(list)
+}
+
+/// Pal mention completion list (v1 `CompletionList`
+/// Pal rows): section label, 20px Pal avatar, name,
+/// description (or the duplicate-name id tail), and
+/// the `Pal` trailing label; an attached Pal
+/// carries the check. Click picks.
+fn pal_menu_el(s: &State, t: Tokens) -> Option<El> {
+    let (trigger, rows, index, term) = pal_menu(s)?;
+    let narrow = s.dock.open || s.rest.terminal_open || s.rest.panes.len() == 2;
+    let (x, width, bottom) = if narrow {
+        (364.0, 312.0, 700.0)
+    } else if s.new_chat {
+        (394.0, 792.0, 430.0)
+    } else if s.transcript.is_empty() {
+        (394.0, 792.0, 700.0)
+    } else {
+        (422.0, 736.0, 700.0)
+    };
+    let visible = rows.len().min(10);
+    let height = if rows.is_empty() {
+        48.0
+    } else {
+        #[expect(clippy::cast_precision_loss, reason = "visible rows capped at ten")]
+        {
+            visible as f32 * 36.0 + 36.0
+        }
+    };
+    let mut menu = col()
+        .key("pal-completion")
+        .role("listbox")
+        .label("Pals")
+        .w(width)
+        .padding(6.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    if rows.is_empty() {
+        let empty = if term.is_empty() {
+            "No Pals on this machine"
+        } else {
+            "No matching Pals"
+        };
+        menu = menu.child(
+            row()
+                .key("pal-completion-empty")
+                .h(36.0)
+                .items_center()
+                .px(10.0)
+                .child(label(empty, 13.0, 400.0, t.dim(0.6))),
+        );
+        return Some(menu.absolute(x, bottom - height));
+    }
+    menu = menu.child(row().h(24.0).items_center().px(10.0).child(label(
+        "Pals",
+        11.0,
+        600.0,
+        t.dim(0.5),
+    )));
+    // Duplicate names disambiguate by id tail (v1
+    // `duplicateName`).
+    let duplicate = |row: &pal_mentions::PalRow| {
+        machine_pals(s)
+            .iter()
+            .filter(|pal| {
+                pal.status == pals_rpc::PalStatus::Active
+                    && pal.name.trim().eq_ignore_ascii_case(row.name.trim())
+            })
+            .count()
+            > 1
+    };
+    let first = index
+        .saturating_sub(9)
+        .min(rows.len().saturating_sub(visible));
+    for (offset, pal) in rows.iter().skip(first).take(visible).enumerate() {
+        let i = first + offset;
+        let active = i == index;
+        let dup = duplicate(pal);
+        let title = if pal.name.is_empty() {
+            "Untitled Pal".to_owned()
+        } else {
+            pal.name.clone()
+        };
+        let description = if !pal.description.is_empty() {
+            Some(pal.description.clone())
+        } else if dup {
+            Some(format!("Pal · {}", &pal.id[..pal.id.len().min(6)]))
+        } else {
+            None
+        };
+        let trail = if dup {
+            format!("Pal · {}", &pal.id[..pal.id.len().min(6)])
+        } else {
+            "Pal".to_owned()
+        };
+        let attached = s
+            .pal_mentions
+            .refs_for(&pal_draft_key(s))
+            .iter()
+            .any(|held| held.pal_id == pal.id && s.draft.text.contains(&held.token));
+        let trigger_row = trigger.clone();
+        let pal_row = pal.clone();
+        let avatar = machine_pals(s)
+            .iter()
+            .find(|held| held.id == pal.id)
+            .map(|held| pals_ui::avatar_core(held, 20.0, 6.0, t))
+            .unwrap_or_else(|| {
+                el().size(20.0, 20.0)
+                    .center()
+                    .child(icon(&SPARKLE, 16.0).color(t.dim(0.85)))
+            });
+        let mut row_el = row()
+            .key(format!("pal-completion-{i}"))
+            .role("option")
+            .label(title.clone())
+            .a11y_selected(active)
+            .h(36.0)
+            .items_center()
+            .gap(10.0)
+            .px(10.0)
+            .radius(8.0)
+            .hover(t.wash(0.05))
+            .on_press(move |s: &mut State| pick_pal(s, &trigger_row, &pal_row))
+            .child(el().size(20.0, 20.0).center().child(avatar))
+            .child(label(&title, 13.0, 400.0, t.text).truncate());
+        if let Some(description) = description {
+            row_el = row_el.child(
+                label(&description, 13.0, 400.0, t.dim(0.55))
+                    .truncate()
+                    .grow(1.0)
+                    .shrink(),
+            );
+        } else {
+            row_el = row_el.child(el().grow(1.0));
+        }
+        row_el = row_el.child(label(&trail, 13.0, 400.0, t.dim(0.45)).truncate());
+        if attached {
+            row_el = row_el.child(
+                icon(&CHECK, 14.0)
+                    .color(t.accent())
+                    .key(format!("pal-completion-attached-{i}")),
+            );
+        }
+        if active || attached {
+            row_el = row_el.fill(t.wash(if active { 0.08 } else { 0.05 }));
+        }
+        menu = menu.child(row_el);
+    }
+    Some(menu.absolute(x, bottom - height))
 }
 
 /// Selected thread id, when the selection is a live row.
@@ -2372,8 +2896,11 @@ fn send_with(s: &mut State, steer_once: Option<DeliveryPick>) {
             (false, true) => quoted,
             (false, false) => format!("{quoted}\n\n{draft}"),
         };
+        let (structured, _mentions) = draft_pal_parts(s, &text);
         let mut parts: Vec<serde_json::Value> = Vec::new();
-        if !text.is_empty() {
+        if !structured.is_empty() {
+            parts.extend(structured);
+        } else if !text.is_empty() {
             parts.push(serde_json::json!({ "type": "text", "text": text }));
         }
         for attachment in &s.attachments {
@@ -2412,9 +2939,32 @@ fn send_with(s: &mut State, steer_once: Option<DeliveryPick>) {
         return;
     }
     let thread_id = current_thread_id(s);
+    // Quote chips serialize ahead of the user's
+    // words (v1 `quoteParts`); picked Pal tokens
+    // become mention parts in place (#2266).
+    let send_text = {
+        let quoted = quote::serialize_all(&current_quotes(s));
+        let draft = s.draft.text.trim();
+        match (quoted.is_empty(), draft.is_empty()) {
+            (true, _) => draft.to_owned(),
+            (false, true) => quoted,
+            (false, false) => format!("{quoted}\n\n{draft}"),
+        }
+    };
+    let (structured_parts, pal_mentions) = draft_pal_parts(s, &send_text);
+    let pal_ids: Vec<String> = pal_mentions.iter().map(|m| m.pal_id.clone()).collect();
     // Running turn: Queue by default (`queue.add`), Steer
     // only when picked (#249/#1587); idle/new sends.
-    let delivery = composer_delivery(s, &thread_id, steer_once);
+    // Structured Pal mentions in a regular thread run
+    // as consultations against a snapshot even while
+    // the primary agent is busy, so they send
+    // directly instead of queueing (v1 Composer +
+    // store `sendToThread`).
+    let delivery = if !pal_mentions.is_empty() && current_pal(s).is_none() {
+        daemon::Delivery::Send
+    } else {
+        composer_delivery(s, &thread_id, steer_once)
+    };
     // A steer names the running turn from the transcript
     // tail (v1 runningTurnId): if it ended in flight the
     // daemon refuses and the send queues in line.
@@ -2453,17 +3003,9 @@ fn send_with(s: &mut State, steer_once: Option<DeliveryPick>) {
         effort: s.effort.clone(),
         permission_mode: Some(PERMISSION_WIRE[s.permission].to_owned()),
         interaction_mode,
-        // Quote chips serialize ahead of the user's
-        // words (v1 `quoteParts`).
-        text: {
-            let quoted = quote::serialize_all(&current_quotes(s));
-            let draft = s.draft.text.trim();
-            match (quoted.is_empty(), draft.is_empty()) {
-                (true, _) => draft.to_owned(),
-                (false, true) => quoted,
-                (false, false) => format!("{quoted}\n\n{draft}"),
-            }
-        },
+        text: send_text,
+        structured_parts,
+        pal_mentions,
         attachments: s
             .attachments
             .iter()
@@ -2508,6 +3050,9 @@ fn send_with(s: &mut State, steer_once: Option<DeliveryPick>) {
         s.send_error = Some("Daemon client stopped — message not sent.".to_owned());
         return;
     }
+    // Tagged sends record their Pals in the recent
+    // MRU (v1 store `sendToThread`).
+    record_pal_mentions(s, &pal_ids);
     s.send_busy = true;
     s.send_error = None;
     s.send_text = s.draft.text.trim().to_owned();
@@ -4712,6 +5257,9 @@ struct State {
     /// `$`/`/` skill completion + insert-as-text
     /// (v1 #857, src/skill_text.rs).
     skills: skill_text::Completion,
+    /// `@` Pal mentions in regular threads (v1
+    /// #2266, src/pal_mentions.rs).
+    pal_mentions: pal_mentions::Composer,
     /// R3 right dock (src/dock.rs). The six surface
     /// states are boxed: inline they made State so
     /// large that constructing/moving it overflowed
@@ -4877,6 +5425,7 @@ impl Default for State {
             sent: Vec::new(),
             recall: recall::Recall::default(),
             skills: skill_text::Completion::default(),
+            pal_mentions: pal_mentions::Composer::default(),
             dock: Box::default(),
             projects_ui: Box::default(),
             settings: Box::default(),
@@ -10855,6 +11404,9 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                 // onKey): ↑/↓/Enter/Tab/Shift+Enter/
                 // Escape claim before recall, the
                 // steer chord and submit.
+                if pal_menu_key(s, ev) {
+                    return true;
+                }
                 if skill_menu_key(s, ev) {
                     return true;
                 }
@@ -10998,6 +11550,9 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         pill.border(1.0, t.wash(0.08))
             .shadow(1.0, 6.0, Color::BLACK.alpha(0.03))
     };
+    if let Some(chips) = pal_token_chips(s, t) {
+        pill = pill.child(chips);
+    }
     if !current_quotes(s).is_empty() {
         pill = pill.child(quote_chips(s, t));
     }
@@ -19528,6 +20083,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(menu) = skill_menu_el(s, t) {
         root = root.child(menu);
     }
+    if let Some(menu) = pal_menu_el(s, t) {
+        root = root.child(menu);
+    }
     if s.interaction_open {
         root = root.child(interaction_menu(s, t));
     }
@@ -20690,6 +21248,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // calls (#857). A stopped client settles
     // named, never a held Send or spinner.
     skill_list_tick(s);
+    pal_mention_tick(s);
     if !s.skills.outbox.is_empty() {
         let outbox = std::mem::take(&mut s.skills.outbox);
         for call in outbox {
