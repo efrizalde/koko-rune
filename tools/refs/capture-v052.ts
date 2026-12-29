@@ -225,6 +225,19 @@ async function capture(theme: 'light' | 'dark') {
     }
     await until(app, theme, 'usage-profile', async () =>
       (await count(app, 'usage-profile')) > 0, 20_000)
+    // Mounting puts "Most active" at the bottom edge
+    // (52406709283 frame); scroll on so the highlight
+    // tiles paint inside the frame, backing off if the
+    // virtual list unmounts the section.
+    for (let i = 0; i < 3; i++) {
+      await app.mouse.wheel({ x: 700, y: 500 }, 0, -500)
+      await sleep(700)
+      if ((await count(app, 'usage-profile')) === 0) {
+        await app.mouse.wheel({ x: 700, y: 500 }, 0, 500)
+        await sleep(700)
+        break
+      }
+    }
     await sleep(2000)
     await shot(app, theme, 'usage-profile')
 

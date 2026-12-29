@@ -4,7 +4,7 @@
 //! insert-as-text), answered to v1 at `a29d4c6` so the
 //! capture in `tools/refs/capture-v052.ts` records the
 //! same surfaces as reference frames. Shapes are the
-//! `packages/koko-client` types at that rev; values mirror
+//! `packages/koko-client` types at `52d4680`; values mirror
 //! the Rune scene seeds in `src/main.rs`
 //! (`seed_projects_worktrees`, `seed_settings_storage`,
 //! `seed_usage_profile`, `seed_queued_tray`,
@@ -109,6 +109,12 @@ pub fn storage_stats() -> Value {
         "media_rewrite": {
             "processed": 0, "total": 0, "done": true,
         },
+        // Required at 52d4680 (`StorageStats.reclaim`);
+        // absent, v1's `reclaimView` throws on
+        // `reclaim.state` and Storage paints the error
+        // boundary (refs-v052 52406709283). Idle mirrors
+        // the Rune scene's `Reclaim::Idle`.
+        "reclaim": { "state": "idle" },
     })
 }
 
@@ -279,6 +285,14 @@ mod tests {
         assert_eq!(civil_from_days(20_815), (2026, 12, 28));
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(20_634), (2026, 6, 30));
+    }
+
+    #[test]
+    fn storage_stats_carry_reclaim() {
+        // v1 52d4680 `reclaimView` reads `reclaim.state`
+        // unguarded; absent crashed Storage (52406709283).
+        assert_eq!(storage_stats()["reclaim"]["state"], "idle");
+        assert_eq!(storage_stats()["media_rewrite"]["done"], true);
     }
 
     #[test]
