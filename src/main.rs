@@ -6069,7 +6069,11 @@ impl State {
                     }
                     self.slice = transcript::Slice::Live;
                     self.hover_turn = None;
-                    self.settings.requests_open = !requests.is_empty();
+                    let same_front = self.settings.requests.first().map(|r| r.id.as_str())
+                        == requests.first().map(|r| r.id.as_str());
+                    if !same_front {
+                        self.settings.requests_open = !requests.is_empty();
+                    }
                     self.settings.requests = requests;
                 }
             }
@@ -13679,7 +13683,7 @@ fn content(s: &State, t: Tokens) -> El {
         }
         daemon::Conn::Connected | daemon::Conn::Reconnecting { .. } => {}
     }
-    if s.settings.requests_open && !s.settings.requests.is_empty() {
+    if s.settings.requests_open && !s.settings.requests.is_empty() && s.transcript.is_empty() {
         if let Some(pal) = current_pal(s)
             && s.transcript.is_empty()
         {
@@ -13700,7 +13704,7 @@ fn content(s: &State, t: Tokens) -> El {
                     pal_smart_status(s, pal),
                     t,
                 ))
-                .child(settings::requests_view(s, t))
+                .child(settings::requests_view(s, t, 736.0))
                 .child(composer(s, t));
         }
         let body = col()
@@ -13724,7 +13728,7 @@ fn content(s: &State, t: Tokens) -> El {
                 .mt(18.0),
             )
             .child(el().grow(1.0))
-            .child(settings::requests_view(s, t))
+            .child(settings::requests_view(s, t, 736.0))
             .child(composer(s, t));
         return body;
     }
@@ -13813,7 +13817,7 @@ fn content(s: &State, t: Tokens) -> El {
                 pal_smart_status(s, pal),
                 t,
             ))
-            .child(settings::requests_view(s, t));
+            .child(settings::requests_view(s, t, 736.0));
         if let Some(desk) = pal_desk(s, t) {
             body = body.child(desk);
         }
@@ -13830,7 +13834,7 @@ fn content(s: &State, t: Tokens) -> El {
                 .mt(18.0),
             )
             .child(el().grow(1.0))
-            .child(settings::requests_view(s, t))
+            .child(settings::requests_view(s, t, 736.0))
             .child(composer(s, t));
     }
     body
@@ -29569,6 +29573,44 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.settings.answered, vec!["allow_once"]);
         assert_eq!(rt.state.settings.requests.len(), 2);
+    }
+
+    #[test]
+    fn requests_stack_over_transcript_and_hide_folds_to_bar() {
+        // v1 ThreadPage: pending requests stack on the
+        // composer over the transcript, never replace it;
+        // Hide folds the card to the collapsed bar and
+        // Show expands the same front request again.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State::default();
+        seed_requests(&mut state, Mode::Light);
+        state.transcript = vec![transcript::Turn {
+            turn_id: "turn-1".to_owned(),
+            user: "fix it".to_owned(),
+            ..transcript::Turn::default()
+        }];
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("transcript-scroll").is_some());
+        assert!(rt.find("request-card").is_some());
+        let (x, y) = rt.find("request-hide").expect("hide control");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.settings.requests_open);
+        assert!(rt.find("request-card").is_none());
+        assert!(rt.find("transcript-scroll").is_some());
+        let (x, y) = rt.find("request-collapsed-bar").expect("collapsed bar");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(2.0 / 60.0);
+        assert!(rt.state.settings.requests_open);
+        assert!(rt.find("request-card").is_some());
+        assert_eq!(rt.state.settings.requests.len(), 3);
+        assert!(rt.state.settings.answered.is_empty());
     }
 
     #[test]

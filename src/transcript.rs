@@ -2716,6 +2716,10 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
                     if let Some(desk) = crate::pal_desk(s, t) {
                         stack = stack.child(desk);
                     }
+                    // Requests stack on the composer over the
+                    // transcript (v1 ThreadPage/ThreadRequests);
+                    // a hidden card folds to its bar here.
+                    stack = stack.child(crate::settings::requests_view(s, t, column_w));
                     stack.child(crate::composer(s, t))
                 }),
         )
