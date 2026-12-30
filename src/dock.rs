@@ -1812,7 +1812,7 @@ impl Dock {
         let item = std::fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .and_then(|doc| doc.get(&self.dock_thread_key()).cloned());
+            .and_then(|doc| doc.get(self.dock_thread_key()).cloned());
         self.restore_dock_state(item.as_ref());
         self.dock_state_path = Some(path);
     }
@@ -18787,8 +18787,10 @@ mod tests {
         let mut again = live_dock();
         again.restore_dock_state_from(path.clone());
         assert_eq!(again.chip_label(&TabRef::Panel(Tab::Changes)), "Renamed");
-        let mut other = Dock::default();
-        other.thread_id = "t2".into();
+        let mut other = Dock {
+            thread_id: "t2".into(),
+            ..Dock::default()
+        };
         other.restore_dock_state_from(path);
         assert!(!other.open && other.tabs.is_empty() && other.active.is_none());
         drop(std::fs::remove_dir_all(dir));
