@@ -161,6 +161,9 @@ pub(crate) struct Tokens {
     card_edge: Color,
     pub(crate) red: Color,
     pub(crate) green: Color,
+    /// Merged pull request purple (v1 `prMerged`, #2439):
+    /// light `#7137BC`, dark `#C099FF`, theme-independent.
+    pub(crate) pr_merged: Color,
     /// User bubble (transcript refs #FBFBFA / #2A2A2A).
     bubble: Color,
     /// Code block / inline-code chip / table header bg.
@@ -206,6 +209,7 @@ impl Tokens {
                 card_edge: Color::BLACK.alpha(26.0 / 255.0),
                 red: Color::srgb(0x00BA_2623),
                 green: Color::srgb(0x0000_A240),
+                pr_merged: Color::srgb(0x0071_37BC),
                 bubble: Color::srgb(0x00FB_FBFA),
                 code_bg: Color::srgb(0x00E9_E8E2),
                 popover: Color::srgb(0x00F2_F1EC),
@@ -232,6 +236,7 @@ impl Tokens {
                 card_edge: Color::WHITE.alpha(20.0 / 255.0),
                 red: Color::srgb(0x00FA_423E),
                 green: Color::srgb(0x0040_C977),
+                pr_merged: Color::srgb(0x00C0_99FF),
                 bubble: Color::srgb(0x002A_2A2A),
                 code_bg: Color::srgb(0x001B_1B1A),
                 popover: Color::srgb(0x002E_2E2E),
@@ -276,6 +281,7 @@ impl Tokens {
             card_edge: hue(def.ink).alpha(if dark { 20.0 / 255.0 } else { 26.0 / 255.0 }),
             red: hue(def.diff_removed),
             green: hue(def.diff_added),
+            pr_merged: hue(if dark { 0x00C0_99FF } else { 0x0071_37BC }),
             bubble: hue(mix(surface, def.ink, 0.04)),
             code_bg: hue(if dark {
                 mix(surface, def.ink, 0.07)
