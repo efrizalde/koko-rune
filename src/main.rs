@@ -881,6 +881,12 @@ struct Thread {
     /// sidebar cue/peek read it. `None` for seed rows
     /// and older daemons.
     recap: Option<protocol::TurnRecap>,
+    /// Pending next-turn pick label (`Next: …`, wire
+    /// `next_turn_target`, #496/#2323) from
+    /// `daemon::ThreadRow`; paints beside the title
+    /// after the tag chips. `None` for seed rows, no
+    /// pending pick, and once the pick runs.
+    next_turn_label: Option<String>,
 }
 
 impl Thread {
@@ -977,6 +983,7 @@ impl From<&SeedThread> for Thread {
             group_members: false,
             tags: Vec::new(),
             recap: None,
+            next_turn_label: None,
         }
     }
 }
@@ -7104,6 +7111,7 @@ impl State {
                 group_members: t.group_members,
                 tags: t.tags.clone(),
                 recap: t.recap.clone(),
+                next_turn_label: t.next_turn_label.clone(),
             }
         };
         // Pal-owned threads stay out of the ordinary
@@ -8704,6 +8712,11 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
                     if mentions == 1 { "" } else { "s" }
                 ));
             }
+            // Pending next-turn pick last before the
+            // status words (v1 aria-label order, #2323).
+            if let Some(next_turn) = &th.next_turn_label {
+                parts.push(next_turn.clone());
+            }
             if let Some(words) = thread_status_label(
                 th.status,
                 if th.unread {
@@ -8815,6 +8828,29 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         // v1 TagChips after the draft marker (#307).
         if let Some(chips) = projects::tag_chips(idx, th, s, t) {
             row_ = row_.child(chips);
+        }
+        // Pending next-turn pick (#496/#2323): one
+        // quiet 11px secondary label after the chips,
+        // truncated at v1's narrow 96px (no wide
+        // sidebar form here, as with the other
+        // extras); the provider mark names what runs
+        // now. Settled rows take the settled ink.
+        if let Some(next_turn) = &th.next_turn_label {
+            row_ = row_.child(
+                label(
+                    next_turn,
+                    11.0,
+                    400.0,
+                    if th.settled && !selected {
+                        t.dim(if t.dark { 0.57 } else { 0.64 })
+                    } else {
+                        t.dim(0.52)
+                    },
+                )
+                .key(format!("next-turn-{idx}"))
+                .max_w(96.0)
+                .truncate(),
+            );
         }
     }
     if let Some(cue) = &cue {
@@ -22913,6 +22949,7 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             group_members: false,
             tags: Vec::new(),
             recap: None,
+            next_turn_label: None,
         })
         .collect();
 }
@@ -27156,6 +27193,7 @@ mod tests {
                     group_members: false,
                     tags: Vec::new(),
                     recap: None,
+                    next_turn_label: None,
                 },
                 daemon::ThreadRow {
                     id: "t2".to_owned(),
@@ -27195,6 +27233,7 @@ mod tests {
                     group_members: false,
                     tags: Vec::new(),
                     recap: None,
+                    next_turn_label: None,
                 },
                 daemon::ThreadRow {
                     id: "t3".to_owned(),
@@ -27234,6 +27273,7 @@ mod tests {
                     group_members: false,
                     tags: Vec::new(),
                     recap: None,
+                    next_turn_label: None,
                 },
             ],
             archived_projects: vec!["p1".to_owned()],
@@ -27394,6 +27434,7 @@ mod tests {
             group_members: false,
             tags: Vec::new(),
             recap: None,
+            next_turn_label: None,
         };
         s.apply(lists(true, vec![row("t1"), row("t2")]));
         s.projects[0].threads[1].draft = "keep me".to_owned();
@@ -27477,6 +27518,7 @@ mod tests {
             group_members: false,
             tags: Vec::new(),
             recap: None,
+            next_turn_label: None,
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: vec![project("p-local", "root-1")],
@@ -27603,6 +27645,7 @@ mod tests {
             group_members: false,
             tags: Vec::new(),
             recap: None,
+            next_turn_label: None,
         };
         let child = |id: &str, running: bool| {
             let mut row = thread(id, "p-there");
@@ -27767,6 +27810,7 @@ mod tests {
             group_members: false,
             tags: Vec::new(),
             recap: None,
+            next_turn_label: None,
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: Vec::new(),
@@ -29235,6 +29279,33 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(1.0);
         assert!(rt.state.projects_ui.tag.is_none(), "toggle clears");
+    }
+
+    #[test]
+    fn next_turn_label_paints_beside_the_title_and_clears() {
+        // v1 #2323: the pending pick reads on the
+        // project line after the tag chips; rows
+        // without a pick paint nothing, and clearing
+        // the label (the consuming send's refresh)
+        // takes it off the row.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State::default();
+        state.projects[0].threads[0].next_turn_label = Some("Next: opus".to_owned());
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("next-turn-0").is_some(), "pending pick paints");
+        assert!(rt.find("next-turn-1").is_none(), "no pick, no label");
+        // Through `update`, as the peek test does: a
+        // bare `rt.state` write never dirties the tree,
+        // so the stale label would keep painting.
+        rt.update(|s: &mut State, _tx: &mut Tx| {
+            s.projects[0].threads[0].next_turn_label = None;
+        });
+        rt.frame(0.5);
+        assert!(rt.find("next-turn-0").is_none(), "consumed pick clears");
     }
 
     #[test]

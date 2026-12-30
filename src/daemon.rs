@@ -352,6 +352,104 @@ pub struct ThreadRow {
     /// Latest turn recap (wire `recap`, #178); the
     /// sidebar cue/peek read it.
     pub recap: Option<crate::protocol::TurnRecap>,
+    /// Pending next-turn pick as the sidebar reads it
+    /// (wire `next_turn_target`, #496/#2323): the
+    /// `Next: …` label from [`next_turn_list_label`],
+    /// computed at list parse. The daemon fills the
+    /// target only on `threads.list`/`threads.get`/peer
+    /// snapshot while a manual pick differs from what
+    /// the thread runs; absent on older daemons and
+    /// once the consuming send lands, so the label
+    /// clears with the next list refresh.
+    pub next_turn_label: Option<String>,
+}
+
+/// Manually chosen next-turn target (wire
+/// `next_turn_target`, `SessionTarget` subset, #496).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextTurnTarget {
+    /// Harness kind picked for the next turn.
+    pub provider_kind: String,
+    /// Account instance picked (`default` = CLI).
+    pub provider_instance: String,
+    /// Model selector picked; `None` = agent default.
+    pub model: Option<String>,
+    /// Effort picked; `None` = model default.
+    pub effort: Option<String>,
+}
+
+/// The thread list's pending line (v1
+/// `nextTurnListLabel`, #496/#2323): `Next: <model>`
+/// while a manual next-turn pick is stored, beside
+/// what the thread runs now. Only the changed part
+/// names itself: another harness by name, else the
+/// model, else the effort, else the account. `None`
+/// when nothing is pending, and once the thread
+/// already runs the pick (the send that consumed
+/// it), so a kept list value never outlives its send.
+/// A pick clearing the model/effort back to the
+/// default names nothing, as in v1.
+pub fn next_turn_list_label(
+    provider_kind: &str,
+    provider_instance: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    target: Option<&NextTurnTarget>,
+) -> Option<String> {
+    let target = target?;
+    if target.provider_kind != provider_kind {
+        return Some(format!(
+            "Next: {}",
+            crate::features::provider_name(&target.provider_kind)
+        ));
+    }
+    if target.model.as_deref() != model {
+        return target.model.as_ref().map(|model| format!("Next: {model}"));
+    }
+    if target.effort.as_deref() != effort {
+        return target
+            .effort
+            .as_ref()
+            .map(|effort| format!("Next: {effort} effort"));
+    }
+    if target.provider_instance != provider_instance {
+        return Some("Next: another account".to_owned());
+    }
+    None
+}
+
+/// Reads one listed row's pending line: current
+/// provider/model/effort beside wire
+/// `next_turn_target` (blank words are absent, as in
+/// [`parse_target_state`]; a missing instance is the
+/// CLI account). No target, or a target naming no
+/// harness, is no pending pick.
+fn next_turn_label_of(row: &Value) -> Option<String> {
+    let target = row.get("next_turn_target").filter(|v| v.is_object())?;
+    let word = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+    };
+    let provider = row.get("provider").unwrap_or(&Value::Null);
+    let target_provider = target.get("provider").unwrap_or(&Value::Null);
+    let target = NextTurnTarget {
+        provider_kind: word(target_provider, "kind")?,
+        provider_instance: word(target_provider, "instance")
+            .unwrap_or_else(|| "default".to_owned()),
+        model: word(target, "model"),
+        effort: word(target, "effort"),
+    };
+    next_turn_list_label(
+        &word(provider, "kind").unwrap_or_default(),
+        &word(provider, "instance").unwrap_or_else(|| "default".to_owned()),
+        word(row, "model").as_deref(),
+        word(row, "effort").as_deref(),
+        Some(&target),
+    )
 }
 
 /// v1 `normalizeThreadTags` (#307): trimmed, inner
@@ -2312,6 +2410,7 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         .and_then(Value::as_array)
                         .is_some_and(|members| !members.is_empty()),
                     recap: crate::protocol::TurnRecap::parse_thread(row),
+                    next_turn_label: next_turn_label_of(row),
                     tags: normalize_tags(
                         row.get("tags")
                             .and_then(Value::as_array)
@@ -7134,6 +7233,53 @@ mod tests {
         assert_eq!(labels.len(), 2, "{labels:?}");
         assert_eq!(labels["second"], "Compare 1 of 2");
         assert_eq!(labels["third"], "Compare 2 of 2");
+    }
+
+    #[test]
+    fn next_turn_label_names_the_pending_pick_and_clears_once_it_runs() {
+        // v1 #496/#2323 list cases, through the wire:
+        // only the changed part names itself, and a
+        // kept target the thread already runs (the
+        // consuming send) reads as no pending pick.
+        let listed = |id: &str, target: Value| {
+            let mut row = json!({
+                "id": id, "project_id": "p1", "title": id,
+                "provider": {"kind": "claude-code", "instance": "default"},
+                "model": "opus", "effort": "high",
+            });
+            if !target.is_null() {
+                row["next_turn_target"] = target;
+            }
+            row
+        };
+        let same = json!({"kind": "claude-code", "instance": "default"});
+        let lists = parse_lists(
+            &json!({}),
+            &json!({"threads": [
+                listed("none", Value::Null),
+                listed("model", json!({"provider": same, "model": "sonnet", "effort": "high"})),
+                listed("harness", json!({"provider": {"kind": "codex", "instance": "default"}, "model": "gpt-x"})),
+                listed("effort", json!({"provider": same, "model": "opus", "effort": "low"})),
+                listed("account", json!({"provider": {"kind": "claude-code", "instance": "work"}, "model": "opus", "effort": "high"})),
+                listed("consumed", json!({"provider": same, "model": "opus", "effort": "high"})),
+                listed("cleared", json!({"provider": same, "model": null, "effort": "high"})),
+            ]}),
+        );
+        let label = |id: &str| {
+            lists
+                .threads
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| t.next_turn_label.as_deref())
+        };
+        assert_eq!(label("none"), None);
+        assert_eq!(label("model"), Some("Next: sonnet"));
+        assert_eq!(label("harness"), Some("Next: Codex"));
+        assert_eq!(label("effort"), Some("Next: low effort"));
+        assert_eq!(label("account"), Some("Next: another account"));
+        assert_eq!(label("consumed"), None);
+        // Back to the agent default names nothing (v1).
+        assert_eq!(label("cleared"), None);
     }
 
     #[test]
