@@ -909,6 +909,20 @@ impl Ui {
     }
 }
 
+/// v1 `menuDescription` (`nav/overlay.tsx` fa16153): a
+/// described menu row's second line, whitespace collapsed
+/// to one line and capped at 120 chars (119 + ellipsis,
+/// trailing space trimmed) so the row cannot outgrow the
+/// menu. Blank stays blank (the row paints undescribed).
+pub fn menu_description(description: &str) -> String {
+    let line = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= 120 {
+        return line;
+    }
+    let head: String = line.chars().take(119).collect();
+    format!("{}\u{2026}", head.trim_end())
+}
+
 /// v1 `providerLabel` (`sidebar/model.ts`).
 pub fn provider_label(kind: &str) -> &str {
     match kind {
@@ -2192,7 +2206,9 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
         } else {
             !s.projects_ui.activity_collapsed.contains(section)
         };
-        let dim = section == "settled" && !open;
+        // v1 ActivityHeader dims Settled open or shut
+        // (hover/focus undim there; Rune hover is fill).
+        let dim = section == "settled";
         let ink = if dim {
             t.dim(if t.dark { 0.57 } else { 0.64 })
         } else {
@@ -2341,7 +2357,10 @@ pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
         } else if ui.filtering() {
             (
                 if ui.dimensions() {
-                    ui.empty_text()
+                    // v1 __filtered: filterEmptyText + "."
+                    // (" in projects" only while free chats
+                    // still show, which this row excludes).
+                    format!("{}.", ui.empty_text())
                 } else {
                     // Bell alone (v1 `__caught-up` row).
                     "You're all caught up. No threads need attention.".to_owned()
@@ -2356,14 +2375,17 @@ pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
             )
         } else if ui.hide_empty && !s.projects.is_empty() {
             (
-                "All projects are empty".to_owned(),
+                "No projects with threads here. Empty projects are hidden.".to_owned(),
                 Some((
                     "Show empty projects",
                     (|s: &mut State| s.projects_ui.hide_empty = false) as fn(&mut State),
                 )),
             )
         } else {
-            ("No projects yet".to_owned(), None)
+            (
+                "No projects yet. Add a folder to see its threads here.".to_owned(),
+                None,
+            )
         };
     let mut row_ = row()
         .key("projects-empty")
@@ -2371,7 +2393,19 @@ pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
         .gap(6.0)
         .px(14.0)
         .py(8.0)
-        .child(label(&text, 14.0, 400.0, t.dim(0.6)));
+        // v1 MessageRow: muted 0.6 with an action, else
+        // 0.48; 14/21, wraps inside the column.
+        .child(
+            label(
+                &text,
+                14.0,
+                400.0,
+                t.muted(if action.is_some() { 0.6 } else { 0.48 }),
+            )
+            .font(crate::font(14.0, 400.0).lh(21.0))
+            .shrink()
+            .wrap(),
+        );
     if let Some((name, run)) = action {
         row_ = row_.child(
             row()
@@ -2402,6 +2436,21 @@ mod tests {
         assert_eq!(activity_trailing_reserve(false, true), 54.0);
         assert_eq!(activity_trailing_reserve(true, false), 60.0);
         assert_eq!(activity_trailing_reserve(true, true), 60.0);
+    }
+
+    #[test]
+    fn menu_description_matches_v1_cap() {
+        // v1 menuDescription: collapse, blank, 120 cap.
+        assert_eq!(menu_description("  one\n two\tthree "), "one two three");
+        assert_eq!(menu_description("   "), "");
+        let exact = "a".repeat(120);
+        assert_eq!(menu_description(&exact), exact);
+        let over = format!("{} b", "a".repeat(119));
+        assert_eq!(
+            menu_description(&over),
+            format!("{}\u{2026}", "a".repeat(119))
+        );
+        assert_eq!(menu_description(&"a".repeat(121)).chars().count(), 120);
     }
 
     #[test]
