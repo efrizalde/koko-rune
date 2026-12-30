@@ -309,6 +309,63 @@ fn dock_tab_label(name: &str) -> String {
     crate::text::grapheme_prefix_within_units(name.trim(), 80).to_owned()
 }
 
+/// A stored document path v1 `dockDocument` accepts:
+/// relative, no drive, no `..` segment, no NUL.
+fn valid_document_path(path: &str) -> bool {
+    if path.is_empty() || path.contains('\0') || path.starts_with(['/', '\\']) {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    !path.split(['/', '\\']).any(|segment| segment == "..")
+}
+
+/// A stored tab v1 keeps but Rune has no pane for
+/// yet (v1 `restoreChoice` TABS + side/browser/
+/// terminal documents, `file:thread:` documents):
+/// preserved verbatim through saves, never painted.
+fn foreign_dock_tab(id: &str, owner: &str) -> bool {
+    if matches!(
+        id,
+        "agents"
+            | "swarm"
+            | "side"
+            | "activity"
+            | "project"
+            | "map"
+            | "tasks"
+            | "devices"
+            | "review"
+    ) {
+        return true;
+    }
+    let word = |text: &str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    };
+    if let Some(side) = id.strip_prefix("side:") {
+        return side != owner && word(side);
+    }
+    if let Some(browser) = id.strip_prefix("browser:") {
+        return word(browser);
+    }
+    if let Some(path) = id.strip_prefix("file:thread:") {
+        return valid_document_path(path);
+    }
+    if let Some(terminal) = id.strip_prefix("terminal:") {
+        // v1: `terminal:<id>` or `terminal:<machine>/<id>`.
+        let parts: Vec<&str> = terminal.split('/').collect();
+        return !terminal.contains('\0')
+            && (1..=2).contains(&parts.len())
+            && parts.iter().all(|part| !part.is_empty());
+    }
+    false
+}
+
 /// Changes diff source (v1 `DiffSource` kinds in the strip).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Source {
@@ -895,8 +952,27 @@ pub struct Dock {
     add_open: bool,
     /// Renamed strip labels by chip key (v1
     /// `DockState.labels`); the + menu keeps panel names.
-    /// Session-only: Rune dock tabs do not persist yet.
+    /// Persisted per thread with the strip (below).
     tab_labels: HashMap<String, String>,
+    /// `device-prefs.json` once the strip loaded live;
+    /// `None` seeded/tests, so nothing persists.
+    dock_state_path: Option<std::path::PathBuf>,
+    /// Thread key the strip was restored for (v1
+    /// `koko.dock.thread.<id>`); `None` until live load.
+    dock_state_key: Option<String>,
+    /// Last serialized strip for `dock_state_key`: the
+    /// tick saves only when the strip actually moved
+    /// (v1 `setDock` identity guard).
+    dock_state_saved: Option<String>,
+    /// Restored v1 tabs Rune has no pane for yet
+    /// (agents/swarm/side/…), kept at their strip index
+    /// so a save never destroys v1's state.
+    dock_foreign_tabs: Vec<(usize, String)>,
+    /// Labels of those foreign tabs, by v1 tab id.
+    dock_foreign_labels: HashMap<String, String>,
+    /// Stored dock width, preserved verbatim (Rune
+    /// paints the fixed default; resize is owed).
+    dock_width: f64,
     /// Open tab context menu / rename dialog, if any.
     tab_menu: Option<Box<TabMenuState>>,
     /// Rename dialog field, seeded from the chip label
@@ -1188,6 +1264,12 @@ impl Default for Dock {
             active: None,
             add_open: false,
             tab_labels: HashMap::new(),
+            dock_state_path: None,
+            dock_state_key: None,
+            dock_state_saved: None,
+            dock_foreign_tabs: Vec::new(),
+            dock_foreign_labels: HashMap::new(),
+            dock_width: f64::from(WIDTH),
             tab_menu: None,
             tab_rename: TextEdit::default(),
             source: Source::Thread,
@@ -1460,6 +1542,301 @@ impl Dock {
             );
         }
         self.note_tabs_path = Some(path);
+    }
+
+    /// Persist key for this thread's strip (v1
+    /// `koko.dock.thread.<key>`, `home` with no thread;
+    /// Rune has no machine sync key yet).
+    fn dock_thread_key(&self) -> String {
+        if self.thread_id.is_empty() {
+            "koko.dock.thread.home".to_owned()
+        } else {
+            format!("koko.dock.thread.{}", self.thread_id)
+        }
+    }
+
+    /// The strip as v1 `DockState` JSON: panel ids,
+    /// the File slot expanded to `file:project:<path>`
+    /// document tabs, foreign v1 tabs back at their
+    /// index, labels pruned to open tabs (v1 `setDock`
+    /// prunes on every tab change).
+    fn stored_dock_state(&mut self) -> serde_json::Value {
+        let diff_id = match &self.diff_view.focus {
+            Some(path) => format!("diff:{path}"),
+            None => "diff:".to_owned(),
+        };
+        let mut tabs: Vec<String> = Vec::new();
+        for tab in &self.tabs {
+            match tab {
+                Tab::File => tabs.extend(
+                    self.file_tabs
+                        .iter()
+                        .map(|path| format!("file:project:{path}")),
+                ),
+                Tab::Diff => tabs.push(diff_id.clone()),
+                panel => tabs.push(panel.key().to_owned()),
+            }
+        }
+        for (index, id) in &self.dock_foreign_tabs {
+            tabs.insert((*index).min(tabs.len()), id.clone());
+        }
+        let mut labels = serde_json::Map::new();
+        for tab in &self.tabs {
+            let stored = match tab {
+                Tab::File => continue,
+                Tab::Diff => diff_id.clone(),
+                panel => panel.key().to_owned(),
+            };
+            if let Some(label) = self.tab_labels.get(tab.key()) {
+                labels.insert(stored, serde_json::json!(label));
+            }
+        }
+        for path in &self.file_tabs {
+            if let Some(label) = self.tab_labels.get(&format!("file-{path}")) {
+                labels.insert(format!("file:project:{path}"), serde_json::json!(label));
+            }
+        }
+        for (id, label) in &self.dock_foreign_labels {
+            if tabs.contains(id) {
+                labels.insert(id.clone(), serde_json::json!(label));
+            }
+        }
+        // Labels of closed tabs go with them (v1).
+        let live: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|tab| **tab != Tab::File)
+            .map(|tab| tab.key().to_owned())
+            .chain(self.file_tabs.iter().map(|path| format!("file-{path}")))
+            .collect();
+        self.tab_labels.retain(|key, _| live.contains(key));
+        let active = match self.active {
+            Some(Tab::File) if self.file_tabs.contains(&self.file_path) => {
+                Some(format!("file:project:{}", self.file_path))
+            }
+            Some(Tab::Diff) => Some(diff_id),
+            Some(panel) if panel != Tab::File => Some(panel.key().to_owned()),
+            _ => tabs.first().cloned(),
+        };
+        let mut state = serde_json::json!({
+            "open": self.open,
+            "tabs": tabs,
+            "tab": active,
+            "width": self.dock_width,
+            "instant": false,
+        });
+        if let Some(obj) = state.as_object_mut() {
+            if !labels.is_empty() {
+                obj.insert("labels".to_owned(), serde_json::Value::Object(labels));
+            }
+            if let Some(preview) = &self.preview_file
+                && self.file_tabs.contains(preview)
+            {
+                obj.insert(
+                    "preview".to_owned(),
+                    serde_json::json!(format!("file:project:{preview}")),
+                );
+            }
+        }
+        state
+    }
+
+    /// Save the strip when it moved since the last
+    /// save/restore (v1 `save` on every `setDock`; the
+    /// tick is the drain, so every mutation route —
+    /// menu, rename, close, direct picks — persists).
+    fn save_dock_state(&mut self) {
+        if self.seeded || self.dock_state_path.is_none() {
+            return;
+        }
+        if self.dock_state_key.as_deref() != Some(&self.dock_thread_key()) {
+            return;
+        }
+        let state = self.stored_dock_state();
+        let serialized = state.to_string();
+        if self.dock_state_saved.as_deref() == Some(&serialized) {
+            return;
+        }
+        self.dock_state_saved = Some(serialized);
+        let Some(path) = self.dock_state_path.clone() else {
+            return;
+        };
+        let mut doc = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert(self.dock_thread_key(), state);
+        }
+        if let Some(root) = path.parent()
+            && std::fs::create_dir_all(root).is_ok()
+        {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, doc.to_string()).is_ok() {
+                drop(std::fs::rename(&tmp, &path));
+            }
+        }
+    }
+
+    /// Restore one thread's strip (v1 `restoreChoice`):
+    /// unknown/unsafe ids drop, duplicates collapse,
+    /// labels keep only for open tabs and re-cap,
+    /// preview keeps only on a file tab, active falls
+    /// back to the first tab. Tabs Rune cannot paint
+    /// yet ride along as foreign so saving keeps them.
+    fn restore_dock_state(&mut self, item: Option<&serde_json::Value>) {
+        let item = item.filter(|value| value.is_object());
+        self.open = item
+            .and_then(|value| value.get("open"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        self.dock_width = item
+            .and_then(|value| value.get("width"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|width| width.is_finite() && *width > 0.0)
+            .unwrap_or_else(|| f64::from(WIDTH));
+        self.tabs.clear();
+        self.file_tabs.clear();
+        self.tab_labels.clear();
+        self.dock_foreign_tabs.clear();
+        self.dock_foreign_labels.clear();
+        self.preview_file = None;
+        self.diff_view.focus = None;
+        let mut kept: Vec<String> = Vec::new();
+        let stored_tabs = item
+            .and_then(|value| value.get("tabs"))
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for (index, raw) in stored_tabs.iter().enumerate() {
+            let Some(id) = raw.as_str() else { continue };
+            if kept.iter().any(|held| held == id) {
+                continue;
+            }
+            let panel = match id {
+                "changes" => Some(Tab::Changes),
+                "explorer" => Some(Tab::Explorer),
+                "links" => Some(Tab::Links),
+                "artifacts" => Some(Tab::Artifacts),
+                "notes" => Some(Tab::Notes),
+                "agent-browser" => Some(Tab::AgentBrowser),
+                _ => None,
+            };
+            if let Some(panel) = panel {
+                if !self.tabs.contains(&panel) {
+                    self.tabs.push(panel);
+                }
+            } else if id == "diff:" || id.strip_prefix("diff:").is_some_and(valid_document_path) {
+                if !self.tabs.contains(&Tab::Diff) {
+                    self.tabs.push(Tab::Diff);
+                    self.diff_view.focus = id
+                        .strip_prefix("diff:")
+                        .filter(|path| !path.is_empty())
+                        .map(str::to_owned);
+                }
+            } else if let Some(path) = id.strip_prefix("file:project:")
+                && valid_document_path(path)
+            {
+                if !self.tabs.contains(&Tab::File) {
+                    self.tabs.push(Tab::File);
+                }
+                self.file_tabs.push(path.to_owned());
+            } else if foreign_dock_tab(id, &self.thread_id) {
+                self.dock_foreign_tabs.push((index, id.to_owned()));
+            } else {
+                continue;
+            }
+            kept.push(id.to_owned());
+        }
+        if let Some(labels) = item
+            .and_then(|value| value.get("labels"))
+            .and_then(serde_json::Value::as_object)
+        {
+            for (id, raw) in labels {
+                let Some(label) = raw.as_str().map(dock_tab_label).filter(|l| !l.is_empty()) else {
+                    continue;
+                };
+                if !kept.contains(id) {
+                    continue;
+                }
+                if self.dock_foreign_tabs.iter().any(|(_, held)| held == id) {
+                    self.dock_foreign_labels.insert(id.clone(), label);
+                } else if let Some(path) = id.strip_prefix("file:project:") {
+                    self.tab_labels.insert(format!("file-{path}"), label);
+                } else if id.starts_with("diff:") {
+                    self.tab_labels.insert("diff".to_owned(), label);
+                } else {
+                    self.tab_labels.insert(id.clone(), label);
+                }
+            }
+        }
+        if let Some(path) = item
+            .and_then(|value| value.get("preview"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| id.strip_prefix("file:project:"))
+            .filter(|path| self.file_tabs.iter().any(|held| held == path))
+        {
+            self.preview_file = Some(path.to_owned());
+        }
+        let active_id = item
+            .and_then(|value| value.get("tab"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| kept.iter().any(|held| held == id));
+        self.active = match active_id {
+            Some("changes") => Some(Tab::Changes),
+            Some("explorer") => Some(Tab::Explorer),
+            Some("links") => Some(Tab::Links),
+            Some("artifacts") => Some(Tab::Artifacts),
+            Some("notes") => Some(Tab::Notes),
+            Some("agent-browser") => Some(Tab::AgentBrowser),
+            Some(id) if id.starts_with("diff:") => Some(Tab::Diff),
+            Some(id) if id.starts_with("file:project:") => Some(Tab::File),
+            _ => self.tabs.first().copied(),
+        };
+        self.file_path = active_id
+            .and_then(|id| id.strip_prefix("file:project:"))
+            .map(str::to_owned)
+            .or_else(|| self.file_tabs.first().cloned())
+            .unwrap_or_default();
+        self.dock_state_key = Some(self.dock_thread_key());
+        // The normalized strip is the saved baseline:
+        // restoring alone never rewrites the file.
+        self.dock_state_saved = Some(self.stored_dock_state().to_string());
+    }
+
+    /// Read this thread's strip from the prefs file
+    /// and arm saving to it (live only; tests point
+    /// this at a temp file).
+    fn restore_dock_state_from(&mut self, path: std::path::PathBuf) {
+        let item = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|doc| doc.get(&self.dock_thread_key()).cloned());
+        self.restore_dock_state(item.as_ref());
+        self.dock_state_path = Some(path);
+    }
+
+    /// Live strip load on first context / context
+    /// switch (`force`: `reset_live` cleared the file
+    /// tabs, so even a project-only switch re-reads
+    /// the strip instead of persisting the clear).
+    /// True when a strip was (re)restored.
+    fn ensure_dock_state(&mut self, force: On) -> bool {
+        #[cfg(test)]
+        {
+            let _ = force;
+            false
+        }
+        #[cfg(not(test))]
+        {
+            if force == On::No && self.dock_state_key.as_deref() == Some(&self.dock_thread_key()) {
+                return false;
+            }
+            let path = crate::bundle::app_root().join("device-prefs.json");
+            self.restore_dock_state_from(path);
+            true
+        }
     }
 
     /// Point the full editor at the active tab: a note
@@ -2601,11 +2978,19 @@ impl Dock {
         #[cfg(not(test))]
         self.load_note_tabs();
         let mut changed = false;
-        if thread_id != self.thread_id || project_id != self.project_id {
+        let switched = thread_id != self.thread_id || project_id != self.project_id;
+        if switched {
             self.reset_live();
             self.thread_id = thread_id.to_owned();
             self.project_id = project_id.to_owned();
             changed = true;
+        }
+        // Per-thread strip (v1): restore before fetching
+        // so the restored panes are the ones that load.
+        if self.ensure_dock_state(On::from(switched)) {
+            changed = true;
+        }
+        if switched {
             for tab in self.tabs.clone() {
                 self.fetch_pane(tab, Refresh::Force);
             }
@@ -3325,6 +3710,7 @@ impl Dock {
         if self.seeded {
             return false;
         }
+        self.save_dock_state();
         self.sync_fm();
         self.sync_md_outline();
         // Find field typing re-selects from the caret
@@ -18327,6 +18713,85 @@ mod tests {
         assert_eq!(dock.tabs, [Tab::File]);
         assert_eq!(dock.file_tabs, ["second.ts"]);
         assert!(dock.file_dirty_path("second.ts"), "edits kept");
+    }
+
+    #[test]
+    fn dock_strip_persists_per_thread_with_rename_and_foreign_tabs() {
+        // v1 dock/store.ts: the strip saves per thread
+        // (`koko.dock.thread.<id>`) and restoreChoice
+        // validates it back; tabs Rune cannot paint yet
+        // survive the round trip instead of being erased.
+        let dir = std::env::temp_dir().join(format!("koko-rune-dock-state-{}", std::process::id()));
+        let path = dir.join("device-prefs.json");
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "koko.notes.tabs": {"tabs": [], "active": null},
+                "koko.dock.thread.t1": {
+                    "open": true,
+                    "tabs": ["changes", "swarm", "file:project:src/a.rs",
+                             "file:project:../escape.rs", "changes", "bogus",
+                             "file:thread:notes.md"],
+                    "tab": "file:project:src/a.rs",
+                    "width": 640,
+                    "instant": true,
+                    "labels": {"changes": "  Work  ", "swarm": "Deck",
+                               "file:project:src/a.rs": "Alpha",
+                               "notes": "closed tab label"},
+                    "preview": "file:project:src/a.rs",
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut dock = live_dock();
+        dock.restore_dock_state_from(path.clone());
+        assert!(dock.open);
+        assert_eq!(dock.tabs, [Tab::Changes, Tab::File]);
+        assert_eq!(dock.file_tabs, ["src/a.rs"]);
+        assert_eq!(dock.active, Some(Tab::File));
+        assert_eq!(dock.file_path, "src/a.rs");
+        assert_eq!(dock.preview_file.as_deref(), Some("src/a.rs"));
+        assert_eq!(dock.chip_label(&TabRef::Panel(Tab::Changes)), "Work");
+        assert_eq!(dock.chip_label(&TabRef::File("src/a.rs".into())), "Alpha");
+        assert_eq!(dock.dock_width, 640.0);
+        // Rename through the tab menu, then the tick
+        // drain persists it; sibling prefs survive.
+        dock.open_tab_menu(TabRef::Panel(Tab::Changes));
+        dock.begin_tab_rename();
+        dock.tab_rename.text = "Renamed".into();
+        dock.commit_tab_rename();
+        dock.tick(10.0);
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(doc.get("koko.notes.tabs").is_some(), "siblings kept");
+        let saved = &doc["koko.dock.thread.t1"];
+        assert_eq!(
+            saved["tabs"],
+            serde_json::json!([
+                "changes",
+                "swarm",
+                "file:project:src/a.rs",
+                "file:thread:notes.md"
+            ]),
+            "foreign tabs kept, unsafe/unknown dropped"
+        );
+        assert_eq!(saved["labels"]["changes"], "Renamed");
+        assert_eq!(saved["labels"]["swarm"], "Deck");
+        assert_eq!(saved["width"], 640.0);
+        assert_eq!(saved["instant"], false);
+        // A fresh dock for the same thread restores the
+        // rename; another thread starts from DEFAULT.
+        let mut again = live_dock();
+        again.restore_dock_state_from(path.clone());
+        assert_eq!(again.chip_label(&TabRef::Panel(Tab::Changes)), "Renamed");
+        let mut other = Dock::default();
+        other.thread_id = "t2".into();
+        other.restore_dock_state_from(path);
+        assert!(!other.open && other.tabs.is_empty() && other.active.is_none());
+        drop(std::fs::remove_dir_all(dir));
     }
 
     #[test]
