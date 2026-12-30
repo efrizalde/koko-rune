@@ -2016,17 +2016,26 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
         // (v1 rows.tsx `remote.offline` opacity 0.5).
         .opacity(if th.machine_offline { 0.5 } else { 1.0 })
         .role("button")
-        .label(match (&machine_name, &th.compare_label) {
+        .label({
             // v1 activity aria-label: title, project,
-            // remote machine, then the compare label.
-            (Some(name), Some(compare)) => {
-                format!("{}, {project}, remote machine: {name}, {compare}", th.title)
+            // remote machine, compare label, then the
+            // pending next-turn pick (#2323; painted
+            // only on the project line, spoken here).
+            let mut words = match (&machine_name, &th.compare_label) {
+                (Some(name), Some(compare)) => {
+                    format!("{}, {project}, remote machine: {name}, {compare}", th.title)
+                }
+                (Some(name), None) => {
+                    format!("{}, {project}, remote machine: {name}", th.title)
+                }
+                (None, Some(compare)) => format!("{}, {compare}", th.title),
+                (None, None) => th.title.clone(),
+            };
+            if let Some(next_turn) = &th.next_turn_label {
+                words.push_str(", ");
+                words.push_str(next_turn);
             }
-            (Some(name), None) => {
-                format!("{}, {project}, remote machine: {name}", th.title)
-            }
-            (None, Some(compare)) => format!("{}, {compare}", th.title),
-            (None, None) => th.title.clone(),
+            words
         })
         .a11y_selected(selected)
         .h(46.0)

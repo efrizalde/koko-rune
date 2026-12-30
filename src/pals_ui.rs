@@ -9162,6 +9162,7 @@ mod tests {
             group_members: false,
             tags: Vec::new(),
             recap: None,
+            next_turn_label: None,
         }
     }
 
