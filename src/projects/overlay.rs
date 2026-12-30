@@ -115,6 +115,16 @@ fn separator(t: Tokens) -> El {
     el().h(1.0).mx(8.0).my(4.0).fill(t.wash(0.09))
 }
 
+/// v1 `MenuLabel` (`nav/overlay.tsx` fa16153): 12/16,
+/// muted 0.45, padding 6/8/6.
+fn menu_label(name: &str, t: Tokens) -> El {
+    label(name, 12.0, 400.0, t.muted(0.45))
+        .font(font(12.0, 400.0).lh(16.0))
+        .px(8.0)
+        .pt(6.0)
+        .pb(6.0)
+}
+
 fn view_menu(s: &State, t: Tokens, dy: f32) -> El {
     menu_panel("projects-view-menu", 164.0, t)
         .child(menu_item(
@@ -147,12 +157,7 @@ fn view_menu(s: &State, t: Tokens, dy: f32) -> El {
 
 fn filter_menu(s: &State, t: Tokens, dy: f32) -> El {
     let ui = &s.projects_ui;
-    let mut menu = menu_panel("projects-filter-menu", 192.0, t).child(
-        label("Show", 12.0, 500.0, t.dim(0.55))
-            .px(8.0)
-            .pt(6.0)
-            .pb(2.0),
-    );
+    let mut menu = menu_panel("projects-filter-menu", 192.0, t).child(menu_label("Show", t));
     for (key, name, filter) in [
         ("filter-all", "All threads", Filter::All),
         ("filter-pinned", "Pinned", Filter::Pinned),
@@ -212,12 +217,7 @@ fn filter_menu(s: &State, t: Tokens, dy: f32) -> El {
         ui.agent.as_deref(),
     );
     if agents.len() > 1 {
-        menu = menu.child(separator(t)).child(
-            label("Agent", 12.0, 500.0, t.dim(0.55))
-                .px(8.0)
-                .pt(6.0)
-                .pb(2.0),
-        );
+        menu = menu.child(separator(t)).child(menu_label("Agent", t));
         menu = menu.child(menu_item(
             "filter-agent-all",
             None,
@@ -241,12 +241,7 @@ fn filter_menu(s: &State, t: Tokens, dy: f32) -> El {
     }
     let tags = all_tags(threads().flat_map(|th| th.tags.iter().map(String::as_str)));
     if !tags.is_empty() {
-        menu = menu.child(separator(t)).child(
-            label("Tag", 12.0, 500.0, t.dim(0.55))
-                .px(8.0)
-                .pt(6.0)
-                .pb(2.0),
-        );
+        menu = menu.child(separator(t)).child(menu_label("Tag", t));
         menu = menu.child(menu_item(
             "filter-tag-all",
             None,
@@ -348,27 +343,29 @@ fn add_item(
         .min_h(26.0)
         .items_start()
         .gap(8.0)
-        .pl(9.0)
-        .pr(8.0)
+        .px(8.0)
         .pt(5.0)
-        .pb(7.0)
+        .pb(6.0)
         .radius(8.0)
         .hover(t.wash(0.05))
         .press_fill(t.wash(0.08))
         .on_press(press)
-        // v1 MenuItem described: icon 16 ink 0.8, label
-        // 14/20, desc 12/16 muted. Content sits 1px right
-        // of px8 and the icon 2px up of mt2 in the
-        // 49fe014 refs; desc dim split by measured core.
-        .child(icon(glyph, 16.0).color(t.dim(0.8)).mt(0.0))
+        // v1 MenuItem described (fa16153 nav/overlay.tsx):
+        // icon 16 ink 0.8 mt2, label 14/20, desc 12/16
+        // muted 0.72, column gap 1.
+        .child(icon(glyph, 16.0).color(t.dim(0.8)).mt(2.0))
         .child(
             col()
                 .grow(1.0)
                 .shrink()
-                .gap(2.0)
-                .child(label(name, 14.0, 400.0, t.text).truncate())
+                .gap(1.0)
                 .child(
-                    label(desc, 12.0, 400.0, t.dim(if t.dark { 0.42 } else { 0.44 }))
+                    label(name, 14.0, 400.0, t.text)
+                        .font(font(14.0, 400.0).lh(20.0))
+                        .truncate(),
+                )
+                .child(
+                    label(&super::menu_description(desc), 12.0, 400.0, t.muted(0.72))
                         .font(font(12.0, 400.0).lh(16.0))
                         .wrap(),
                 ),
@@ -376,9 +373,8 @@ fn add_item(
 }
 
 fn add_menu(s: &State, t: Tokens, dy: f32) -> El {
+    // v1 panelStyle padding 4 on every side.
     let mut menu = menu_panel("projects-add-menu", 288.0, t)
-        .pt(7.0)
-        .pb(4.0)
         .child(add_item(
             "add-repository",
             &FOLDER_FILLED,
