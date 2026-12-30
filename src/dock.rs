@@ -264,6 +264,38 @@ const PANELS: [Tab; 5] = [
     Tab::Notes,
 ];
 
+/// One strip chip the tab menu acts on (v1 `DockTab`): a
+/// panel tab, or one file document tab by path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TabRef {
+    Panel(Tab),
+    File(String),
+}
+
+impl TabRef {
+    /// Label-override key, matching the chip's strip key.
+    fn key(&self) -> String {
+        match self {
+            Self::Panel(tab) => tab.key().to_owned(),
+            Self::File(path) => format!("file-{path}"),
+        }
+    }
+}
+
+/// Open tab context menu (v1 `DockTabMenu`): the chip it
+/// acts on, plus the rename field once Rename tab… picks
+/// (the menu swaps for the rename dialog, v1 `editing`).
+struct TabMenuState {
+    target: TabRef,
+    rename: Option<TextEdit>,
+}
+
+/// A renamed tab label, capped at 80 UTF-16 units without
+/// splitting a character (v1 `dockTabLabel`, fa16153).
+fn dock_tab_label(name: &str) -> String {
+    crate::text::grapheme_prefix_within_units(name.trim(), 80).to_owned()
+}
+
 /// Changes diff source (v1 `DiffSource` kinds in the strip).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Source {
@@ -848,6 +880,12 @@ pub struct Dock {
     tabs: Vec<Tab>,
     pub active: Option<Tab>,
     add_open: bool,
+    /// Renamed strip labels by chip key (v1
+    /// `DockState.labels`); the + menu keeps panel names.
+    /// Session-only: Rune dock tabs do not persist yet.
+    tab_labels: HashMap<String, String>,
+    /// Open tab context menu / rename dialog, if any.
+    tab_menu: Option<Box<TabMenuState>>,
     source: Source,
     /// Seeded history selection index (parity scenes).
     commit: usize,
@@ -1132,6 +1170,8 @@ impl Default for Dock {
             tabs: Vec::new(),
             active: None,
             add_open: false,
+            tab_labels: HashMap::new(),
+            tab_menu: None,
             source: Source::Thread,
             commit: 0,
             expanded: Vec::new(),
@@ -1531,9 +1571,14 @@ impl Dock {
     /// browser while this chat's machine enables it (v1
     /// `dockPanels`).
     fn panels(&self) -> Vec<Tab> {
-        let mut panels = PANELS.to_vec();
-        if self.browser.enabled(&self.thread_id) {
-            panels.push(Tab::AgentBrowser);
+        // v1 PANELS order: agent-browser sits between
+        // links and artifacts, not at the end.
+        let mut panels = Vec::new();
+        for panel in PANELS {
+            panels.push(panel);
+            if panel == Tab::Links && self.browser.enabled(&self.thread_id) {
+                panels.push(Tab::AgentBrowser);
+            }
         }
         panels
     }
@@ -2281,6 +2326,176 @@ impl Dock {
         }
     }
 
+    /// Strip label for one chip: the renamed label when
+    /// set (v1 `dock.labels`), else the panel/file name.
+    fn chip_label(&self, target: &TabRef) -> String {
+        if let Some(label) = self.tab_labels.get(&target.key()) {
+            return label.clone();
+        }
+        match target {
+            TabRef::Panel(tab) => tab.label(self),
+            TabRef::File(path) => path
+                .rsplit('/')
+                .next()
+                .filter(|name| !name.is_empty())
+                .unwrap_or("File")
+                .to_owned(),
+        }
+    }
+
+    /// Secondary press on a chip opens its tab menu
+    /// (v1 `onTabMenu`); the + menu gives way.
+    fn open_tab_menu(&mut self, target: TabRef) {
+        self.add_open = false;
+        self.tab_menu = Some(Box::new(TabMenuState {
+            target,
+            rename: None,
+        }));
+    }
+
+    /// Rename tab… pick: the menu swaps for the rename
+    /// dialog seeded with the current label (v1).
+    fn begin_tab_rename(&mut self) {
+        let Some(target) = self.tab_menu.as_ref().map(|menu| menu.target.clone()) else {
+            return;
+        };
+        let name = self.chip_label(&target);
+        if let Some(menu) = &mut self.tab_menu {
+            menu.rename = Some(TextEdit::new(&name));
+        }
+    }
+
+    /// Rename dialog Save / Enter (v1 `rename`): the
+    /// capped label sticks, an empty one clears the
+    /// override, and renaming the preview tab keeps it
+    /// open (preview mark drops).
+    fn commit_tab_rename(&mut self) {
+        let Some(menu) = self.tab_menu.take() else {
+            return;
+        };
+        let Some(edit) = &menu.rename else {
+            return;
+        };
+        let label = dock_tab_label(&edit.text);
+        if label.is_empty() {
+            self.tab_labels.remove(&menu.target.key());
+        } else {
+            self.tab_labels.insert(menu.target.key(), label);
+        }
+        if let TabRef::File(path) = &menu.target
+            && self.preview_file.as_deref() == Some(path.as_str())
+        {
+            self.preview_file = None;
+        }
+    }
+
+    /// Keep open (v1 preview-tab menu row): the preview
+    /// file tab stops being replaceable.
+    fn keep_tab_open(&mut self) {
+        self.preview_file = None;
+        self.tab_menu = None;
+    }
+
+    /// Move left/right (v1 `moveTab`): panel tabs swap in
+    /// the strip, file chips among themselves — Rune
+    /// keeps file tabs in their own list at the File
+    /// slot, where v1 has one unified tab list.
+    fn move_tab(&mut self, target: &TabRef, step: isize) {
+        match target {
+            TabRef::Panel(tab) => {
+                if let Some(index) = self.tabs.iter().position(|held| held == tab) {
+                    let next = index as isize + step;
+                    if next >= 0 && (next as usize) < self.tabs.len() {
+                        self.tabs.swap(index, next as usize);
+                    }
+                }
+            }
+            TabRef::File(path) => {
+                if let Some(index) = self.file_tabs.iter().position(|held| held == path) {
+                    let next = index as isize + step;
+                    if next >= 0 && (next as usize) < self.file_tabs.len() {
+                        self.file_tabs.swap(index, next as usize);
+                    }
+                }
+            }
+        }
+        self.tab_menu = None;
+    }
+
+    /// Any dirty file buffer among the open tabs: bulk
+    /// close rows read "saved" and skip those tabs
+    /// (v1 `dirtyDockBuffer` guard in `bulk`).
+    fn any_dirty_tab(&self) -> bool {
+        self.file_tabs.iter().any(|path| self.file_dirty_path(path))
+    }
+
+    /// Bulk close (v1 Close others / to the right / all):
+    /// every in-scope tab closes except dirty file tabs,
+    /// which stay with their edits. `keep` is the menu's
+    /// chip for others/right; `None` closes all. Scope
+    /// follows strip order: panel tabs after the chip,
+    /// file chips after it, and the File slot's chips
+    /// when the slot itself is in scope.
+    fn bulk_close_tabs(&mut self, keep: Option<&TabRef>, right_only: bool) {
+        let file_slot = self.tabs.iter().position(|tab| *tab == Tab::File);
+        let (panel_from, file_from) = match (keep, right_only) {
+            (None, _) => (0, 0),
+            (Some(TabRef::Panel(tab)), true) => {
+                let index = self.tabs.iter().position(|held| held == tab);
+                let files = match (index, file_slot) {
+                    (Some(index), Some(slot)) if slot > index => 0,
+                    _ => usize::MAX,
+                };
+                (index.map_or(usize::MAX, |index| index + 1), files)
+            }
+            (Some(TabRef::File(path)), true) => {
+                let index = self.file_tabs.iter().position(|held| held == path);
+                (
+                    file_slot.map_or(usize::MAX, |slot| slot + 1),
+                    index.map_or(usize::MAX, |index| index + 1),
+                )
+            }
+            (Some(_), false) => (0, 0),
+        };
+        let panels: Vec<Tab> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(index, tab)| {
+                *index >= panel_from && **tab != Tab::File && keep != Some(&TabRef::Panel(**tab))
+            })
+            .map(|(_, tab)| *tab)
+            .collect();
+        let files: Vec<String> = self
+            .file_tabs
+            .iter()
+            .enumerate()
+            .filter(|(index, path)| {
+                *index >= file_from && keep != Some(&TabRef::File((*path).clone()))
+            })
+            .map(|(_, path)| path.clone())
+            .collect();
+        for path in files {
+            if !self.file_dirty_path(&path) && !self.file_saving_path(&path) {
+                if let Some(index) = self.file_tabs.iter().position(|held| held == &path) {
+                    self.remove_file_tab(index);
+                }
+            }
+        }
+        for tab in panels {
+            self.close_tab(tab);
+        }
+        if let Some(keep) = keep {
+            // The menu's chip stays the shown pane.
+            self.active = Some(match keep {
+                TabRef::Panel(tab) => *tab,
+                TabRef::File(_) => Tab::File,
+            });
+            self.open = true;
+        }
+        self.tab_menu = None;
+    }
+
     /// Seeded scene state matching the v1 reference captures:
     /// one tab (editor: Explorer + file preview), tree expanded
     /// for files/editor, Commit source for history.
@@ -2415,6 +2630,7 @@ impl Dock {
         self.file_tabs.clear();
         self.preview_file = None;
         self.file_menu = false;
+        self.tab_menu = None;
         self.file = Load::Idle;
         self.buffer = None;
         self.stash.clear();
@@ -5876,16 +6092,8 @@ fn dock_empty(key: &str, glyph: &'static Icon, title: &str, body: &str, t: Token
 fn tab_el(tab: Tab, file: Option<&str>, dock: &Dock, t: Tokens) -> El {
     let active = dock.active == Some(tab) && file.is_none_or(|path| path == dock.file_path);
     let chip_key = file.map_or_else(|| tab.key().to_owned(), |path| format!("file-{path}"));
-    let name = file.map_or_else(
-        || tab.label(dock),
-        |path| {
-            path.rsplit('/')
-                .next()
-                .filter(|name| !name.is_empty())
-                .unwrap_or("File")
-                .to_owned()
-        },
-    );
+    let target = file.map_or(TabRef::Panel(tab), |path| TabRef::File(path.to_owned()));
+    let name = dock.chip_label(&target);
     let press_file = file.map(str::to_owned);
     let mut content = row()
         .key(format!("dock-tab-{chip_key}"))
@@ -5903,6 +6111,11 @@ fn tab_el(tab: Tab, file: Option<&str>, dock: &Dock, t: Tokens) -> El {
             Some(path) => s.dock.switch_file(path.clone()),
             None => s.dock.choose(tab),
         })
+        .on_secondary_press_local(
+            move |s: &mut State, _e: rune::PointerEvent, _tx: &mut rune::Tx| {
+                s.dock.open_tab_menu(target.clone());
+            },
+        )
         .child(el().size(14.0, 14.0).center().child(
             // Kit Tabs icon ink: active text, else
             // textSecondary (v1 kit/Tabs.tsx). Inactive
@@ -6142,6 +6355,244 @@ fn add_menu(dock: &Dock, t: Tokens) -> El {
         );
     }
     menu.absolute(352.0, 50.0)
+}
+
+/// One tab-menu row (v1 `MenuItem`): h28, disabled rows
+/// paint dim and take no press.
+fn tab_menu_row(
+    key: &str,
+    text: &str,
+    disabled: bool,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut row = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .h(28.0)
+        .items_center()
+        .px(8.0)
+        .radius(6.0)
+        .child(label(
+            text,
+            13.0,
+            400.0,
+            if disabled { t.dim(0.34) } else { t.text },
+        ));
+    if !disabled {
+        row = row.hover(t.wash(0.05)).on_press(on_press);
+    }
+    row
+}
+
+fn tab_menu_separator(t: Tokens) -> El {
+    el().h(1.0).mx(4.0).my(4.0).fill(t.wash(0.08))
+}
+
+/// Tab context menu (v1 `DockTabMenu`): Keep open on the
+/// preview tab, Rename tab…, Move left/right, then the
+/// close family with "saved" wording while any buffer
+/// is dirty. Anchored under the strip — Rune dock paint
+/// has no window-origin seam for v1's pointer anchor.
+/// The rename pick swaps the menu for the dialog below.
+fn tab_menu(dock: &Dock, t: Tokens) -> Option<El> {
+    let menu = dock.tab_menu.as_ref()?;
+    if menu.rename.is_some() {
+        return Some(rename_tab_dialog(dock, t));
+    }
+    let target = menu.target.clone();
+    let (index, count) = match &target {
+        TabRef::Panel(tab) => (
+            dock.tabs.iter().position(|held| held == tab)?,
+            dock.tabs.len(),
+        ),
+        TabRef::File(path) => (
+            dock.file_tabs.iter().position(|held| held == path)?,
+            dock.file_tabs.len(),
+        ),
+    };
+    let saved = dock.any_dirty_tab();
+    let mut menu = col()
+        .key("dock-tab-menu")
+        .w(220.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    if let TabRef::File(path) = &target
+        && dock.preview_file.as_deref() == Some(path.as_str())
+    {
+        menu = menu.child(tab_menu_row(
+            "dock-tab-menu-keep",
+            "Keep open",
+            false,
+            t,
+            |s: &mut State| s.dock.keep_tab_open(),
+        ));
+    }
+    menu = menu
+        .child(tab_menu_row(
+            "dock-tab-menu-rename",
+            "Rename tab\u{2026}",
+            false,
+            t,
+            |s: &mut State| s.dock.begin_tab_rename(),
+        ))
+        .child(tab_menu_separator(t));
+    let left = target.clone();
+    menu = menu.child(tab_menu_row(
+        "dock-tab-menu-left",
+        "Move left",
+        index == 0,
+        t,
+        move |s: &mut State| s.dock.move_tab(&left, -1),
+    ));
+    let right = target.clone();
+    menu = menu
+        .child(tab_menu_row(
+            "dock-tab-menu-right",
+            "Move right",
+            index + 1 >= count,
+            t,
+            move |s: &mut State| s.dock.move_tab(&right, 1),
+        ))
+        .child(tab_menu_separator(t));
+    let close = target.clone();
+    menu = menu.child(tab_menu_row(
+        "dock-tab-menu-close",
+        "Close tab",
+        false,
+        t,
+        move |s: &mut State| {
+            s.dock.tab_menu = None;
+            match &close {
+                TabRef::Panel(tab) => s.dock.close(*tab),
+                TabRef::File(path) => s.dock.close_file(path),
+            }
+        },
+    ));
+    let others = target.clone();
+    menu = menu.child(tab_menu_row(
+        "dock-tab-menu-others",
+        if saved {
+            "Close other saved tabs"
+        } else {
+            "Close others"
+        },
+        count == 1 && dock.tabs.len() <= 1,
+        t,
+        move |s: &mut State| s.dock.bulk_close_tabs(Some(&others), false),
+    ));
+    let after = target.clone();
+    // Anything at all to the right in strip order: for a
+    // file chip, later file chips or panels past the File
+    // slot; for a panel, later strip entries.
+    let has_right = match &target {
+        TabRef::Panel(_) => index + 1 < count,
+        TabRef::File(_) => {
+            index + 1 < count
+                || dock
+                    .tabs
+                    .iter()
+                    .position(|tab| *tab == Tab::File)
+                    .is_some_and(|slot| slot + 1 < dock.tabs.len())
+        }
+    };
+    menu = menu
+        .child(tab_menu_row(
+            "dock-tab-menu-after",
+            if saved {
+                "Close saved tabs to the right"
+            } else {
+                "Close tabs to the right"
+            },
+            !has_right,
+            t,
+            move |s: &mut State| s.dock.bulk_close_tabs(Some(&after), true),
+        ))
+        .child(tab_menu_row(
+            "dock-tab-menu-all",
+            if saved {
+                "Close all saved tabs"
+            } else {
+                "Close all"
+            },
+            false,
+            t,
+            |s: &mut State| s.dock.bulk_close_tabs(None, false),
+        ));
+    Some(menu.absolute(8.0, 50.0))
+}
+
+/// Rename tab dialog (v1 `dock-rename` AlertDialog,
+/// width 360): Tab name field, Enter or Save commits,
+/// Cancel dismisses without touching the label.
+fn rename_tab_dialog(dock: &Dock, t: Tokens) -> El {
+    let edit = dock
+        .tab_menu
+        .as_ref()
+        .and_then(|menu| menu.rename.as_ref())
+        .expect("rename dialog paints only while editing");
+    col()
+        .key("dock-rename")
+        .w(360.0)
+        .padding(16.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+        .child(label("Rename tab", 14.0, 600.0, t.text))
+        .child(label("Tab name", 12.0, 500.0, t.dim(0.62)))
+        .child(
+            row()
+                .h(28.0)
+                .items_center()
+                .px(8.0)
+                .radius(7.0)
+                .fill(field_fill(t))
+                .child(
+                    text_input(edit, font(13.0, 400.0))
+                        .key("dock-tab-name")
+                        .label("Tab name")
+                        .color(t.text)
+                        .on_edit(|s: &mut State| match s.dock.tab_menu.as_deref_mut() {
+                            Some(menu) => menu
+                                .rename
+                                .as_mut()
+                                .expect("rename field edits only while editing"),
+                            None => panic!("rename field edits only while open"),
+                        })
+                        .on_submit(|s: &mut State, _tx: &mut rune::Tx| {
+                            s.dock.commit_tab_rename();
+                        })
+                        .grow(1.0)
+                        .shrink(),
+                ),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .child(el().grow(1.0))
+                .child(button(
+                    "dock-rename-cancel",
+                    "Cancel",
+                    t,
+                    ButtonKind::Secondary,
+                    |s: &mut State| s.dock.tab_menu = None,
+                ))
+                .child(button(
+                    "dock-rename-save",
+                    "Save",
+                    t,
+                    ButtonKind::Primary,
+                    |s: &mut State| s.dock.commit_tab_rename(),
+                )),
+        )
+        .absolute(89.0, 180.0)
 }
 
 /// NoPanels empty state (kit Empty + panel quick actions).
@@ -15308,6 +15759,9 @@ pub fn view(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El {
     if dock.add_open {
         shell = shell.child(add_menu(dock, t));
     }
+    if let Some(menu) = tab_menu(dock, t) {
+        shell = shell.child(menu);
+    }
     shell
 }
 
@@ -17672,6 +18126,90 @@ mod tests {
         // A file switch closes both bars.
         dock.open_file("src/other.rs".into());
         assert!(dock.file_find.is_none());
+    }
+
+    #[test]
+    fn dock_tab_label_keeps_a_character_whole_at_the_cap() {
+        // v1 dock/store.test.ts at fa16153.
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        assert_eq!(
+            dock_tab_label(&format!("  {}{family}  ", "a".repeat(79))),
+            "a".repeat(79)
+        );
+        assert_eq!(
+            dock_tab_label(&format!("{}{family}", "a".repeat(72))),
+            format!("{}{family}", "a".repeat(72))
+        );
+        assert_eq!(dock_tab_label("  Changes  "), "Changes");
+        assert_eq!(dock_tab_label("   "), "");
+    }
+
+    #[test]
+    fn tab_menu_rename_move_and_bulk_close_follow_v1() {
+        // v1 dock/documents.tsx DockTabMenu: rename sticks
+        // (empty clears, preview tab keeps open), move
+        // swaps within the strip, bulk close skips dirty
+        // file tabs and keeps the menu's chip shown.
+        let mut dock = live_dock();
+        dock.choose(Tab::Changes);
+        dock.choose(Tab::Explorer);
+        dock.open_file_preview("first.ts".into());
+        dock.open_file("second.ts".into());
+        // Rename the preview file chip: label sticks and
+        // the preview mark drops (kept open).
+        dock.preview_file = Some("first.ts".into());
+        dock.open_tab_menu(TabRef::File("first.ts".into()));
+        dock.begin_tab_rename();
+        dock.tab_menu
+            .as_mut()
+            .unwrap()
+            .rename
+            .as_mut()
+            .unwrap()
+            .text = "  My notes  ".into();
+        dock.commit_tab_rename();
+        assert_eq!(
+            dock.chip_label(&TabRef::File("first.ts".into())),
+            "My notes"
+        );
+        assert_eq!(dock.preview_file, None, "renamed preview keeps open");
+        assert!(dock.tab_menu.is_none());
+        // Empty rename clears the override.
+        dock.open_tab_menu(TabRef::File("first.ts".into()));
+        dock.begin_tab_rename();
+        dock.tab_menu
+            .as_mut()
+            .unwrap()
+            .rename
+            .as_mut()
+            .unwrap()
+            .text = " ".into();
+        dock.commit_tab_rename();
+        assert_eq!(
+            dock.chip_label(&TabRef::File("first.ts".into())),
+            "first.ts"
+        );
+        // Move panel and file chips; ends are no-ops.
+        dock.move_tab(&TabRef::Panel(Tab::Explorer), -1);
+        assert_eq!(dock.tabs[0], Tab::Explorer);
+        dock.move_tab(&TabRef::Panel(Tab::Explorer), -1);
+        assert_eq!(dock.tabs[0], Tab::Explorer, "left end stays");
+        dock.move_tab(&TabRef::File("second.ts".into()), -1);
+        assert_eq!(dock.file_tabs, ["second.ts", "first.ts"]);
+        // Dirty second.ts: close others from Changes keeps
+        // Changes and the dirty file tab, drops the rest.
+        open_live_file(&mut dock, "second.ts", "saved\n", "v1");
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("unsaved\n");
+        assert!(dock.any_dirty_tab());
+        dock.bulk_close_tabs(Some(&TabRef::Panel(Tab::Changes)), false);
+        assert_eq!(dock.tabs, [Tab::Changes, Tab::File]);
+        assert_eq!(dock.file_tabs, ["second.ts"], "dirty tab stays");
+        assert_eq!(dock.active, Some(Tab::Changes));
+        // Close all still spares the dirty tab.
+        dock.bulk_close_tabs(None, false);
+        assert_eq!(dock.tabs, [Tab::File]);
+        assert_eq!(dock.file_tabs, ["second.ts"]);
+        assert!(dock.file_dirty_path("second.ts"), "edits kept");
     }
 
     #[test]
