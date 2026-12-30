@@ -2157,6 +2157,58 @@ pub fn on_accent(accent: u32) -> u32 {
     }
 }
 
+/// Your message color (v1 fa16153 #2328,
+/// `transcript/bubbleColor.ts`): per-device tint for
+/// sent bubbles. `None` hex is Default (theme fill).
+pub const OWN_BUBBLE_PRESETS: [(&str, &str, Option<u32>); 7] = [
+    ("default", "Default", None),
+    ("lime", "Lime", Some(0xD8_F795)),
+    ("blue", "Blue", Some(0x7A_A2F7)),
+    ("pink", "Pink", Some(0xFF_79C6)),
+    ("violet", "Violet", Some(0xCB_A6F7)),
+    ("amber", "Amber", Some(0xE6_B450)),
+    ("teal", "Teal", Some(0x88_C0D0)),
+];
+
+/// v1 `normalizeOwnBubbleColor`: a plain `#rrggbb`
+/// string (trimmed, any case) is a color; anything
+/// else (null, non-string, malformed) is Default.
+pub fn normalize_own_bubble_color(value: Option<&serde_json::Value>) -> Option<u32> {
+    parse_hex6(value?.as_str()?)
+}
+
+/// v1 `ownBubblePresetFor`: preset by exact hex;
+/// a custom hex matches none, `None` is Default.
+pub fn own_bubble_preset_for(hex: Option<u32>) -> Option<(&'static str, &'static str)> {
+    OWN_BUBBLE_PRESETS
+        .iter()
+        .find(|(_, _, preset)| *preset == hex)
+        .map(|(id, label, _)| (*id, *label))
+}
+
+/// v1 `convergeOwnBubbleFill`: the chosen color itself
+/// when the theme ink already reads on it at 4.5:1,
+/// else mixed toward white (dark ink) or black (light
+/// ink) in 1/40 steps until it does. Hue is kept;
+/// text color never changes.
+pub fn converge_own_bubble_fill(hex: u32, ink: u32) -> u32 {
+    if contrast(ink, hex) >= 4.5 {
+        return hex;
+    }
+    let target = if luminance(ink) > 0.35 {
+        0x00_0000
+    } else {
+        0xFF_FFFF
+    };
+    for i in 1..=40_u8 {
+        let candidate = mix(hex, target, f32::from(i) / 40.0);
+        if contrast(ink, candidate) >= 4.5 {
+            return candidate;
+        }
+    }
+    target
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Backgrounds {
     Preserve,
@@ -3110,6 +3162,45 @@ mod tests {
         // Stored block.
         let stored = unhex("7801010500faff68656c6c6f00000000");
         assert_eq!(inflate_zlib(&stored, 16), Some(b"hello".to_vec()));
+    }
+
+    #[test]
+    fn own_bubble_color_matches_v1() {
+        // v1 bubbleColor.test.ts, inks bone/carbon.
+        for (_, _, hex) in OWN_BUBBLE_PRESETS {
+            let Some(hex) = hex else { continue };
+            for ink in [0xF1_F0EA, 0x15_1515] {
+                assert!(contrast(ink, converge_own_bubble_fill(hex, ink)) >= 4.5);
+            }
+        }
+        // Strong blue softens paler under dark ink,
+        // deepens under light ink; mid gray either way.
+        let light = converge_own_bubble_fill(0x01_69CC, 0x15_1515);
+        assert_ne!(light, 0x01_69CC);
+        assert!(contrast(0x15_1515, light) >= 4.5);
+        assert!(contrast(0xF1_F0EA, converge_own_bubble_fill(0x7A_A2F7, 0xF1_F0EA)) >= 4.5);
+        for ink in [0xF1_F0EA, 0x15_1515] {
+            assert!(contrast(ink, converge_own_bubble_fill(0x80_8080, ink)) >= 4.5);
+        }
+        // Already readable: left alone.
+        assert_eq!(converge_own_bubble_fill(0xD8_F795, 0x15_1515), 0xD8_F795);
+        assert_eq!(converge_own_bubble_fill(0x36_3F27, 0xF1_F0EA), 0x36_3F27);
+        // Only a plain hex is a color.
+        let norm = |v: serde_json::Value| normalize_own_bubble_color(Some(&v));
+        assert_eq!(norm(serde_json::json!("#7AA2F7")), Some(0x7A_A2F7));
+        assert_eq!(norm(serde_json::json!(" #7aa2f7 ")), Some(0x7A_A2F7));
+        assert_eq!(norm(serde_json::Value::Null), None);
+        assert_eq!(norm(serde_json::json!("blue")), None);
+        assert_eq!(norm(serde_json::json!("#7aa2f")), None);
+        assert_eq!(norm(serde_json::json!(42)), None);
+        assert_eq!(normalize_own_bubble_color(None), None);
+        // Presets match by hex, custom matches none.
+        assert_eq!(own_bubble_preset_for(None), Some(("default", "Default")));
+        assert_eq!(
+            own_bubble_preset_for(Some(0xFF_79C6)),
+            Some(("pink", "Pink"))
+        );
+        assert_eq!(own_bubble_preset_for(Some(0x01_69CC)), None);
     }
 
     #[test]
