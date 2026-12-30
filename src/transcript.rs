@@ -1484,7 +1484,17 @@ fn member_rows(tools: &[ToolCall], t: Tokens, find: &mut Option<FindPaint>, tens
             line = line.child(label("Result unknown", 12.0, 400.0, ctx.t.dim(0.68)));
         }
         let mut out = out.child(line);
-        if let Some(diff) = &tool.diff {
+        // A standalone git diff/show paints its native
+        // diff body here too (fa16153 #2326).
+        let git_diff;
+        let diff = match &tool.diff {
+            Some(diff) => Some(diff.as_str()),
+            None => {
+                git_diff = git_diff_preview(tool);
+                git_diff.as_deref()
+            }
+        };
+        if let Some(diff) = diff {
             out = out.child(
                 col()
                     .pl(indent)
@@ -3884,6 +3894,367 @@ fn search_detail(query: Option<&str>, path: &str) -> String {
     }
 }
 
+/// One standalone command, leading dir-change hops stripped
+/// (v1 `singleShellCommand`, fa16153 #2326): composition,
+/// redirection, substitution or an open quote means the
+/// output cannot be tied to one command, so `None`.
+/// Lookup guards (`command -v x && x …`) are not stripped
+/// here yet; those stay plain commands.
+fn single_shell_command(command: &str) -> Option<String> {
+    const DIR_CHANGE: [&str; 6] = [
+        "cd",
+        "chdir",
+        "pushd",
+        "set-location",
+        "push-location",
+        "sl",
+    ];
+    let mut rest = command.trim().to_owned();
+    for _ in 0..4 {
+        let segments = shell_segments(&rest);
+        if segments.len() < 2 {
+            break;
+        }
+        let head_tool = executable(
+            meaningful_command_tokens(&segments[0])
+                .first()
+                .map_or("", String::as_str),
+        );
+        let head_tool = head_tool.strip_suffix(".exe").unwrap_or(&head_tool);
+        if !DIR_CHANGE.contains(&head_tool) {
+            break;
+        }
+        // Re-join the tail; the composition scan below still
+        // refuses a second real command hiding in it.
+        rest = segments[1..].join(" && ");
+    }
+    if rest.is_empty() || has_shell_composition(&rest) {
+        return None;
+    }
+    Some(rest)
+}
+
+/// Quote-aware composition scan (v1 `hasShellComposition`).
+fn has_shell_composition(command: &str) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+        Ansi,
+    }
+    let bytes = command.as_bytes();
+    let mut quote = Quote::None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        match quote {
+            Quote::Single => {
+                if ch == b'\'' {
+                    quote = Quote::None;
+                }
+            }
+            Quote::Double => {
+                if ch == b'\\' {
+                    i += 1;
+                } else if ch == b'`' || (ch == b'$' && bytes.get(i + 1) == Some(&b'(')) {
+                    return true;
+                } else if ch == b'"' {
+                    quote = Quote::None;
+                }
+            }
+            Quote::Ansi => {
+                if ch == b'\\' {
+                    i += 1;
+                } else if ch == b'\'' {
+                    quote = Quote::None;
+                }
+            }
+            Quote::None => {
+                if ch == b'\\' {
+                    i += 1;
+                } else if ch == b'$' && bytes.get(i + 1) == Some(&b'\'') {
+                    quote = Quote::Ansi;
+                    i += 1;
+                } else if ch == b'\'' {
+                    quote = Quote::Single;
+                } else if ch == b'"' {
+                    quote = Quote::Double;
+                } else if matches!(ch, b';' | b'&' | b'|' | b'\n' | b'\r' | b'<' | b'>' | b'`')
+                    || (ch == b'$' && bytes.get(i + 1) == Some(&b'('))
+                {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    quote != Quote::None
+}
+
+/// Git subcommand + args after global options (v1
+/// `gitSubcommandArgs`): an unknown global option is not a
+/// recognized git invocation at all.
+fn git_subcommand_args(tokens: &[String]) -> Option<(String, Vec<String>)> {
+    const VALUE_LONGS: [&str; 6] = [
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--config-env",
+        "--super-prefix",
+        "--exec-path",
+    ];
+    const BOOL_LONGS: [&str; 10] = [
+        "--paginate",
+        "--no-pager",
+        "--bare",
+        "--no-replace-objects",
+        "--literal-pathspecs",
+        "--glob-pathspecs",
+        "--noglob-pathspecs",
+        "--icase-pathspecs",
+        "--no-optional-locks",
+        "--no-lazy-fetch",
+    ];
+    let head = executable(tokens.first().map_or("", String::as_str));
+    if head.strip_suffix(".exe").unwrap_or(&head) != "git" {
+        return None;
+    }
+    let mut i = 1;
+    while i < tokens.len() {
+        let arg = &tokens[i];
+        if arg == "-C" || arg == "-c" {
+            i += 2;
+            if i > tokens.len() {
+                return None;
+            }
+            continue;
+        }
+        if (arg.starts_with("-C") || arg.starts_with("-c")) && arg.len() > 2 {
+            i += 1;
+            continue;
+        }
+        if arg == "-p" || arg == "-P" {
+            i += 1;
+            continue;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, has_value) = match long.split_once('=') {
+                Some((name, _)) => (format!("--{name}"), true),
+                None => (arg.clone(), false),
+            };
+            if VALUE_LONGS.contains(&name.as_str()) {
+                i += if has_value { 1 } else { 2 };
+                if i > tokens.len() {
+                    return None;
+                }
+                continue;
+            }
+            if BOOL_LONGS.contains(&name.as_str()) && !has_value {
+                i += 1;
+                continue;
+            }
+            return None;
+        }
+        if arg.starts_with('-') {
+            return None;
+        }
+        return Some((arg.clone(), tokens[i + 1..].to_vec()));
+    }
+    None
+}
+
+/// The recognized standalone git invocation in a command
+/// (v1 `singleShellCommand` + `gitSubcommandArgs` over the
+/// meaningful tokens, wrappers stripped).
+fn git_command(command: &str) -> Option<(String, Vec<String>)> {
+    let single = single_shell_command(command)?;
+    git_subcommand_args(&meaningful_command_tokens(&single))
+}
+
+/// File inside a single `git show <rev>:<path>` / index
+/// stage read (v1 `gitShowBlobPath`), else `None`.
+fn git_show_blob_path(args: &[String]) -> Option<String> {
+    if args.len() != 1 {
+        return None;
+    }
+    let spec = &args[0];
+    if spec.is_empty() || spec.starts_with('-') {
+        return None;
+    }
+    let lower = spec.to_ascii_lowercase();
+    if lower.contains("://")
+        || (spec.len() > 2
+            && spec.as_bytes()[0].is_ascii_alphabetic()
+            && spec.as_bytes()[1] == b':'
+            && matches!(spec.as_bytes()[2], b'\\' | b'/'))
+    {
+        return None;
+    }
+    let clean = |path: &str| -> Option<String> {
+        if path.is_empty() || path.starts_with('/') || path.ends_with('/') {
+            return None;
+        }
+        Some(path.strip_prefix("./").unwrap_or(path).to_owned())
+    };
+    if let Some(rest) = spec.strip_prefix(':') {
+        // `:<path>` or `:[0-3]:<path>`.
+        let path = match rest.split_once(':') {
+            Some((stage, path))
+                if stage.len() == 1 && matches!(stage.as_bytes()[0], b'0'..=b'3') =>
+            {
+                path
+            }
+            _ => rest,
+        };
+        return clean(path);
+    }
+    let (revision, path) = spec.split_once(':')?;
+    if revision.is_empty()
+        || revision.contains("..")
+        || !revision.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'.' | b'_' | b'/' | b'@' | b'~' | b'^' | b'+' | b'-')
+        })
+    {
+        return None;
+    }
+    clean(path)
+}
+
+/// Query + scope of a `git grep` (v1 `gitGrepTarget`):
+/// `-e`/`--regexp` wins, value flags never become the
+/// query, the last pathspec is the scope.
+fn git_grep_target(args: &[String]) -> (Option<String>, Option<String>) {
+    const VALUE_FLAGS: [&str; 13] = [
+        "-e",
+        "--regexp",
+        "-f",
+        "-A",
+        "-B",
+        "-C",
+        "-m",
+        "--max-count",
+        "--max-depth",
+        "--threads",
+        "-O",
+        "--open-files-in-pager",
+        "--parent-basename",
+    ];
+    let mut query: Option<String> = None;
+    let mut before_sep: Vec<String> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            paths.extend(args[i + 1..].iter().cloned());
+            break;
+        }
+        if arg == "-e" || arg == "--regexp" {
+            if query.is_none() {
+                query.clone_from(&args.get(i + 1).cloned());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("-e").filter(|v| !v.is_empty()) {
+            if query.is_none() {
+                query = Some(value.to_owned());
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--regexp=") {
+            if query.is_none() {
+                query = Some(value.to_owned());
+            }
+            i += 1;
+            continue;
+        }
+        if VALUE_FLAGS.contains(&arg.as_str()) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if query.is_none() {
+            query = Some(arg.clone());
+        } else {
+            before_sep.push(arg.clone());
+        }
+        i += 1;
+    }
+    let scope = paths.last().cloned().or_else(|| before_sep.last().cloned());
+    (query, scope)
+}
+
+/// Whether a `git ls-files`/`ls-tree` lists plain paths,
+/// and the path it names (v1 `gitListTarget`): stage/tree
+/// forms stay terminal output, so `None` = rejected.
+fn git_list_target(subcommand: &str, args: &[String]) -> Option<Option<String>> {
+    let dash_dash = args.iter().position(|arg| arg == "--");
+    let (before, after): (&[String], &[String]) = match dash_dash {
+        Some(at) => (&args[..at], &args[at + 1..]),
+        None => (args, &[]),
+    };
+    if subcommand == "ls-files" {
+        const REJECTED: [&str; 7] = ["-s", "--stage", "-t", "-v", "--debug", "--eol", "-z"];
+        for arg in before {
+            if REJECTED.contains(&arg.as_str()) || arg == "--format" || arg.starts_with("--format=")
+            {
+                return None;
+            }
+            if arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg[1..]
+                    .bytes()
+                    .any(|b| matches!(b, b's' | b't' | b'v' | b'z'))
+            {
+                return None;
+            }
+        }
+        let path = after
+            .first()
+            .or_else(|| before.iter().find(|arg| !arg.starts_with('-')))
+            .cloned();
+        return Some(path);
+    }
+    let mut name_only = false;
+    let mut positional: Vec<&String> = Vec::new();
+    for arg in before {
+        if arg == "--name-only" {
+            name_only = true;
+            continue;
+        }
+        if arg == "-z" || arg == "--format" || arg.starts_with("--format=") {
+            return None;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('z') {
+            return None;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        positional.push(arg);
+    }
+    if !name_only {
+        return None;
+    }
+    let treeish_path = positional
+        .first()
+        .and_then(|treeish| treeish.split_once(':').map(|(_, path)| path.to_owned()));
+    let path = after
+        .first()
+        .cloned()
+        .or_else(|| positional.get(1).map(|path| (*path).clone()))
+        .or(treeish_path)
+        .filter(|path| !path.is_empty());
+    Some(path)
+}
+
 /// Live line for a shell command (v1 commandLine, present tense).
 fn command_activity(raw_command: &str, tense: Tense) -> Activity {
     let complete = tense.complete();
@@ -3953,23 +4324,77 @@ fn command_activity(raw_command: &str, tense: Tense) -> Activity {
             .unwrap_or_else(|| "current directory".to_owned());
         return Activity::new(ActivityKind::List, detail, tense);
     }
-    if tool == "git" {
-        let (verb, detail) = match (args.first().map(String::as_str), complete) {
-            (Some("status"), true) => ("Checked", "repository status"),
-            (Some("status"), false) => ("Checking", "repository status"),
-            (Some("diff"), true) => ("Reviewed", "changes"),
-            (Some("diff"), false) => ("Reviewing", "changes"),
-            (Some("log" | "show"), true) => ("Read", "Git history"),
-            (Some("log" | "show"), false) => ("Reading", "Git history"),
-            _ => ("", ""),
-        };
-        if !verb.is_empty() {
-            return Activity {
+    // Git inspection routes to its native kind only as one
+    // standalone command (v1 fa16153 #2326): chained,
+    // redirected or mutating git stays a plain command row.
+    if tool.strip_suffix(".exe").unwrap_or(&tool) == "git" {
+        let meaningful = segments
+            .iter()
+            .filter(|candidate| {
+                let head = executable(
+                    meaningful_command_tokens(candidate)
+                        .first()
+                        .map_or("", String::as_str),
+                );
+                let head = head.strip_suffix(".exe").unwrap_or(&head);
+                ![
+                    "cd",
+                    "chdir",
+                    "pushd",
+                    "set-location",
+                    "push-location",
+                    "sl",
+                ]
+                .contains(&head)
+            })
+            .count();
+        if meaningful == 1
+            && let Some((subcommand, git_args)) = git_command(raw_command)
+        {
+            let read = |verb: &'static str, detail: &str| Activity {
                 kind: ActivityKind::Read,
                 verb,
                 detail: detail.to_owned(),
                 image: false,
             };
+            match subcommand.as_str() {
+                "status" => {
+                    return read(
+                        if complete { "Checked" } else { "Checking" },
+                        "repository status",
+                    );
+                }
+                "diff" => {
+                    return read(if complete { "Reviewed" } else { "Reviewing" }, "changes");
+                }
+                "log" => return Activity::new(ActivityKind::Read, "Git history".to_owned(), tense),
+                "show" => {
+                    if let Some(blob) = git_show_blob_path(&git_args) {
+                        return read_activity(compact_path(&blob), tense, &blob);
+                    }
+                    return Activity::new(ActivityKind::Read, "Git history".to_owned(), tense);
+                }
+                "grep" => {
+                    let (query, scope) = git_grep_target(&git_args);
+                    let path = scope.as_deref().map_or(String::new(), compact_path);
+                    return Activity::new(
+                        ActivityKind::Search,
+                        search_detail(query.as_deref(), &path),
+                        tense,
+                    );
+                }
+                "ls-files" | "ls-tree" => {
+                    if let Some(path) = git_list_target(&subcommand, &git_args) {
+                        let detail = path
+                            .as_deref()
+                            .map(compact_path)
+                            .filter(|path| !path.is_empty())
+                            .unwrap_or_else(|| "repository files".to_owned());
+                        return Activity::new(ActivityKind::List, detail, tense);
+                    }
+                }
+                _ => {}
+            }
         }
     }
     Activity::new(
@@ -4503,7 +4928,13 @@ fn tool_activity_state(call: &ToolCall, tense: Tense, outcome: Outcome) -> Activ
             "commandexecution",
         ]) || leaf == "execcommand")
     {
-        if let Some(command) = path_of(&["command", "cmd"]) {
+        if let Some(command) = path_of(&[
+            "command",
+            "cmd",
+            "commandLine",
+            "command_line",
+            "CommandLine",
+        ]) {
             return command_activity(&command, tense);
         }
         if let Some(titled) = title_activity(path_of(&["title"]).as_deref(), tense) {
@@ -4767,7 +5198,13 @@ fn tool_activity_state(call: &ToolCall, tense: Tense, outcome: Outcome) -> Activ
     if let Some(titled) = title_activity(path_of(&["title"]).as_deref(), tense) {
         return titled;
     }
-    if let Some(command) = path_of(&["command", "cmd"]) {
+    if let Some(command) = path_of(&[
+        "command",
+        "cmd",
+        "commandLine",
+        "command_line",
+        "CommandLine",
+    ]) {
         return command_activity(&command, tense);
     }
     let detail = path_of(&["title", "query", "path", "file_path", "filePath"]).unwrap_or_default();
@@ -5339,6 +5776,187 @@ fn tool_output_diff(output: &serde_json::Value) -> Option<String> {
     (!patches.is_empty()).then(|| patches.join("\n"))
 }
 
+/// Plain text of a tool result (v1 `textOf` subset):
+/// stdout/stderr first, then the usual carriers, image
+/// blocks never. Depth-bounded like v1.
+fn output_text(value: &serde_json::Value, depth: usize) -> Option<String> {
+    if depth > 6 {
+        return None;
+    }
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Array(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .filter_map(|item| output_text(item, depth + 1))
+                .filter(|part| !part.is_empty())
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        serde_json::Value::Object(record) => {
+            if matches!(
+                record.get("type").and_then(serde_json::Value::as_str),
+                Some("image" | "imageGeneration")
+            ) {
+                return None;
+            }
+            let stream = |key: &str| {
+                record
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .map(str::to_owned)
+            };
+            let (stdout, stderr) = (stream("stdout"), stream("stderr"));
+            if stdout.is_some() || stderr.is_some() {
+                return Some(
+                    [stdout, stderr]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+            [
+                "aggregated_output",
+                "aggregatedOutput",
+                "structuredContent",
+                "output",
+                "content",
+                "text",
+                "result",
+                "value",
+                "raw",
+                "message",
+                "error",
+            ]
+            .iter()
+            .find_map(|key| {
+                record
+                    .get(*key)
+                    .and_then(|next| output_text(next, depth + 1))
+            })
+        }
+        _ => None,
+    }
+}
+
+/// ANSI escapes out (v1 `stripAnsi` for preview text):
+/// CSI/OSC sequences and lone ESC pairs.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\u{1b}' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                for next in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                let mut prev = '\0';
+                for next in chars.by_ref() {
+                    if next == '\u{7}' || (prev == '\u{1b}' && next == '\\') {
+                        break;
+                    }
+                    prev = next;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether output reads as a unified diff (v1
+/// `looksLikeUnifiedDiff`): a diff/hunk header with no
+/// git error line before it.
+fn looks_like_unified_diff(text: &str) -> bool {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let first = lines.iter().enumerate().position(|(at, line)| {
+        line.starts_with("diff --git ")
+            || (line.starts_with("--- ")
+                && lines
+                    .get(at + 1)
+                    .is_some_and(|next| next.starts_with("+++ ")))
+            || (line.starts_with("@@ -")
+                && line[4..].split_once(" +").is_some_and(|(before, after)| {
+                    let count = |part: &str| {
+                        let digits = part.split(',').next().unwrap_or("");
+                        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                    };
+                    count(before)
+                        && after
+                            .split(" @@")
+                            .next()
+                            .is_some_and(|after| count(after.trim_end()))
+                }))
+    });
+    let Some(first) = first else {
+        return false;
+    };
+    !lines[..first].iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("fatal:") || lower.starts_with("error:")
+    })
+}
+
+/// Native diff body for a standalone `git diff` / commit
+/// `git show` (v1 fa16153 #2326 `commandPreview`): the
+/// open work fold paints it with `diff_block` instead of
+/// monochrome terminal text. Blob reads, grep and file
+/// listings route by label only for now — their preview
+/// bodies need the row-expansion state Rune lacks.
+/// Errors, chained commands and non-diff output stay out.
+fn git_diff_preview(call: &ToolCall) -> Option<String> {
+    if !call.complete || call.is_error || call.result_unknown {
+        return None;
+    }
+    let input = parse_input(&call.input);
+    let command = input_string(
+        &input,
+        &[
+            "command",
+            "cmd",
+            "commandLine",
+            "command_line",
+            "CommandLine",
+        ],
+    )?;
+    let (subcommand, git_args) = git_command(&command)?;
+    if subcommand == "show" && git_show_blob_path(&git_args).is_some() {
+        return None;
+    }
+    if subcommand != "diff" && subcommand != "show" {
+        return None;
+    }
+    let output = parse_input(&call.output);
+    let raw = output_text(&output, 0)?;
+    // Antigravity's command envelope (v1
+    // `unwrapCommandEnvelope`): a nonzero exit is a
+    // failure, never a diff preview.
+    let text = if let Some(rest) = raw.strip_prefix("Command exited with code ") {
+        let (code, body) = rest.split_once('.')?;
+        if code.trim() != "0" {
+            return None;
+        }
+        body.trim_start_matches(['\r', '\n'])
+            .strip_prefix("Command output:")
+            .map_or("", |body| body.trim_start_matches(['\r', '\n']))
+            .to_owned()
+    } else {
+        raw
+    };
+    let clean = strip_ansi(&text).replace("\r\n", "\n");
+    looks_like_unified_diff(&clean).then_some(clean)
+}
+
 /// The live tail naming the running work (eb888ba): the
 /// newest call in flight, except a queued read/search gives
 /// way to other work in flight so a slow command is named
@@ -5373,7 +5991,16 @@ enum ToolTarget {
 
 fn tool_target(call: &ToolCall, activity: &Activity) -> Option<ToolTarget> {
     let input = parse_input(&call.input);
-    let command = input_string(&input, &["command", "cmd"]);
+    let command = input_string(
+        &input,
+        &[
+            "command",
+            "cmd",
+            "commandLine",
+            "command_line",
+            "CommandLine",
+        ],
+    );
     match activity.kind {
         ActivityKind::Read
         | ActivityKind::Edit
@@ -5397,8 +6024,16 @@ fn tool_target(call: &ToolCall, activity: &Activity) -> Option<ToolTarget> {
             {
                 return Some(ToolTarget::Files(vec![direct]));
             }
-            // Shell read: the operand path (`cat src/a.ts`).
+            // Shell read: the operand path (`cat src/a.ts`),
+            // or the blob a standalone `git show` read.
             let command = command?;
+            if activity.kind == ActivityKind::Read
+                && let Some((subcommand, git_args)) = git_command(&command)
+                && subcommand == "show"
+                && let Some(blob) = git_show_blob_path(&git_args)
+            {
+                return Some(ToolTarget::Files(vec![blob]));
+            }
             let segments = shell_segments(&command);
             let segment = segments.iter().find(|candidate| {
                 let tool = executable(
@@ -5453,6 +6088,16 @@ fn tool_target(call: &ToolCall, activity: &Activity) -> Option<ToolTarget> {
             let tokens = meaningful_command_tokens(segment);
             let tool = executable(tokens.first().map_or("", String::as_str));
             let args: Vec<String> = tokens.iter().skip(1).cloned().collect();
+            // Standalone `git grep` names its query+scope.
+            if let Some((subcommand, git_args)) = git_command(&command)
+                && subcommand == "grep"
+            {
+                let (query, scope) = git_grep_target(&git_args);
+                return query.map(|query| ToolTarget::Query {
+                    query,
+                    scope: scope.unwrap_or_default(),
+                });
+            }
             if ["rg", "grep", "ag", "ack"].contains(&tool.as_str()) {
                 let (glob, rest) = search_glob(&args);
                 let operands = positional_args(&rest);
@@ -7395,6 +8040,115 @@ mod tests {
             live_label(vec![live_call("Bash", json!({"command": "rg useFresh"}))]),
             Some("Searching for useFresh".to_owned())
         );
+    }
+
+    #[test]
+    fn git_inspection_routes_to_native_kinds() {
+        // fa16153 #2326: standalone git inspection names
+        // its native kind; global options ride along.
+        for (command, want) in [
+            ("git -C repo --no-pager diff", "Reviewing changes"),
+            ("cd repo && git diff HEAD", "Reviewing changes"),
+            ("git show HEAD:src/a.ts", "Reading src/a.ts"),
+            ("git show :src/a.ts", "Reading src/a.ts"),
+            ("git grep -n needle -- src", "Searching for needle in src"),
+            ("git grep -e needle src", "Searching for needle in src"),
+            ("git ls-files src", "Listing src"),
+            ("git ls-tree --name-only HEAD src", "Listing src"),
+            ("git ls-files", "Listing repository files"),
+        ] {
+            assert_eq!(
+                tool_activity(
+                    &live_call("Bash", json!({ "command": command })),
+                    Tense::Live
+                )
+                .text(),
+                want,
+                "{command}"
+            );
+        }
+        // Chained, redirected, tree/stage and mutating
+        // forms stay plain command rows.
+        for command in [
+            "git diff | head -20",
+            "git diff > out.patch",
+            "git diff && git status",
+            "git ls-tree HEAD",
+            "git ls-files -s",
+            "git commit -m x",
+            "git --bogus diff",
+        ] {
+            assert_eq!(
+                tool_activity(
+                    &live_call("Bash", json!({ "command": command })),
+                    Tense::Live
+                )
+                .kind,
+                ActivityKind::Command,
+                "{command}"
+            );
+        }
+        // Targets follow: blob = file, grep = query+scope.
+        assert_eq!(
+            live_label(vec![live_call(
+                "Bash",
+                json!({"command": "git show HEAD:src/a.ts"})
+            )]),
+            Some("Reading a.ts".to_owned())
+        );
+        assert_eq!(
+            live_label(vec![live_call(
+                "Bash",
+                json!({"command": "git grep needle -- src"})
+            )]),
+            Some("Searching for needle in src".to_owned())
+        );
+    }
+
+    #[test]
+    fn git_diff_output_previews_as_diff() {
+        let settled = |command: &str, output: serde_json::Value| ToolCall {
+            complete: true,
+            output: output.to_string(),
+            ..live_call("Bash", json!({ "command": command }))
+        };
+        let diff = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        assert_eq!(
+            git_diff_preview(&settled("git diff", json!(diff))).as_deref(),
+            Some(diff)
+        );
+        assert_eq!(
+            git_diff_preview(&settled(
+                "git show HEAD",
+                json!({"stdout": format!("commit abc\n\n{diff}")})
+            ))
+            .map(|text| text.contains("diff --git")),
+            Some(true)
+        );
+        // Blob reads, errors, chains and plain text are
+        // not diff previews.
+        assert_eq!(
+            git_diff_preview(&settled("git show HEAD:a.rs", json!(diff))),
+            None
+        );
+        assert_eq!(
+            git_diff_preview(&settled(
+                "git diff",
+                json!("fatal: not a git repository\ndiff --git a/a b/a\n")
+            )),
+            None
+        );
+        assert_eq!(
+            git_diff_preview(&settled("git diff | head", json!(diff))),
+            None
+        );
+        assert_eq!(
+            git_diff_preview(&settled("git diff", json!("no changes"))),
+            None
+        );
+        let mut failed = settled("git diff", json!(diff));
+        failed.is_error = true;
+        assert_eq!(git_diff_preview(&failed), None);
     }
 
     #[test]
