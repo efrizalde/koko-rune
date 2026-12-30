@@ -754,8 +754,10 @@ pub enum ReasonTone {
     Danger,
     /// Behind/blocked/running.
     Warning,
-    /// Draft/needs review/open/merged/closed.
+    /// Draft/needs review/open/closed.
     Neutral,
+    /// Merged (v1 `prMerged` purple, #2439).
+    Merged,
     /// In queue/auto-merge.
     Info,
 }
@@ -3176,7 +3178,7 @@ pub fn save_convert_encoding(reason: &str) -> Option<String> {
 pub fn pull_reason(pr: &Value) -> (String, ReasonTone) {
     let state = str_field(pr, "state").to_uppercase();
     if state == "MERGED" {
-        return ("Merged".into(), ReasonTone::Neutral);
+        return ("Merged".into(), ReasonTone::Merged);
     }
     if state == "CLOSED" {
         return ("Closed".into(), ReasonTone::Neutral);
@@ -4287,6 +4289,11 @@ mod tests {
             "2 failing"
         );
         assert_eq!(reason(json!({"state": "MERGED"})), "Merged");
+        assert_eq!(
+            pull_reason(&json!({"state": "MERGED"})).1,
+            ReasonTone::Merged,
+            "merged paints purple, not neutral (#2439)"
+        );
         assert_eq!(reason(json!({"state": "OPEN"})), "Open");
         let links = parse_pulls(&json!({
             "pull_requests": [{"number": 128, "title": "Retry",

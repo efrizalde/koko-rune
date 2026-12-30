@@ -134,6 +134,8 @@ glyphs! {
     // the closed glyph was painted for both states).
     FOLDER_OPEN = r##"<path d="M5 20 A2 2 0 0 1 3 18 V7 A2 2 0 0 1 5 5 H9 L11 7 H17 A2 2 0 0 1 19 9 V11.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 20 L7.18 12.58 A1.5 1.5 0 0 1 8.62 11.5 L19.5 11.5 A1.5 1.5 0 0 1 20.93 13.42 L19.42 18.56 A2 2 0 0 1 17.5 20 Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"##;
     PR = r##"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6 8.1v7.8M18 15.9V7.8M14.8 10.8l3.2-3.2 3.2 3.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"##;
+    // Lucide git-merge (v1 `git-merge` merged reason, #2439).
+    MERGE = r##"<circle cx="18" cy="18" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="6" cy="6" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6 21V9a9 9 0 0 0 9 9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"##;
     // Lucide monitor-smartphone + book-marked (49fe014
     // environment rows: monitor with phone at lower
     // right; book with bookmark ribbon, not a laptop/doc).
@@ -13801,6 +13803,8 @@ fn reason_style(reason: &str, tone: ReasonTone, t: Tokens) -> (&'static Icon, Co
                 hue(0x0001_60BD)
             },
         ),
+        // Merged paints purple, glyph and label (v1 #2439).
+        ReasonTone::Merged => (&MERGE, t.pr_merged),
         ReasonTone::Neutral => {
             if reason == "Draft" {
                 (&PR, t.dim(0.45))
@@ -13905,7 +13909,16 @@ fn pull_row(
                                 .items_center()
                                 .gap(4.0)
                                 .child(icon(glyph, 12.0).color(color))
-                                .child(label(reason, 12.0, 400.0, t.dim(0.62))),
+                                .child(label(
+                                    reason,
+                                    12.0,
+                                    400.0,
+                                    if tone == ReasonTone::Merged {
+                                        t.pr_merged
+                                    } else {
+                                        t.dim(0.62)
+                                    },
+                                )),
                         ),
                 ),
         )
@@ -14017,6 +14030,52 @@ fn issue_row(
         .child(label(&format!("#{number}"), 12.0, 400.0, t.dim(0.34)))
 }
 
+/// PR description / timeline comment body (v1
+/// `GithubMarkdown`): Markdown renders as Markdown —
+/// tables as tables — and images written inside table
+/// cells preview as compact cards under the body (v1
+/// #2441 `TableImageProvider` + compact `GithubImage`;
+/// Rune has no daemon image fetch yet, so a card names
+/// the image and opens an http(s) source in the browser
+/// instead of painting pixels — owed, docs/refs-44e1640.md).
+fn pr_markdown(key: &str, src: &str, t: Tokens) -> El {
+    let mut body = col()
+        .key(key.to_owned())
+        .w_full()
+        .gap(6.0)
+        .child(crate::transcript::markdown_el(&format!("{key}-md"), src, t));
+    for (index, image) in markdown_preview::table_images(src).into_iter().enumerate() {
+        let name = if image.alt.trim().is_empty() {
+            "Image".to_owned()
+        } else {
+            image.alt.clone()
+        };
+        let source = image.source;
+        let openable = source.starts_with("https://") || source.starts_with("http://");
+        let mut card = row()
+            .key(format!("{key}-table-image-{index}"))
+            .items_center()
+            .gap(8.0)
+            .px(10.0)
+            .py(8.0)
+            .radius(8.0)
+            .border(1.0, t.wash(0.10))
+            .child(label(&name, 12.5, 500.0, t.text).truncate())
+            .child(label(&source, 12.0, 400.0, t.dim(0.62)).truncate());
+        if openable {
+            card = card
+                .role("button")
+                .label(format!("Open image {name}"))
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| {
+                    s.dock.open_url_pending = Some(source.clone());
+                });
+        }
+        body = body.child(card);
+    }
+    body
+}
+
 /// PR/issue detail (row press): back to the list, the
 /// row snapshot at once, then `github.pr.detail` state /
 /// body / checks and the `github.pr.page` timeline for
@@ -14055,7 +14114,13 @@ fn link_detail_pane(
             }
             word
         };
-        meta.push(format!("{state} \u{b7} #{}", detail.number));
+        if fetched.state.eq_ignore_ascii_case("MERGED") {
+            // The purple state pill below carries the word
+            // (v1 `StatePill`, #2439); meta keeps the number.
+            meta.push(format!("#{}", detail.number));
+        } else {
+            meta.push(format!("{state} \u{b7} #{}", detail.number));
+        }
         if !fetched.review.is_empty() {
             meta.push(fetched.review.to_lowercase().replace('_', " "));
         }
@@ -14096,8 +14161,25 @@ fn link_detail_pane(
             ButtonKind::Ghost,
             |s: &mut State| s.dock.close_link_detail(),
         )))
-        .child(label(title, 16.0, 600.0, t.text).wrap())
-        .child(label(&meta.join(" \u{b7} "), 12.0, 400.0, t.dim(0.62)).wrap());
+        .child(label(title, 16.0, 600.0, t.text).wrap());
+    if fetched.is_some_and(|fetched| fetched.state.eq_ignore_ascii_case("MERGED")) {
+        // v1 `StatePill` merged: purple ink on a 12% purple
+        // wash, h20 radius6 (Heading.tsx, #2439).
+        body = body.child(
+            row()
+                .key("dock-link-detail-merged")
+                .items_center()
+                .gap(4.0)
+                .h(20.0)
+                .pl(5.0)
+                .pr(7.0)
+                .radius(6.0)
+                .fill(t.pr_merged.alpha(0.12))
+                .child(icon(&PR, 13.0).color(t.pr_merged))
+                .child(label("Merged", 12.0, 500.0, t.pr_merged)),
+        );
+    }
+    body = body.child(label(&meta.join(" \u{b7} "), 12.0, 400.0, t.dim(0.62)).wrap());
     if !detail.labels.is_empty() {
         body = body.child(label(&detail.labels.join(" \u{b7} "), 12.0, 400.0, t.dim(0.62)).wrap());
     }
@@ -14181,7 +14263,7 @@ fn link_detail_pane(
         }
         if let Some(fetched) = fetched {
             if !fetched.body.trim().is_empty() {
-                body = body.child(label(fetched.body.trim(), 13.0, 400.0, t.text).wrap());
+                body = body.child(pr_markdown("dock-link-detail-body", fetched.body.trim(), t));
             }
             if !fetched.reviewers.is_empty() {
                 let reviewers: Vec<String> = fetched
@@ -14295,15 +14377,30 @@ fn link_detail_pane(
                         let after: String = event.sha.chars().take(7).collect();
                         headline = format!("{headline} {before} \u{2192} {after}");
                     }
-                    body = body.child(label(&headline, 12.0, 500.0, t.text).wrap());
+                    // Merged timeline dot/headline purple
+                    // (v1 Timeline `merged` tone, #2439).
+                    let headline_ink = if event.kind == "merged" {
+                        t.pr_merged
+                    } else {
+                        t.text
+                    };
+                    body = body.child(label(&headline, 12.0, 500.0, headline_ink).wrap());
                     if !event.body.trim().is_empty() {
-                        let text = if event.kind == "commit" && !event.sha.is_empty() {
-                            let short: String = event.sha.chars().take(7).collect();
-                            format!("{short} {}", event.body.trim())
+                        if event.kind == "commit" {
+                            let text = if event.sha.is_empty() {
+                                event.body.trim().to_owned()
+                            } else {
+                                let short: String = event.sha.chars().take(7).collect();
+                                format!("{short} {}", event.body.trim())
+                            };
+                            body = body.child(label(&text, 12.0, 400.0, t.dim(0.62)).wrap());
                         } else {
-                            event.body.trim().to_owned()
-                        };
-                        body = body.child(label(&text, 12.0, 400.0, t.dim(0.62)).wrap());
+                            body = body.child(pr_markdown(
+                                &format!("dock-link-timeline-body-{}", event.id),
+                                event.body.trim(),
+                                t,
+                            ));
+                        }
                     }
                     if let Some(inline) = event.inline_count.filter(|count| *count > 0) {
                         body = body.child(label(

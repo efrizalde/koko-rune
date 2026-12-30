@@ -1082,6 +1082,178 @@ pub fn toggle_task(
     Some(next)
 }
 
+/// One image written inside a Markdown table cell (v1
+/// `imageTableRows`, #2441): alt text and the resolved
+/// source (reference definitions already applied).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableImage {
+    /// Alt text as written.
+    pub alt: String,
+    /// Inline source, or the reference definition's target.
+    pub source: String,
+}
+
+/// Whether a table-cell image source may preview (v1
+/// `imageTableRows` gate): local paths and http(s) only —
+/// blocked schemes (`javascript:`, `data:`, …) and video
+/// files keep native rendering, i.e. no preview.
+fn table_image_loadable(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    let path = lower.split(['?', '#']).next().unwrap_or("");
+    if [".mp4", ".mov", ".webm", ".m4v"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+    {
+        return false;
+    }
+    match lower.split_once(':') {
+        // A scheme is only a scheme before any `/`.
+        Some((scheme, _)) if !scheme.contains('/') => scheme == "http" || scheme == "https",
+        _ => !source.is_empty(),
+    }
+}
+
+/// Reference definitions (`[label]: target`) in `source`,
+/// label lowercased (v1 `collectReferenceDefinitions`).
+fn reference_definitions(source: &str) -> Vec<(String, String)> {
+    let mut defs = Vec::new();
+    for line in source.lines() {
+        let Some((_, rest)) = indent_up_to(line, 3) else {
+            continue;
+        };
+        let Some(inner) = rest.strip_prefix('[') else {
+            continue;
+        };
+        let Some(close) = inner.find(']') else {
+            continue;
+        };
+        let Some(target) = inner[close + 1..].strip_prefix(':') else {
+            continue;
+        };
+        let target = target.trim().trim_matches(['<', '>']);
+        let target = target.split_whitespace().next().unwrap_or("");
+        if close > 0 && !target.is_empty() {
+            defs.push((inner[..close].to_ascii_lowercase(), target.to_owned()));
+        }
+    }
+    defs
+}
+
+/// Images in one table row line, in cell order. Code spans
+/// and escaped `\![…]` never count (v1 gate); a reference
+/// image whose definition is missing is skipped.
+fn row_table_images(line: &str, defs: &[(String, String)]) -> Vec<TableImage> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            // Skip the code span (same-length closing run).
+            let run = bytes[i..].iter().take_while(|b| **b == b'`').count();
+            let mut j = i + run;
+            while j < bytes.len() {
+                if bytes[j] == b'`' {
+                    let len = bytes[j..].iter().take_while(|b| **b == b'`').count();
+                    j += len;
+                    if len == run {
+                        break;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            i = j;
+            continue;
+        }
+        if bytes[i] != b'!' || (i > 0 && bytes[i - 1] == b'\\') {
+            i += 1;
+            continue;
+        }
+        let Some(inner) = line[i + 1..].strip_prefix('[') else {
+            i += 1;
+            continue;
+        };
+        let Some(close) = inner.find(']') else {
+            break;
+        };
+        let alt = &inner[..close];
+        let tail = &inner[close + 1..];
+        let parsed = if let Some(rest) = tail.strip_prefix('(') {
+            rest.find(')').map(|end| {
+                let raw = rest[..end].trim().trim_matches(['<', '>']);
+                let source = raw.split_whitespace().next().unwrap_or("");
+                (source.to_owned(), i + 1 + 1 + close + 1 + 1 + end + 1)
+            })
+        } else if let Some(rest) = tail.strip_prefix('[') {
+            rest.find(']').and_then(|end| {
+                let label = if end == 0 { alt } else { &rest[..end] };
+                defs.iter()
+                    .find(|(name, _)| name == &label.to_ascii_lowercase())
+                    .map(|(_, source)| (source.clone(), i + 1 + 1 + close + 1 + 1 + end + 1))
+            })
+        } else {
+            None
+        };
+        match parsed {
+            Some((source, end)) => {
+                if table_image_loadable(&source) {
+                    out.push(TableImage {
+                        alt: alt.to_owned(),
+                        source,
+                    });
+                }
+                i = end;
+            }
+            None => i += 1,
+        }
+    }
+    out
+}
+
+/// Every previewable image inside a Markdown table in
+/// `source` (v1 #2441: PR tables preview their images).
+/// Only rows of a real table count — a header line, its
+/// delimiter, then body rows until a blank/non-row line;
+/// fenced code is not a table. Images elsewhere in the
+/// document are the prose renderer's business, not this.
+pub fn table_images(source: &str) -> Vec<TableImage> {
+    let defs = reference_definitions(source);
+    let lines: Vec<&str> = source.lines().collect();
+    let mut out = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some((marker, len)) = fence {
+            if fence_close(line, marker, len) {
+                fence = None;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(open) = fence_open(line) {
+            fence = Some(open);
+            i += 1;
+            continue;
+        }
+        let is_table = line.contains('|')
+            && lines
+                .get(i + 1)
+                .is_some_and(|next| next.contains('|') && is_table_delimiter(next));
+        if !is_table {
+            i += 1;
+            continue;
+        }
+        out.extend(row_table_images(line, &defs));
+        i += 2; // header + delimiter
+        while i < lines.len() && lines[i].contains('|') && !lines[i].trim().is_empty() {
+            out.extend(row_table_images(lines[i], &defs));
+            i += 1;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1290,5 +1462,48 @@ mod tests {
             split_task_segments("no tasks"),
             vec![Segment::Markdown("no tasks".into())]
         );
+    }
+
+    #[test]
+    fn table_images_preview_like_v1() {
+        // v1 imageTable.test.ts (#2441): local + reference
+        // images stay in their cells, in order.
+        let body = "| Before | After |\n| --- | --- |\n\
+                    | ![Old](shots/old.png) | ![New][shot] |\n\n\
+                    [shot]: https://raw.githubusercontent.com/org/app/main/new.png";
+        assert_eq!(
+            table_images(body),
+            vec![
+                TableImage {
+                    alt: "Old".into(),
+                    source: "shots/old.png".into()
+                },
+                TableImage {
+                    alt: "New".into(),
+                    source: "https://raw.githubusercontent.com/org/app/main/new.png".into(),
+                },
+            ]
+        );
+        // Mixed cells keep every preview; ordinary, code,
+        // escaped, blocked-scheme, video and missing-ref
+        // cells preview nothing.
+        let mixed = "| **Dark** | Left ![A](a.png) and ![B](b.png) |\n| --- | --- |";
+        assert_eq!(table_images(mixed).len(), 0, "no delimiter row, no table");
+        let mixed = "| H | H |\n| --- | --- |\n| **Dark** | Left ![A](a.png) and ![B](b.png) |";
+        assert_eq!(table_images(mixed).len(), 2);
+        for cell in [
+            "Plain",
+            "`![A](a.png)`",
+            "\\![A](a.png)",
+            "![A](javascript:alert)",
+            "![A](clip.mp4)",
+            "![A][missing]",
+        ] {
+            let body = format!("| H | Text |\n| --- | --- |\n| {cell} | Text |");
+            assert!(table_images(&body).is_empty(), "{cell}");
+        }
+        // Outside a table / inside a fence: not table images.
+        assert!(table_images("![A](a.png)").is_empty());
+        assert!(table_images("```\n| H |\n| --- |\n| ![A](a.png) |\n```").is_empty());
     }
 }
