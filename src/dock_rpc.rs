@@ -2769,7 +2769,10 @@ pub fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
     }
-    if bytes < 1024 * 1024 {
+    // Promote at 1023.5 of a unit (v1 fa16153): rounding
+    // there would read "1024 KB" just under 1 MB, and
+    // "1024 MB" just under 1 GB.
+    if value < 1023.5 * 1024.0 {
         let kb = value / 1024.0;
         return if bytes < 10 * 1024 {
             format!("{kb:.1} KB")
@@ -2777,7 +2780,7 @@ pub fn format_bytes(bytes: u64) -> String {
             format!("{kb:.0} KB")
         };
     }
-    if bytes < 1024 * 1024 * 1024 {
+    if value < 1023.5 * 1024.0 * 1024.0 {
         let mb = value / (1024.0 * 1024.0);
         return if bytes < 10 * 1024 * 1024 {
             format!("{mb:.1} MB")
@@ -5248,6 +5251,12 @@ mod tests {
         assert_eq!(format_bytes(2048), "2.0 KB");
         assert_eq!(format_bytes(24 * 1024), "24 KB");
         assert_eq!(format_bytes(2_621_440), "2.5 MB");
+        // 1023.5 promotion (v1 binaryDiffInfo.test.ts):
+        // just under 1 MB / 1 GB reads 1.0 of the next
+        // unit, never "1024 KB" / "1024 MB".
+        assert_eq!(format_bytes(1_048_063), "1023 KB");
+        assert_eq!(format_bytes(1_048_064), "1.0 MB");
+        assert_eq!(format_bytes(1_073_217_536), "1.0 GB");
         assert_eq!(format_byte_delta(1024, 1024), ("same size".into(), "same"));
         assert_eq!(
             format_byte_delta(1000, 1250),
