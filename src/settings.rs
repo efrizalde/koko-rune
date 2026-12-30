@@ -21188,9 +21188,9 @@ fn tools_sheet(s: &State, t: Tokens) -> Option<El> {
 /// Requests surface: queue slivers + the front card over the
 /// composer column (v1 StackedPanel + ApprovalCard). Only
 /// the front request paints; answering advances the queue.
-pub fn requests_view(s: &State, t: Tokens) -> El {
+pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
     let st = &s.settings;
-    let mut column = col().key("requests-column").w(736.0).items_center();
+    let mut column = col().key("requests-column").w(width).items_center();
     let Some(front) = st.requests.first() else {
         // Restore notice (v1 ExpiredNotice, 2454237): a
         // declined/expired draft no composer took back yet.
@@ -21211,7 +21211,7 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
         return column.child(
             col()
                 .key("request-restore-notice")
-                .w(736.0)
+                .w(width)
                 .radius(13.0)
                 .fill(t.popover)
                 .border(1.0, t.wash(0.076))
@@ -21253,6 +21253,46 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
                 ),
         );
     };
+    if !st.requests_open {
+        // Hidden while reading (v1 CollapsedRequestBar,
+        // collapse.ts): the card folds to a slim bar in
+        // the same stack, the composer comes back, and
+        // nothing is answered or cancelled. Pressing the
+        // bar expands the same front request in place.
+        let waiting = st.requests.len();
+        let line = if waiting > 1 {
+            format!("{} · {waiting} waiting, hidden while you read", front.title)
+        } else {
+            format!("{} · hidden while you read", front.title)
+        };
+        return column.child(
+            row()
+                .key("request-collapsed-bar")
+                .role("button")
+                .label(format!("{}. Show the request", front.title))
+                .w(width - 12.0)
+                .h(32.0)
+                .mt(4.0)
+                .mb(2.0)
+                .items_center()
+                .gap(8.0)
+                .pl(10.0)
+                .pr(8.0)
+                .radius(10.0)
+                .hover(t.wash(0.045))
+                .on_press(|s: &mut State| {
+                    s.settings.requests_open = true;
+                })
+                .child(icon(&CLOCK, 14.0).color(t.dim(0.45)))
+                .child(
+                    label(&line, 12.5, 500.0, t.dim(0.68))
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(label("Show", 12.5, 500.0, t.dim(0.45))),
+        );
+    }
     // Sheets peeking above the card while more wait (max 2).
     let sliver = |width: f32, alpha: f32| {
         el().w(width)
@@ -21267,14 +21307,14 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
             .border(1.0, t.wash(0.076 * alpha))
     };
     if st.requests.len() > 2 {
-        column = column.child(sliver(736.0 * 0.84, 0.45));
+        column = column.child(sliver(width * 0.84, 0.45));
     }
     if st.requests.len() > 1 {
-        column = column.child(sliver(736.0 * 0.887, 0.7));
+        column = column.child(sliver(width * 0.887, 0.7));
     }
     let mut card = col()
         .key("request-card")
-        .w(736.0)
+        .w(width)
         .radius(13.0)
         .fill(t.popover)
         .border(1.0, t.wash(0.076))
