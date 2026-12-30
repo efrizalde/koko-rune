@@ -179,6 +179,12 @@ static GLOBE: Icon = glyph(
     "globe",
     r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M3 12h18M12 3c2.7 2.6 4 5.6 4 9s-1.3 6.4-4 9c-2.7-2.6-4-5.6-4-9s1.3-6.4 4-9Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
 );
+/// Computer-use consent mark: laptop (v1 model.ts
+/// `glyph: 'laptop'`).
+static LAPTOP: Icon = glyph(
+    "laptop",
+    r#"<rect x="3" y="4" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 16v4M8.5 20.5h7" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
+);
 /// Back-to-workspace mark: straight left arrow
 /// (04b022b ref), not a curved return arrow.
 static ARROW_L: Icon = glyph(
@@ -1314,7 +1320,77 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
         "decline".to_owned(),
     );
     let mut card: Option<CardNote> = None;
-    let (title, well, mono, options) = if tool == "koko_browser_use" {
+    // Consent cards name their surface in the chip, not
+    // the folder (v1 model.ts `chip: { label: … }`).
+    let mut chip_override: Option<String> = None;
+    let (title, well, mono, options) = if tool == "koko_computer_use" {
+        // v1 userInput.ts `computerConsent` + model.ts
+        // computer card, exact (5172639: clipboard paste
+        // asks every time, no session/always row).
+        let app = input
+            .get("app")
+            .and_then(serde_json::Value::as_str)
+            .filter(|app| !app.is_empty())
+            .unwrap_or("this app")
+            .to_owned();
+        let foreground =
+            input.get("mode").and_then(serde_json::Value::as_str) == Some("foreground");
+        let clipboard = input.get("clipboard").and_then(serde_json::Value::as_bool) == Some(true);
+        chip_override = Some("Computer use".to_owned());
+        let (title, meta, options) = if clipboard {
+            (
+                format!("Let this chat paste from your clipboard into {app}?"),
+                "The clipboard content is not shown here. This asks every time.".to_owned(),
+                vec![
+                    ("Allow this paste".to_owned(), "allow_once".to_owned()),
+                    decline,
+                ],
+            )
+        } else if foreground {
+            (
+                format!("Let this chat take over your cursor in {app}?"),
+                format!(
+                    "{app} comes to the front while the agent works. Avoid typing until it finishes."
+                ),
+                vec![
+                    ("Allow for this turn".to_owned(), "allow_once".to_owned()),
+                    (
+                        "Allow for this session".to_owned(),
+                        "allow_always".to_owned(),
+                    ),
+                    decline,
+                ],
+            )
+        } else {
+            (
+                format!("Let this chat use {app}?"),
+                "It works in the background. Your cursor and keyboard stay yours.".to_owned(),
+                vec![
+                    ("Allow for this turn".to_owned(), "allow_once".to_owned()),
+                    (
+                        "Allow for this session".to_owned(),
+                        "allow_always".to_owned(),
+                    ),
+                    (
+                        format!("Always allow {app} in the background"),
+                        "submit_always".to_owned(),
+                    ),
+                    decline,
+                ],
+            )
+        };
+        card = Some(CardNote {
+            meta,
+            warning: None,
+            caption: None,
+            lock: None,
+            placeholder: String::new(),
+            send: String::new(),
+            hint: String::new(),
+            error: None,
+        });
+        (title, String::new(), false, options)
+    } else if tool == "koko_browser_use" {
         // v1 browserTools browserConsentCopy, exact.
         let ask = input
             .get("ask")
@@ -1725,7 +1801,7 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
     Request {
         id: get("id").to_owned(),
         title,
-        chip: chip.to_owned(),
+        chip: chip_override.unwrap_or_else(|| chip.to_owned()),
         well,
         mono_well: mono,
         options,
@@ -21363,7 +21439,9 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 .fill(t.wash(0.06))
                 .child(
                     icon(
-                        if front.tool == "koko_browser_use" {
+                        if front.tool == "koko_computer_use" {
+                            &LAPTOP
+                        } else if front.tool == "koko_browser_use" {
                             &GLOBE
                         } else if front.tool == "koko_askpass" {
                             &LOCK
@@ -27188,6 +27266,94 @@ mod tests {
             .map(|(label, _)| label.as_str())
             .collect();
         assert_eq!(labels, ["Take control", "Not now"]);
+    }
+
+    #[test]
+    fn computer_consent_card_rows_match_v1() {
+        let labels = |req: &Request| {
+            req.options
+                .iter()
+                .map(|(label, _)| label.clone())
+                .collect::<Vec<_>>()
+        };
+        // Background: turn, session, always-in-background
+        // (submit {scope:"always"}), decline.
+        let bg = request_from_approval(
+            &serde_json::json!({
+                "id": "c1", "tool_name": "koko_computer_use", "thread_id": "t1",
+                "input": {"app": "Safari", "mode": "background"}
+            }),
+            "/seed",
+        );
+        assert_eq!(bg.title, "Let this chat use Safari?");
+        assert_eq!(bg.chip, "Computer use");
+        assert!(bg.well.is_empty() && !bg.custom);
+        assert_eq!(
+            bg.card.as_ref().map(|card| card.meta.as_str()),
+            Some("It works in the background. Your cursor and keyboard stay yours.")
+        );
+        assert_eq!(
+            labels(&bg),
+            [
+                "Allow for this turn",
+                "Allow for this session",
+                "Always allow Safari in the background",
+                "Decline and tell Claude what to do instead"
+            ]
+        );
+        let mut st = Settings {
+            requests: vec![bg],
+            ..Settings::default()
+        };
+        st.answer(2);
+        assert_eq!(
+            st.outbox.last(),
+            Some(&Out::Respond {
+                id: "c1".to_owned(),
+                decision: "submit".to_owned(),
+                response: Some(serde_json::json!({"scope": "always"})),
+            })
+        );
+        // Foreground: no always row, cursor-takeover copy.
+        let fg = request_from_approval(
+            &serde_json::json!({
+                "id": "c2", "tool_name": "koko_computer_use",
+                "input": {"app": "Safari", "mode": "foreground"}
+            }),
+            "/seed",
+        );
+        assert_eq!(fg.title, "Let this chat take over your cursor in Safari?");
+        assert_eq!(labels(&fg).len(), 3);
+        // Clipboard (v1 5172639): one paste only, asked
+        // every time; content never on the card.
+        let paste = request_from_approval(
+            &serde_json::json!({
+                "id": "c3", "tool_name": "koko_computer_use",
+                "input": {"app": "Notes", "mode": "background", "clipboard": true}
+            }),
+            "/seed",
+        );
+        assert_eq!(
+            paste.title,
+            "Let this chat paste from your clipboard into Notes?"
+        );
+        assert_eq!(
+            paste.card.as_ref().map(|card| card.meta.as_str()),
+            Some("The clipboard content is not shown here. This asks every time.")
+        );
+        assert_eq!(
+            labels(&paste),
+            [
+                "Allow this paste",
+                "Decline and tell Claude what to do instead"
+            ]
+        );
+        // Missing app reads "this app" (v1 computerConsent).
+        let bare = request_from_approval(
+            &serde_json::json!({"id": "c4", "tool_name": "koko_computer_use", "input": {}}),
+            "/seed",
+        );
+        assert_eq!(bare.title, "Let this chat use this app?");
     }
 
     #[test]
