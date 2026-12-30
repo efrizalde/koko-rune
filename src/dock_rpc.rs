@@ -5256,7 +5256,7 @@ mod tests {
         // unit, never "1024 KB" / "1024 MB".
         assert_eq!(format_bytes(1_048_063), "1023 KB");
         assert_eq!(format_bytes(1_048_064), "1.0 MB");
-        assert_eq!(format_bytes(1_073_215_488), "1.0 GB");
+        assert_eq!(format_bytes(1_073_217_536), "1.0 GB");
         assert_eq!(format_byte_delta(1024, 1024), ("same size".into(), "same"));
         assert_eq!(
             format_byte_delta(1000, 1250),
