@@ -1780,8 +1780,9 @@ pub enum Call {
     Registry,
     /// `acp.agents.install {registry_id}`.
     Install(String),
-    /// `harness_updates.run {kind}`: check one harness.
-    CheckHarness(String),
+    /// `harness_updates.check {}`: ask every release
+    /// feed; installs nothing (v1 #2352 page check).
+    CheckHarnessUpdates,
     /// `access.tokens.list {}`: paired devices.
     Devices,
     /// `access.exposure.get {}`: reachability strip.
@@ -1905,7 +1906,7 @@ impl Call {
         match self {
             Self::Registry => ("acp.registry.list", json!({})),
             Self::Install(id) => ("acp.agents.install", json!({ "registry_id": id })),
-            Self::CheckHarness(kind) => ("harness_updates.run", json!({ "kind": kind })),
+            Self::CheckHarnessUpdates => ("harness_updates.check", json!({})),
             Self::Devices => ("access.tokens.list", json!({})),
             Self::Exposure => ("access.exposure.get", json!({})),
             Self::Revoke(id) => ("access.tokens.revoke", json!({ "token_id": id })),
@@ -3570,9 +3571,10 @@ pub struct Settings {
     /// `disabled_providers` from the daemon document;
     /// `None` until it lands (switches stay hidden, v1).
     pub disabled_providers: Option<Vec<String>>,
-    /// Harness whose update check is in flight / its note.
-    pub checking: Option<String>,
-    pub check_note: Option<(String, String)>,
+    /// Page update check in flight (v1 `checking`).
+    pub checking_updates: bool,
+    /// Why the last page check failed, when it did.
+    pub check_error: Option<String>,
     /// `daemon.info` features carry `acp.agents.v1`;
     /// `None` until info lands (v1 paints nothing under
     /// Installed), `Some(false)` = the "More agents"
@@ -3883,8 +3885,8 @@ impl Default for Settings {
             agent_page: 0,
             expanded_path: None,
             disabled_providers: None,
-            checking: None,
-            check_note: None,
+            checking_updates: false,
+            check_error: None,
             acp_supported: None,
             environment_id: String::new(),
             registry: None,
@@ -6542,13 +6544,13 @@ impl Settings {
                 self.installing = None;
                 self.registry_error = Some(reason);
             }
-            (Call::CheckHarness(kind), Ok(_)) => {
-                self.checking = None;
-                self.check_note = Some((kind.clone(), "Check started".to_owned()));
+            (Call::CheckHarnessUpdates, Ok(_)) => {
+                self.checking_updates = false;
+                self.check_error = None;
             }
-            (Call::CheckHarness(kind), Err(reason)) => {
-                self.checking = None;
-                self.check_note = Some((kind.clone(), reason));
+            (Call::CheckHarnessUpdates, Err(reason)) => {
+                self.checking_updates = false;
+                self.check_error = Some(reason);
             }
             (Call::Devices, Ok(value)) => {
                 let now = std::time::SystemTime::now()
@@ -12047,16 +12049,89 @@ pub(crate) fn listed_providers(
         .collect()
 }
 
-/// Installed agents (v1 InstalledAgents): version beside
-/// the name, status line, aligned check action + enable
-/// switch, chevron reveals the executable path. Rows are
-/// the live `providers.list` catalog; empty = honest
-/// no-information row, never seeded claims.
-fn installed_section(s: &State, t: Tokens) -> El {
+/// An agent this machine doesn't have (v1 `isMissing`,
+/// fa16153 #2352): installed-but-broken keeps its row,
+/// and one turned off keeps the switch that re-enables it.
+fn is_missing(provider: &crate::daemon::ProviderRow, disabled: Option<&[String]>) -> bool {
+    !provider.available
+        && provider.binary_path.is_none()
+        && !disabled.is_some_and(|off| off.iter().any(|kind| kind == &provider.kind))
+}
+
+/// v1 `shortVersion`: the first version-shaped token,
+/// `public X` winning (Grok Build names both), `rust-v`/
+/// leading `v` stripped.
+fn short_version(line: &str) -> Option<String> {
+    let tail = line.split_once("public ").map_or(line, |(_, rest)| rest);
+    tail.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | '/'))
+        .map(|part| {
+            part.strip_prefix("rust-v")
+                .unwrap_or(part)
+                .strip_prefix('v')
+                .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+                .unwrap_or_else(|| part.strip_prefix("rust-v").unwrap_or(part))
+        })
+        .find(|part| {
+            let mut chars = part.chars();
+            chars.next().is_some_and(|c| c.is_ascii_digit())
+                && part.contains('.')
+                && part
+                    .split('.')
+                    .nth(1)
+                    .is_some_and(|minor| minor.starts_with(|c: char| c.is_ascii_digit()))
+        })
+        .map(str::to_owned)
+}
+
+/// Installed agents + the ones this machine doesn't have
+/// (v1 InstalledAgents, fa16153 #2352): one page-level
+/// "Check for updates" (asks feeds, installs nothing),
+/// status line per row, enable switch, chevron reveals
+/// the executable path; missing agents get their own
+/// section with no switch. Rows are the live
+/// `providers.list` catalog; empty = honest
+/// no-information row, never seeded claims. Update
+/// records (waiting/running/failed lines, Update/Stop)
+/// land with the harness-updates store slice.
+fn installed_section(s: &State, t: Tokens) -> Vec<El> {
     let st = &s.settings;
+    let checking = st.checking_updates;
+    let check_btn = row()
+        .key("agents-check")
+        .role("button")
+        .label(if checking {
+            "Checking…"
+        } else {
+            "Check for updates"
+        })
+        .h(28.0)
+        .items_center()
+        .gap(6.0)
+        .px(10.0)
+        .radius(7.0)
+        .hover(t.wash(0.05))
+        .on_press(|s: &mut State| {
+            if !s.settings.checking_updates {
+                s.settings.checking_updates = true;
+                s.settings.check_error = None;
+                s.settings.queue_call(Call::CheckHarnessUpdates);
+            }
+        })
+        .child(icon(&REFRESH, 14.0).color(t.dim(0.7)))
+        .child(label(
+            if checking {
+                "Checking…"
+            } else {
+                "Check for updates"
+            },
+            13.0,
+            500.0,
+            t.dim(0.8),
+        ));
     if s.catalog.is_empty() {
-        return section(
+        return vec![section_trailing(
             "Installed agents",
+            Some(check_btn),
             vec![setting_row(
                 "No agent information available",
                 "Check the connection to this machine.",
@@ -12064,12 +12139,32 @@ fn installed_section(s: &State, t: Tokens) -> El {
                 t,
             )],
             t,
-        );
+        )];
     }
     let listed = listed_providers(&s.catalog);
+    let disabled = st.disabled_providers.as_deref();
+    let (missing, installed): (Vec<_>, Vec<_>) = listed
+        .into_iter()
+        .partition(|provider| is_missing(provider, disabled));
     let mut rows = Vec::new();
-    let last = listed.len().saturating_sub(1);
-    for (idx, provider) in listed.into_iter().enumerate() {
+    if let Some(error) = &st.check_error {
+        rows.push(setting_row(
+            "Couldn't check for updates",
+            error,
+            el().size(0.0, 0.0),
+            t,
+        ));
+    }
+    if installed.is_empty() {
+        rows.push(setting_row(
+            "No agents installed yet",
+            "Install one below to start a thread.",
+            el().size(0.0, 0.0),
+            t,
+        ));
+    }
+    let last = installed.len().saturating_sub(1);
+    for (idx, provider) in installed.into_iter().enumerate() {
         let kind = provider.kind.clone();
         let enabled = st
             .disabled_providers
@@ -12080,25 +12175,18 @@ fn installed_section(s: &State, t: Tokens) -> El {
             .as_ref()
             .and_then(|doc| doc.pointer(&format!("/providers/{kind}/binary")))
             .is_some_and(|v| !v.is_null());
-        let checking = st.checking.as_deref() == Some(kind.as_str());
-        let note = st
-            .check_note
-            .as_ref()
-            .filter(|(k, _)| k == &kind)
-            .map(|(_, text)| text.clone());
+        // v1 AgentRow status, minus the update-record arms.
         let status = if enabled == Some(false) {
-            "Disabled for new work".to_owned()
+            "Off for new work".to_owned()
         } else if !provider.available {
             provider
                 .unavailable_reason
                 .clone()
-                .unwrap_or_else(|| "Not installed".to_owned())
-        } else if checking {
-            "Checking for updates…".to_owned()
-        } else if let Some(note) = note {
-            note
+                .unwrap_or_else(|| "Installed, but it can’t run".to_owned())
+        } else if custom_binary {
+            "Runs your own executable, so Koko doesn’t update it".to_owned()
         } else {
-            "Available".to_owned()
+            "Ready".to_owned()
         };
         let expanded = st.expanded_path.as_deref() == Some(kind.as_str());
         let mut head = row().items_center().gap(8.0);
@@ -12141,7 +12229,8 @@ fn installed_section(s: &State, t: Tokens) -> El {
                 .gap(8.0)
                 .child(label(&provider.display_name, 14.0, 500.0, t.text));
         if let Some(version) = &provider.version {
-            name_row = name_row.child(label(version, 12.0, 400.0, t.dim(0.62)).truncate());
+            let shown = short_version(version).unwrap_or_else(|| version.clone());
+            name_row = name_row.child(label(&shown, 12.0, 400.0, t.dim(0.62)).truncate());
         }
         head = head.child(
             col().grow(1.0).shrink().child(name_row).child(
@@ -12150,31 +12239,6 @@ fn installed_section(s: &State, t: Tokens) -> El {
                     .truncate(),
             ),
         );
-        // v1 renders only the controls that apply: check
-        // (not Cursor/custom/unavailable/disabled), then
-        // the enable switch when the document reports it.
-        // No reserved slots — the ref check sits at the
-        // card's right padding with no switch beside it.
-        if enabled != Some(false) && provider.available && kind != "cursor" && !custom_binary {
-            let kind2 = kind.clone();
-            head = head.child(
-                el().key(format!("agent-check-{kind}"))
-                    .role("button")
-                    .label(format!("Check {} for updates", provider.display_name))
-                    .size(28.0, 28.0)
-                    .radius(7.0)
-                    .center()
-                    .hover(t.wash(0.05))
-                    .on_press(move |s: &mut State| {
-                        if s.settings.checking.is_none() {
-                            s.settings.checking = Some(kind2.clone());
-                            s.settings.check_note = None;
-                            s.settings.queue_call(Call::CheckHarness(kind2.clone()));
-                        }
-                    })
-                    .child(icon(&REFRESH, 15.0).color(t.dim(0.7))),
-            );
-        }
         if let Some(on) = enabled {
             let kind2 = kind.clone();
             head = head.child(switch(
@@ -12217,7 +12281,50 @@ fn installed_section(s: &State, t: Tokens) -> El {
         }
         rows.push(row_el);
     }
-    section("Installed agents", rows, t)
+    let mut out = vec![section_trailing(
+        "Installed agents",
+        Some(check_btn),
+        rows,
+        t,
+    )];
+    if !missing.is_empty() {
+        // v1 MissingRow: dimmed tile, name, one honest
+        // line; no switch, no check. The Install action
+        // (types its command into a terminal) lands with
+        // the install-tool slice.
+        let missing_rows = missing
+            .into_iter()
+            .map(|provider| {
+                let desc = provider
+                    .unavailable_reason
+                    .clone()
+                    .unwrap_or_else(|| "Install it on this machine, then check again.".to_owned());
+                row()
+                    .key(format!("agent-missing-{}", provider.kind))
+                    .items_center()
+                    .gap(12.0)
+                    .px(18.0)
+                    .py(12.0)
+                    .child(
+                        agent_tile(&provider.display_name, &provider.kind, 36.0, t).opacity(0.55),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .gap(2.0)
+                            .child(label(&provider.display_name, 14.0, 500.0, t.text))
+                            .child(
+                                label(&desc, 13.0, 400.0, t.dim(0.62))
+                                    .font(font(13.0, 400.0).lh(19.0))
+                                    .wrap(),
+                            ),
+                    )
+            })
+            .collect();
+        out.push(section("Not installed", missing_rows, t));
+    }
+    out
 }
 
 /// Registry search field (v1 SearchField, width 200).
@@ -13409,7 +13516,7 @@ fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
         // Agents (opens here): installed first, then the
         // registry grid.
         _ => {
-            let mut out = vec![installed_section(s, t)];
+            let mut out = installed_section(s, t);
             out.extend(registry_section(s, t));
             if let Some(muse) = muse_section(s, t) {
                 out.push(muse);
@@ -23944,6 +24051,39 @@ mod tests {
         assert_eq!(kinds(&cursor_only), ["cursor", "grok-build"]);
         let no_grok = vec![row("cursor", true), row("codex", true)];
         assert_eq!(kinds(&no_grok), ["cursor", "codex"]);
+    }
+
+    #[test]
+    fn missing_agents_and_short_versions_match_v1() {
+        // v1 isMissing/shortVersion (fa16153 #2352).
+        let row = |available: bool, path: Option<&str>| crate::daemon::ProviderRow {
+            kind: "codex".to_owned(),
+            display_name: "Codex".to_owned(),
+            available,
+            unavailable_reason: None,
+            version: None,
+            binary_path: path.map(str::to_owned),
+            supported_efforts: Vec::new(),
+            models: Vec::new(),
+            instances: Vec::new(),
+        };
+        assert!(is_missing(&row(false, None), None));
+        assert!(!is_missing(&row(false, Some("/usr/bin/codex")), None));
+        assert!(!is_missing(&row(true, None), None));
+        let off = vec!["codex".to_owned()];
+        assert!(!is_missing(&row(false, None), Some(&off)));
+        assert_eq!(short_version("codex-cli 0.42.0").as_deref(), Some("0.42.0"));
+        assert_eq!(short_version("v1.6.5").as_deref(), Some("1.6.5"));
+        assert_eq!(
+            short_version("grok 2.1.0 public 1.9.3").as_deref(),
+            Some("1.9.3")
+        );
+        assert_eq!(short_version("omp/19.8.12").as_deref(), Some("19.8.12"));
+        assert_eq!(short_version("unknown"), None);
+        assert_eq!(
+            Call::CheckHarnessUpdates.rpc(),
+            ("harness_updates.check", serde_json::json!({}))
+        );
     }
 
     #[test]

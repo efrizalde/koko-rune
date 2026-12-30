@@ -1550,12 +1550,136 @@ fn orbit_loader(phase_ms: f64, t: Tokens) -> El {
     grid
 }
 
+/// Transient provider startup/wake-up progress (v1
+/// `threads.session_progress`, fa16153 #2331): newest per
+/// thread, cleared on `finished` for the same turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionProgress {
+    /// Thread the turn belongs to.
+    pub thread_id: String,
+    /// Turn waiting on the provider process.
+    pub turn_id: String,
+    /// Provider kind (`acp` for a custom agent).
+    pub provider: String,
+    /// Custom ACP agent's own name, when set.
+    pub provider_name: Option<String>,
+    /// `starting` (fresh) or `waking` (cold resume).
+    pub phase: String,
+    /// Startup ended: clear this thread's entry.
+    pub finished: bool,
+}
+
+impl SessionProgress {
+    /// v1 `isThreadsSessionProgress` type guard, exactly:
+    /// string ids/provider, known phase, optional string
+    /// name, optional boolean `finished`.
+    #[must_use]
+    pub fn parse(params: &serde_json::Value) -> Option<Self> {
+        let phase = params.get("phase")?.as_str()?;
+        if phase != "starting" && phase != "waking" {
+            return None;
+        }
+        let provider_name = match params.get("provider_name") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(value.as_str()?.to_owned()),
+        };
+        let finished = match params.get("finished") {
+            None => false,
+            Some(value) => value.as_bool()?,
+        };
+        Some(Self {
+            thread_id: params.get("thread_id")?.as_str()?.to_owned(),
+            turn_id: params.get("turn_id")?.as_str()?.to_owned(),
+            provider: params.get("provider")?.as_str()?.to_owned(),
+            provider_name,
+            phase: phase.to_owned(),
+            finished,
+        })
+    }
+
+    /// v1 `sessionProgressLabel`: the ACP agent's own
+    /// trimmed name, else the shared provider display name.
+    #[must_use]
+    pub fn label(&self) -> String {
+        let name = self
+            .provider_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| crate::features::provider_name(&self.provider));
+        if self.phase == "waking" {
+            format!("Waking up {name}")
+        } else {
+            format!("Starting {name}")
+        }
+    }
+}
+
+/// One stored entry: source machine (`local` or a remote
+/// machine id, so a disconnect clears only its own).
+pub type SessionProgressEntry = (String, SessionProgress);
+
+/// v1 `applySessionProgress`: `finished` clears only a
+/// matching turn; anything else replaces the thread's
+/// entry. Returns whether the store changed.
+pub fn apply_session_progress(
+    entries: &mut Vec<SessionProgressEntry>,
+    source: &str,
+    next: SessionProgress,
+) -> bool {
+    if next.finished {
+        let before = entries.len();
+        entries.retain(|(_, entry)| {
+            entry.thread_id != next.thread_id || entry.turn_id != next.turn_id
+        });
+        return entries.len() != before;
+    }
+    entries.retain(|(_, entry)| entry.thread_id != next.thread_id);
+    entries.push((source.to_owned(), next));
+    true
+}
+
+/// v1 `clearSessionProgress(source)`: a disconnect drops
+/// only that source's entries.
+pub fn clear_session_progress(entries: &mut Vec<SessionProgressEntry>, source: &str) {
+    entries.retain(|(from, _)| from != source);
+}
+
+/// The startup notice a live turn paints (v1 Turn.tsx):
+/// this thread's entry, same turn (or the turn id has not
+/// landed yet), nothing else in flight or already shown.
+#[must_use]
+pub fn startup_for<'a>(
+    entries: &'a [SessionProgressEntry],
+    thread_id: &str,
+    turn: &Turn,
+) -> Option<&'a SessionProgress> {
+    if has_live_work(turn) || !turn.tools.is_empty() {
+        return None;
+    }
+    entries
+        .iter()
+        .map(|(_, entry)| entry)
+        .find(|entry| entry.thread_id == thread_id)
+        .filter(|entry| turn.turn_id.is_empty() || entry.turn_id == turn.turn_id)
+}
+
 /// Live turn header (v1 `WorkingHeader`): orbit loader,
 /// "Working for {elapsed}" ticking once a second, and —
 /// when nothing has arrived for a minute and nothing is
 /// running — the silence notice with its Stop button
 /// (`threads.interrupt`, "Stopping…" until it settles).
-fn working_header(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
+/// While a provider process starts/wakes (#2331) its mark
+/// swaps into the leading 16px slot and the head reads
+/// "Starting/Waking up <Name>" with `· {elapsed}` from
+/// one second; silence + Stop stay intact.
+fn working_header(
+    turn: &Turn,
+    idx: usize,
+    s: &State,
+    t: Tokens,
+    startup: Option<&SessionProgress>,
+) -> El {
     let now_ms = if s.live_epoch_ms > 0 {
         s.live_epoch_ms
     } else {
@@ -1566,10 +1690,13 @@ fn working_header(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
     } else {
         0
     };
-    let head = format!("Working for {}", clock_duration(elapsed));
+    let head = match startup {
+        Some(startup) => startup.label(),
+        None => format!("Working for {}", clock_duration(elapsed)),
+    };
     let status = match live_work_label(turn) {
-        Some(live) => format!("{head} · {live}"),
-        None => head.clone(),
+        Some(live) if startup.is_none() => format!("{head} · {live}"),
+        _ => head.clone(),
     };
     let silence = if has_live_work(turn) {
         None
@@ -1582,7 +1709,12 @@ fn working_header(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
         // No parseable stamp: v1 `lastActivityAt` falls back
         // to now, so the notice never fires on unknown time.
         if last > 0 {
-            silence_notice(now_ms - last, agent_name(crate::agent_kind(s, s.agent)))
+            silence_notice(
+                now_ms - last,
+                agent_name(
+                    startup.map_or_else(|| crate::agent_kind(s, s.agent), |up| &up.provider),
+                ),
+            )
         } else {
             None
         }
@@ -1594,13 +1726,28 @@ fn working_header(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
         .h(28.0)
         .items_center()
         .gap(8.0)
-        .child(
-            row()
-                .w(16.0)
-                .justify_center()
-                .child(orbit_loader(s.orbit_ms, t)),
-        )
-        .child(label(&head, 14.0, 400.0, t.dim(0.68)));
+        .child(row().w(16.0).justify_center().child(match startup {
+            Some(startup) => crate::settings::provider_mark(&startup.provider, 14.0, t),
+            None => orbit_loader(s.orbit_ms, t),
+        }))
+        .child(label(
+            &head,
+            14.0,
+            400.0,
+            if startup.is_some() {
+                t.muted(1.0)
+            } else {
+                t.dim(0.68)
+            },
+        ));
+    if startup.is_some() && elapsed >= 1000 {
+        header = header.child(label(
+            &format!("· {}", clock_duration(elapsed)),
+            14.0,
+            400.0,
+            t.muted(0.7),
+        ));
+    }
     if let Some(silence) = silence {
         let stopping = s.stopping;
         header = header
@@ -1654,12 +1801,14 @@ fn working_header(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
 /// to the member rows. With no calls yet and nothing in
 /// flight, v1 paints its "Thinking" row instead.
 fn live_work(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<FindPaint>) -> El {
+    let startup = startup_for(&s.session_progress, &s.open_thread, turn);
     let mut col_el = col()
         .key(format!("live-work-{idx}"))
         .w_full()
-        .child(working_header(turn, idx, s, t));
+        .child(working_header(turn, idx, s, t, startup));
     if turn.tools.is_empty() {
-        if !has_live_work(turn) {
+        // Startup replaces the duplicate Thinking row (#2331).
+        if !has_live_work(turn) && startup.is_none() {
             col_el = col_el.child(
                 row()
                     .key(format!("thinking-{idx}"))
@@ -6180,6 +6329,7 @@ pub fn agent_name(kind: &str) -> &'static str {
         "pi" | "omp" => "Pi",
         "cursor" => "Cursor",
         "grok-build" => "Grok",
+        "antigravity" => "Antigravity",
         "muse" => "Muse",
         _ => "the agent",
     }
@@ -8176,6 +8326,58 @@ mod tests {
         let mut live = turn.clone();
         live.tools[0].complete = false;
         assert!(has_live_work(&live));
+    }
+
+    #[test]
+    fn session_progress_matches_v1_guard_label_and_store() {
+        // v1 isThreadsSessionProgress/sessionProgressLabel/
+        // applySessionProgress (fa16153 #2331).
+        let waking = SessionProgress::parse(&json!({
+            "thread_id": "t1", "turn_id": "u1",
+            "provider": "antigravity", "phase": "waking",
+        }))
+        .expect("valid progress");
+        assert_eq!(waking.label(), "Waking up Antigravity");
+        assert_eq!(agent_name("antigravity"), "Antigravity");
+        let acp = SessionProgress::parse(&json!({
+            "thread_id": "t1", "turn_id": "u1", "provider": "acp",
+            "provider_name": "  My Agent ", "phase": "starting",
+        }))
+        .expect("acp progress");
+        assert_eq!(acp.label(), "Starting My Agent");
+        for bad in [
+            json!({"thread_id": "t1", "turn_id": "u1", "provider": "codex", "phase": "ready"}),
+            json!({"thread_id": 1, "turn_id": "u1", "provider": "codex", "phase": "starting"}),
+            json!({"thread_id": "t1", "turn_id": "u1", "provider": "codex",
+                   "phase": "starting", "finished": "yes"}),
+            json!({"thread_id": "t1", "provider": "codex", "phase": "starting"}),
+        ] {
+            assert!(SessionProgress::parse(&bad).is_none());
+        }
+        let mut entries: Vec<SessionProgressEntry> = Vec::new();
+        assert!(apply_session_progress(
+            &mut entries,
+            "local",
+            waking.clone()
+        ));
+        // finished for another turn does not clear.
+        let mut other = waking.clone();
+        other.turn_id = "u2".to_owned();
+        other.finished = true;
+        assert!(!apply_session_progress(&mut entries, "local", other));
+        assert_eq!(entries.len(), 1);
+        let mut done = waking.clone();
+        done.finished = true;
+        assert!(apply_session_progress(&mut entries, "local", done));
+        assert!(entries.is_empty());
+        // Source-tagged clear drops only its own.
+        apply_session_progress(&mut entries, "local", waking.clone());
+        let mut remote = waking;
+        remote.thread_id = "t2".to_owned();
+        apply_session_progress(&mut entries, "machine-2", remote);
+        clear_session_progress(&mut entries, "local");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "machine-2");
     }
 
     #[test]

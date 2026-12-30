@@ -5255,6 +5255,9 @@ struct State {
     /// Silence-notice Stop sent, awaiting its settle
     /// (v1 "Stopping…"); cleared on settle/error.
     stopping: bool,
+    /// Provider startup/wake-up notices by thread (#2331),
+    /// source-tagged; painted by the live turn header.
+    session_progress: Vec<transcript::SessionProgressEntry>,
     /// Open read-image viewer (v1 `ImageViewer`);
     /// `None` = closed. Seeded scenes never open it.
     image_viewer: Option<image_viewer::Viewer>,
@@ -5550,6 +5553,7 @@ impl Default for State {
             hover_turn: None,
             checklist_open: false,
             stopping: false,
+            session_progress: Vec::new(),
             image_viewer: None,
             live_epoch_ms: 0,
             orbit_ms: 0.0,
@@ -6005,6 +6009,9 @@ impl State {
                         self.pals_ui.queue(read);
                     }
                 } else {
+                    // v1: local socket not open clears its
+                    // startup notices (#2331).
+                    transcript::clear_session_progress(&mut self.session_progress, "local");
                     self.pals_ui.disconnected();
                     if let Some(drawer) = &mut self.pals_settings {
                         drawer.disconnected();
@@ -6437,6 +6444,9 @@ impl State {
             }
             daemon::Event::AccountLogin(value) => {
                 self.features.account_login_changed(&value);
+            }
+            daemon::Event::SessionProgress { source, progress } => {
+                transcript::apply_session_progress(&mut self.session_progress, &source, progress);
             }
             daemon::Event::QueueChanged { thread_id } => {
                 if thread_id == self.features.queued_thread || thread_id == current_thread_id(self)

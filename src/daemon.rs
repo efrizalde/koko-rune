@@ -851,6 +851,15 @@ pub enum Event {
     /// `providers.accounts.login.changed`: params are a
     /// full AccountLogin for the account sheet.
     AccountLogin(Box<Value>),
+    /// `threads.session_progress` (#2331): provider
+    /// startup/wake-up for one thread, tagged with its
+    /// source machine (`local` or a remote machine id).
+    SessionProgress {
+        /// Source machine id, or `local`.
+        source: String,
+        /// Parsed progress (v1 type guard applied).
+        progress: crate::transcript::SessionProgress,
+    },
     /// A queue/hold-relevant thread event arrived; the
     /// open thread's queue re-reads (v1 onThreadEvent).
     QueueChanged {
@@ -3147,6 +3156,14 @@ impl Client<'_> {
             "providers.accounts.login.changed" => {
                 self.post(Event::AccountLogin(Box::new(params.clone())))?;
             }
+            "threads.session_progress" => {
+                if let Some(progress) = crate::transcript::SessionProgress::parse(params) {
+                    self.post(Event::SessionProgress {
+                        source: "local".to_owned(),
+                        progress,
+                    })?;
+                }
+            }
             "tasks.items.changed" => {
                 self.post(Event::TasksChanged {
                     task: params
@@ -3312,6 +3329,13 @@ impl Client<'_> {
             "providers.accounts.login.changed" => {
                 self.post(Event::AccountLogin(Box::new(params.clone())))
             }
+            "threads.session_progress" => match crate::transcript::SessionProgress::parse(params) {
+                Some(progress) => self.post(Event::SessionProgress {
+                    source: machine.to_owned(),
+                    progress,
+                }),
+                None => Ok(()),
+            },
             "terminal.output" => {
                 let terminal_id = str_field(params, "terminal_id").trim().to_owned();
                 if terminal_id.is_empty() {
