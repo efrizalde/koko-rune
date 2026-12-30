@@ -287,7 +287,18 @@ impl TabRef {
 /// (the menu swaps for the rename dialog, v1 `editing`).
 struct TabMenuState {
     target: TabRef,
-    rename: Option<TextEdit>,
+    /// Rename picked: the menu swaps for the dialog,
+    /// editing `Dock::tab_rename` (v1 `editing`).
+    renaming: bool,
+}
+
+/// Bulk-close scope (v1 Close others / to the right /
+/// all): `Others`/`Right` keep the menu's chip, `All`
+/// keeps nothing.
+enum BulkClose<'a> {
+    All,
+    Others(&'a TabRef),
+    Right(&'a TabRef),
 }
 
 /// A renamed tab label, capped at 80 UTF-16 units without
@@ -886,6 +897,10 @@ pub struct Dock {
     tab_labels: HashMap<String, String>,
     /// Open tab context menu / rename dialog, if any.
     tab_menu: Option<Box<TabMenuState>>,
+    /// Rename dialog field, seeded from the chip label
+    /// when Rename tab picks; always present so
+    /// the input's edit closure needs no fallback.
+    tab_rename: TextEdit,
     source: Source,
     /// Seeded history selection index (parity scenes).
     commit: usize,
@@ -1172,6 +1187,7 @@ impl Default for Dock {
             add_open: false,
             tab_labels: HashMap::new(),
             tab_menu: None,
+            tab_rename: TextEdit::default(),
             source: Source::Thread,
             commit: 0,
             expanded: Vec::new(),
@@ -2349,7 +2365,7 @@ impl Dock {
         self.add_open = false;
         self.tab_menu = Some(Box::new(TabMenuState {
             target,
-            rename: None,
+            renaming: false,
         }));
     }
 
@@ -2360,8 +2376,9 @@ impl Dock {
             return;
         };
         let name = self.chip_label(&target);
+        self.tab_rename = TextEdit::new(&name);
         if let Some(menu) = &mut self.tab_menu {
-            menu.rename = Some(TextEdit::new(&name));
+            menu.renaming = true;
         }
     }
 
@@ -2373,10 +2390,10 @@ impl Dock {
         let Some(menu) = self.tab_menu.take() else {
             return;
         };
-        let Some(edit) = &menu.rename else {
+        if !menu.renaming {
             return;
-        };
-        let label = dock_tab_label(&edit.text);
+        }
+        let label = dock_tab_label(&self.tab_rename.text);
         if label.is_empty() {
             self.tab_labels.remove(&menu.target.key());
         } else {
@@ -2403,19 +2420,21 @@ impl Dock {
     fn move_tab(&mut self, target: &TabRef, step: isize) {
         match target {
             TabRef::Panel(tab) => {
-                if let Some(index) = self.tabs.iter().position(|held| held == tab) {
-                    let next = index as isize + step;
-                    if next >= 0 && (next as usize) < self.tabs.len() {
-                        self.tabs.swap(index, next as usize);
-                    }
+                if let Some(index) = self.tabs.iter().position(|held| held == tab)
+                    && let Some(next) = index
+                        .checked_add_signed(step)
+                        .filter(|next| *next < self.tabs.len())
+                {
+                    self.tabs.swap(index, next);
                 }
             }
             TabRef::File(path) => {
-                if let Some(index) = self.file_tabs.iter().position(|held| held == path) {
-                    let next = index as isize + step;
-                    if next >= 0 && (next as usize) < self.file_tabs.len() {
-                        self.file_tabs.swap(index, next as usize);
-                    }
+                if let Some(index) = self.file_tabs.iter().position(|held| held == path)
+                    && let Some(next) = index
+                        .checked_add_signed(step)
+                        .filter(|next| *next < self.file_tabs.len())
+                {
+                    self.file_tabs.swap(index, next);
                 }
             }
         }
@@ -2431,16 +2450,20 @@ impl Dock {
 
     /// Bulk close (v1 Close others / to the right / all):
     /// every in-scope tab closes except dirty file tabs,
-    /// which stay with their edits. `keep` is the menu's
-    /// chip for others/right; `None` closes all. Scope
+    /// which stay with their edits. The scope's chip is
+    /// kept for others/right; `All` closes everything. Scope
     /// follows strip order: panel tabs after the chip,
     /// file chips after it, and the File slot's chips
     /// when the slot itself is in scope.
-    fn bulk_close_tabs(&mut self, keep: Option<&TabRef>, right_only: bool) {
+    fn bulk_close_tabs(&mut self, scope: BulkClose<'_>) {
+        let keep = match scope {
+            BulkClose::All => None,
+            BulkClose::Others(keep) | BulkClose::Right(keep) => Some(keep),
+        };
         let file_slot = self.tabs.iter().position(|tab| *tab == Tab::File);
-        let (panel_from, file_from) = match (keep, right_only) {
-            (None, _) => (0, 0),
-            (Some(TabRef::Panel(tab)), true) => {
+        let (panel_from, file_from) = match scope {
+            BulkClose::All | BulkClose::Others(_) => (0, 0),
+            BulkClose::Right(TabRef::Panel(tab)) => {
                 let index = self.tabs.iter().position(|held| held == tab);
                 let files = match (index, file_slot) {
                     (Some(index), Some(slot)) if slot > index => 0,
@@ -2448,14 +2471,13 @@ impl Dock {
                 };
                 (index.map_or(usize::MAX, |index| index + 1), files)
             }
-            (Some(TabRef::File(path)), true) => {
+            BulkClose::Right(TabRef::File(path)) => {
                 let index = self.file_tabs.iter().position(|held| held == path);
                 (
                     file_slot.map_or(usize::MAX, |slot| slot + 1),
                     index.map_or(usize::MAX, |index| index + 1),
                 )
             }
-            (Some(_), false) => (0, 0),
         };
         let panels: Vec<Tab> = self
             .tabs
@@ -2476,10 +2498,11 @@ impl Dock {
             .map(|(_, path)| path.clone())
             .collect();
         for path in files {
-            if !self.file_dirty_path(&path) && !self.file_saving_path(&path) {
-                if let Some(index) = self.file_tabs.iter().position(|held| held == &path) {
-                    self.remove_file_tab(index);
-                }
+            if !self.file_dirty_path(&path)
+                && !self.file_saving_path(&path)
+                && let Some(index) = self.file_tabs.iter().position(|held| held == &path)
+            {
+                self.remove_file_tab(index);
             }
         }
         for tab in panels {
@@ -6357,15 +6380,34 @@ fn add_menu(dock: &Dock, t: Tokens) -> El {
     menu.absolute(352.0, 50.0)
 }
 
+/// Tab-menu row state: disabled rows paint dim and
+/// take no press (v1 `MenuItem` disabled).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabMenuRowState {
+    Enabled,
+    Disabled,
+}
+
+impl From<bool> for TabMenuRowState {
+    fn from(disabled: bool) -> Self {
+        if disabled {
+            Self::Disabled
+        } else {
+            Self::Enabled
+        }
+    }
+}
+
 /// One tab-menu row (v1 `MenuItem`): h28, disabled rows
 /// paint dim and take no press.
 fn tab_menu_row(
     key: &str,
     text: &str,
-    disabled: bool,
+    state: TabMenuRowState,
     t: Tokens,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
+    let disabled = state == TabMenuRowState::Disabled;
     let mut row = row()
         .key(key.to_owned())
         .role("button")
@@ -6398,7 +6440,7 @@ fn tab_menu_separator(t: Tokens) -> El {
 /// The rename pick swaps the menu for the dialog below.
 fn tab_menu(dock: &Dock, t: Tokens) -> Option<El> {
     let menu = dock.tab_menu.as_ref()?;
-    if menu.rename.is_some() {
+    if menu.renaming {
         return Some(rename_tab_dialog(dock, t));
     }
     let target = menu.target.clone();
@@ -6428,7 +6470,7 @@ fn tab_menu(dock: &Dock, t: Tokens) -> Option<El> {
         menu = menu.child(tab_menu_row(
             "dock-tab-menu-keep",
             "Keep open",
-            false,
+            TabMenuRowState::Enabled,
             t,
             |s: &mut State| s.dock.keep_tab_open(),
         ));
@@ -6437,7 +6479,7 @@ fn tab_menu(dock: &Dock, t: Tokens) -> Option<El> {
         .child(tab_menu_row(
             "dock-tab-menu-rename",
             "Rename tab\u{2026}",
-            false,
+            TabMenuRowState::Enabled,
             t,
             |s: &mut State| s.dock.begin_tab_rename(),
         ))
@@ -6446,7 +6488,7 @@ fn tab_menu(dock: &Dock, t: Tokens) -> Option<El> {
     menu = menu.child(tab_menu_row(
         "dock-tab-menu-left",
         "Move left",
-        index == 0,
+        (index == 0).into(),
         t,
         move |s: &mut State| s.dock.move_tab(&left, -1),
     ));
@@ -6455,7 +6497,7 @@ fn tab_menu(dock: &Dock, t: Tokens) -> Option<El> {
         .child(tab_menu_row(
             "dock-tab-menu-right",
             "Move right",
-            index + 1 >= count,
+            (index + 1 >= count).into(),
             t,
             move |s: &mut State| s.dock.move_tab(&right, 1),
         ))
@@ -6464,7 +6506,7 @@ fn tab_menu(dock: &Dock, t: Tokens) -> Option<El> {
     menu = menu.child(tab_menu_row(
         "dock-tab-menu-close",
         "Close tab",
-        false,
+        TabMenuRowState::Enabled,
         t,
         move |s: &mut State| {
             s.dock.tab_menu = None;
@@ -6482,9 +6524,9 @@ fn tab_menu(dock: &Dock, t: Tokens) -> Option<El> {
         } else {
             "Close others"
         },
-        count == 1 && dock.tabs.len() <= 1,
+        (count == 1 && dock.tabs.len() <= 1).into(),
         t,
-        move |s: &mut State| s.dock.bulk_close_tabs(Some(&others), false),
+        move |s: &mut State| s.dock.bulk_close_tabs(BulkClose::Others(&others)),
     ));
     let after = target.clone();
     // Anything at all to the right in strip order: for a
@@ -6509,9 +6551,9 @@ fn tab_menu(dock: &Dock, t: Tokens) -> Option<El> {
             } else {
                 "Close tabs to the right"
             },
-            !has_right,
+            (!has_right).into(),
             t,
-            move |s: &mut State| s.dock.bulk_close_tabs(Some(&after), true),
+            move |s: &mut State| s.dock.bulk_close_tabs(BulkClose::Right(&after)),
         ))
         .child(tab_menu_row(
             "dock-tab-menu-all",
@@ -6520,9 +6562,9 @@ fn tab_menu(dock: &Dock, t: Tokens) -> Option<El> {
             } else {
                 "Close all"
             },
-            false,
+            TabMenuRowState::Enabled,
             t,
-            |s: &mut State| s.dock.bulk_close_tabs(None, false),
+            |s: &mut State| s.dock.bulk_close_tabs(BulkClose::All),
         ));
     Some(menu.absolute(8.0, 50.0))
 }
@@ -6531,11 +6573,7 @@ fn tab_menu(dock: &Dock, t: Tokens) -> Option<El> {
 /// width 360): Tab name field, Enter or Save commits,
 /// Cancel dismisses without touching the label.
 fn rename_tab_dialog(dock: &Dock, t: Tokens) -> El {
-    let edit = dock
-        .tab_menu
-        .as_ref()
-        .and_then(|menu| menu.rename.as_ref())
-        .expect("rename dialog paints only while editing");
+    let edit = &dock.tab_rename;
     col()
         .key("dock-rename")
         .w(360.0)
@@ -6559,13 +6597,7 @@ fn rename_tab_dialog(dock: &Dock, t: Tokens) -> El {
                         .key("dock-tab-name")
                         .label("Tab name")
                         .color(t.text)
-                        .on_edit(|s: &mut State| match s.dock.tab_menu.as_deref_mut() {
-                            Some(menu) => menu
-                                .rename
-                                .as_mut()
-                                .expect("rename field edits only while editing"),
-                            None => panic!("rename field edits only while open"),
-                        })
+                        .on_edit(|s: &mut State| &mut s.dock.tab_rename)
                         .on_submit(|s: &mut State, _tx: &mut rune::Tx| {
                             s.dock.commit_tab_rename();
                         })
@@ -18160,13 +18192,7 @@ mod tests {
         dock.preview_file = Some("first.ts".into());
         dock.open_tab_menu(TabRef::File("first.ts".into()));
         dock.begin_tab_rename();
-        dock.tab_menu
-            .as_mut()
-            .unwrap()
-            .rename
-            .as_mut()
-            .unwrap()
-            .text = "  My notes  ".into();
+        dock.tab_rename.text = "  My notes  ".into();
         dock.commit_tab_rename();
         assert_eq!(
             dock.chip_label(&TabRef::File("first.ts".into())),
@@ -18177,13 +18203,7 @@ mod tests {
         // Empty rename clears the override.
         dock.open_tab_menu(TabRef::File("first.ts".into()));
         dock.begin_tab_rename();
-        dock.tab_menu
-            .as_mut()
-            .unwrap()
-            .rename
-            .as_mut()
-            .unwrap()
-            .text = " ".into();
+        dock.tab_rename.text = " ".into();
         dock.commit_tab_rename();
         assert_eq!(
             dock.chip_label(&TabRef::File("first.ts".into())),
@@ -18201,12 +18221,12 @@ mod tests {
         open_live_file(&mut dock, "second.ts", "saved\n", "v1");
         dock.buffer.as_mut().unwrap().edit = TextEdit::new("unsaved\n");
         assert!(dock.any_dirty_tab());
-        dock.bulk_close_tabs(Some(&TabRef::Panel(Tab::Changes)), false);
+        dock.bulk_close_tabs(BulkClose::Others(&TabRef::Panel(Tab::Changes)));
         assert_eq!(dock.tabs, [Tab::Changes, Tab::File]);
         assert_eq!(dock.file_tabs, ["second.ts"], "dirty tab stays");
         assert_eq!(dock.active, Some(Tab::Changes));
         // Close all still spares the dirty tab.
-        dock.bulk_close_tabs(None, false);
+        dock.bulk_close_tabs(BulkClose::All);
         assert_eq!(dock.tabs, [Tab::File]);
         assert_eq!(dock.file_tabs, ["second.ts"]);
         assert!(dock.file_dirty_path("second.ts"), "edits kept");
