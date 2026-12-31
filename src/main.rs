@@ -11237,26 +11237,43 @@ fn queued_tray(s: &State, t: Tokens) -> El {
         .fill(t.composer)
         .border(1.0, t.wash(0.08))
         .child(
+            // v1 TrayHeader at 4dcaca7: 36 header, hairline
+            // under it while open, the toggle itself a 28
+            // hover row inset 4, summary 13 in full text ink.
             row()
-                .key("composer-tray-toggle")
-                .role("button")
-                .label(format!(
-                    "{summary}. {} details",
-                    if open { "Hide" } else { "Show" }
-                ))
-                .a11y_selected(open)
                 .h(36.0)
                 .items_center()
-                .gap(8.0)
-                .pl(14.0)
-                .pr(8.0)
-                .on_press(move |s: &mut State| {
-                    let now_open = s.features.tray_open.unwrap_or(s.features.queued.len() <= 7);
-                    s.features.tray_open = Some(!now_open);
-                })
-                .child(icon(&CLOCK_Q, 14.0).color(t.dim(0.5)))
-                .child(label(&summary, 12.0, 500.0, t.dim(0.85)).grow(1.0))
-                .child(icon(if open { &CHEV_U } else { &CHEV_D }, 12.0).color(t.dim(0.45))),
+                .border_sides(
+                    [0.0, 0.0, if open { 1.0 } else { 0.0 }, 0.0],
+                    t.border_light(),
+                )
+                .child(
+                    row()
+                        .key("composer-tray-toggle")
+                        .role("button")
+                        .label(format!(
+                            "{summary}. {} details",
+                            if open { "Hide" } else { "Show" }
+                        ))
+                        .a11y_selected(open)
+                        .h(28.0)
+                        .grow(1.0)
+                        .mx(4.0)
+                        .items_center()
+                        .gap(8.0)
+                        .pl(10.0)
+                        .pr(8.0)
+                        .radius(8.0)
+                        .hover(t.wash(0.045))
+                        .on_press(move |s: &mut State| {
+                            let now_open =
+                                s.features.tray_open.unwrap_or(s.features.queued.len() <= 7);
+                            s.features.tray_open = Some(!now_open);
+                        })
+                        .child(icon(&CLOCK_Q, 14.0).color(t.dim(0.5)))
+                        .child(label(&summary, 13.0, 500.0, t.text).grow(1.0))
+                        .child(icon(if open { &CHEV_U } else { &CHEV_D }, 12.0).color(t.dim(0.45))),
+                ),
         );
     if let Some(error) = &f.queue_error {
         card = card.child(
