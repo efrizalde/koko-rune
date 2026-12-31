@@ -1584,8 +1584,9 @@ impl Session {
     /// Fresh screen for a subscribe replay (v1
     /// `model.write('\x1bc')` before `attach` on lag /
     /// reconnect; a first attach starts from a fresh
-    /// model): RIS clears grid, modes and title, and
-    /// the selection/find the replay would orphan go
+    /// model): RIS clears grid and modes (title stands,
+    /// as v1), and the selection/find the replay would
+    /// orphan go
     /// with it, so replayed scrollback never doubles
     /// what the pane already painted.
     pub fn reset_for_replay(&mut self) {
@@ -3210,10 +3211,16 @@ impl Grid {
     fn full_reset(&mut self) {
         let (cols, rows) = (self.cols, self.rows);
         let next_id = self.next_id;
-        // v1 fullReset keeps the pane blink option and
-        // the initialized flag; shape/blink clear.
+        // v1 fullReset keeps the pane blink option, the
+        // initialized flag, the title stack and the
+        // terminal's own colours (only OSC overrides
+        // clear); shape/blink clear.
         let blink_option = self.blink_option;
         let cursor_initialized = self.cursor_initialized;
+        let title_stack = std::mem::take(&mut self.title_stack);
+        let theme_ansi = self.theme_ansi;
+        let theme_fg = self.theme_fg;
+        let theme_cursor = self.theme_cursor;
         *self = Self::new(
             u16::try_from(cols).unwrap_or(COLS),
             u16::try_from(rows).unwrap_or(ROWS),
@@ -3221,6 +3228,10 @@ impl Grid {
         self.next_id = next_id;
         self.blink_option = blink_option;
         self.cursor_initialized = cursor_initialized;
+        self.title_stack = title_stack;
+        self.theme_ansi = theme_ansi;
+        self.theme_fg = theme_fg;
+        self.theme_cursor = theme_cursor;
     }
 
     /// Private mode set/reset (CSI ? Pm h/l). Returns a
@@ -3722,11 +3733,12 @@ impl Session {
             Some('=') => self.grid.application_keypad = true,
             Some('>') => self.grid.application_keypad = false,
             Some('c') => {
+                // RIS: v1 fullReset leaves the title (and
+                // its stack, in the grid) standing.
                 self.grid.full_reset();
                 self.application_cursor = false;
                 self.bracketed_paste = false;
                 self.focus_reporting = false;
-                self.title_override = None;
             }
             Some('D') => self.grid.index_down(),
             Some('E') => {
@@ -8126,5 +8138,34 @@ mod tests {
             session.grid.title_stack.last().map(String::as_str),
             Some("t10")
         );
+    }
+
+    #[test]
+    fn ris_keeps_title_stack_and_theme_palette() {
+        let mut session = Session::new(info("term-1"));
+        session.set_theme_palette(Some([(9, 8, 7); 16]), Some((1, 2, 3)), Some((4, 5, 6)));
+        // OSC fg override, pushed title, then a new title.
+        session.push_bytes(b"\x1b]10;rgb:0a/0b/0c\x07\x1b]2;kept\x07\x1b[22t\x1b]2;other\x07");
+        // RIS clears grid/modes and OSC overrides, but v1
+        // fullReset leaves title, title stack and the
+        // terminal's own colours standing.
+        session.push_bytes(b"junk\x1bc");
+        assert_eq!(session.title_override.as_deref(), Some("other"));
+        assert_eq!(session.grid.title_stack, ["kept"]);
+        assert_eq!(session.grid.theme_fg, Some((1, 2, 3)));
+        assert_eq!(session.grid.theme_cursor, Some((4, 5, 6)));
+        assert_eq!(session.grid.theme_ansi, Some([(9, 8, 7); 16]));
+        assert_eq!(session.grid.fg_override, None);
+        // A same-chunk OSC 10 query after RIS reports the
+        // theme fg again, not the override or a default.
+        session.pending_reply.clear();
+        session.push_bytes(b"\x1b]10;?\x07");
+        assert_eq!(
+            session.pending_reply,
+            b"\x1b]10;rgb:0101/0202/0303\x1b\\".to_vec()
+        );
+        // The surviving stack still pops.
+        session.push_bytes(b"\x1b[23t");
+        assert_eq!(session.title_override.as_deref(), Some("kept"));
     }
 }
