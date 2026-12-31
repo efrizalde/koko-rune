@@ -6024,6 +6024,19 @@ enum PaletteAction {
     NewSpace,
     /// Add a secret to this workspace (v1 `secret-add`).
     AddSecret,
+    /// Rename the open thread's (or draft's) project
+    /// inline (v1 `project-rename`).
+    RenameProject(usize),
+    /// Add a project via the folder panel (v1
+    /// `project-add`); the panel needs the handler `Tx`,
+    /// so `run_palette_tx` intercepts it.
+    AddProject,
+    /// Add a group of repositories (v1
+    /// `project-add-group`); same `Tx` intercept.
+    AddGroup,
+    /// Clone a repository from its address (v1
+    /// `project-clone`, clone-supported daemons only).
+    CloneProject,
     /// Switch the active space (v1 palette `switchTo`).
     SwitchSpace(String),
     /// Edit the active space (v1 palette `paletteRename`).
@@ -6365,6 +6378,12 @@ fn palette_keywords(action: &PaletteAction) -> Option<&'static str> {
         PaletteAction::AddSecret => {
             "add secret api key token password credential env store private"
         }
+        // Rename keywords append the project name at
+        // build time (v1 template literal).
+        PaletteAction::RenameProject(_) => "rename project name",
+        PaletteAction::AddProject => "add project folder repository open",
+        PaletteAction::AddGroup => "add group repositories multi repo monorepo folder",
+        PaletteAction::CloneProject => "clone git url address repository download new project",
         PaletteAction::OpenTasks => "tasks open list board todo",
         PaletteAction::NewTask => "new task create todo add",
         PaletteAction::OpenSettings => "settings preferences",
@@ -6374,6 +6393,29 @@ fn palette_keywords(action: &PaletteAction) -> Option<&'static str> {
 
 fn palette_items(s: &State) -> Vec<PaletteItem> {
     palette_items_counted(s).0
+}
+
+/// The project palette project commands act on (v1
+/// `renamable`): the open thread's project, or the
+/// draft's on the new-chat surface; free chat has none.
+fn renamable_project(s: &State) -> Option<usize> {
+    if s.new_chat {
+        let id = s.draft_project.as_deref()?;
+        if id == crate::daemon::FREE_CHAT_PROJECT_ID {
+            return None;
+        }
+        return s.projects.iter().position(|p| p.id == id);
+    }
+    let mut index = 0;
+    for (pi, p) in s.projects.iter().enumerate() {
+        for _ in &p.threads {
+            if index == s.selected {
+                return (p.id != crate::daemon::FREE_CHAT_PROJECT_ID).then_some(pi);
+            }
+            index += 1;
+        }
+    }
+    None
 }
 
 /// Palette rows plus the per-status thread counts the
@@ -6393,7 +6435,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         &'static Icon,
         u32,
         PaletteAction,
-    ); 25] = [
+    ); 29] = [
         (
             "Resume session",
             &[],
@@ -6493,7 +6535,17 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             0x0070_B8F3,
             PaletteAction::NewSpace,
         ),
-        // v1 `secret-add`, after the space commands and
+        // v1 `project-rename`, after the space commands;
+        // the placeholder index resolves to the renamable
+        // project in the loop (skipped when none).
+        (
+            "Rename project\u{2026}",
+            &[],
+            &PENCIL,
+            0x0070_B8F3,
+            PaletteAction::RenameProject(0),
+        ),
+        // v1 `secret-add`, after project-rename and
         // before project-add; skipped when no workspace
         // is selected (v1 selectedId/secretProjectId).
         (
@@ -6502,6 +6554,34 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             &KEY,
             0x00E8_C468,
             PaletteAction::AddSecret,
+        ),
+        // v1 `project-add` (unconditional) and
+        // `project-add-group` (v1 gates on groups
+        // support; the local add menu paints the group
+        // row unconditionally, so the palette matches
+        // the menu here).
+        (
+            "Add project\u{2026}",
+            &[],
+            &FOLDER,
+            0x00FE_C844,
+            PaletteAction::AddProject,
+        ),
+        (
+            "Add group of repositories\u{2026}",
+            &[],
+            &crate::projects::FOLDERS,
+            0x00FE_C844,
+            PaletteAction::AddGroup,
+        ),
+        // v1 `project-clone`; skipped in the loop unless
+        // the daemon answers `projects.clone.*`.
+        (
+            "Clone a repository from its address",
+            &[],
+            &FOLDER,
+            0x0070_B8F3,
+            PaletteAction::CloneProject,
         ),
         (
             "Find in thread",
@@ -6649,12 +6729,29 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         if matches!(action, PaletteAction::AddSecret) && secret_workspace(s).is_none() {
             continue;
         }
+        // v1 `project-rename` paints only with a
+        // renamable project and searches by its name;
+        // `project-clone` only on clone-supported
+        // daemons (`cloneSupported`).
+        let mut keywords = None;
+        let action = match action {
+            PaletteAction::RenameProject(_) => {
+                let Some(pi) = renamable_project(s) else {
+                    continue;
+                };
+                keywords = Some(format!("rename project name {}", s.projects[pi].name));
+                PaletteAction::RenameProject(pi)
+            }
+            PaletteAction::CloneProject if !crate::projects::clone_supported(s) => continue,
+            action => action,
+        };
         let item = PaletteItem {
             group: "Suggested",
             label: name.to_owned(),
             // v1 command keywords; rows v1 does not list
             // search by label.
-            keywords: palette_keywords(&action).unwrap_or(name).to_owned(),
+            keywords: keywords
+                .unwrap_or_else(|| palette_keywords(&action).unwrap_or(name).to_owned()),
             highlights: query.label_ranges(name),
             meta: String::new(),
             updated_at: String::new(),
@@ -9236,6 +9333,11 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
         PaletteAction::CopySurface => return Some(surface_copy_text(s)),
         PaletteAction::NewSpace => open_new_space(s),
         PaletteAction::AddSecret => open_add_secret(s),
+        PaletteAction::RenameProject(pi) => start_rename_project(s, pi),
+        // Folder panels need the handler `Tx`;
+        // `run_palette_tx` intercepts these before here.
+        PaletteAction::AddProject | PaletteAction::AddGroup => {}
+        PaletteAction::CloneProject => crate::projects::open_clone(s),
         PaletteAction::SwitchSpace(id) => {
             // v1 `switchSpace`: another space becomes
             // active (persisted), its remembered chat
@@ -9414,10 +9516,28 @@ fn run_palette_tx(s: &mut State, action: PaletteAction, tx: &mut rune::Tx) {
     // Find and rename likewise land typing in their field
     // (v1 `focusGeneration` / inline rename mount), the
     // query/title already selected whole by the action.
+    // v1 `project-add`/`project-add-group` open the
+    // system folder panel (`addRepository`/`addGroup`),
+    // which needs the `Tx`; palette closes first, as
+    // every command runs after close.
+    match action {
+        PaletteAction::AddProject => {
+            s.rest.close_palette();
+            crate::projects::pick_folders(s, tx, crate::projects::AddKind::Repository);
+            return;
+        }
+        PaletteAction::AddGroup => {
+            s.rest.close_palette();
+            crate::projects::pick_folders(s, tx, crate::projects::AddKind::Group);
+            return;
+        }
+        _ => {}
+    }
     let focus_terminal = matches!(action, PaletteAction::OpenTerminal);
     let focus_find = matches!(action, PaletteAction::FindInThread)
         || matches!(&action, PaletteAction::HistoryThread(_, Some(_)));
     let focus_rename = matches!(action, PaletteAction::RenameThread);
+    let focus_project_rename = matches!(action, PaletteAction::RenameProject(_));
     let focus_tags = matches!(action, PaletteAction::TagThread);
     if let Some(text) = run_palette(s, action) {
         let shown = text.clone();
@@ -9436,6 +9556,9 @@ fn run_palette_tx(s: &mut State, action: PaletteAction, tx: &mut rune::Tx) {
     }
     if focus_rename && s.rest.rename_thread.is_some() {
         tx.focus("thread-rename-input", false);
+    }
+    if focus_project_rename && s.rest.rename_project.is_some() {
+        tx.focus("project-rename-input", false);
     }
     if focus_tags && s.rest.tag_thread.is_some() {
         tx.focus("thread-tags-input", false);
@@ -25103,6 +25226,87 @@ mod tests {
     }
 
     #[test]
+    fn palette_project_commands_match_v1() {
+        // v1 `Palette.tsx` 4dcaca7 project rows:
+        // rename (renamable only, keywords carry the
+        // project name), add, add-group, clone
+        // (clone-supported daemons only), in that order
+        // around secret-add.
+        let mut s = State::default();
+        let labels = |s: &State| {
+            palette_items(s)
+                .iter()
+                .map(|i| i.label.clone())
+                .collect::<Vec<_>>()
+        };
+        let items = palette_items(&s);
+        let at = |label: &str| {
+            items
+                .iter()
+                .position(|i| i.label == label)
+                .unwrap_or_else(|| panic!("{label} paints"))
+        };
+        assert!(at("Rename project\u{2026}") < at("Add a secret to this workspace"));
+        assert!(at("Add a secret to this workspace") < at("Add project\u{2026}"));
+        assert!(at("Add project\u{2026}") < at("Add group of repositories\u{2026}"));
+        let rename = &items[at("Rename project\u{2026}")];
+        assert_eq!(
+            rename.keywords,
+            format!("rename project name {}", s.projects[0].name)
+        );
+        assert!(matches!(rename.action, PaletteAction::RenameProject(0)));
+        // No clone feature seeded: no clone row; with
+        // it, the row follows add-group.
+        assert!(
+            !labels(&s)
+                .iter()
+                .any(|l| l.starts_with("Clone a repository"))
+        );
+        s.features
+            .local_features
+            .push(crate::protocol::PROJECTS_CLONE_FEATURE.to_owned());
+        let items = palette_items(&s);
+        let clone_at = items
+            .iter()
+            .position(|i| i.label == "Clone a repository from its address")
+            .expect("clone row paints when supported");
+        assert_eq!(
+            items[clone_at - 1].label,
+            "Add group of repositories\u{2026}"
+        );
+        assert_eq!(
+            items[clone_at].keywords,
+            "clone git url address repository download new project"
+        );
+        // Running rename starts the inline project
+        // rename; clone opens its sheet.
+        run_palette(&mut s, PaletteAction::RenameProject(0));
+        assert_eq!(s.rest.rename_project, Some(0));
+        run_palette(&mut s, PaletteAction::CloneProject);
+        assert!(s.projects_ui.clone_sheet.is_some());
+        // New chat without a draft project: no rename
+        // row; a draft project renames that project.
+        s.new_chat = true;
+        assert!(!labels(&s).iter().any(|l| l == "Rename project\u{2026}"));
+        s.projects[1].id = "p-beta".to_owned();
+        s.draft_project = Some("p-beta".to_owned());
+        let items = palette_items(&s);
+        let rename = items
+            .iter()
+            .find(|i| i.label == "Rename project\u{2026}")
+            .expect("draft project renames");
+        assert!(matches!(rename.action, PaletteAction::RenameProject(1)));
+        // Add/add-group stay listed on the new-chat
+        // surface (v1 unconditional / groups-on).
+        assert!(labels(&s).iter().any(|l| l == "Add project\u{2026}"));
+        assert!(
+            labels(&s)
+                .iter()
+                .any(|l| l == "Add group of repositories\u{2026}")
+        );
+    }
+
+    #[test]
     fn add_secret_sheet_checks_then_saves() {
         // v1 AddSecret: palette row after New space,
         // name uppercased, target check debounced 200 ms,
@@ -25115,7 +25319,11 @@ mod tests {
             .iter()
             .position(|i| i.label == "Add a secret to this workspace")
             .expect("secret-add row paints with a selected thread");
-        assert_eq!(items[at - 1].label, "New space\u{2026}");
+        // v1 order: space commands, project-rename,
+        // secret-add, project-add (r71).
+        assert_eq!(items[at - 1].label, "Rename project\u{2026}");
+        assert_eq!(items[at - 2].label, "New space\u{2026}");
+        assert_eq!(items[at + 1].label, "Add project\u{2026}");
         // New-chat surface: no draft project, no row.
         s.new_chat = true;
         assert!(

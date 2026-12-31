@@ -293,7 +293,7 @@ fn filter_menu(s: &State, t: Tokens, dy: f32) -> El {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Repository,
     Group,
 }
@@ -303,7 +303,7 @@ enum Kind {
 /// at once (6b5042c NewProject), Group picks the parent.
 /// Cancel changes nothing; a panel that cannot show falls
 /// back to the typed-path dialog, failure named.
-fn pick_folders(s: &mut State, tx: &mut rune::Tx, kind: Kind) {
+pub(crate) fn pick_folders(s: &mut State, tx: &mut rune::Tx, kind: Kind) {
     s.projects_ui.menu = Menu::None;
     let options = rune::FileDialogOptions {
         title: match kind {
