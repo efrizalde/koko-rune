@@ -11254,7 +11254,16 @@ fn find_bar(s: &State, t: Tokens) -> El {
                 .px(8.0)
                 .radius(8.0)
                 .fill(field)
-                .border(1.0, if invalid { t.red } else { Color::TRANSPARENT })
+                // v1 field.invalid is #e02e2a in both
+                // variants, not the theme red.
+                .border(
+                    1.0,
+                    if invalid {
+                        hue(0x00E0_2E2A)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
                 .child(
                     text_input(edit, font(12.0, 400.0).mono())
                         .single_line()
@@ -11352,7 +11361,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         } else {
                             el().key("thread-find-clear")
                                 .role("button")
-                                .label("Clear find query")
+                                .label("Clear search")
                                 .size(16.0, 16.0)
                                 .radius(8.0)
                                 .center()
@@ -11493,7 +11502,10 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     } else {
                         Color::TRANSPARENT
                     })
-                    .hover(t.wash(0.045))
+                    // v1 hovers only non-active rows; the
+                    // active row keeps its fill under the
+                    // pointer.
+                    .hover(t.wash(if active { 0.035 } else { 0.045 }))
                     .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                         s.rest.select_find(i);
                         reveal_find(s, tx);
