@@ -6013,6 +6013,7 @@ struct PaletteItem {
 enum PaletteAction {
     ResumeSession,
     SplitRight,
+    ClosePane,
     GoBack,
     GoForward,
     SettleThread,
@@ -6346,6 +6347,7 @@ fn palette_keywords(action: &PaletteAction) -> Option<&'static str> {
         PaletteAction::NewChat => "new thread create",
         PaletteAction::ToggleDock => "panel dock changes terminal",
         PaletteAction::SplitRight => "split pane thread column",
+        PaletteAction::ClosePane => "close pane split group column",
         PaletteAction::GoBack => "back previous history navigate return",
         PaletteAction::GoForward => "forward next history navigate",
         PaletteAction::SettleThread | PaletteAction::ReopenThread => {
@@ -6391,7 +6393,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         &'static Icon,
         u32,
         PaletteAction,
-    ); 24] = [
+    ); 25] = [
         (
             "Resume session",
             &[],
@@ -6419,6 +6421,16 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             &SPLIT,
             0x0070_B8F3,
             PaletteAction::SplitRight,
+        ),
+        (
+            // v1 `close-pane`: paints only in a split on
+            // home outside Settings (skipped below), so
+            // the seeded scene is unchanged.
+            "Close pane",
+            &["Ctrl", "Shift", "W"],
+            &X,
+            0x0070_B8F3,
+            PaletteAction::ClosePane,
         ),
         (
             "Go back",
@@ -6589,6 +6601,13 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         } else {
             (name, keys, glyph, action)
         };
+        // v1 `close-pane` paints only in a split
+        // (`inSplit`) on home, never inside Settings.
+        if matches!(action, PaletteAction::ClosePane)
+            && (s.rest.panes.len() != 2 || s.rest.page != Page::Home || s.settings.open)
+        {
+            continue;
+        }
         // v1 `go-forward` paints only when forward
         // history can move, never inside Settings.
         if matches!(action, PaletteAction::GoForward)
@@ -9063,6 +9082,11 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
         }
         PaletteAction::SplitRight => {
             split_pane(s, SplitDir::Right);
+        }
+        PaletteAction::ClosePane => {
+            // Palette already closed above (v1 runs it
+            // after close, tabs back on screen).
+            close_pane(s);
         }
         PaletteAction::GoBack => {
             go_back(s);
@@ -24941,6 +24965,24 @@ mod tests {
         assert_eq!(items[5].label, "Go forward");
         assert_eq!(items[5].keys, ["Alt", "\u{2192}"]);
         state.rest.nav_forward.clear();
+        // No Close pane row single-pane (v1 `inSplit`
+        // gate); in a split it follows Split right with
+        // its caps, and running it closes the split.
+        assert!(
+            palette_items(&state)
+                .iter()
+                .all(|i| i.label != "Close pane")
+        );
+        run_palette(&mut state, PaletteAction::SplitRight);
+        assert_eq!(state.rest.panes.len(), 2);
+        state.rest.open_palette();
+        let items = palette_items(&state);
+        assert_eq!(items[4].label, "Close pane");
+        assert_eq!(items[4].keys, ["Ctrl", "Shift", "W"]);
+        run_palette(&mut state, PaletteAction::ClosePane);
+        assert!(state.rest.panes.is_empty());
+        assert!(state.rest.closed_pane.is_some());
+        state.rest.open_palette();
         // v1 command keywords match: "dock" finds Toggle
         // right sidebar, "clipboard" finds Copy surface.
         state.rest.palette_query = TextEdit::new("dock");
