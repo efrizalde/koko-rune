@@ -3455,8 +3455,9 @@ fn viewing_thread(s: &State, thread_id: &str) -> bool {
         && s.rest.page == rest::Page::Home
         && !s.settings.open
         && !s.settings.schedules_open
-        && known_thread(s, thread_id)
-            .is_some_and(|(i, _, _)| i == s.selected || s.rest.panes.contains(&i))
+        && ((!thread_id.is_empty() && current_thread_id(s) == thread_id)
+            || known_thread(s, thread_id)
+                .is_some_and(|(i, _, _)| i == s.selected || s.rest.panes.contains(&i)))
 }
 
 /// Reader is looking at the terminal pane (v1
@@ -3548,7 +3549,14 @@ fn open_terminal_by_id(s: &mut State, terminal_id: &str) {
 /// only while unfocused, in-app toast unless the thread is
 /// already on screen, nothing while viewing it focused.
 fn deliver_agent(s: &mut State, delivery: agent_toasts::Delivery) {
-    let Some((_, title, _)) = known_thread(s, &delivery.thread_id) else {
+    // A delegated child's notice is titled by its root
+    // thread (v1 `rootOf`); its own id keys the toast,
+    // OS group and open action.
+    let title_id = delivery
+        .root_thread_id
+        .as_deref()
+        .unwrap_or(&delivery.thread_id);
+    let Some((_, title, _)) = known_thread(s, title_id) else {
         return;
     };
     let enabled = s.settings.doc.is_none() || s.settings.notifications;
@@ -3558,7 +3566,11 @@ fn deliver_agent(s: &mut State, delivery: agent_toasts::Delivery) {
     }) {
         return;
     }
-    let viewing = viewing_thread(s, &delivery.thread_id);
+    let viewing = viewing_thread(s, &delivery.thread_id)
+        || delivery
+            .root_thread_id
+            .as_deref()
+            .is_some_and(|root| viewing_thread(s, root));
     if viewing && s.window_focused {
         return;
     }
@@ -3584,12 +3596,81 @@ fn deliver_agent(s: &mut State, delivery: agent_toasts::Delivery) {
 }
 
 /// Open a thread by daemon id (toast action / OS click).
+/// A delegated child is in no sidebar list; it opens as
+/// an ordinary conversation by id (v1 `openThread` on
+/// the child), like a Pal desk row.
 pub(crate) fn open_thread_by_id(s: &mut State, thread_id: &str) {
     if let Some((idx, _, _)) = known_thread(s, thread_id) {
         s.select_thread(idx);
         if s.toasts.viewed(thread_id) {
             notify::dismiss_group(thread_id);
         }
+        return;
+    }
+    if !s.toast_children.contains_key(thread_id) {
+        return;
+    }
+    // Stash the leaving draft under its own key, never
+    // the selected row's (the child is not that row).
+    let held = !s.secret_queue.is_empty();
+    if held {
+        s.secret_queue.clear();
+        s.secret_form = None;
+    }
+    let leaving = current_thread_id(s);
+    let text = std::mem::take(&mut s.draft.text);
+    let text = if held { String::new() } else { text };
+    if s.new_chat {
+        s.free_draft = text;
+        stash_draft_attachments(s, drafts::FREE_KEY);
+    } else if let Some(pal) = s
+        .pals_ui
+        .pals
+        .iter_mut()
+        .find(|pal| pal.owns_thread(&leaving))
+    {
+        pal.draft = text;
+        stash_draft_attachments(s, &drafts::thread_key(&leaving));
+    } else if s.thread_at(s.selected).is_some_and(|th| th.id == leaving) {
+        if let Some(th) = s.thread_at_mut(s.selected) {
+            th.draft = text;
+        }
+        stash_draft_attachments(s, &drafts::thread_key(&leaving));
+    } else if !leaving.is_empty() {
+        let attachments = stored_attachments(s);
+        let edit = drafts::queued_edit_for(&s.stored_drafts, &drafts::thread_key(&leaving));
+        drafts::keep(
+            &mut s.stored_drafts,
+            &drafts::thread_key(&leaving),
+            &text,
+            &attachments,
+            edit.as_ref(),
+        );
+        stash_draft_attachments(s, &drafts::thread_key(&leaving));
+    }
+    let key = drafts::thread_key(thread_id);
+    s.draft = TextEdit::new(
+        drafts::text_for(&s.stored_drafts, &key)
+            .unwrap_or_default()
+            .to_owned(),
+    );
+    load_draft_attachments(s, &key);
+    s.secret_seen_draft = s.draft.text.clone();
+    s.record_nav();
+    s.rest.page = rest::Page::Home;
+    s.settings.open = false;
+    s.settings.schedules_open = false;
+    s.new_chat = false;
+    s.pals_ui.close_group();
+    s.pals_ui.selected_pal = None;
+    s.pals_ui.actions_open = false;
+    if thread_id != s.open_thread {
+        s.open_thread = thread_id.to_owned();
+        s.pending_open = Some(thread_id.to_owned());
+        s.transcript.clear();
+    }
+    if s.toasts.viewed(thread_id) {
+        notify::dismiss_group(thread_id);
     }
 }
 
@@ -5880,6 +5961,10 @@ struct State {
     term_notice_seq: u64,
     /// Agent event toasts (src/agent_toasts.rs).
     toasts: agent_toasts::Toasts,
+    /// Child threads by id from `threads.list` (v1 nav
+    /// `children`): a delegated child's approval/question
+    /// announces on its root (agent_toasts::root_of).
+    toast_children: agent_toasts::Children,
     /// Pals sidebar shell (src/pals_ui.rs, v1 6b5042c);
     /// paints nothing until the daemon feed says supported.
     pals_ui: pals_ui::PalsUi,
@@ -6034,6 +6119,7 @@ impl Default for State {
             reduced_motion: false,
             term_notice_seq: 0,
             toasts: agent_toasts::Toasts::default(),
+            toast_children: agent_toasts::Children::default(),
             pals_ui: pals_ui::PalsUi::default(),
             pals_settings: None,
             pals_detail: Box::default(),
@@ -6230,6 +6316,7 @@ impl State {
             return;
         }
         if idx == self.selected
+            && !self.toast_children.contains_key(&self.open_thread)
             && current_pal(self).is_none()
             && self.pals_ui.open_group.is_none()
             && !self.new_chat
@@ -6288,8 +6375,9 @@ impl State {
                 .unwrap_or_default();
             load_draft_attachments(self, &arriving);
             self.secret_seen_draft = self.draft.text.clone();
-        } else if idx != self.selected {
+        } else if idx != self.selected || self.toast_children.contains_key(&self.open_thread) {
             let leaving = self.selected;
+            let leaving_id = current_thread_id(self);
             // A held key is never saved as a draft
             // (v1): leaving drops the queue and the
             // text with it, arriving text is not
@@ -6300,15 +6388,30 @@ impl State {
                 self.secret_form = None;
             }
             let text = std::mem::take(&mut self.draft.text);
-            if let Some(th) = self.thread_at_mut(leaving) {
-                th.draft = if held { String::new() } else { text };
+            let text = if held { String::new() } else { text };
+            if self
+                .thread_at(leaving)
+                .is_some_and(|th| th.id == leaving_id)
+            {
+                if let Some(th) = self.thread_at_mut(leaving) {
+                    th.draft = text;
+                }
+            } else if !leaving_id.is_empty() {
+                // Leaving an open child: its draft keys on
+                // itself, not the selected row.
+                let attachments = stored_attachments(self);
+                let key = drafts::thread_key(&leaving_id);
+                let edit = drafts::queued_edit_for(&self.stored_drafts, &key);
+                drafts::keep(
+                    &mut self.stored_drafts,
+                    &key,
+                    &text,
+                    &attachments,
+                    edit.as_ref(),
+                );
             }
             if !attachments_stashed {
-                let leaving_key = self
-                    .thread_at(leaving)
-                    .map(|th| drafts::thread_key(&th.id))
-                    .unwrap_or_default();
-                stash_draft_attachments(self, &leaving_key);
+                stash_draft_attachments(self, &drafts::thread_key(&leaving_id));
             }
             if let Some(th) = self.thread_at_mut(idx) {
                 self.draft = TextEdit::new(std::mem::take(&mut th.draft));
@@ -7355,10 +7458,35 @@ impl State {
                     attention::add_reminder(&mut self.projects_ui.mentions, reminder);
                 }
                 let known = known_thread(self, &thread_id);
-                let agent = known
+                // A delegated child's approval/question
+                // announces on its root thread under the
+                // child's name (v1 `rootOf`); every other
+                // child event stays silent.
+                let delegated = if known.is_none()
+                    && matches!(
+                        event.get("kind").and_then(serde_json::Value::as_str),
+                        Some("approval_requested" | "user_input_requested")
+                    ) {
+                    agent_toasts::root_of(
+                        &self.toast_children,
+                        &|id| known_thread(self, id).is_some(),
+                        &thread_id,
+                    )
+                } else {
+                    None
+                };
+                let root = delegated
                     .as_ref()
-                    .map_or_else(|| "The agent".into(), |(_, _, kind)| toast_agent(kind));
-                let kind = known.as_ref().map_or("", |(_, _, kind)| kind.as_str());
+                    .and_then(|(root_id, _)| known_thread(self, root_id));
+                let agent = match (&delegated, &known) {
+                    (Some((_, name)), _) => name.clone(),
+                    (None, Some((_, _, kind))) => toast_agent(kind),
+                    (None, None) => "The agent".into(),
+                };
+                let kind = known
+                    .as_ref()
+                    .or(root.as_ref())
+                    .map_or("", |(_, _, kind)| kind.as_str());
                 if let Some(raw) = agent_toasts::parse(&event, &agent, kind) {
                     let resolved = matches!(raw, agent_toasts::Raw::Resolved { .. });
                     let enabled = self.settings.doc.is_none() || self.settings.notifications;
@@ -7371,13 +7499,18 @@ impl State {
                         }
                         _ => true,
                     };
-                    let deliveries = self.toasts.apply(
+                    let mut deliveries = self.toasts.apply(
                         raw,
                         agent_toasts::Gate {
-                            known: known.is_some(),
+                            known: known.is_some() || delegated.is_some(),
                             allowed,
                         },
                     );
+                    if let Some((root_id, _)) = &delegated {
+                        for delivery in &mut deliveries {
+                            delivery.root_thread_id = Some(root_id.clone());
+                        }
+                    }
                     if resolved {
                         notify::dismiss_group(&thread_id);
                     }
@@ -7673,6 +7806,25 @@ impl State {
                 next_turn_label: t.next_turn_label.clone(),
             }
         };
+        // Child rows feed the toast children map (v1
+        // nav `children`) before the lists hide them; an
+        // incomplete list proves no absence, so unnamed
+        // children survive it.
+        if lists.complete {
+            self.toast_children.clear();
+        }
+        for t in &lists.threads {
+            if t.parent_thread_id.is_some() {
+                self.toast_children.insert(
+                    t.id.clone(),
+                    agent_toasts::Child {
+                        title: t.title.clone(),
+                        parent_thread_id: t.parent_thread_id.clone(),
+                        delegation: t.delegation,
+                    },
+                );
+            }
+        }
         // Pal-owned threads stay out of the ordinary
         // lists (v1 `palThreadIds`); their live state
         // feeds the Pal marks instead.
@@ -7936,6 +8088,11 @@ impl State {
         // An open Pal conversation is not in the lists;
         // a refresh never yanks it to the selection.
         if !self.new_chat && self.pals_ui.pal_for_thread(&self.open_thread).is_some() {
+            return;
+        }
+        // An open delegated child (toast open) is in no
+        // list either; a refresh must not yank it away.
+        if !self.new_chat && self.toast_children.contains_key(&self.open_thread) {
             return;
         }
         // An open desk child is in no list either.
@@ -22299,14 +22456,30 @@ pub(crate) fn enter_new_chat(s: &mut State) {
     }
     let text = std::mem::take(&mut s.draft.text);
     let text = if held { String::new() } else { text };
+    let leaving_id = current_thread_id(s);
     if let Some(pal_id) = current_pal(s).map(|pal| pal.id.clone()) {
         if let Some(pal) = s.pals_ui.pals.iter_mut().find(|pal| pal.id == pal_id) {
             pal.draft = text;
         }
-    } else if let Some(th) = s.thread_at_mut(s.selected) {
-        th.draft = text;
+    } else if s
+        .thread_at(s.selected)
+        .is_some_and(|th| th.id == leaving_id)
+    {
+        if let Some(th) = s.thread_at_mut(s.selected) {
+            th.draft = text;
+        }
+    } else if !leaving_id.is_empty() {
+        let attachments = stored_attachments(s);
+        let key = drafts::thread_key(&leaving_id);
+        let edit = drafts::queued_edit_for(&s.stored_drafts, &key);
+        drafts::keep(
+            &mut s.stored_drafts,
+            &key,
+            &text,
+            &attachments,
+            edit.as_ref(),
+        );
     }
-    let leaving_id = current_thread_id(s);
     if !leaving_id.is_empty() {
         stash_draft_attachments(s, &drafts::thread_key(&leaving_id));
     } else {
@@ -22343,6 +22516,19 @@ pub(crate) fn leave_new_chat(s: &mut State) {
     load_draft_attachments(s, &arriving);
     s.secret_seen_draft = s.draft.text.clone();
     s.new_chat = false;
+    // Returning from new chat lands on the selected
+    // thread, not a child opened before it.
+    if s.toast_children.contains_key(&s.open_thread) {
+        let id = s
+            .thread_at(s.selected)
+            .map(|th| th.id.clone())
+            .unwrap_or_default();
+        if id != s.open_thread {
+            s.open_thread = id.clone();
+            s.pending_open = (!id.is_empty()).then_some(id);
+            s.transcript.clear();
+        }
+    }
 }
 
 /// Live chips in stored form (stash shape): a
@@ -22469,19 +22655,18 @@ fn sync_stored_drafts(s: &mut State) {
     } else {
         s.features.queued_editing.clone()
     };
-    let live_key = (!s.new_chat && pal_open.is_none())
-        .then(|| s.thread_at(s.selected).map(|th| drafts::thread_key(&th.id)))
-        .flatten();
+    let current_id = current_thread_id(s);
+    let live_key = (!s.new_chat && pal_open.is_none() && !current_id.is_empty())
+        .then(|| drafts::thread_key(&current_id));
     let mut visited: Vec<(String, String)> = Vec::new();
-    for (index, th) in s
+    for th in s
         .projects
         .iter()
         .flat_map(|p| p.threads.iter())
         .chain(s.recents.iter())
-        .enumerate()
     {
         if !th.id.is_empty() {
-            let live = index == s.selected && !s.new_chat && pal_open.is_none();
+            let live = th.id == current_id && !s.new_chat && pal_open.is_none();
             let text = if live {
                 s.draft.text.clone()
             } else {
@@ -22508,6 +22693,20 @@ fn sync_stored_drafts(s: &mut State) {
             &mut s.stored_drafts,
             &key,
             &text,
+            &attachments,
+            edit.as_ref(),
+        );
+    }
+    // An open delegated child's draft keys on itself;
+    // it is in no list row above.
+    if !s.new_chat && pal_open.is_none() && s.toast_children.contains_key(&current_id) {
+        let key = drafts::thread_key(&current_id);
+        let attachments = stored_attachments(s);
+        let edit = drafts::queued_edit_for(&s.stored_drafts, &key);
+        drafts::keep(
+            &mut s.stored_drafts,
+            &key,
+            &s.draft.text.clone(),
             &attachments,
             edit.as_ref(),
         );
@@ -29744,6 +29943,44 @@ mod tests {
         // Unknown/child thread never announces.
         s.apply(event("turn_failed", "t-child", 5));
         assert_eq!(s.toasts.visible.len(), 1);
+        // A delegated child's approval announces on its
+        // root thread (title from the root, toast keyed
+        // on the child); its failure/done stay silent,
+        // and a native subagent's approval does too.
+        let root_title = s.thread_at(1).unwrap().title.clone();
+        for (id, delegation) in [("t-delegated", true), ("t-subagent", false)] {
+            s.toast_children.insert(
+                id.into(),
+                agent_toasts::Child {
+                    title: "Parser audit".into(),
+                    parent_thread_id: Some("t-other".into()),
+                    delegation,
+                },
+            );
+        }
+        s.apply(event("turn_failed", "t-delegated", 6));
+        s.apply(event("approval_requested", "t-subagent", 7));
+        assert_eq!(s.toasts.visible.len(), 1);
+        s.apply(event("approval_requested", "t-delegated", 8));
+        assert_eq!(s.toasts.visible.len(), 2);
+        let toast = s.toasts.visible.last().unwrap();
+        assert_eq!(toast.thread_id, "t-delegated");
+        assert_eq!(toast.title, root_title);
+        assert_eq!(toast.body, "Needs approval: Run tests");
+        // A question speaks under the child's own name.
+        s.apply(event("user_input_requested", "t-delegated", 9));
+        assert_eq!(s.toasts.visible.len(), 3);
+        assert_eq!(
+            s.toasts.visible.last().unwrap().body,
+            "Parser audit is waiting for your answer: Run tests"
+        );
+        // Toast open lands on the child and clears it.
+        open_thread_by_id(&mut s, "t-delegated");
+        assert_eq!(s.open_thread, "t-delegated");
+        assert_eq!(s.toasts.visible.len(), 1);
+        // Selecting the root row again leaves the child.
+        s.select_thread(1);
+        assert_eq!(current_thread_id(&s), "t-other");
     }
 
     #[test]
