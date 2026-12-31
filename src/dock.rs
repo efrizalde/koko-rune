@@ -53,7 +53,7 @@ use crate::spoken::{
     BranchSearch, NotesPane, NotesPaneGroup, announcer, branch_spoken, notes_pane_spoken,
     notes_pane_spoken_key, notes_pane_spoken_sections,
 };
-use crate::{ALERT, CHECK, SPINNER, State, Tokens, font, glyph, hue, label};
+use crate::{ALERT, ARCHIVE, CHECK, SPINNER, State, Tokens, font, glyph, hue, label};
 
 /// Dock width at the 1280x820 parity size (v1 default 538,
 /// geometry clamp in `dockGeometry`).
@@ -7071,7 +7071,9 @@ fn error_line(key: &str, action: &str, message: &str, retry: Retry, t: Tokens) -
 
 /// Centred empty state (v1 `DockEmpty`).
 fn dock_empty(key: &str, glyph: &'static Icon, title: &str, body: &str, t: Tokens) -> El {
-    col()
+    // v1 `DockEmpty` body is optional: an empty body paints
+    // no label (and no gap under the title).
+    let mut empty = col()
         .key(key.to_owned())
         .grow(1.0)
         .w_full()
@@ -7080,8 +7082,11 @@ fn dock_empty(key: &str, glyph: &'static Icon, title: &str, body: &str, t: Token
         .gap(8.0)
         .px(32.0)
         .child(icon(glyph, 20.0).color(t.dim(0.5)))
-        .child(label(title, 13.0, 500.0, t.text))
-        .child(label(body, 12.0, 400.0, t.dim(0.65)).wrap().center())
+        .child(label(title, 13.0, 500.0, t.text));
+    if !body.is_empty() {
+        empty = empty.child(label(body, 12.0, 400.0, t.dim(0.65)).wrap().center());
+    }
+    empty
 }
 
 // --- tab strip -------------------------------------------------
@@ -12949,7 +12954,8 @@ fn file_goto_bar(goto: &FileGoto, t: Tokens) -> El {
 /// 4dcaca7): summary header that wraps, entry rows with
 /// middle-truncated names and size/locked meta, nothing
 /// unpacked or opened. v1's hover tooltip with the full
-/// breakable path has no Rune substrate yet; the middle
+/// breakable path has no Rune substrate yet (the row's
+/// accessible label carries the full name); the middle
 /// truncation keeps the file name and extension visible.
 fn archive_listing_view(dock: &Dock, listing: &ArchiveListing, size: u64, t: Tokens) -> El {
     // Characters that fit beside the size at 12px, so a long
@@ -12976,6 +12982,11 @@ fn archive_listing_view(dock: &Dock, listing: &ArchiveListing, size: u64, t: Tok
         let meta = archive_entry_meta(entry);
         let mut row_ = row()
             .key(format!("dock-archive-entry-{index}"))
+            // Full name as the accessible label: the painted
+            // name middle-truncates, so a reader must not
+            // inherit the cut (v1 `Tip` carries the full
+            // breakable path; the visual hover is still owed).
+            .label(shown_name.to_owned())
             .items_center()
             .min_h(24.0)
             .px(12.0)
@@ -12996,16 +13007,16 @@ fn archive_listing_view(dock: &Dock, listing: &ArchiveListing, size: u64, t: Tok
         rows = rows.child(row_);
     }
     if listing.entries.is_empty() {
-        // v1 DockEmpty with the archive glyph; Rune's binary
-        // pane paints no glyph yet, title only.
-        rows = rows.child(
-            col()
-                .key("dock-archive-empty")
-                .center()
-                .px(20.0)
-                .pt(24.0)
-                .child(label("This archive is empty", 13.0, 500.0, t.text)),
-        );
+        // v1 `DockEmpty` with the archive glyph (`N.archive`,
+        // archive-02), title only; the document glyph stays
+        // for a file Koko could not list (binary note below).
+        rows = rows.child(dock_empty(
+            "dock-archive-empty",
+            &ARCHIVE,
+            "This archive is empty",
+            "",
+            t,
+        ));
     }
     col()
         .key("dock-archive-listing")
@@ -13400,16 +13411,9 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                 }
                 _ => {
                     let (title, body) = binary_file_note(&dock.file_path, data.size);
-                    pane.child(
-                        col()
-                            .key("dock-file-binary")
-                            .grow(1.0)
-                            .center()
-                            .px(20.0)
-                            .gap(8.0)
-                            .child(label(&title, 13.0, 500.0, t.text))
-                            .child(label(&body, 12.0, 400.0, t.dim(0.62)).wrap()),
-                    )
+                    // v1 `DockEmpty` with the document glyph
+                    // (`N.file`), centred title + body.
+                    pane.child(dock_empty("dock-file-binary", &DIFF, &title, &body, t))
                 }
             }
         }
