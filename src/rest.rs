@@ -279,6 +279,11 @@ pub(crate) static CHECK_CIRCLE: Icon = glyph(
     "settle",
     r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="m8.5 12.5 2.5 2.5 4.5-5.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
+static NEVER_SETTLE: Icon = glyph(
+    "never-settle",
+    // v1 `refresh-cw-off`: circular arrow, slashed.
+    r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="m4 4 16 16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
+);
 static MAIL: Icon = glyph(
     "mark-unread",
     r#"<rect x="3" y="5.5" width="18" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="m4 7 8 6 8-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -1771,6 +1776,17 @@ pub enum PaletteCall {
         /// New pinned state, already painted.
         pinned: bool,
         /// Pinned state before the toggle.
+        previous: bool,
+    },
+    /// `threads.update {thread_id, keep_out_of_older}`
+    /// (v1 menu Never auto-settle); painted
+    /// optimistically, refusal restores `previous`.
+    KeepOutOfOlder {
+        /// Thread being toggled.
+        thread_id: String,
+        /// New state, already painted.
+        keep: bool,
+        /// State before the toggle.
         previous: bool,
     },
     /// `threads.update {thread_id, move_out_of_older:
@@ -20200,6 +20216,9 @@ struct SidebarMenuRow {
     /// v1 `MenuLabel`: a quiet note row, no glyph,
     /// never picks.
     note: bool,
+    /// v1 checked `MenuItem` (Never auto-settle):
+    /// trailing tick + selected a11y state.
+    checked: bool,
 }
 
 fn menu_row(key: &'static str, label: &str, glyph: &'static Icon) -> SidebarMenuRow {
@@ -20212,6 +20231,7 @@ fn menu_row(key: &'static str, label: &str, glyph: &'static Icon) -> SidebarMenu
         separator_before: false,
         shortcut: "",
         note: false,
+        checked: false,
     }
 }
 
@@ -20241,11 +20261,12 @@ fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
                 },
             ];
             // v1 settleAction: settled rows reopen, idle
-            // rows settle; running/waiting rows carry no
+            // rows settle; running/waiting rows and the
+            // coordinator (model.ts `settleOf`) carry no
             // settle row at all.
-            if th.settled {
+            if !th.coordinator() && th.settled {
                 rows.push(menu_row("thread-menu-settlement", "Reopen thread", &UNDO));
-            } else if !matches!(th.status, Status::Running | Status::Pending) {
+            } else if !th.coordinator() && !matches!(th.status, Status::Running | Status::Pending) {
                 rows.push(menu_row(
                     "thread-menu-settlement",
                     "Settle thread",
@@ -20301,6 +20322,19 @@ fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
                 separator_before: true,
                 ..menu_row("thread-menu-mark-unread", "Mark unread", &MAIL)
             });
+            // v1 checked Never auto-settle, after Mark
+            // unread; the coordinator never carries it
+            // (rows.tsx `!thread.coordinator_project_id`).
+            if !th.coordinator() {
+                rows.push(SidebarMenuRow {
+                    checked: th.keep_out_of_older,
+                    ..menu_row(
+                        "thread-menu-keep-out-of-older",
+                        "Never auto-settle",
+                        &NEVER_SETTLE,
+                    )
+                });
+            }
             if !th.id.is_empty() {
                 rows.push(menu_row(
                     "thread-menu-copy-reference",
@@ -20571,6 +20605,50 @@ pub(crate) fn toggle_pin_at(s: &mut State, idx: usize) {
     }
 }
 
+/// Toggle Never auto-settle on a specific row (v1
+/// `updateThread {keep_out_of_older}`): optimistic,
+/// live call queued (coalesced), refusal restores the
+/// prior state in main's Palette fold. The menu never
+/// offers it on the coordinator; guard anyway.
+fn toggle_keep_out_of_older_at(s: &mut State, idx: usize) {
+    let Some(th) = s.thread_at(idx) else { return };
+    if th.coordinator() {
+        return;
+    }
+    let (id, previous) = (th.id.clone(), th.keep_out_of_older);
+    let keep = !previous;
+    if s.client.is_some() && id.is_empty() {
+        s.rest.notice =
+            Some("Never auto-settle failed: this thread is not on the daemon.".to_owned());
+        return;
+    }
+    if let Some(th) = s.thread_at_mut(idx) {
+        th.keep_out_of_older = keep;
+    }
+    if s.client.is_some() {
+        let queued = s
+            .rest
+            .palette_outbox
+            .iter_mut()
+            .find_map(|call| match call {
+                PaletteCall::KeepOutOfOlder {
+                    thread_id: queued,
+                    keep: queued_keep,
+                    ..
+                } if *queued == id => Some(queued_keep),
+                _ => None,
+            });
+        match queued {
+            Some(queued_keep) => *queued_keep = keep,
+            None => s.rest.palette_outbox.push(PaletteCall::KeepOutOfOlder {
+                thread_id: id,
+                keep,
+                previous,
+            }),
+        }
+    }
+}
+
 /// Mark a specific row unread (v1 `markThreadUnread`):
 /// lifts any attention dismissal, un-settles.
 fn mark_unread_at(s: &mut State, idx: usize) {
@@ -20770,6 +20848,7 @@ fn pick_sidebar_menu(s: &mut State, tx: &mut rune::Tx, at: usize) {
                 "thread-menu-snooze-indefinitely" => snooze_preset_at(s, idx, 5),
                 "thread-menu-snooze-custom" => open_snooze_dialog(s, idx),
                 "thread-menu-mark-unread" => mark_unread_at(s, idx),
+                "thread-menu-keep-out-of-older" => toggle_keep_out_of_older_at(s, idx),
                 "thread-menu-copy-reference" => copy_reference_at(s, idx),
                 "thread-menu-export" => {
                     if let Some(th) = s.thread_at(idx) {
@@ -20926,6 +21005,11 @@ fn sidebar_menu_view(s: &State, t: Tokens) -> Option<El> {
             );
         if !row.shortcut.is_empty() {
             item = item.child(label(row.shortcut, 12.0, 500.0, t.dim(0.55)));
+        }
+        if row.checked {
+            item = item
+                .a11y_selected(true)
+                .child(label("✓", 13.0, 600.0, t.dim(0.65)));
         }
         if row.enabled {
             item = item
@@ -25385,7 +25469,15 @@ mod tests {
             ]
         );
         assert!(labels[9].starts_with("Next week \u{b7} "), "{}", labels[9]);
-        assert_eq!(labels[11..], ["Custom\u{2026}", "Mark unread", "Archive"]);
+        assert_eq!(
+            labels[11..],
+            [
+                "Custom\u{2026}",
+                "Mark unread",
+                "Never auto-settle",
+                "Archive"
+            ]
+        );
         pick_sidebar_menu(&mut s, &mut tx, 3);
         assert!(s.thread_at(1).is_some_and(|th| th.pinned), "pin lands");
         assert_eq!(s.selected, 2, "selection untouched");
@@ -25416,6 +25508,39 @@ mod tests {
             sidebar_menu_rows(&s)
                 .iter()
                 .any(|row| row.label == "Mark unread" && !row.enabled)
+        );
+        // Never auto-settle toggles the checked row
+        // (v1 keep_out_of_older); seeded, no call queued.
+        let at = sidebar_menu_rows(&s)
+            .iter()
+            .position(|row| row.label == "Never auto-settle")
+            .expect("never auto-settle row");
+        assert!(!sidebar_menu_rows(&s)[at].checked);
+        pick_sidebar_menu(&mut s, &mut tx, at);
+        assert!(s.thread_at(1).is_some_and(|th| th.keep_out_of_older));
+        open_thread_menu(&mut s, 1, 40.0, 40.0);
+        assert!(
+            sidebar_menu_rows(&s)
+                .iter()
+                .any(|row| row.label == "Never auto-settle" && row.checked)
+        );
+        // Coordinator menu exclusions (v1 settleOf +
+        // rows.tsx): no settle/reopen, no Never
+        // auto-settle, even settled on the wire.
+        if let Some(th) = s.thread_at_mut(1) {
+            th.coordinator_project_id = Some("p-alpha".to_owned());
+            th.settled = true;
+        }
+        open_thread_menu(&mut s, 1, 40.0, 40.0);
+        let labels: Vec<String> = sidebar_menu_rows(&s)
+            .iter()
+            .map(|row| row.label.clone())
+            .collect();
+        assert!(
+            !labels.iter().any(|label| label == "Never auto-settle"
+                || label == "Settle thread"
+                || label == "Reopen thread"),
+            "coordinator exclusions: {labels:?}"
         );
         // Archive is direct from the menu (v1): the
         // seeded row drops, no confirm dialog.

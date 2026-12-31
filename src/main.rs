@@ -923,6 +923,10 @@ struct Thread {
     /// as "Coordinator" (v1 sidebar/model.ts,
     /// rows.tsx). `None` for plain/seed rows.
     coordinator_project_id: Option<String>,
+    /// Never auto-settle (wire `keep_out_of_older`);
+    /// the thread menu's checked row (v1 rows.tsx).
+    /// False for seed rows.
+    keep_out_of_older: bool,
 }
 
 impl Thread {
@@ -1034,6 +1038,7 @@ impl From<&SeedThread> for Thread {
             recap: None,
             next_turn_label: None,
             coordinator_project_id: None,
+            keep_out_of_older: false,
         }
     }
 }
@@ -7176,6 +7181,17 @@ impl State {
                     th.pinned = *previous;
                 }
                 if result.is_err()
+                    && let rest::PaletteCall::KeepOutOfOlder {
+                        thread_id,
+                        previous,
+                        ..
+                    } = &*call
+                    && let Some(idx) = rest::flat_thread_index(self, thread_id)
+                    && let Some(th) = self.thread_at_mut(idx)
+                {
+                    th.keep_out_of_older = *previous;
+                }
+                if result.is_err()
                     && let rest::PaletteCall::RenameProject {
                         project_id,
                         previous,
@@ -7847,6 +7863,7 @@ impl State {
                 recap: t.recap.clone(),
                 next_turn_label: t.next_turn_label.clone(),
                 coordinator_project_id: t.coordinator_project_id.clone(),
+                keep_out_of_older: t.keep_out_of_older,
             }
         };
         // Child rows feed the toast children map (v1
@@ -24799,6 +24816,7 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             recap: None,
             next_turn_label: None,
             coordinator_project_id: None,
+            keep_out_of_older: false,
         })
         .collect();
 }
@@ -29346,6 +29364,7 @@ mod tests {
                     recap: None,
                     next_turn_label: None,
                     coordinator_project_id: None,
+                    keep_out_of_older: false,
                 },
                 daemon::ThreadRow {
                     id: "t2".to_owned(),
@@ -29387,6 +29406,7 @@ mod tests {
                     recap: None,
                     next_turn_label: None,
                     coordinator_project_id: None,
+                    keep_out_of_older: false,
                 },
                 daemon::ThreadRow {
                     id: "t3".to_owned(),
@@ -29428,6 +29448,7 @@ mod tests {
                     recap: None,
                     next_turn_label: None,
                     coordinator_project_id: None,
+                    keep_out_of_older: false,
                 },
             ],
             archived_projects: vec!["p1".to_owned()],
@@ -29592,6 +29613,7 @@ mod tests {
             recap: None,
             next_turn_label: None,
             coordinator_project_id: None,
+            keep_out_of_older: false,
         };
         s.apply(lists(true, vec![row("t1"), row("t2")]));
         s.projects[0].threads[1].draft = "keep me".to_owned();
@@ -29651,6 +29673,7 @@ mod tests {
             recap: None,
             next_turn_label: None,
             coordinator_project_id: coordinator.then(|| "p1".to_owned()),
+            keep_out_of_older: false,
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: vec![daemon::ProjectRow {
@@ -29751,6 +29774,7 @@ mod tests {
             recap: None,
             next_turn_label: None,
             coordinator_project_id: None,
+            keep_out_of_older: false,
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: vec![project("p-local", "root-1")],
@@ -29879,6 +29903,7 @@ mod tests {
             recap: None,
             next_turn_label: None,
             coordinator_project_id: None,
+            keep_out_of_older: false,
         };
         let child = |id: &str, running: bool| {
             let mut row = thread(id, "p-there");
@@ -30045,6 +30070,7 @@ mod tests {
             recap: None,
             next_turn_label: None,
             coordinator_project_id: None,
+            keep_out_of_older: false,
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: Vec::new(),

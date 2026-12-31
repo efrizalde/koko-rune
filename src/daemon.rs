@@ -373,6 +373,11 @@ pub struct ThreadRow {
     /// (sidebar/model.ts `buildRows`). Absent on plain
     /// threads and older daemons.
     pub coordinator_project_id: Option<String>,
+    /// Never auto-settle (wire `keep_out_of_older`);
+    /// the thread menu's checked row reads it (v1
+    /// rows.tsx `ThreadRowContextMenu`). Absent on
+    /// older daemons.
+    pub keep_out_of_older: bool,
 }
 
 /// Manually chosen next-turn target (wire
@@ -1992,6 +1997,12 @@ fn palette_call_rpc(call: &PaletteCall) -> (&'static str, Value) {
             "threads.update",
             json!({ "thread_id": thread_id, "pinned": pinned }),
         ),
+        PaletteCall::KeepOutOfOlder {
+            thread_id, keep, ..
+        } => (
+            "threads.update",
+            json!({ "thread_id": thread_id, "keep_out_of_older": keep }),
+        ),
         PaletteCall::Reopen { thread_id } => (
             "threads.update",
             json!({ "thread_id": thread_id, "move_out_of_older": true }),
@@ -2154,6 +2165,7 @@ fn parse_palette_result(call: &PaletteCall, value: &Value) -> Result<PaletteOutc
         | PaletteCall::Rename { .. }
         | PaletteCall::Tags { .. }
         | PaletteCall::Pin { .. }
+        | PaletteCall::KeepOutOfOlder { .. }
         | PaletteCall::Reopen { .. }
         | PaletteCall::RenameProject { .. }
         | PaletteCall::RemoveProject { .. } => Ok(PaletteOutcome::default()),
@@ -2437,6 +2449,10 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         let coord = str_field(row, "coordinator_project_id").trim();
                         (!coord.is_empty()).then(|| coord.to_owned())
                     },
+                    keep_out_of_older: row
+                        .get("keep_out_of_older")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                     tags: normalize_tags(
                         row.get("tags")
                             .and_then(Value::as_array)
@@ -7301,6 +7317,7 @@ mod tests {
             &json!({
                 "threads": [
                     {"id": "t1", "project_id": "p1", "title": "Pin me", "pinned": true,
+                     "keep_out_of_older": true,
                      "worktree": {"path": "/wt/t1", "branch": "koko/t1"},
                      "updated_at": "2026-11-02T09:00:00Z"},
                     {"id": "t2", "project_id": "p1", "title": "Broke", "status": "failed",
@@ -7336,6 +7353,9 @@ mod tests {
             Some("p1")
         );
         assert_eq!(lists.threads[0].coordinator_project_id, None);
+        // Never auto-settle rides the row; absent = false.
+        assert!(lists.threads[0].keep_out_of_older);
+        assert!(!lists.threads[1].keep_out_of_older);
         assert!(lists.threads[3].child);
         assert_eq!(
             lists.threads[3].parent_thread_id.as_deref(),
