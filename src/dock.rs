@@ -26,7 +26,21 @@ use rune::{
 
 use crate::diff_comments::{self, DiffComment, LineKind, Side};
 use crate::dock_rpc::{
-ArchiveListing, ArtifactRow, ArtifactStatus, BASE_PAGE_SIZE, BlobOutcome, BlobSide, BlobWant, BranchRow, ChangeRow, ChangesData, CommitRow, DiffSettings, DiffSource, DockData, DockFetch, EntryRow, FIND_FILE_CAP, FileData, FileVerb, FindLineKind, FindMatch, GitAction, GitFileStatus, GitRow, LINKED_SORTS, LinkedSort, LinksData, LinksKind, NoteDetail, NoteRow, PatchRow, PrDetail, PrTimeline, ReasonTone, SelectionClick, TIMELINE_LIMIT, Truncated, TurnRow, append_issues_page, append_timeline_page, base_matches, batch_verb_label, binary_status_label, commit_date, diff_file_open, diff_range_for, discard_batch_warning, discard_warning, find_count_text, find_in_visible_patches, format_byte_delta, format_bytes, format_hex_rows, git_write_blocker, hide_whitespace_only, hunk_patch, hunk_stageable, issue_matches, line_range_patch, next_file_selection, parse_hex, parse_patch_rows, patch_copy_verdict, picked_rows, prune_file_selection, pull_matches, relative_time, repo_label, save_conflicted, save_convert_encoding, selected_batch_paths, selection_blocker_line, set_all_diff_files_open, sort_linked_pulls, staging_blocker, title_from_text, toggle_diff_file_open, whitespace_hidden_label, ReportArtifact, ReportFile, cap_report_headings, report_artifact_label, report_file_label, report_kind_word, report_size,
+    ArchiveListing, ArtifactRow, ArtifactStatus, BASE_PAGE_SIZE, BlobOutcome, BlobSide, BlobWant,
+    BranchRow, ChangeRow, ChangesData, CommitRow, DiffSettings, DiffSource, DockData, DockFetch,
+    EntryRow, FIND_FILE_CAP, FileData, FileVerb, FindLineKind, FindMatch, GitAction, GitFileStatus,
+    GitRow, LINKED_SORTS, LinkedSort, LinksData, LinksKind, NoteDetail, NoteRow, PatchRow,
+    PrDetail, PrTimeline, ReasonTone, ReportArtifact, ReportFile, SelectionClick, TIMELINE_LIMIT,
+    Truncated, TurnRow, append_issues_page, append_timeline_page, base_matches, batch_verb_label,
+    binary_status_label, cap_report_headings, commit_date, diff_file_open, diff_range_for,
+    discard_batch_warning, discard_warning, find_count_text, find_in_visible_patches,
+    format_byte_delta, format_bytes, format_hex_rows, git_write_blocker, hide_whitespace_only,
+    hunk_patch, hunk_stageable, issue_matches, line_range_patch, next_file_selection, parse_hex,
+    parse_patch_rows, patch_copy_verdict, picked_rows, prune_file_selection, pull_matches,
+    relative_time, repo_label, report_artifact_label, report_file_label, report_kind_word,
+    report_size, save_conflicted, save_convert_encoding, selected_batch_paths,
+    selection_blocker_line, set_all_diff_files_open, sort_linked_pulls, staging_blocker,
+    title_from_text, toggle_diff_file_open, whitespace_hidden_label,
 };
 use crate::file_preview::{
     CellSelection, HtmlBlock, PreviewKind, SortDir, TABLE_PAGE_ROWS, parse_html_preview,
