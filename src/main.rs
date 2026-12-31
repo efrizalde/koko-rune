@@ -4428,7 +4428,18 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
     // The secret catcher wins over the large-paste
     // attachment (v1): a key inside stays inline
     // and is held, never uploaded as a file.
-    if content.text().len() >= LARGE_PASTE_BYTES && secret::find_secret(content.text()).is_none() {
+    // A paste inside a fenced code block stays
+    // literal (v1 `scanLargePaste`): a chip there
+    // would be code and lose its place on send. The
+    // check reads the draft with the replaced
+    // selection removed, as v1 builds it.
+    let sel_start = s.draft.anchor.min(s.draft.focus).min(s.draft.text.len());
+    let sel_end = s.draft.anchor.max(s.draft.focus).min(s.draft.text.len());
+    let before = format!("{}{}", &s.draft.text[..sel_start], &s.draft.text[sel_end..]);
+    if content.text().len() >= LARGE_PASTE_BYTES
+        && secret::find_secret(content.text()).is_none()
+        && !pasted_text::paste_inside_fenced_code(&before, sel_start)
+    {
         // v1 `pastedTextName`: a second large paste
         // gets its own name, never a colliding chip.
         let name = pasted_text::pasted_text_name(s.attachments.iter().map(|att| att.name.as_str()));
@@ -28471,6 +28482,19 @@ mod tests {
         assert!(!s.attachments.iter().any(|att| att.key == second_key));
         assert!(s.draft.text.contains(&"y".repeat(LARGE_PASTE_BYTES)));
         assert!(s.paste_notices.is_empty());
+        // Inside a code fence a large paste stays
+        // literal (v1 `scanLargePaste`): not taken,
+        // no chip, the editor pastes it as code.
+        let chips = s.attachments.len();
+        s.draft = TextEdit::new("~~~\n\n~~~");
+        s.draft.anchor = 4;
+        s.draft.focus = 4;
+        assert!(!paste_into_composer(
+            &mut s,
+            &ClipboardContent::new("z".repeat(LARGE_PASTE_BYTES))
+        ));
+        assert_eq!(s.attachments.len(), chips);
+        s.draft = TextEdit::default();
         // No client: chip lands failed, never faked ready.
         s.client = None;
         let image = rune::ClipboardImage::from_rgba(1, 1, &[0, 255, 0, 255]).unwrap();
