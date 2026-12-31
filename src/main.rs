@@ -7989,7 +7989,7 @@ impl State {
         } else {
             current_thread_id(self)
         };
-        let persisted_unread = &self.projects_ui.automatic_unread;
+        let persisted_unread = self.projects_ui.automatic_unread.clone();
         let row = |t: &daemon::ThreadRow| {
             let kept = prior.iter().find(|(id, _, _, _)| id == &t.id);
             Thread {
