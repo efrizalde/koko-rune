@@ -2220,12 +2220,56 @@ fn pal_mentions_enabled(s: &State) -> bool {
     pal_mentions::supports(features)
 }
 
+/// Whether the plain composer surface can show the
+/// Pal mention list at all: no overlay owns the
+/// screen and Pal tagging is offered here.
+fn pal_surface_open(s: &State) -> bool {
+    s.rest.page == rest::Page::Home
+        && s.rest.dialog.is_none()
+        && !s.rest.palette_open
+        && !s.rest.find_open
+        && !s.sessions.open
+        && !s.settings.open
+        && !s.picker_open
+        && !s.perm_open
+        && !s.interaction_open
+        && !s.add_menu_open
+        && !s.delivery_menu_open
+        && s.pals_ui.open_group.is_none()
+        && current_problem(s).is_none()
+        && pal_mentions_enabled(s)
+}
+
+/// The `@` trigger at the caret under the live
+/// continuation (v1 `mention`): the stored
+/// continuation advances across the current text
+/// and caret first (#2437), so a caret past the
+/// query or an edit outside it ends the spaced
+/// query instead of matching an old `@`. A picked
+/// token (`@"Name"`) is not a trigger.
+fn pal_trigger(s: &State) -> Option<pal_mentions::Trigger> {
+    let active = pal_mentions::advance_continuation(
+        s.pal_mentions.continuation.as_ref(),
+        &s.draft.text,
+        s.draft.focus,
+    );
+    let trigger = pal_mentions::mention_at_caret(
+        &s.draft.text,
+        s.draft.focus,
+        active.as_ref().map(|held| held.start),
+    )?;
+    (!trigger.query.starts_with('"')).then_some(trigger)
+}
+
 /// The open Pal mention list, if the caret stands
 /// in an `@` trigger on the plain composer surface
 /// (v1 `mentionPals`): trigger, ranked rows,
 /// highlighted row, and the search term. Other
 /// kinds' `@note:` prefixes close it (their lists
-/// are not ported yet, skill-list precedent).
+/// are not ported yet, skill-list precedent). A
+/// dead spaced query closes it at once (#2437,
+/// cb24643): no empty list lingers while the next
+/// words are typed.
 fn pal_menu(
     s: &State,
 ) -> Option<(
@@ -2234,30 +2278,11 @@ fn pal_menu(
     usize,
     String,
 )> {
-    if s.rest.page != rest::Page::Home
-        || s.rest.dialog.is_some()
-        || s.rest.palette_open
-        || s.rest.find_open
-        || s.sessions.open
-        || s.settings.open
-        || s.picker_open
-        || s.perm_open
-        || s.interaction_open
-        || s.add_menu_open
-        || s.delivery_menu_open
-        || s.pals_ui.open_group.is_some()
-        || current_problem(s).is_some()
-        || !pal_mentions_enabled(s)
-    {
+    if !pal_surface_open(s) {
         return None;
     }
-    let trigger =
-        pal_mentions::mention_at_caret(&s.draft.text, s.draft.focus, s.pal_mentions.continuation)?;
-    // A picked token standing in the draft is not a
-    // trigger (`@"Name"`), however the caret sits.
-    if trigger.query.starts_with('"')
-        || s.pal_mentions.dismissed.as_deref() == Some(trigger.menu_key().as_str())
-    {
+    let trigger = pal_trigger(s)?;
+    if s.pal_mentions.dismissed.as_deref() == Some(trigger.menu_key().as_str()) {
         return None;
     }
     let (kind, term) = pal_mentions::parse_query(&trigger.query);
@@ -2287,6 +2312,13 @@ fn pal_menu(
         &s.pal_mentions.recent,
         pal_mentions::KIND_LIMIT,
     );
+    // Dead picker: a trailing space after a term
+    // nothing matches closes at once, and the tick
+    // drops the continuation so later words never
+    // reopen it (v1 `deadSpacedMention`, cb24643).
+    if pal_mentions::dead_spaced_mention(&trigger.query, &term, ranked.len()) {
+        return None;
+    }
     let sig = format!(
         "{}:{}",
         trigger.menu_key(),
@@ -2342,6 +2374,15 @@ fn pick_pal(s: &mut State, trigger: &pal_mentions::Trigger, pal: &pal_mentions::
     if s.client.is_some() {
         s.pal_mentions.save_refs();
     }
+    // Close after the pick (v1 `closeAfterEdit`,
+    // #2437): the completed trigger is dismissed
+    // and its continuation dropped, so the words
+    // typed next never reopen the picker at the
+    // token's offset. Rune has no picker exit
+    // animation, so keyboard and click picks both
+    // unmount at once (v1 `instantClose` /
+    // cb24643 distinction has nothing to play).
+    s.pal_mentions.dismissed = Some(trigger.menu_key());
     s.pal_mentions.continuation = None;
     record_pal_mentions(s, std::slice::from_ref(&pal.id));
 }
@@ -2392,8 +2433,10 @@ fn pal_menu_key(s: &mut State, ev: &KeyEvent) -> bool {
 }
 
 /// Keep the spaced-query continuation on the open
-/// `@` (v1 `mentionContinuation` effect) and land
-/// picks waiting for this thread's composer (v1
+/// `@` (v1 `mentionContinuation` effect), clear a
+/// dismissal once its trigger moves away (v1
+/// `dismissed` effect, #2437), and land picks
+/// waiting for this thread's composer (v1
 /// `waitingChips`); called from poll. Seeded scenes
 /// never read the persisted files.
 fn pal_mention_tick(s: &mut State) {
@@ -2401,7 +2444,34 @@ fn pal_mention_tick(s: &mut State) {
         s.pal_mentions.load_recent();
         s.pal_mentions.load_refs();
     }
-    s.pal_mentions.continuation = pal_menu(s).map(|(trigger, _, _, _)| trigger.start);
+    // A dismissal lives only while its trigger
+    // stands: once the caret leaves it (or the `@`
+    // goes), retyping `@` at the same offset opens
+    // again. Overlays keep the dismissal, as the
+    // v1 composer stays mounted under them.
+    if pal_surface_open(s)
+        && s.pal_mentions.dismissed.is_some()
+        && s.pal_mentions.dismissed != pal_trigger(s).map(|trigger| trigger.menu_key())
+    {
+        s.pal_mentions.dismissed = None;
+    }
+    let active = pal_mentions::advance_continuation(
+        s.pal_mentions.continuation.as_ref(),
+        &s.draft.text,
+        s.draft.focus,
+    );
+    let caret = s.draft.focus.min(s.draft.text.len());
+    s.pal_mentions.continuation = pal_menu(s).map(|(trigger, _, _, _)| {
+        let held_end = active
+            .as_ref()
+            .filter(|held| held.start == trigger.start)
+            .map_or(0, |held| held.end);
+        pal_mentions::Continuation {
+            start: trigger.start,
+            end: held_end.max(caret),
+            text: s.draft.text.clone(),
+        }
+    });
     let thread_id = current_thread_id(s);
     if thread_id.is_empty() || s.pal_mentions.waiting.is_empty() {
         return;
