@@ -1569,15 +1569,6 @@ fn code_key(lang: &str, body: &str) -> String {
     content_key("code", lang, body)
 }
 
-/// v1 `CodeHeader` wrap toggle words.
-fn wrap_label(wrap: bool) -> &'static str {
-    if wrap {
-        "Disable line wrap"
-    } else {
-        "Wrap lines"
-    }
-}
-
 fn code_block(
     lang: &str,
     body: &str,
@@ -1600,7 +1591,8 @@ fn code_block(
         .size(14.0, 14.0)
         .radius(4.0)
         .role("button")
-        .label(wrap_label(wrap))
+        // v1 `CodeHeader` toggle words.
+        .label(if wrap { "Disable line wrap" } else { "Wrap lines" })
         .child(icon(&WRAP_ICON, 14.0).color(if wrap { t.accent_fg() } else { t.dim(0.58) }));
     if wrap {
         // v1 IconButton `active`: accent tint behind
@@ -8883,7 +8875,7 @@ mod tests {
     }
 
     #[test]
-    fn code_wrap_key_and_label_follow_v1() {
+    fn code_wrap_key_follows_v1() {
         // Same fence, same row-state key across
         // remounts; language or body changes make a
         // different fence, and a details key never
@@ -8895,9 +8887,6 @@ mod tests {
         assert_ne!(code_key("rust", "x"), code_key("go", "x"));
         assert_ne!(code_key("rust", "x"), code_key("rust", "y"));
         assert_ne!(code_key("rust", "x"), details_key("rust", "x"));
-        // v1 CodeHeader words for the two states.
-        assert_eq!(wrap_label(false), "Wrap lines");
-        assert_eq!(wrap_label(true), "Disable line wrap");
     }
 
     #[test]
