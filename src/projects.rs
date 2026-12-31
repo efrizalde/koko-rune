@@ -41,6 +41,13 @@ static PIN_FILLED: rune::Icon = glyph(
     r#"<path d=\"M14.5 3.5a2.8 2.8 0 0 1 4 4L13 13l-4-4Z\" fill=\"currentColor\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linejoin=\"round\"/><path d=\"m9.5 14.5-4.5 4.5M7 10l7 7\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\"/>"#,
 );
 
+/// v1 `A.dismissThread` (motion/actionGlyphs.ts):
+/// the Line set `archive-x`, stroke 1.75.
+static DISMISS_CHILD: rune::Icon = glyph(
+    "dismiss-child",
+    r#"<path d=\"M21 12 V7 L12 2.5 L3 7 V17 L12 21.5\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M3 7 L12 11.5 L21 7 M12 11.5 V21.5\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M7.5 4.75 L16.5 9.25 V11.5\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M15.5 15.5 L20.5 20.5M20.5 15.5 L15.5 20.5\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"#,
+);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum View {
     #[default]
@@ -445,6 +452,13 @@ pub struct Ui {
     /// default), so only a fold is ever recorded
     /// against the default.
     pub children_expanded: std::collections::HashMap<String, bool>,
+    /// Child rows the reader dismissed (v1 nav
+    /// `dismissed`): session-only, starts empty each
+    /// launch like v1's nav state. A dismissal ends
+    /// that child's last run, not the child: it
+    /// paints again while viewed or working (v1
+    /// `dismissedChildren`, sidebar/model.ts).
+    pub dismissed_children: std::collections::BTreeSet<String>,
     /// Group each project's threads by worktree (v1
     /// nav `groupByWorktree`, a29d4c6 #267): main-checkout
     /// threads keep the plain list, each worktree follows
@@ -2143,6 +2157,27 @@ pub fn child_working(th: &crate::Thread) -> bool {
     matches!(th.status, Status::Running | Status::Pending)
 }
 
+/// Whether a dismissed child stays off the list (v1
+/// `dismissedChildren` at 4dcaca7): the child being
+/// viewed stays listed even if dismissed earlier,
+/// and a child that works again comes back — a
+/// dismissal ends its last run, not the child.
+pub fn child_dismissed(
+    th: &crate::Thread,
+    dismissed: &std::collections::BTreeSet<String>,
+    selected: bool,
+) -> bool {
+    !selected && !child_working(th) && dismissed.contains(&th.id)
+}
+
+/// Whether a child row may leave by hand (v1
+/// `ChildRow` `canLeave`): not while it works, not
+/// while it is being viewed, and not while it still
+/// has nested children of its own to anchor.
+pub fn can_dismiss_child(th: &crate::Thread, selected: bool, child_count: usize) -> bool {
+    !child_working(th) && !selected && child_count == 0
+}
+
 /// The root a nested child attaches under (v1
 /// `activityRows` descendants): walk `parent_thread_id`
 /// through other children, at most 16 hops; a chain
@@ -2303,9 +2338,13 @@ fn provider_mark_el(th: &crate::Thread, size: f32, t: Tokens) -> El {
 /// check. A child with children of its own wears the
 /// expand chevron in the indent before its mark (v1
 /// `ChildToggle` on the parent stem). No pin/settle
-/// reveal: v1's child reveal is Dismiss, which needs
-/// the dismissed-children store Rune does not keep
-/// yet.
+/// reveal: v1's child reveal is Dismiss alone, shown
+/// on hover only while the row may leave
+/// ([`can_dismiss_child`]), swapping the result
+/// glyph for the archive-x button at the trailing
+/// inset (right 2); pressing records the dismissal
+/// and the row leaves the list. The timed hold +
+/// Leave collapse before that is not ported yet.
 fn activity_child_row(
     idx: usize,
     th: &crate::Thread,
@@ -2335,6 +2374,9 @@ fn activity_child_row(
         reason = "depth is capped at 3 before the cast"
     )]
     let indent = 8.0 + 20.0 * nested.depth.min(3) as f32;
+    // v1 `reveal = hover && canLeave && !leaving`.
+    let reveal = s.projects_ui.hover_thread == Some(idx)
+        && can_dismiss_child(th, selected, nested.child_count);
     let mut row_ = row()
         .key(format!("thread-{idx}"))
         .opacity(if th.machine_offline { 0.5 } else { 1.0 })
@@ -2350,7 +2392,9 @@ fn activity_child_row(
         } else {
             indent
         })
-        .pr(8.0)
+        // v1 TRAILING sits at right 2; the resting
+        // result glyph keeps its wider inset.
+        .pr(if reveal { 2.0 } else { 8.0 })
         .radius(8.0)
         .fill(if selected {
             t.wash(0.037)
@@ -2388,7 +2432,20 @@ fn activity_child_row(
                 .child(provider_mark_el(th, 12.0, t)),
         )
         .child(label(title, 14.0, 400.0, ink).grow(1.0).shrink().truncate());
-    if th.status != Status::Running {
+    if reveal {
+        // v1 `dismissChild`: record once, select
+        // nothing; the row leaves on the next paint.
+        let id = th.id.clone();
+        row_ = row_.child(hover_button(
+            format!("dismiss-{id}"),
+            &DISMISS_CHILD,
+            "Dismiss",
+            t,
+            move |s: &mut State| {
+                s.projects_ui.dismissed_children.insert(id.clone());
+            },
+        ));
+    } else if th.status != Status::Running {
         row_ = row_.child(el().size(15.0, 15.0).center().child(
             if th.status == Status::Failed || th.problem.is_some() {
                 icon(&ALERT, 12.0).color(t.red)
@@ -2772,16 +2829,28 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
     // its root's section (`busy`), so roots classify
     // only once every child is known.
     let mut children: Vec<(usize, &crate::Thread)> = Vec::new();
+    // Dismissed children leave the list whole (v1
+    // `visibleSubagentThreads` over `dismissedChildren`):
+    // no row, no toggle count, no busy signal — unless
+    // viewed or working again, when they return.
+    let listed = |idx: usize, th: &crate::Thread| {
+        is_nested_child(th)
+            && !child_dismissed(
+                th,
+                &s.projects_ui.dismissed_children,
+                idx == s.selected && !s.new_chat,
+            )
+    };
     for p in &s.projects {
         for th in &p.threads {
-            if s.project_in_space(p) && s.thread_on_machine(th) && is_nested_child(th) {
+            if s.project_in_space(p) && s.thread_on_machine(th) && listed(idx, th) {
                 children.push((idx, th));
             }
             idx += 1;
         }
     }
     for th in &s.recents {
-        if s.thread_on_machine(th) && is_nested_child(th) {
+        if s.thread_on_machine(th) && listed(idx, th) {
             children.push((idx, th));
         }
         idx += 1;
@@ -3466,6 +3535,40 @@ mod tests {
         let (root, rows) = activity_children(0, "elsewhere", &children, &expanded);
         assert_eq!(root.child_count, 0);
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn dismissed_child_leaves_until_viewed_or_working() {
+        // v1 `ChildRow` canLeave + `dismissedChildren`
+        // at 4dcaca7: Dismiss is offered only to a
+        // finished, unviewed, childless row; once
+        // dismissed it stays gone until it is viewed
+        // or works again.
+        let mut s = State::default();
+        let th = &mut s.projects[0].threads[0];
+        th.id = "child-1".to_owned();
+        th.status = Status::Idle;
+        let th = &s.projects[0].threads[0];
+        assert!(can_dismiss_child(th, false, 0));
+        assert!(!can_dismiss_child(th, true, 0), "viewed row stays");
+        assert!(!can_dismiss_child(th, false, 1), "parent row anchors");
+        let dismissed = std::collections::BTreeSet::from(["child-1".to_owned()]);
+        assert!(child_dismissed(th, &dismissed, false));
+        assert!(!child_dismissed(th, &dismissed, true), "viewed returns");
+        assert!(!child_dismissed(
+            th,
+            &std::collections::BTreeSet::new(),
+            false
+        ));
+        for status in [Status::Running, Status::Pending] {
+            let mut th = th.clone();
+            th.status = status;
+            assert!(!can_dismiss_child(&th, false, 0), "working row stays");
+            assert!(
+                !child_dismissed(&th, &dismissed, false),
+                "working again returns"
+            );
+        }
     }
 
     #[test]
