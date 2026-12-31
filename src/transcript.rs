@@ -9190,10 +9190,10 @@ mod tests {
             json!({"role":"user","at":"2026-12-09T09:15:00Z",
                    "message":{"parts":[{"type":"text","text":"go"}]}}),
             json!({"role":"notice","at":"2026-12-09T09:16:00Z","level":"error",
-                   "text":"429","problem":problem}),
+                   "text":"429","problem":problem.clone()}),
             json!({"role":"turn_summary","at":"2026-12-09T09:16:05Z",
                    "stop_reason":"error","duration_ms":5000,
-                   "error":"429","problem":problem}),
+                   "error":"429","problem":problem.clone()}),
         ]);
         let turn = &turns[0];
         assert!(turn.failed && turn.end);
@@ -9229,7 +9229,7 @@ mod tests {
             json!({"role":"user","at":"2026-12-09T09:15:00Z",
                    "message":{"parts":[{"type":"text","text":"go"}]}}),
             json!({"role":"notice","at":"2026-12-09T09:16:00Z","level":"error",
-                   "text":"429","problem":problem}),
+                   "text":"429","problem":problem.clone()}),
             json!({"role":"turn_summary","at":"2026-12-09T09:17:00Z",
                    "stop_reason":"completed","duration_ms":60000}),
         ]);
