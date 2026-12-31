@@ -284,6 +284,12 @@ static NEVER_SETTLE: Icon = glyph(
     // v1 `refresh-cw-off`: circular arrow, slashed.
     r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="m4 4 16 16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
 );
+static MIGRATE: Icon = glyph(
+    "migrate-thread",
+    // v1 `arrow-data-transfer-diagonal`: data moving
+    // across, not the hand-off arrows.
+    r#"<path d="M4 20 14 10M9 10h5v5M20 4 10 14M15 14h-5v-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
 static MAIL: Icon = glyph(
     "mark-unread",
     r#"<rect x="3" y="5.5" width="18" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="m4 7 8 6 8-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -9471,11 +9477,7 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             open_machines(s);
         }
         PaletteAction::ReplayWelcome => crate::onboarding::reopen(s),
-        PaletteAction::MigrateThread => {
-            s.features.migrate_open = true;
-            s.features.migrate_error = None;
-            s.features.migrate_query = TextEdit::default();
-        }
+        PaletteAction::MigrateThread => s.features.open_migrate(None),
         PaletteAction::Thread(idx) => s.select_thread(idx),
         PaletteAction::HistoryThread(id, jump) => {
             // Viewing an archived thread never un-archives
@@ -20478,9 +20480,9 @@ fn menu_row(key: &'static str, label: &str, glyph: &'static Icon) -> SidebarMenu
 }
 
 /// Rows for the open menu, in v1 order. Only rows with
-/// a real backing action paint — handoff, migrate,
-/// split-open and the rest of v1's long menu stay
-/// owed rather than inert.
+/// a real backing action paint — handoff, split-open
+/// and the rest of v1's long menu stay owed rather
+/// than inert.
 fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
     let Some(menu) = &s.rest.sidebar_menu else {
         return Vec::new();
@@ -20584,6 +20586,21 @@ fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
                     &COPY,
                 ));
                 rows.push(menu_row("thread-menu-export", "Export thread…", &DOWNLOAD));
+                // v1 Migrate to project…, after Export
+                // (handoff between them stays owed): never
+                // the coordinator or a child thread
+                // (`!coordinator_project_id &&
+                // !parent_thread_id`). A remote row stays
+                // owed until migrate routes to its machine
+                // (v1 `rpc({thread})`), rather than seeding
+                // from the local daemon.
+                if !th.coordinator() && th.parent_thread_id.is_none() && th.machine_id.is_none() {
+                    rows.push(menu_row(
+                        "thread-menu-migrate",
+                        "Migrate to project…",
+                        &MIGRATE,
+                    ));
+                }
             }
             rows.push(SidebarMenuRow {
                 destructive: true,
@@ -21097,6 +21114,12 @@ fn pick_sidebar_menu(s: &mut State, tx: &mut rune::Tx, at: usize) {
                         let (thread_id, machine, title) =
                             (th.id.clone(), th.machine_id.clone(), th.title.clone());
                         s.features.open_export(thread_id, machine, title);
+                    }
+                }
+                "thread-menu-migrate" => {
+                    if let Some(th) = s.thread_at(idx) {
+                        let thread_id = th.id.clone();
+                        s.features.open_migrate(Some(thread_id));
                     }
                 }
                 // v1 menu Archive is direct (no confirm);
@@ -25860,9 +25883,45 @@ mod tests {
                 .iter()
                 .any(|row| row.label == "Never auto-settle" && row.checked)
         );
+        // Migrate to project… (v1 rows.tsx, after
+        // Export): a daemon row offers it and the pick
+        // targets that row, not the selection.
+        if let Some(th) = s.thread_at_mut(1) {
+            th.id = "t-row".to_owned();
+        }
+        open_thread_menu(&mut s, 1, 40.0, 40.0);
+        let labels: Vec<String> = sidebar_menu_rows(&s)
+            .iter()
+            .map(|row| row.label.clone())
+            .collect();
+        let export_at = labels
+            .iter()
+            .position(|label| label == "Export thread…")
+            .expect("export row");
+        assert_eq!(labels[export_at + 1], "Migrate to project…");
+        pick_sidebar_menu(&mut s, &mut tx, export_at + 1);
+        assert!(s.features.migrate_open, "migrate dialog opens");
+        assert_eq!(s.features.migrate_thread.as_deref(), Some("t-row"));
+        assert_eq!(s.selected, 2, "selection untouched");
+        s.features.migrate_open = false;
+        // A child thread never offers it (v1
+        // `!parent_thread_id`).
+        if let Some(th) = s.thread_at_mut(1) {
+            th.parent_thread_id = Some("t-parent".to_owned());
+        }
+        open_thread_menu(&mut s, 1, 40.0, 40.0);
+        assert!(
+            !sidebar_menu_rows(&s)
+                .iter()
+                .any(|row| row.label == "Migrate to project…"),
+            "child exclusion"
+        );
+        if let Some(th) = s.thread_at_mut(1) {
+            th.parent_thread_id = None;
+        }
         // Coordinator menu exclusions (v1 settleOf +
         // rows.tsx): no settle/reopen, no Never
-        // auto-settle, even settled on the wire.
+        // auto-settle, no Migrate, even settled.
         if let Some(th) = s.thread_at_mut(1) {
             th.coordinator_project_id = Some("p-alpha".to_owned());
             th.settled = true;
@@ -25875,7 +25934,8 @@ mod tests {
         assert!(
             !labels.iter().any(|label| label == "Never auto-settle"
                 || label == "Settle thread"
-                || label == "Reopen thread"),
+                || label == "Reopen thread"
+                || label == "Migrate to project…"),
             "coordinator exclusions: {labels:?}"
         );
         // Archive is direct from the menu (v1): the

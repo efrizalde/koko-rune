@@ -16151,8 +16151,14 @@ fn migrate_overlay(s: &State, t: Tokens) -> Option<El> {
     if !f.migrate_open {
         return None;
     }
-    let thread_id = current_thread_id(s);
-    // Source project = the one holding the selected thread.
+    // The dialog targets its own thread (v1
+    // `migrate: {threadId}` from the row menu); the
+    // palette entry targets the open thread.
+    let thread_id = f
+        .migrate_thread
+        .clone()
+        .unwrap_or_else(|| current_thread_id(s));
+    // Source project = the one holding that thread.
     let source = s.projects.iter().find(|p| {
         p.threads
             .iter()
@@ -16250,7 +16256,7 @@ fn migrate_overlay(s: &State, t: Tokens) -> Option<El> {
                 .fill(t.wash(if t.dark { 0.05 } else { 0.03 }))
                 .border(1.0, t.wash(0.10)),
         );
-    if thread_id.is_empty() {
+    if source.is_none() {
         body = body.child(label(
             "This thread is no longer listed.",
             13.0,
@@ -16290,45 +16296,34 @@ fn migrate_overlay(s: &State, t: Tokens) -> Option<El> {
                     if s.features.migrate_busy.is_some() {
                         return;
                     }
-                    let thread_id = current_thread_id(s);
+                    let thread_id = s
+                        .features
+                        .migrate_thread
+                        .clone()
+                        .unwrap_or_else(|| current_thread_id(s));
                     let Some(target) = s.projects.iter().find(|p| p.id == project_id).cloned()
                     else {
                         return;
                     };
-                    let source = s
-                        .projects
-                        .iter()
-                        .find(|p| {
-                            p.threads
-                                .iter()
-                                .any(|th| th.id == thread_id && !th.id.is_empty())
-                        })
-                        .cloned();
-                    let seed = features::migration_seed(
-                        source.as_ref().map(|p| p.name.as_str()),
-                        source.as_ref().map_or("", |p| p.path.as_str()),
-                        &target.name,
-                        &target.path,
-                        &features::transcript_text(&s.transcript),
-                    );
-                    let title = s
-                        .thread_at(s.selected)
-                        .map_or_else(String::new, |th| th.title.clone());
+                    let source = s.projects.iter().find(|p| {
+                        p.threads
+                            .iter()
+                            .any(|th| th.id == thread_id && !th.id.is_empty())
+                    });
+                    // v1 seed framing names the source
+                    // project unless it is free chat; the
+                    // daemon reads the thread + transcript.
+                    let from_name = source
+                        .filter(|p| p.id != daemon::FREE_CHAT_PROJECT_ID)
+                        .map(|p| p.name.clone());
                     s.features.migrate_busy = Some(project_id.clone());
                     s.features.migrate_error = None;
                     s.features.outbox.push(features::Call::Migrate {
                         thread_id,
                         project_id: project_id.clone(),
-                        provider_kind: agent_kind(s, s.agent).to_owned(),
-                        provider_instance: s
-                            .instance
-                            .clone()
-                            .unwrap_or_else(|| agent_instance(s, s.agent)),
-                        model: s.model_id.clone(),
-                        effort: s.effort.clone(),
-                        permission_mode: PERMISSION_WIRE[s.permission].to_owned(),
-                        title,
-                        seed,
+                        from_name,
+                        to_name: target.name.clone(),
+                        to_path: target.path.clone(),
                         archive: s.features.migrate_archive,
                     });
                 })
