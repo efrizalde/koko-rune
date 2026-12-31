@@ -450,6 +450,24 @@ pub struct Ui {
     /// `collapsed[FREE_CHAT_PROJECT_ID]`); a filter
     /// or the bell forces the section open.
     pub recents_collapsed: bool,
+    /// Project cards folded shut, by project id (v1
+    /// `collapsed`, persisted in nav prefs beside
+    /// Recents under the free-chat id). The cards
+    /// themselves carry the live flag; this set is
+    /// the relaunch record `apply_lists` seeds from
+    /// and poll syncs back into.
+    pub collapsed_projects: std::collections::BTreeSet<String>,
+    /// Projects whose Settled group the reader
+    /// opened (v1 `olderOpen`, persisted).
+    pub older_open: std::collections::BTreeSet<String>,
+    /// Projects whose Snoozed group the reader
+    /// opened (v1 `snoozedOpen`, persisted).
+    pub snoozed_open: std::collections::BTreeSet<String>,
+    /// A live list has landed, so the fold sets may
+    /// sync from the cards; before that they hold
+    /// the loaded prefs untouched (seeded cards
+    /// must never overwrite them).
+    pub folds_live: bool,
     /// The reader's project order (v1 nav
     /// `projectOrder`): ids in sidebar order;
     /// projects it does not mention follow
@@ -645,7 +663,41 @@ pub fn prefs_json(ui: &Ui) -> serde_json::Value {
             .filter(|section| **section != "settled")
             .map(|section| ((*section).to_owned(), serde_json::json!(true)))
             .collect::<serde_json::Map<String, serde_json::Value>>(),
+        // v1 nav prefs (`live.ts` Prefs): `collapsed`
+        // (Recents under the free-chat id), `olderOpen`
+        // and `snoozedOpen` survive a relaunch;
+        // `sidebarShowAll` is session-only there and
+        // stays out here too.
+        "collapsed": true_map(
+            ui.collapsed_projects
+                .iter()
+                .map(String::as_str)
+                .chain(ui.recents_collapsed.then_some(crate::daemon::FREE_CHAT_PROJECT_ID)),
+        ),
+        "older-open": true_map(ui.older_open.iter().map(String::as_str)),
+        "snoozed-open": true_map(ui.snoozed_open.iter().map(String::as_str)),
     })
+}
+
+/// A `{id: true}` prefs map (v1 fold records).
+fn true_map<'a>(ids: impl Iterator<Item = &'a str>) -> serde_json::Map<String, serde_json::Value> {
+    ids.map(|id| (id.to_owned(), serde_json::json!(true)))
+        .collect()
+}
+
+/// The `true` keys of a `{id: true}` prefs map;
+/// blanks and non-true values drop, an absent or
+/// non-object entry reads as no record.
+fn true_keys(value: &serde_json::Value, key: &str) -> Option<std::collections::BTreeSet<String>> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter(|(id, kept)| !id.trim().is_empty() && kept.as_bool() == Some(true))
+                .map(|(id, _)| id.clone())
+                .collect()
+        })
 }
 
 /// Adopt a prefs document: order ids are strings,
@@ -734,9 +786,42 @@ pub fn prefs_parse(ui: &mut Ui, value: &serde_json::Value) {
             .collect();
         ui.activity_settled_open = false;
     }
+    // v1 `collapsed`/`olderOpen`/`snoozedOpen` read
+    // back as recorded; the free-chat id in
+    // `collapsed` is the Recents fold.
+    if let Some(mut collapsed) = true_keys(value, "collapsed") {
+        ui.recents_collapsed = collapsed.remove(crate::daemon::FREE_CHAT_PROJECT_ID);
+        ui.collapsed_projects = collapsed;
+    }
+    if let Some(open) = true_keys(value, "older-open") {
+        ui.older_open = open;
+    }
+    if let Some(open) = true_keys(value, "snoozed-open") {
+        ui.snoozed_open = open;
+    }
 }
 
 impl Ui {
+    /// Record one card's fold flags into the
+    /// persisted sets. Only the named project
+    /// moves: a project missing from an incomplete
+    /// list keeps its recorded folds (v1 prefs
+    /// entries outlive the list that omitted them),
+    /// while unfolding a present card clears it.
+    pub fn record_project_folds(&mut self, id: &str, collapsed: bool, older: bool, snoozed: bool) {
+        for (set, on) in [
+            (&mut self.collapsed_projects, collapsed),
+            (&mut self.older_open, older),
+            (&mut self.snoozed_open, snoozed),
+        ] {
+            if on {
+                set.insert(id.to_owned());
+            } else {
+                set.remove(id);
+            }
+        }
+    }
+
     /// Adopt persisted order/filter at live
     /// startup; seeded scenes never load it.
     pub fn load_prefs(&mut self) {
@@ -3147,6 +3232,70 @@ mod tests {
         );
         assert!(bad.activity_collapsed.is_empty());
         assert!(!bad.activity_settled_open);
+    }
+
+    #[test]
+    fn project_fold_prefs_survive_relaunch() {
+        // v1 nav prefs persist `collapsed` (Recents
+        // under the free-chat id), `olderOpen` and
+        // `snoozedOpen`; show-all is session-only.
+        let mut ui = Ui {
+            recents_collapsed: true,
+            ..Ui::default()
+        };
+        ui.record_project_folds("p1", true, true, false);
+        ui.record_project_folds("p2", false, false, true);
+        // A project absent from a later list keeps
+        // its record; unfolding a present one clears.
+        ui.record_project_folds("p2", false, false, false);
+        ui.record_project_folds("gone", true, false, false);
+        let doc = prefs_json(&ui);
+        assert_eq!(doc["collapsed"]["p1"], true);
+        assert_eq!(doc["collapsed"]["gone"], true);
+        assert_eq!(doc["collapsed"][crate::daemon::FREE_CHAT_PROJECT_ID], true);
+        assert_eq!(doc["older-open"]["p1"], true);
+        assert!(
+            doc["snoozed-open"]
+                .as_object()
+                .is_some_and(|m| m.is_empty())
+        );
+        let mut back = Ui::default();
+        prefs_parse(&mut back, &doc);
+        assert!(back.recents_collapsed);
+        assert_eq!(
+            back.collapsed_projects
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["gone", "p1"]
+        );
+        assert_eq!(
+            back.older_open
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["p1"]
+        );
+        assert!(back.snoozed_open.is_empty());
+        // Junk drops: non-true values and blank ids.
+        let mut bad = Ui::default();
+        prefs_parse(
+            &mut bad,
+            &serde_json::json!({
+                "collapsed": { "p1": false, "": true, "p2": "yes" },
+                "older-open": ["p1"],
+                "snoozed-open": { "p3": true },
+            }),
+        );
+        assert!(bad.collapsed_projects.is_empty() && !bad.recents_collapsed);
+        assert!(bad.older_open.is_empty());
+        assert_eq!(
+            bad.snoozed_open
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["p3"]
+        );
     }
 
     #[test]
