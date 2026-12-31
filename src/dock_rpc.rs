@@ -1082,6 +1082,21 @@ pub struct PrDetail {
     pub created_at: String,
 }
 
+/// One inline comment on a review (v1
+/// `PrTimelineInline`): file, line when still anchored,
+/// body, web URL.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TimelineInline {
+    /// File path the comment is on.
+    pub path: String,
+    /// Anchored line; `None` reads outdated (v1).
+    pub line: Option<u64>,
+    /// Comment text (Markdown).
+    pub body: String,
+    /// Web URL.
+    pub url: String,
+}
+
 /// One timeline event (`github.pr.page` kind `timeline`,
 /// v1 `PrTimelineEvent`): comment / review / commit /
 /// force-push / state change, oldest first.
@@ -1107,6 +1122,9 @@ pub struct TimelineEvent {
     pub target: String,
     /// Inline comments on a review, when counted.
     pub inline_count: Option<u64>,
+    /// First inline comments on a review (v1
+    /// `inline_comments`, capped daemon-side at 20).
+    pub inline_comments: Vec<TimelineInline>,
 }
 
 impl TimelineEvent {
@@ -4046,6 +4064,23 @@ pub fn parse_pr_timeline(result: &Value) -> PrTimeline {
                     before_sha: str_field(event, "before_sha").to_owned(),
                     target: str_field(event, "target").to_owned(),
                     inline_count: event.get("inline_count").and_then(Value::as_u64),
+                    inline_comments: event
+                        .get("inline_comments")
+                        .and_then(Value::as_array)
+                        .map(|rows| {
+                            rows.iter()
+                                .map(|row| TimelineInline {
+                                    path: str_field(row, "path").to_owned(),
+                                    line: row
+                                        .get("line")
+                                        .and_then(Value::as_u64)
+                                        .filter(|line| *line > 0),
+                                    body: str_field(row, "body").to_owned(),
+                                    url: str_field(row, "url").to_owned(),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 })
                 .filter(|event| !event.id.is_empty())
                 .collect()
@@ -4991,7 +5026,12 @@ mod tests {
                  "body": "looks good", "created_at": "2026-12-28T00:00:00Z"},
                 {"id": "", "kind": "comment", "author": "ghost"},
                 {"id": "b", "kind": "review", "author": "cy",
-                 "state": "CHANGES_REQUESTED", "inline_count": 2},
+                 "state": "CHANGES_REQUESTED", "inline_count": 3,
+                 "inline_comments": [
+                     {"path": "src/a.rs", "line": 12,
+                      "body": "fix this", "url": "https://x/1"},
+                     {"path": "src/b.rs", "body": "stale",
+                      "url": "https://x/2"}]},
                 {"id": "c", "kind": "review_requested",
                  "author": "ana", "target": "bo"}]
         }));
@@ -4999,7 +5039,16 @@ mod tests {
         assert!(first.has_more && first.page == 1);
         assert_eq!(first.events[0].headline(), "commented");
         assert_eq!(first.events[1].headline(), "requested changes");
-        assert_eq!(first.events[1].inline_count, Some(2));
+        assert_eq!(first.events[1].inline_count, Some(3));
+        // Inline bodies ride the review (v1
+        // `PrTimelineInline`); a missing line is the
+        // outdated anchor, never line 0.
+        let inline = &first.events[1].inline_comments;
+        assert_eq!(inline.len(), 2);
+        assert_eq!(inline[0].path, "src/a.rs");
+        assert_eq!(inline[0].line, Some(12));
+        assert_eq!(inline[0].body, "fix this");
+        assert_eq!(inline[1].line, None);
         assert_eq!(first.events[2].headline(), "requested a review from bo");
         // has_more without its cursor is not more (v1).
         let stranded = parse_pr_timeline(&json!({
