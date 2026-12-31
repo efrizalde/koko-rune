@@ -799,6 +799,11 @@ struct Grid {
     /// Cells held in `history` (v1 `historyCells`), the
     /// second scrollback cap's running total.
     history_cells: usize,
+    /// Scrollback rows counted for saved-cursor
+    /// addressing (v1 `base`): grows with `remember`
+    /// up to the history cap, reset by ED 3 / RIS and
+    /// re-synced to `history.len()` on resize.
+    base: usize,
     normal: Buffer,
     alt: Buffer,
     alternate: bool,
@@ -832,7 +837,6 @@ struct Grid {
     gl1: bool,
     next_id: u64,
     pending_command: Option<u64>,
-    normal_cursor: (usize, usize),
     title_stack: Vec<String>,
     palette_overrides: Vec<(u8, (u8, u8, u8))>,
     /// Theme ANSI palette (v1 deriveTerminalPalette): OSC
@@ -2378,6 +2382,7 @@ impl Grid {
             rows,
             history: Vec::new(),
             history_cells: 0,
+            base: 0,
             normal: Buffer {
                 screen: Vec::new(),
                 top: 0,
@@ -2416,7 +2421,6 @@ impl Grid {
             gl1: false,
             next_id: 1,
             pending_command: None,
-            normal_cursor: (0, 0),
             title_stack: Vec::new(),
             palette_overrides: Vec::new(),
             theme_ansi: None,
@@ -2544,6 +2548,9 @@ impl Grid {
     fn remember(&mut self, row: GridRow) {
         self.history_cells += row.cells.len();
         self.history.push(row);
+        if self.base < MAX_HISTORY {
+            self.base += 1;
+        }
         if self.history.len() > MAX_HISTORY + 128 || self.history_cells > MAX_HISTORY_CELLS {
             self.trim_history();
         }
@@ -2647,9 +2654,18 @@ impl Grid {
     }
 
     fn save_cursor(&mut self) {
+        // v1 `saveCursor`: the saved row is absolute
+        // (`base + y`) in the normal buffer, so a
+        // restore after scrollback grew lands on the
+        // same line, not the same screen row. The
+        // alternate buffer saves its plain screen row.
         let saved = SavedCursor {
             x: self.x,
-            y: self.y,
+            y: if self.alternate {
+                self.y
+            } else {
+                self.base + self.y
+            },
             pen: self.pen.clone(),
             dec_charset: if self.gl1 { self.dec_g1 } else { self.dec_g0 },
         };
@@ -2659,7 +2675,11 @@ impl Grid {
     fn restore_cursor(&mut self) {
         let saved = self.buf().saved.clone();
         self.x = saved.x;
-        self.y = saved.y;
+        self.y = if self.alternate {
+            saved.y
+        } else {
+            saved.y.saturating_sub(self.base)
+        };
         self.pen = saved.pen;
         if self.gl1 {
             self.dec_g1 = saved.dec_charset;
@@ -2888,6 +2908,7 @@ impl Grid {
             3 if !self.alternate => {
                 self.history.clear();
                 self.history_cells = 0;
+                self.base = 0;
             }
             _ => {}
         }
@@ -3038,6 +3059,7 @@ impl Grid {
                 buf.bottom = rows - 1;
                 buf.tabs = (0..cols).map(|i| i % 8 == 0).collect();
             }
+            self.base = self.history.len();
             self.restrict_cursor();
             return;
         }
@@ -3106,6 +3128,7 @@ impl Grid {
                 }
             }
         };
+        let completed_len = completed.len();
         let mut completed = completed.into_iter().peekable();
         while let Some(row) = completed.next() {
             group.push(row);
@@ -3138,7 +3161,23 @@ impl Grid {
         };
         self.history = total.drain(..history_len).collect();
         self.history_cells = self.history.iter().map(|row| row.cells.len()).sum();
+        // The saved row is absolute (v1 `savedY`): shift
+        // it by the reflow's net row change, then by
+        // whatever the history trim drops from the top.
+        let saved = &mut self.normal.saved.y;
+        *saved = if cursor_index >= completed_len {
+            *saved + (cursor_index - completed_len)
+        } else {
+            saved.saturating_sub(completed_len - cursor_index)
+        };
+        let before_trim = self.history.len();
         self.trim_history();
+        self.normal.saved.y = self
+            .normal
+            .saved
+            .y
+            .saturating_sub(before_trim - self.history.len());
+        self.base = self.history.len();
         total.truncate(rows);
         while total.len() < rows {
             total.push(self.blank_row(false));
@@ -3163,7 +3202,6 @@ impl Grid {
         if save_cursor {
             self.save_cursor();
         }
-        self.normal_cursor = (self.x, self.y);
         self.alt = self.new_buffer();
         self.alternate = true;
     }
@@ -3178,13 +3216,11 @@ impl Grid {
         }
         self.alternate = false;
         self.alt = self.new_buffer();
+        // Only 1049 restores; 47/1047 leave the cursor
+        // where the alternate screen left it (v1
+        // `leaveAlternate` touches no cursor).
         if restore_cursor {
             self.restore_cursor();
-        } else {
-            let (x, y) = self.normal_cursor;
-            self.x = x;
-            self.y = y;
-            self.restrict_cursor();
         }
     }
 
@@ -3205,7 +3241,13 @@ impl Grid {
         self.dec_g0 = false;
         self.dec_g1 = false;
         self.gl1 = false;
-        self.buf_mut().saved = SavedCursor::default();
+        // v1 softReset saved row is `base` in the
+        // normal buffer (absolute row 0 of the screen),
+        // plain 0 in the alternate.
+        self.buf_mut().saved = SavedCursor {
+            y: if self.alternate { 0 } else { self.base },
+            ..SavedCursor::default()
+        };
     }
 
     fn full_reset(&mut self) {
@@ -3956,28 +3998,27 @@ impl Session {
                 .grid
                 .erase_display(params.first().copied().unwrap_or(0)),
             ('\0', 'K') => self.grid.erase_line(params.first().copied().unwrap_or(0)),
-            ('\0', 'L') => {
+            // IL/DL (v1 `L`/`M`): restrict first, inert
+            // outside the margins, and the cursor homes
+            // to column 0 after a line insert/delete.
+            ('\0', 'L') | ('\0', 'M') => {
+                self.grid.restrict_cursor();
                 if self.grid.y >= self.grid.top() && self.grid.y <= self.grid.bottom() {
                     let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                     let bottom = self.grid.bottom();
                     for _ in 0..n {
                         let blank = self.grid.blank_row(false);
-                        self.grid.buf_mut().screen.remove(bottom);
-                        let y = self.grid.y;
-                        self.grid.buf_mut().screen.insert(y, blank);
+                        if final_byte == 'L' {
+                            self.grid.buf_mut().screen.remove(bottom);
+                            let y = self.grid.y;
+                            self.grid.buf_mut().screen.insert(y, blank);
+                        } else {
+                            let y = self.grid.y;
+                            self.grid.buf_mut().screen.remove(y);
+                            self.grid.buf_mut().screen.insert(bottom, blank);
+                        }
                     }
-                }
-            }
-            ('\0', 'M') => {
-                if self.grid.y >= self.grid.top() && self.grid.y <= self.grid.bottom() {
-                    let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
-                    let bottom = self.grid.bottom();
-                    for _ in 0..n {
-                        let blank = self.grid.blank_row(false);
-                        let y = self.grid.y;
-                        self.grid.buf_mut().screen.remove(y);
-                        self.grid.buf_mut().screen.insert(bottom, blank);
-                    }
+                    self.grid.x = 0;
                 }
             }
             ('\0', 'P') => {
@@ -8167,5 +8208,44 @@ mod tests {
         // The surviving stack still pops.
         session.push_bytes(b"\x1b[23t");
         assert_eq!(session.title_override.as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn saved_cursor_tracks_scrollback_and_alt_leave_keeps_cursor() {
+        let mut session = Session::new(info("term-1"));
+        for at in 0..30 {
+            session.push_bytes(format!("line{at}\r\n").as_bytes());
+        }
+        assert_eq!(session.grid.history.len(), 7);
+        assert_eq!(session.grid.base, 7);
+        // Save at screen row 4, scroll three more rows
+        // into history, restore: v1's absolute saved row
+        // lands on the same line (row 1), not row 4.
+        session.push_bytes(b"\x1b[5;3H\x1b7\x1b[24;1H\r\n\r\n\r\n\x1b8");
+        assert_eq!(session.grid.base, 10);
+        assert_eq!((session.grid.x, session.grid.y), (2, 1));
+        // Soft reset's saved cursor is the screen top
+        // even with scrollback standing (v1 `base`).
+        session.push_bytes(b"\x1b[!p\x1b[10;5H\x1b8");
+        assert_eq!((session.grid.x, session.grid.y), (0, 0));
+        // ED 3 clears history and base together.
+        session.push_bytes(b"\x1b[3J");
+        assert!(session.grid.history.is_empty());
+        assert_eq!(session.grid.base, 0);
+        // 47 leaves the cursor where the alternate
+        // screen left it; only 1049 restores (v1
+        // `leaveAlternate` vs the 1049 save/restore).
+        session.push_bytes(b"\x1b[3;4H\x1b[?47h\x1b[6;7H\x1b[?47l");
+        assert_eq!((session.grid.x, session.grid.y), (6, 5));
+        session.push_bytes(b"\x1b[2;2H\x1b[?1049h\x1b[8;8H\x1b[?1049l");
+        assert_eq!((session.grid.x, session.grid.y), (1, 1));
+        // IL/DL home the column; outside the margins
+        // they are inert and keep it (v1 `L`/`M`).
+        session.push_bytes(b"\x1b[5;10H\x1b[L");
+        assert_eq!((session.grid.x, session.grid.y), (0, 4));
+        session.push_bytes(b"\x1b[5;10H\x1b[M");
+        assert_eq!((session.grid.x, session.grid.y), (0, 4));
+        session.push_bytes(b"\x1b[2;4r\x1b[1;10H\x1b[L");
+        assert_eq!((session.grid.x, session.grid.y), (9, 0));
     }
 }
