@@ -44,9 +44,11 @@ persisted per PR (v1 `viewState`).
 
 ## Verification
 
-`cargo fmt --check` on touched files; targeted tests
-named above if the box allows, else CI gates (12 lanes
-on 1.5 shared CPUs — no full local clippy/test suite).
+`cargo fmt` applied (only touched files changed).
+Targeted `cargo test` for the two tests above timed
+out at 280s still compiling dependencies on the shared
+box — no local pass claimed; branch CI run
+53033410614 queued at push gates clippy/test.
 Parity vs `4dcaca7` refs not measured in this lane.
 
 ## Owed still
