@@ -736,6 +736,57 @@ fn diff_repo_empty_label(selected: Option<&str>, total: usize) -> Option<String>
     ))
 }
 
+/// Spoken result for the Changes file filters (v1
+/// `diffFilesSpoken`, 4dcaca7): the repository segmented
+/// control announces its own selection, so browsing All
+/// stays silent; narrowing to one repository, filtering
+/// by path, or both speaks how many of the loaded changed
+/// files remain on screen. `total` is every loaded file,
+/// not the repository scope.
+fn diff_files_spoken(
+    ready: bool,
+    shown: usize,
+    total: usize,
+    repository: Option<&str>,
+    path_filtering: bool,
+) -> String {
+    if !ready || (repository.is_none() && !path_filtering) {
+        return String::new();
+    }
+    match repository {
+        Some(repository) => format!(
+            "{shown} of {total} files shown in {}.",
+            repository.rsplit('/').next().unwrap_or(repository)
+        ),
+        None => format!("{shown} of {total} files shown."),
+    }
+}
+
+/// Spoken find-in-diff count (v1 DiffPane `diff-find-count`
+/// aria-label, 4dcaca7): patches load one file at a time,
+/// so the spoken count waits for the last one instead of
+/// announcing partial totals; the visible label shows the
+/// running count either way.
+fn find_spoken(searching: bool, loading: bool, count_text: &str) -> String {
+    if !searching {
+        String::new()
+    } else if loading {
+        "Searching.".to_owned()
+    } else {
+        count_text.to_owned()
+    }
+}
+
+/// Zero-size polite status announcer (v1 role status,
+/// aria-live polite), as the Explorer/Notes announcers.
+fn spoken_announcer(key: &str, spoken: String) -> El {
+    el().key(key.to_owned())
+        .role("status")
+        .live_region(LiveRegion::Polite)
+        .label(spoken)
+        .size(0.0, 0.0)
+}
+
 /// What a screen reader hears from Explorer file name
 /// search (v1 `fileSearchSpoken`, 4dcaca7): the settled
 /// query names which search the rows belong to, so the
@@ -5129,6 +5180,31 @@ impl Dock {
             all.iter().map(|file| file.repo.as_deref().unwrap_or("")),
             self.repo_filter.as_deref(),
         )
+    }
+
+    /// Spoken Changes filter result for the loaded files
+    /// (v1 `diffFilesSpoken` over `files`/`allFiles`, ready
+    /// = loaded with no load error). Live only; seeded
+    /// scenes stay silent.
+    fn diff_files_spoken(&self) -> String {
+        let all = self
+            .changes
+            .data()
+            .and_then(|data| data.files.as_ref().ok());
+        diff_files_spoken(
+            !self.seeded && all.is_some() && self.changes.error().is_none(),
+            self.visible_files().len(),
+            all.map_or(0, Vec::len),
+            self.repo_filter.as_deref(),
+            !self.changes_filter.text.trim().is_empty(),
+        )
+    }
+
+    /// Find patches still loading (v1 `findLoading`): a
+    /// searching query whose first `FIND_FILE_CAP` visible
+    /// text files are not all loaded or failed yet.
+    fn find_loading(&self) -> bool {
+        self.searching() && self.find_wanted_path().is_some()
     }
 
     /// Next patch to load (v1 find effect): the first of the
@@ -9904,9 +9980,14 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
     }
     // Path filter (v1 f6b138f): field above the list, shown
     // vs total beside it only when nothing matches (the
-    // header carries the count otherwise); aria announces
-    // both. Stage/discard/commit/copy act on the full
-    // tree, so nothing here feeds those paths.
+    // header carries the count otherwise); the polite
+    // announcer speaks the same result whenever the path
+    // or repository filter narrows the list (v1
+    // `diffFilesSpoken`). Shown is the repository scope
+    // after the path filter (v1 `files`); total is every
+    // loaded file (v1 `allFiles`). Stage/discard/commit/
+    // copy act on the full tree, so nothing here feeds
+    // those paths.
     let filtering = !dock.changes_filter.text.trim().is_empty();
     let (shown, total) = if dock.seeded {
         let all = changes_for(dock.source);
@@ -9915,16 +9996,13 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             all.len(),
         )
     } else {
-        match dock.changes.data().and_then(|d| d.files.as_ref().ok()) {
-            Some(all) => (
-                filter_files(all, &dock.changes_filter.text, |f| {
-                    (f.path.as_str(), f.old_path.as_deref())
-                })
-                .len(),
-                all.len(),
-            ),
-            None => (0, 0),
-        }
+        (
+            dock.visible_files().len(),
+            dock.changes
+                .data()
+                .and_then(|d| d.files.as_ref().ok())
+                .map_or(0, Vec::len),
+        )
     };
     // mr7: ref filter field ends x1256, 7px short of the
     // header padding edge (8b581ff changes/history);
@@ -9940,11 +10018,17 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
         )
         .mr(7.0),
     );
-    if filtering && shown == 0 && total > 0 {
+    if filtering && shown == 0 && (total > 0 || !dock.seeded) {
         filter_row = filter_row.child(
             label(&format!("{shown} of {total}"), 11.0, 400.0, t.dim(0.45))
                 .key("diff-files-filter-count"),
         );
+    }
+    if !dock.seeded {
+        filter_row = filter_row.child(spoken_announcer(
+            "diff-files-filter-announcer",
+            dock.diff_files_spoken(),
+        ));
     }
     // Find in diff (v1 DiffPane `all` mode row under Filter
     // files): field + live count beside it. Live only — the
@@ -9970,18 +10054,19 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             t,
             |s: &mut State| &mut s.dock.find_query,
         ));
-        if dock.searching() {
+        let find_text = if dock.searching() {
             let total: usize = find_matches.iter().map(|(_, m)| m.count).sum();
-            find_row = find_row.child(
-                label(
-                    &find_count_text(total, find_visible_text, dock.find_truncated),
-                    11.0,
-                    400.0,
-                    t.dim(0.45),
-                )
-                .key("diff-find-count"),
-            );
-        }
+            let text = find_count_text(total, find_visible_text, dock.find_truncated);
+            find_row =
+                find_row.child(label(&text, 11.0, 400.0, t.dim(0.45)).key("diff-find-count"));
+            text
+        } else {
+            String::new()
+        };
+        find_row = find_row.child(spoken_announcer(
+            "diff-find-announcer",
+            find_spoken(dock.searching(), dock.find_loading(), &find_text),
+        ));
         header = header.child(find_row);
     }
     pane = pane.child(header);
@@ -10354,14 +10439,34 @@ fn diff_pane(dock: &Dock, t: Tokens) -> El {
         if let Some(repo_row) = repo_filter_row(dock, t) {
             header = header.child(repo_row);
         }
-        header = header.child(row().items_center().gap(6.0).child(search(
+        // Same filter row as the Changes list (v1 DiffPane
+        // header, both modes): shown-vs-total only when
+        // nothing matches, polite announcer for the
+        // narrowed result (v1 `diffFilesSpoken`).
+        let mut filter_row = row().items_center().gap(6.0).child(search(
             "diff-files-filter",
             &dock.changes_filter,
             "Filter files",
             24.0,
             t,
             |s: &mut State| &mut s.dock.changes_filter,
-        )));
+        ));
+        if !dock.changes_filter.text.trim().is_empty() && dock.visible_files().is_empty() {
+            let total = dock
+                .changes
+                .data()
+                .and_then(|data| data.files.as_ref().ok())
+                .map_or(0, Vec::len);
+            filter_row = filter_row.child(
+                label(&format!("0 of {total}"), 11.0, 400.0, t.dim(0.45))
+                    .key("diff-files-filter-count"),
+            );
+        }
+        filter_row = filter_row.child(spoken_announcer(
+            "diff-files-filter-announcer",
+            dock.diff_files_spoken(),
+        ));
+        header = header.child(filter_row);
         let mut find_row = row().items_center().gap(6.0).child(search(
             "diff-find",
             &dock.find_query,
@@ -10370,18 +10475,19 @@ fn diff_pane(dock: &Dock, t: Tokens) -> El {
             t,
             |s: &mut State| &mut s.dock.find_query,
         ));
-        if dock.searching() {
+        let find_text = if dock.searching() {
             let total: usize = find_matches.iter().map(|(_, m)| m.count).sum();
-            find_row = find_row.child(
-                label(
-                    &find_count_text(total, find_visible_text, dock.find_truncated),
-                    11.0,
-                    400.0,
-                    t.dim(0.45),
-                )
-                .key("diff-find-count"),
-            );
-        }
+            let text = find_count_text(total, find_visible_text, dock.find_truncated);
+            find_row =
+                find_row.child(label(&text, 11.0, 400.0, t.dim(0.45)).key("diff-find-count"));
+            text
+        } else {
+            String::new()
+        };
+        find_row = find_row.child(spoken_announcer(
+            "diff-find-announcer",
+            find_spoken(dock.searching(), dock.find_loading(), &find_text),
+        ));
         header = header.child(find_row);
         pane = pane.child(header);
         if dock.diff_display_open {
@@ -17381,6 +17487,27 @@ mod tests {
             "Showing 80 files matching \u{201c}rs\u{201d}. More may be available."
         );
         assert_eq!(file_search_spoken("rs", "rs", Some(3), true), "");
+        // v1 diffFilesSpoken.ts: browsing All and unready
+        // states stay silent; repository/path filters speak.
+        assert_eq!(diff_files_spoken(true, 12, 12, None, false), "");
+        assert_eq!(diff_files_spoken(false, 0, 0, Some("api"), false), "");
+        assert_eq!(
+            diff_files_spoken(true, 3, 12, Some("api"), false),
+            "3 of 12 files shown in api."
+        );
+        assert_eq!(
+            diff_files_spoken(true, 2, 12, None, true),
+            "2 of 12 files shown."
+        );
+        assert_eq!(
+            diff_files_spoken(true, 0, 12, Some("apps/web"), true),
+            "0 of 12 files shown in web."
+        );
+        // v1 DiffPane find count aria-label: silent idle,
+        // "Searching." until the last patch lands.
+        assert_eq!(find_spoken(false, false, "3 matches"), "");
+        assert_eq!(find_spoken(true, true, "3 matches"), "Searching.");
+        assert_eq!(find_spoken(true, false, "3 matches"), "3 matches");
     }
 
     #[test]
