@@ -941,6 +941,13 @@ struct Project {
     /// Settled disclosure open (#1509; settled threads hide
     /// behind it in the Projects view).
     settled_open: bool,
+    /// Snoozed disclosure open (v1 `snoozedOpen`;
+    /// snoozed threads hide behind it, closed until
+    /// opened).
+    snoozed_open: bool,
+    /// Plain list past the 8-row cap (v1 `showAll`;
+    /// the Show more/less row toggles it).
+    show_all: bool,
     /// Group of repositories (v1 group project).
     group: bool,
     /// Git checkout (wire `is_git`): tasks tray worktree.
@@ -5908,6 +5915,8 @@ impl Default for State {
                     archived: p.archived,
                     collapsed: false,
                     settled_open: false,
+                    snoozed_open: false,
+                    show_all: false,
                     group: false,
                     is_git: false,
                     checkout_machines: Some(Vec::new()),
@@ -7700,11 +7709,19 @@ impl State {
         // Optimistic adds (empty id) survive until their
         // settle, unless the daemon list already carries
         // that folder (then the real row owns it).
-        let folds: Vec<(String, bool, bool)> = self
+        let folds: Vec<(String, bool, bool, bool, bool)> = self
             .projects
             .iter()
             .filter(|p| !p.id.is_empty())
-            .map(|p| (p.id.clone(), p.collapsed, p.settled_open))
+            .map(|p| {
+                (
+                    p.id.clone(),
+                    p.collapsed,
+                    p.settled_open,
+                    p.snoozed_open,
+                    p.show_all,
+                )
+            })
             .collect();
         // Only a card whose add is still in flight counts:
         // seeded fixture cards also carry empty ids and must
@@ -7775,7 +7792,7 @@ impl State {
         self.projects = project_rows
             .iter()
             .map(|p| {
-                let fold = folds.iter().find(|(id, _, _)| id == &p.id);
+                let fold = folds.iter().find(|(id, ..)| id == &p.id);
                 Project {
                     id: p.id.clone(),
                     name: p.name.clone(),
@@ -7786,8 +7803,10 @@ impl State {
                         .map(row)
                         .collect(),
                     archived: lists.archived_projects.contains(&p.id),
-                    collapsed: fold.is_some_and(|(_, collapsed, _)| *collapsed),
-                    settled_open: fold.is_some_and(|(_, _, open)| *open),
+                    collapsed: fold.is_some_and(|(_, collapsed, ..)| *collapsed),
+                    settled_open: fold.is_some_and(|(_, _, open, ..)| *open),
+                    snoozed_open: fold.is_some_and(|(_, _, _, open, _)| *open),
+                    show_all: fold.is_some_and(|(_, _, _, _, show)| *show),
                     group: p.group,
                     is_git: p.is_git,
                     checkout_machines: p.checkout_machines.clone(),
@@ -9691,7 +9710,9 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 .h(28.0)
                 .items_center()
                 .pl(36.0)
-                .child(label("No threads yet", 14.0, 400.0, t.dim(0.52))),
+                // v1 NoThreadsRow: muted 0.48 at the
+                // title inset.
+                .child(label("No threads yet", 14.0, 400.0, t.muted(0.48))),
         );
     }
     // Settled disclosure (#1509): settled threads hide
@@ -9699,10 +9720,23 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
     // owed Older disclosure, with v1's new name). Filtering
     // or a settled selection paints them inline.
     let visible = |th: &Thread| projects::shown(th, &s.projects_ui) && s.thread_on_machine(th);
+    // Snoozed disclosure (v1 `buildRows`): snoozed
+    // threads leave the plain list for their own
+    // group after the worktree clusters, before
+    // Settled; snooze wins over settled there.
+    // Awaiting approval and any filter/bell list
+    // flat instead.
+    let snoozed_grouped = |th: &Thread| {
+        projects::snoozed_grouped(
+            th.snoozed,
+            th.status == Status::Pending,
+            s.projects_ui.filtering(),
+        )
+    };
     let settled_count = p
         .threads
         .iter()
-        .filter(|th| th.settled && visible(th))
+        .filter(|th| th.settled && !snoozed_grouped(th) && visible(th))
         .count();
     let settled_open = p.settled_open
         || s.projects_ui.filtering()
@@ -9721,7 +9755,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
         .threads
         .iter()
         .enumerate()
-        .filter(|(_, th)| visible(th) && !th.settled)
+        .filter(|(_, th)| visible(th) && !th.settled && !snoozed_grouped(th))
         .map(|(i, _)| i)
         .collect();
     let grouped = (s.projects_ui.group_by_worktree && !s.projects_ui.filtering()).then(|| {
@@ -9750,8 +9784,21 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
         None => &[],
     };
     let plain: Vec<usize> = (0..listed.len()).collect();
-    for &row in if grouped.is_some() { main_rows } else { &plain } {
-        let i = listed[row];
+    // Plain-list cap (v1 `MAX_PROJECT_THREADS`):
+    // 8 top-level rows, the rest behind Show more;
+    // worktree clusters and the disclosures below
+    // are never capped, and a filter/bell lists
+    // every match.
+    let head_rows: &[usize] = if grouped.is_some() { main_rows } else { &plain };
+    let (kept, hidden) = projects::capped_rows(
+        &head_rows
+            .iter()
+            .map(|&row| !nested_child(&p.threads[listed[row]]))
+            .collect::<Vec<_>>(),
+        p.show_all || s.projects_ui.filtering(),
+    );
+    for &at in &kept {
+        let i = listed[head_rows[at]];
         block = block
             .child(thread_row(
                 first_idx + i,
@@ -9765,6 +9812,46 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 t,
             ))
             .child(el().h(2.0));
+    }
+    let head_top = head_rows
+        .iter()
+        .filter(|&&row| !nested_child(&p.threads[listed[row]]))
+        .count();
+    if hidden > 0
+        || (p.show_all && !s.projects_ui.filtering() && head_top > projects::MAX_PROJECT_THREADS)
+    {
+        // v1 MoreRow: ghost small button at the row
+        // inset, "Show N more" / "Show less".
+        let text = if p.show_all {
+            "Show less".to_owned()
+        } else {
+            format!("Show {hidden} more")
+        };
+        block = block.child(
+            row()
+                .key(format!("more-{pi}"))
+                .role("button")
+                .label(text.clone())
+                .a11y_selected(p.show_all)
+                .h(28.0)
+                .mx(6.0)
+                .items_center()
+                .pl(4.0)
+                .on_press(move |s: &mut State| {
+                    if let Some(p) = s.projects.get_mut(pi) {
+                        p.show_all = !p.show_all;
+                    }
+                })
+                .child(
+                    row()
+                        .h(24.0)
+                        .items_center()
+                        .px(10.0)
+                        .radius(7.0)
+                        .hover(t.wash(0.05))
+                        .child(label(&text, 13.0, 500.0, t.text)),
+                ),
+        );
     }
     if let Some((_, clusters)) = &grouped {
         for cluster in clusters {
@@ -9842,6 +9929,64 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
             }
         }
     }
+    // Snoozed group (v1 `SnoozedRow`): chevron +
+    // label, no count, closed until opened; rows
+    // in wake order (v1 `compareSnoozed`).
+    let snoozed_rows: Vec<usize> = p
+        .threads
+        .iter()
+        .enumerate()
+        .filter(|(_, th)| visible(th) && snoozed_grouped(th))
+        .map(|(i, _)| i)
+        .collect();
+    if !snoozed_rows.is_empty() {
+        let open = p.snoozed_open;
+        block =
+            block.child(
+                row()
+                    .key(format!("snoozed-{pi}"))
+                    .role("button")
+                    .label("Snoozed")
+                    .a11y_selected(open)
+                    .h(28.0)
+                    .items_center()
+                    .gap(4.0)
+                    .pl(16.0)
+                    .pr(8.0)
+                    .radius(8.0)
+                    .hover(t.wash(0.037))
+                    .on_press(move |s: &mut State| {
+                        if let Some(p) = s.projects.get_mut(pi) {
+                            p.snoozed_open = !p.snoozed_open;
+                        }
+                    })
+                    .child(el().size(16.0, 16.0).center().child(
+                        icon(if open { &CHEV_D } else { &CHEV_R }, 12.0).color(t.muted(0.65)),
+                    ))
+                    .child(label("Snoozed", 14.0, 400.0, t.muted(0.58))),
+            );
+        if open {
+            let order = projects::snoozed_order(
+                &snoozed_rows
+                    .iter()
+                    .map(|&i| {
+                        let th = &p.threads[i];
+                        (
+                            th.snoozed_indefinitely,
+                            th.snoozed_until.as_deref(),
+                            th.updated_at.as_str(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            for at in order {
+                let i = snoozed_rows[at];
+                block = block
+                    .child(thread_row(first_idx + i, &p.threads[i], 1.0, s, t))
+                    .child(el().h(2.0));
+            }
+        }
+    }
     if settled_count > 0 && !s.projects_ui.filtering() {
         block = block.child(
             row()
@@ -9861,19 +10006,18 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                         p.settled_open = !p.settled_open;
                     }
                 })
-                .child(
-                    el().size(16.0, 16.0).center().child(
-                        icon(if settled_open { &CHEV_D } else { &CHEV_R }, 12.0)
-                            .color(t.pack(0x006C_B4EE)),
-                    ),
-                )
-                .child(label("Settled", 14.0, 400.0, t.dim(0.52)))
-                .child(label(&format!("{settled_count}"), 12.5, 400.0, t.dim(0.42))),
+                // v1 OlderRow: muted chevron + label,
+                // no count (the worktree row alone
+                // counts, and only while shut).
+                .child(el().size(16.0, 16.0).center().child(
+                    icon(if settled_open { &CHEV_D } else { &CHEV_R }, 12.0).color(t.muted(0.65)),
+                ))
+                .child(label("Settled", 14.0, 400.0, t.muted(0.58))),
         );
     }
     if settled_open {
         for (i, th) in p.threads.iter().enumerate() {
-            if !visible(th) || !th.settled {
+            if !visible(th) || !th.settled || snoozed_grouped(th) {
                 continue;
             }
             block = block
@@ -10732,29 +10876,50 @@ fn sidebar(s: &State, t: Tokens) -> El {
             .iter()
             .filter(|th| projects::shown(th, ui) && s.thread_on_machine(th))
             .collect();
-        if !recents.is_empty() {
-            list = list.child(
-                row()
-                    .key("recents")
-                    .role("button")
-                    .label("Recents")
-                    .h(28.0)
-                    .mx(6.0)
-                    .mt(13.0)
-                    .items_center()
-                    .gap(4.0)
-                    // Ref Recents ink x69/y707, faint
-                    // like Archived (core ~155/105);
-                    // chevron core ~185 light is far
-                    // fainter than dim 0.52.
-                    .pl(9.0)
-                    .radius(8.0)
-                    .hover(t.wash(0.037))
-                    .child(label("Recents", 14.0, 400.0, t.dim(0.34)).mt(-2.0))
-                    .child(icon(&CHEV_D, 12.0).color(t.dim(if t.dark { 0.30 } else { 0.22 }))),
-            );
+        // v1 Recents: the header paints for free
+        // chats, or for a free-chat draft with none
+        // yet (unless the bell narrows); press folds
+        // it, a filter/bell forces it open, and the
+        // list caps at MAX_PROJECT_THREADS.
+        let free_draft = s.new_chat && s.draft_project.is_none() && !ui.attention;
+        if !recents.is_empty() || free_draft {
+            let open = ui.filtering() || !ui.recents_collapsed;
+            list =
+                list.child(
+                    row()
+                        .key("recents")
+                        .role("button")
+                        .label("Recents")
+                        .a11y_selected(open)
+                        .h(28.0)
+                        .mx(6.0)
+                        .mt(13.0)
+                        .items_center()
+                        .gap(4.0)
+                        // Ref Recents ink x69/y707, faint
+                        // like Archived (core ~155/105);
+                        // chevron core ~185 light is far
+                        // fainter than dim 0.52.
+                        .pl(9.0)
+                        .radius(8.0)
+                        .hover(t.wash(0.037))
+                        .on_press(|s: &mut State| {
+                            s.projects_ui.recents_collapsed = !s.projects_ui.recents_collapsed;
+                        })
+                        .child(label("Recents", 14.0, 400.0, t.dim(0.34)).mt(-2.0))
+                        .child(
+                            icon(if open { &CHEV_D } else { &CHEV_R }, 12.0)
+                                .color(t.dim(if t.dark { 0.30 } else { 0.22 })),
+                        ),
+                );
+            let mut painted = 0;
             for th in &s.recents {
-                if projects::shown(th, ui) && s.thread_on_machine(th) {
+                if open
+                    && painted < projects::MAX_PROJECT_THREADS
+                    && projects::shown(th, ui)
+                    && s.thread_on_machine(th)
+                {
+                    painted += 1;
                     list = list
                         .child(el().h(2.0).key(format!("recent-gap-{idx}")))
                         .child(col().key(format!("recent-{idx}")).px(6.0).child(thread_row(
@@ -28822,6 +28987,8 @@ mod tests {
             archived: false,
             collapsed: false,
             settled_open: false,
+            snoozed_open: false,
+            show_all: false,
             group: false,
             is_git: false,
             checkout_machines: Some(Vec::new()),
