@@ -25877,7 +25877,6 @@ mod tests {
         assert_eq!(s.selected, 2, "empty stack is a no-op");
     }
 
-    #[test]
     // v1 find.test.ts: the output viewer takes Find only
     // while open.
     #[test]

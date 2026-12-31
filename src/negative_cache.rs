@@ -328,12 +328,14 @@ impl<T> Default for GitStatusMisses<T> {
     }
 }
 
-impl<T: Clone> GitStatusMisses<T> {
+impl<T> GitStatusMisses<T> {
     /// No remembered answers yet.
     pub fn new() -> Self {
         Self { last: Vec::new() }
     }
+}
 
+impl<T: Clone> GitStatusMisses<T> {
     /// The remembered answer for `key` inside its window, or
     /// `None` to probe (explicit actions always probe).
     pub fn remembered(
@@ -638,7 +640,7 @@ mod tests {
     fn a_deleted_working_folder_is_served_for_the_window_then_asked_again() {
         let now = Rc::new(Cell::new(1_000));
         let mut cache = cache(&now, 3);
-        let mut misses = GitStatusMisses::new();
+        let mut misses = GitStatusMisses::<Status>::new();
         let key = git_status_miss_key("local", "thread-1", None);
         let calls = Cell::new(0);
         let answer = Cell::new(status(false, true));
@@ -688,7 +690,7 @@ mod tests {
     fn a_group_with_no_live_member_is_served_with_its_member_rows() {
         let now = Rc::new(Cell::new(1_000));
         let mut cache = cache(&now, 3);
-        let mut misses = GitStatusMisses::new();
+        let mut misses = GitStatusMisses::<Status>::new();
         let key = git_status_miss_key("local", "group-1", None);
         let calls = Cell::new(0);
         let answer = Status {
@@ -718,7 +720,7 @@ mod tests {
     fn a_plain_folder_a_failure_and_another_account_are_never_served() {
         let now = Rc::new(Cell::new(1_000));
         let mut cache = cache(&now, 3);
-        let mut misses = GitStatusMisses::new();
+        let mut misses = GitStatusMisses::<Status>::new();
         let key = git_status_miss_key("machine-a", "thread-1", Some("root-2"));
         let calls = Cell::new(0);
         let plain = |misses: &mut GitStatusMisses<Status>, cache: &mut NegativeCache| {
@@ -802,7 +804,7 @@ mod tests {
     fn a_denied_git_status_read_is_remembered_for_the_window_then_asked_again() {
         let now = Rc::new(Cell::new(1_000));
         let mut cache = cache(&now, 3);
-        let mut misses = GitStatusMisses::new();
+        let mut misses = GitStatusMisses::<Status>::new();
         let key = git_status_miss_key("machine-a", "thread-1", None);
         let denied = || ("x".to_owned(), Some(PermanentMissKind::Permission));
         let calls = Cell::new(0);
@@ -883,7 +885,7 @@ mod tests {
     fn a_transient_explicit_answer_ends_the_remembered_denial() {
         let now = Rc::new(Cell::new(1_000));
         let mut cache = cache(&now, 3);
-        let mut misses = GitStatusMisses::new();
+        let mut misses = GitStatusMisses::<Status>::new();
         let key = git_status_miss_key("local", "thread-1", None);
         let denied = misses.read(
             &mut cache,
@@ -926,7 +928,7 @@ mod tests {
     fn a_late_reply_from_a_previous_account_cannot_clear_a_miss() {
         let now = Rc::new(Cell::new(0));
         let mut cache = cache(&now, 3);
-        let mut misses = GitStatusMisses::new();
+        let mut misses = GitStatusMisses::<Status>::new();
         let key = git_status_miss_key("local", "thread-1", None);
         // Account A probes; the switch to B lands first and B
         // remembers its own denial.
