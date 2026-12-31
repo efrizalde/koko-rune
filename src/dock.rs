@@ -26,17 +26,17 @@ use rune::{
 
 use crate::diff_comments::{self, DiffComment, LineKind, Side};
 use crate::dock_rpc::{
-    ArtifactRow, ArtifactStatus, BASE_PAGE_SIZE, BlobOutcome, BlobSide, BlobWant, BranchRow,
-    ChangeRow, ChangesData, CommitRow, DiffSettings, DiffSource, DockData, DockFetch, EntryRow,
-    FIND_FILE_CAP, FileData, FileVerb, FindLineKind, FindMatch, GitAction, GitFileStatus, GitRow,
-    LINKED_SORTS, LinkedSort, LinksData, LinksKind, NoteDetail, NoteRow, PatchRow, PrDetail,
-    PrTimeline, ReasonTone, SelectionClick, TIMELINE_LIMIT, Truncated, TurnRow, append_issues_page,
-    append_timeline_page, base_matches, batch_verb_label, binary_status_label, commit_date,
-    diff_file_open, diff_range_for, discard_batch_warning, discard_warning, find_count_text,
-    find_in_visible_patches, format_byte_delta, format_bytes, format_hex_rows, git_write_blocker,
-    hide_whitespace_only, hunk_patch, hunk_stageable, issue_matches, line_range_patch,
-    next_file_selection, parse_hex, parse_patch_rows, patch_copy_verdict, picked_rows,
-    prune_file_selection, pull_matches, relative_time, repo_label, save_conflicted,
+    ArchiveListing, ArtifactRow, ArtifactStatus, BASE_PAGE_SIZE, BlobOutcome, BlobSide, BlobWant,
+    BranchRow, ChangeRow, ChangesData, CommitRow, DiffSettings, DiffSource, DockData, DockFetch,
+    EntryRow, FIND_FILE_CAP, FileData, FileVerb, FindLineKind, FindMatch, GitAction, GitFileStatus,
+    GitRow, LINKED_SORTS, LinkedSort, LinksData, LinksKind, NoteDetail, NoteRow, PatchRow,
+    PrDetail, PrTimeline, ReasonTone, SelectionClick, TIMELINE_LIMIT, Truncated, TurnRow,
+    append_issues_page, append_timeline_page, base_matches, batch_verb_label, binary_status_label,
+    commit_date, diff_file_open, diff_range_for, discard_batch_warning, discard_warning,
+    find_count_text, find_in_visible_patches, format_byte_delta, format_bytes, format_hex_rows,
+    git_write_blocker, hide_whitespace_only, hunk_patch, hunk_stageable, issue_matches,
+    line_range_patch, next_file_selection, parse_hex, parse_patch_rows, patch_copy_verdict,
+    picked_rows, prune_file_selection, pull_matches, relative_time, repo_label, save_conflicted,
     save_convert_encoding, selected_batch_paths, selection_blocker_line, set_all_diff_files_open,
     sort_linked_pulls, staging_blocker, title_from_text, toggle_diff_file_open,
     whitespace_hidden_label,
@@ -659,24 +659,34 @@ fn opens_outside_on_open(path: &str) -> bool {
     !has_ext(path, &ARCHIVE_EXTS) && !has_ext(path, &OFFICE_EXTS)
 }
 
-/// v1 `fileSizeLabel`: B under 1KiB, then KB/MB/GB with
+/// ZIP containers Koko can list without unpacking (v1
+/// `isZipContainer`, 4dcaca7); other archives keep the
+/// plain note. Matches the daemon's listing gate.
+const ZIP_CONTAINER_EXTS: [&str; 4] = ["zip", "jar", "war", "ear"];
+
+fn is_zip_container(path: &str) -> bool {
+    has_ext(path, &ZIP_CONTAINER_EXTS)
+}
+
+/// v1 `fileSizeLabel`: B under 1KiB, then KB..PB with
 /// one decimal under 100, whole at/above.
 fn file_size_label(size: u64) -> String {
     if size < 1024 {
         return format!("{size} B");
     }
-    let units = ["KB", "MB", "GB"];
-    let mut divisor = 1024u64;
+    let units = ["KB", "MB", "GB", "TB", "PB"];
+    let mut divisor = 1024u128;
     let mut unit = units[0];
     for next in &units[1..] {
-        if size / divisor < 1024 {
+        if u128::from(size) / divisor < 1024 {
             break;
         }
         divisor *= 1024;
         unit = next;
     }
-    // Tenths, rounded half up like v1 Math.round.
-    let tenths = (size * 10 + divisor / 2) / divisor;
+    // Tenths, rounded half up like v1 Math.round. u128 so a
+    // declared ZIP64 entry size cannot overflow the scale.
+    let tenths = (u128::from(size) * 10 + divisor / 2) / divisor;
     if tenths >= 1000 {
         format!("{} {unit}", (tenths + 5) / 10)
     } else if tenths.is_multiple_of(10) {
@@ -699,12 +709,19 @@ fn binary_file_note(path: &str, size: u64) -> (String, String) {
         );
     }
     if has_ext(path, &ARCHIVE_EXTS) {
-        (
-            "Archive file".to_owned(),
+        // A ZIP container reaches this note only when the
+        // daemon could not list it; other archives have no
+        // listing at all (v1 `binaryFileNote`, 4dcaca7).
+        let body = if is_zip_container(path) {
+            format!(
+                "{label}. Koko could not list this archive, and nothing in this file has been unpacked."
+            )
+        } else {
             format!(
                 "{label}. Koko does not preview archives yet, and nothing in this file has been unpacked."
-            ),
-        )
+            )
+        };
+        ("Archive file".to_owned(), body)
     } else {
         // Held and not an archive: an office document.
         (
@@ -714,6 +731,86 @@ fn binary_file_note(path: &str, size: u64) -> (String, String) {
             ),
         )
     }
+}
+
+/// Thousands-separated count (v1 `toLocaleString()`).
+fn grouped_count(count: u64) -> String {
+    let digits = count.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Archive listing header (v1 `ArchiveListingView` summary,
+/// 4dcaca7): the capped count leads when truncated.
+fn archive_summary(listing: &ArchiveListing, size: u64) -> String {
+    let shown = grouped_count(listing.entries.len() as u64);
+    let total = grouped_count(listing.total_entries);
+    if listing.truncated {
+        format!(
+            "Showing first {shown} of {total} entries \u{b7} {} \u{b7} nothing has been unpacked",
+            file_size_label(size)
+        )
+    } else {
+        format!(
+            "{total} {} \u{b7} {} \u{b7} nothing has been unpacked",
+            if listing.total_entries == 1 {
+                "entry"
+            } else {
+                "entries"
+            },
+            file_size_label(size)
+        )
+    }
+}
+
+/// Entry row trailing meta (v1): directories show only the
+/// locked mark; files show size, plus locked when encrypted.
+fn archive_entry_meta(entry: &crate::dock_rpc::ArchiveEntry) -> String {
+    if entry.directory {
+        if entry.encrypted {
+            "locked".to_owned()
+        } else {
+            String::new()
+        }
+    } else if entry.encrypted {
+        format!("{} \u{b7} locked", file_size_label(entry.size))
+    } else {
+        file_size_label(entry.size)
+    }
+}
+
+/// A long archive entry name cut from the middle to
+/// `budget` characters, so the final segment and its
+/// extension stay readable (v1 `middleTruncateName`).
+fn middle_truncate_name(name: &str, budget: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= budget || budget < 8 {
+        return name.to_owned();
+    }
+    // Keep the whole final segment when it fits beside a
+    // readable head; otherwise the tail takes the larger
+    // share so the ending and extension survive.
+    let trimmed = name.strip_suffix('/').unwrap_or(name);
+    let final_segment = trimmed.chars().count()
+        - trimmed
+            .rfind('/')
+            .map_or(0, |at| trimmed[..=at].chars().count())
+        + usize::from(name.ends_with('/'));
+    let tail_budget = if final_segment > 0 && final_segment <= budget - 9 {
+        final_segment
+    } else {
+        ((budget - 1) * 3 / 5).max(4)
+    };
+    let head_budget = (budget - 1 - tail_budget).max(1);
+    let head: String = chars[..head_budget].iter().collect();
+    let tail: String = chars[chars.len() - tail_budget..].iter().collect();
+    format!("{head}\u{2026}{tail}")
 }
 
 /// Open note editor (v1 `NoteEditor`/`NoteSession` subset):
@@ -12168,6 +12265,84 @@ fn file_goto_bar(goto: &FileGoto, t: Tokens) -> El {
         )
 }
 
+/// ZIP contents as a plain list (v1 `ArchiveListingView`,
+/// 4dcaca7): summary header that wraps, entry rows with
+/// middle-truncated names and size/locked meta, nothing
+/// unpacked or opened. v1's hover tooltip with the full
+/// breakable path has no Rune substrate yet; the middle
+/// truncation keeps the file name and extension visible.
+fn archive_listing_view(dock: &Dock, listing: &ArchiveListing, size: u64, t: Tokens) -> El {
+    // Characters that fit beside the size at 12px, so a long
+    // name can cut from the middle and keep its file name.
+    // Until the pane measures, a mid width stands in.
+    let pane_width = if dock.dock_width > 0.0 {
+        dock.dock_width
+    } else {
+        480.0
+    };
+    let name_budget = (((pane_width - 24.0 - 72.0) / 6.4).floor().max(24.0)) as usize;
+    let mut rows = col().key("dock-archive-entries").w_full().pt(4.0).pb(8.0);
+    for (index, entry) in listing.entries.iter().enumerate() {
+        let shown_name = if entry.name.is_empty() {
+            "Unnamed entry"
+        } else {
+            &entry.name
+        };
+        let meta = archive_entry_meta(entry);
+        let mut row_ = row()
+            .key(format!("dock-archive-entry-{index}"))
+            .items_center()
+            .min_h(24.0)
+            .px(12.0)
+            .child(
+                label(
+                    &middle_truncate_name(shown_name, name_budget),
+                    12.0,
+                    400.0,
+                    if entry.directory { t.dim(0.62) } else { t.text },
+                )
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+            );
+        if !meta.is_empty() {
+            row_ = row_.child(label(&meta, 12.0, 400.0, t.dim(0.62)).pl(12.0));
+        }
+        rows = rows.child(row_);
+    }
+    if listing.entries.is_empty() {
+        // v1 DockEmpty with the archive glyph; Rune's binary
+        // pane paints no glyph yet, title only.
+        rows = rows.child(
+            col()
+                .key("dock-archive-empty")
+                .center()
+                .px(20.0)
+                .pt(24.0)
+                .child(label("This archive is empty", 13.0, 500.0, t.text)),
+        );
+    }
+    col()
+        .key("dock-archive-listing")
+        .grow(1.0)
+        .min_h(0.0)
+        .child(
+            row()
+                .items_center()
+                .min_h(32.0)
+                .px(12.0)
+                .py(6.0)
+                .border_sides([0.0, 0.0, 0.6, 0.0], t.border_light())
+                .child(
+                    label(&archive_summary(listing, size), 12.0, 400.0, t.dim(0.62))
+                        .grow(1.0)
+                        .shrink()
+                        .wrap(),
+                ),
+        )
+        .child(rows.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+}
+
 fn editor_pane(dock: &Dock, t: Tokens) -> El {
     let breadcrumb = dock.file_path.replace('/', " \u{203a} ");
     let buffer = dock.buffer.as_ref().filter(|_| !dock.seeded);
@@ -12527,20 +12702,31 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
     }
     match dock.file.data() {
         Some(data) if data.binary => {
-            // v1 DockEmpty: title + body grouped, centered.
-            // The held-file "Open outside Koko" button is
-            // owed with the outside-open arm itself.
-            let (title, body) = binary_file_note(&dock.file_path, data.size);
-            pane.child(
-                col()
-                    .key("dock-file-binary")
-                    .grow(1.0)
-                    .center()
-                    .px(20.0)
-                    .gap(8.0)
-                    .child(label(&title, 13.0, 500.0, t.text))
-                    .child(label(&body, 12.0, 400.0, t.dim(0.62)).wrap()),
-            )
+            // A listed ZIP container shows its entries (v1
+            // `ArchiveListingView`, 4dcaca7); anything else
+            // binary keeps the DockEmpty note. The held-file
+            // "Open outside Koko" button is owed with the
+            // outside-open arm itself (v1 shows it on the
+            // unreadable note only; a listed archive opens
+            // from the file menu).
+            match &data.archive {
+                Some(listing) if is_zip_container(&dock.file_path) => {
+                    pane.child(archive_listing_view(dock, listing, data.size, t))
+                }
+                _ => {
+                    let (title, body) = binary_file_note(&dock.file_path, data.size);
+                    pane.child(
+                        col()
+                            .key("dock-file-binary")
+                            .grow(1.0)
+                            .center()
+                            .px(20.0)
+                            .gap(8.0)
+                            .child(label(&title, 13.0, 500.0, t.text))
+                            .child(label(&body, 12.0, 400.0, t.dim(0.62)).wrap()),
+                    )
+                }
+            }
         }
         Some(data) if data.editable() => match buffer {
             Some(buffer) => {
@@ -16396,7 +16582,7 @@ mod tests {
             binary_file_note("bundle.zip", 1536),
             (
                 "Archive file".to_owned(),
-                "1.5 KB. Koko does not preview archives yet, and nothing in this file has been unpacked."
+                "1.5 KB. Koko could not list this archive, and nothing in this file has been unpacked."
                     .to_owned(),
             )
         );
@@ -16412,6 +16598,101 @@ mod tests {
         );
         assert_eq!(binary_file_note("book.epub", 42).0, "Archive file");
         assert_eq!(binary_file_note("book.xlsb", 42).0, "Office document");
+        // v1 previewFiles.test.ts at 4dcaca7: ZIP containers
+        // that failed to list vs archives with no listing.
+        assert!(
+            binary_file_note("app.jar", 42)
+                .1
+                .contains("could not list this archive")
+        );
+        for path in [
+            "src.tar",
+            "bundle.7z",
+            "bundle.rar",
+            "setup.dmg",
+            "image.iso",
+            "book.epub",
+        ] {
+            assert!(
+                binary_file_note(path, 42)
+                    .1
+                    .contains("does not preview archives yet"),
+                "{path}"
+            );
+        }
+        assert!(
+            binary_file_note("bundle.zip", 3 * 1024u64.pow(4))
+                .1
+                .contains("3 TB.")
+        );
+        for path in ["bundle.zip", "app.JAR", "site.war", "app.ear"] {
+            assert!(is_zip_container(path), "{path}");
+        }
+        for path in ["book.docx", "book.epub", "src.tar", "photo.png", "zip"] {
+            assert!(!is_zip_container(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn archive_listing_summary_meta_and_middle_truncation() {
+        use crate::dock_rpc::{ArchiveEntry, ArchiveListing};
+        let entry = |name: &str, size: u64, directory: bool, encrypted: bool| ArchiveEntry {
+            name: name.to_owned(),
+            size,
+            compressed_size: size,
+            directory,
+            encrypted,
+        };
+        let listing = ArchiveListing {
+            entries: vec![
+                entry("docs/", 0, true, false),
+                entry("secret.txt", 1536, false, true),
+                entry("locked/", 0, true, true),
+            ],
+            total_entries: 3,
+            truncated: false,
+        };
+        assert_eq!(
+            archive_summary(&listing, 2048),
+            "3 entries \u{b7} 2 KB \u{b7} nothing has been unpacked"
+        );
+        assert_eq!(archive_entry_meta(&listing.entries[0]), "");
+        assert_eq!(
+            archive_entry_meta(&listing.entries[1]),
+            "1.5 KB \u{b7} locked"
+        );
+        assert_eq!(archive_entry_meta(&listing.entries[2]), "locked");
+        let capped = ArchiveListing {
+            entries: listing.entries.clone(),
+            total_entries: 1234,
+            truncated: true,
+        };
+        assert_eq!(
+            archive_summary(&capped, 2048),
+            "Showing first 3 of 1,234 entries \u{b7} 2 KB \u{b7} nothing has been unpacked"
+        );
+        let single = ArchiveListing {
+            entries: vec![entry("only.txt", 1, false, false)],
+            total_entries: 1,
+            truncated: false,
+        };
+        assert!(archive_summary(&single, 42).starts_with("1 entry \u{b7} 42 B"));
+        // v1 previewFiles.test.ts middleTruncateName cases.
+        let path = "documentation/user-guide/advanced-configuration/workspaces-and-folders/deeply-nested-entry-name-for-truncation-check.md";
+        let cut = middle_truncate_name(path, 72);
+        assert_eq!(cut.chars().count(), 72);
+        assert!(cut.starts_with("documentation/user"), "{cut}");
+        assert!(
+            cut.ends_with("deeply-nested-entry-name-for-truncation-check.md"),
+            "{cut}"
+        );
+        let single_name = middle_truncate_name(
+            "a-very-long-single-file-name-without-any-directory-separators-that-keeps-going-past-the-pane-edge-for-the-tooltip-check.txt",
+            72,
+        );
+        assert_eq!(single_name.chars().count(), 72);
+        assert!(single_name.ends_with("tooltip-check.txt"), "{single_name}");
+        assert_eq!(middle_truncate_name("short.txt", 72), "short.txt");
     }
 
     #[test]
@@ -18145,6 +18426,7 @@ mod tests {
             version: Some(version.into()),
             encoding: None,
             read_only: false,
+            archive: None,
         }
     }
 

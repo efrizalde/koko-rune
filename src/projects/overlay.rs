@@ -204,8 +204,9 @@ fn filter_menu(s: &State, t: Tokens, dy: f32) -> El {
     }
     // v1 Agent/Tag dimensions (`rows.tsx` SectionLabel):
     // Agent lists only past one kind, Tag only with tags
-    // in use; picking keeps the menu open so dimensions
-    // compose, like v1's checkbox-style menu.
+    // in use. They are plain MenuItems, so picking one
+    // closes the menu (only the checkbox rows above
+    // keep it open, v1 `MenuCheckboxItem`).
     let threads = || {
         s.projects
             .iter()
@@ -224,7 +225,10 @@ fn filter_menu(s: &State, t: Tokens, dy: f32) -> El {
             "All agents",
             Some(ui.agent.is_none()),
             t,
-            |s: &mut State| s.projects_ui.agent = None,
+            |s: &mut State| {
+                s.projects_ui.agent = None;
+                s.projects_ui.menu = Menu::None;
+            },
         ));
         for kind in agents {
             let checked = ui.agent.as_deref() == Some(kind.as_str());
@@ -235,7 +239,10 @@ fn filter_menu(s: &State, t: Tokens, dy: f32) -> El {
                 &name,
                 Some(checked),
                 t,
-                move |s: &mut State| s.projects_ui.agent = Some(kind.clone()),
+                move |s: &mut State| {
+                    s.projects_ui.agent = Some(kind.clone());
+                    s.projects_ui.menu = Menu::None;
+                },
             ));
         }
     }
@@ -248,7 +255,10 @@ fn filter_menu(s: &State, t: Tokens, dy: f32) -> El {
             "All tags",
             Some(ui.tag.is_none()),
             t,
-            |s: &mut State| s.projects_ui.tag = None,
+            |s: &mut State| {
+                s.projects_ui.tag = None;
+                s.projects_ui.menu = Menu::None;
+            },
         ));
         for tag in tags {
             let checked = ui.tag.as_deref() == Some(tag.as_str());
@@ -259,7 +269,10 @@ fn filter_menu(s: &State, t: Tokens, dy: f32) -> El {
                 &name,
                 Some(checked),
                 t,
-                move |s: &mut State| s.projects_ui.tag = Some(tag.clone()),
+                move |s: &mut State| {
+                    s.projects_ui.tag = Some(tag.clone());
+                    s.projects_ui.menu = Menu::None;
+                },
             ));
         }
     }

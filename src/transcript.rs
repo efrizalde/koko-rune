@@ -28,6 +28,12 @@ static COPY: Icon = glyph(
     "copy",
     r#"<rect x="8.5" y="8.5" width="11" height="11" rx="2" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1"/><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
 );
+// Notice row alert triangle (v1 rows.tsx `T.alert`
+// in a 20px box, glyph 16).
+static ALERT: Icon = glyph(
+    "notice-alert",
+    r#"<path d="M12 3.5 22 20H2Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M12 10v4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="17.2" r="1.1" fill="currentColor"/>"#,
+);
 static PIN_DIAG: Icon = glyph(
     "pin-diag",
     r#"<path d="M15.5 2.5 21.5 8.5l-2.8 1.2-4.6 4.6-3.4.4-.4-3.4 4.6-4.6Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="m10.3 14.7-5.8 5.8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
@@ -115,6 +121,183 @@ pub struct ToolCall {
     pub output: String,
 }
 
+/// The daemon's structured cause for a failed turn or an
+/// error notice (v1 `Problem` subset the turn row paints;
+/// 4dcaca7 `name_limit_reset` writes the reset time into
+/// `hint` for a `permission`/`rate_limit` problem).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TurnProblem {
+    /// Problem kind wire word (permission, signed_out, …).
+    pub kind: String,
+    /// What the problem is about (`rate_limit`, a tool, …).
+    pub subject: Option<String>,
+    /// Daemon-worded headline, when it sent one.
+    pub title: Option<String>,
+    /// What to do about it; a limit hint names the reset
+    /// time first ("Your limit resets at … UTC. …").
+    pub hint: Option<String>,
+    /// Technical text, detail only, never the headline.
+    pub detail: Option<String>,
+}
+
+/// One failed turn (v1 `TurnFailure`): the raw error plus
+/// the daemon problem when it named one. Carried by the
+/// `turn_summary` entry (`error`/`problem`) and by an
+/// error `notice` row (`text`/`problem`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TurnFailure {
+    /// Raw failure text (v1 `error`).
+    pub error: String,
+    /// Structured cause, when the daemon sent one.
+    pub problem: Option<TurnProblem>,
+}
+
+impl TurnFailure {
+    /// Decode `error`/`problem` off one transcript entry;
+    /// `error_key` is `error` on a summary, `text` on a
+    /// notice. `None` when the entry names no failure.
+    fn parse(entry: &serde_json::Value, error_key: &str) -> Option<Self> {
+        let word = |value: &serde_json::Value, key: &str| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        };
+        let error = word(entry, error_key).unwrap_or_default();
+        let problem = entry
+            .get("problem")
+            .filter(|p| p.is_object())
+            .map(|p| TurnProblem {
+                kind: word(p, "kind").unwrap_or_default(),
+                subject: word(p, "subject"),
+                title: word(p, "title"),
+                hint: word(p, "hint"),
+                detail: word(p, "detail"),
+            });
+        (!error.is_empty() || problem.is_some()).then_some(Self { error, problem })
+    }
+
+    /// Headline + body for the turn's problem row (v1
+    /// `describeTurnFailure` copy arms, desktop wording;
+    /// the fix buttons are owed, docs/delegation-r67.md).
+    /// `provider_kind` is the thread's harness kind.
+    #[must_use]
+    pub fn view(&self, provider_kind: &str) -> (String, String) {
+        let tool = match provider_kind {
+            "claude-code" => "claude",
+            "grok-build" => "grok",
+            other => other,
+        };
+        let label = match tool {
+            "claude" => "Claude Code",
+            "codex" => "Codex",
+            "opencode" => "OpenCode",
+            "cursor" | "cursor-agent" => "Cursor",
+            "antigravity" | "agy" => "Antigravity",
+            "grok" => "Grok Build",
+            "muse" => "Muse Code",
+            "pi" => "Pi",
+            "omp" => "Oh My Pi",
+            "acp" => "The ACP agent",
+            other if !other.is_empty() => other,
+            _ => "The agent",
+        };
+        let Some(problem) = &self.problem else {
+            return (
+                format!("{label} stopped before it could answer"),
+                "Send your message again. If it keeps happening, copy the details and report them."
+                    .to_owned(),
+            );
+        };
+        let subject = problem.subject.as_deref();
+        // An ACP agent is one of many behind one harness:
+        // the daemon words its problems with its own name.
+        if tool == "acp"
+            && let Some(title) = &problem.title
+        {
+            return (
+                title.clone(),
+                problem
+                    .hint
+                    .clone()
+                    .unwrap_or_else(|| "Send your message again.".to_owned()),
+            );
+        }
+        match (problem.kind.as_str(), subject) {
+            ("signed_out", Some(subject)) if subject == tool => (
+                format!("{label} is signed out"),
+                "Sign in, then send your message again.".to_owned(),
+            ),
+            // 4dcaca7: the hint's first sentence names the
+            // reset time; it leads the body verbatim.
+            ("permission", Some("rate_limit")) => {
+                let reset = problem.hint.as_deref().and_then(|hint| {
+                    hint.strip_prefix("Your limit resets ")
+                        .and_then(|rest| rest.split_once(". "))
+                        .map(|(when, _)| format!("Your limit resets {when}."))
+                });
+                let action = "Wait for the limit to reset, or use another account or model, then send your message again.";
+                (
+                    format!("{label} reached its usage limit"),
+                    reset.map_or_else(
+                        || action.to_owned(),
+                        |reset| format!("{reset} {action}"),
+                    ),
+                )
+            }
+            ("invalid_input", Some("request_too_large")) => (
+                "The request was too large".to_owned(),
+                "Send a follow-up and Koko will continue this thread without resending the oversized attachments.".to_owned(),
+            ),
+            ("offline", Some("network_edge")) => (
+                format!("{label} was temporarily blocked by the network"),
+                "This is a temporary network block, not a login problem: your login is fine. Send a message to continue.".to_owned(),
+            ),
+            ("offline", Some("network")) => (
+                format!("Couldn't reach {label}"),
+                "Check the connection, then send your message again.".to_owned(),
+            ),
+            ("update_needed", Some(subject)) if subject == tool => (
+                problem
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| format!("Update {label}")),
+                problem.hint.clone().unwrap_or_else(|| {
+                    format!(
+                        "The installed {label} is older than Koko needs. Update it, then send your message again."
+                    )
+                }),
+            ),
+            ("not_found", Some(subject)) if subject == tool => (
+                format!("{label} couldn't use this model"),
+                "Choose another model, then send your message again.".to_owned(),
+            ),
+            // v1 falls to `describeProblem` here; until that
+            // fold lands the daemon's own words paint, else
+            // the generic stopped line (never raw error as
+            // headline).
+            _ => match (&problem.title, &problem.hint) {
+                (Some(title), hint) => (
+                    title.clone(),
+                    hint.clone()
+                        .unwrap_or_else(|| "Send your message again.".to_owned()),
+                ),
+                (None, Some(hint)) => (
+                    format!("{label} stopped before it could answer"),
+                    hint.clone(),
+                ),
+                (None, None) => (
+                    format!("{label} stopped before it could answer"),
+                    "Send your message again. If it keeps happening, copy the details and report them."
+                        .to_owned(),
+                ),
+            },
+        }
+    }
+}
+
 /// One conversation turn: user bubble + assistant body.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Turn {
@@ -178,6 +361,11 @@ pub struct Turn {
     pub end: bool,
     /// Turn ended in error; never paints working indicators.
     pub failed: bool,
+    /// Why the turn failed (v1 turn_end `error`/`problem`
+    /// from the `turn_summary`, or an error `notice` row
+    /// when the summary named none); paints the problem
+    /// row under the answer, reset time included.
+    pub failure: Option<TurnFailure>,
     /// Turn start, epoch ms (v1 `startedAt` else user `at`);
     /// 0 when the wire carried no parseable stamp.
     pub started_ms: i64,
@@ -197,6 +385,16 @@ pub struct Turn {
     /// Pal consultations attached to this turn (v1
     /// `group.consultations`, fcd3d08).
     pub consultations: Vec<crate::pal_consult::Consultation>,
+    /// Provider retry row still standing (v1
+    /// `provider_retry` notice, 4dcaca7): the
+    /// latest attempt's words. Clears on the
+    /// first root output after it or a clean
+    /// turn end; a failed turn keeps it beside
+    /// the failure. Empty = no row.
+    pub retry_notice: String,
+    /// Turn the retry row belongs to; output
+    /// in another turn never clears it.
+    pub retry_turn_id: String,
 }
 
 /// One running-turn checklist step (#1590).
@@ -1009,16 +1207,24 @@ fn prose(src: &str, t: Tokens, size: f32, color: Color, find: &mut Option<FindPa
 }
 
 fn code_block(lang: &str, body: &str, t: Tokens, find: &mut Option<FindPaint>) -> El {
+    // v1 kit.tsx `codeBar` (4dcaca7): min-height
+    // 38, pl12 pr8 py5, gap6, borderLight rule
+    // under; language 12/18 weight 500
+    // textSecondary mono, truncated.
     let header = row()
         .key("code-header")
-        .h(30.0)
+        .h(38.0)
         .items_center()
+        .gap(6.0)
         .pl(12.0)
         .pr(8.0)
-        .child(label(lang, 12.5, 400.0, t.dim(0.58)).font(font(12.5, 400.0).mono()))
+        .child(
+            label(lang, 12.0, 500.0, t.dim(0.58))
+                .font(font(12.0, 500.0).mono().lh(18.0))
+                .truncate(),
+        )
         .child(el().grow(1.0))
         .child(icon(&WRAP_ICON, 14.0).color(t.dim(0.58)))
-        .child(el().w(10.0))
         .child(icon(&COPY, 14.0).color(t.dim(0.58)));
     let mut lines: Vec<El> = Vec::new();
     for line in body.lines() {
@@ -1039,9 +1245,11 @@ fn code_block(lang: &str, body: &str, t: Tokens, find: &mut Option<FindPaint>) -
     col()
         .key("code-block")
         .w_full()
+        // CODE.radius 12 (4dcaca7, was 10.4).
         .radius(12.0)
         .fill(t.code_bg)
         .child(header)
+        .child(el().h(1.0).w_full().fill(t.border_light()))
         .child(body_el)
 }
 
@@ -1304,10 +1512,11 @@ enum FooterKind {
 
 fn footer(at: &str, t: Tokens, key: &str, kind: FooterKind) -> El {
     // 8e4c057 refs: footer glyphs are muted ink, 32px pitch.
+    // v1 Turn.tsx 4dcaca7: marginTop 6 (was 2).
     let mut row = row()
         .key(key.to_owned())
-        .h(20.0)
-        .pt(2.0)
+        .h(24.0)
+        .pt(6.0)
         .items_center()
         .gap(19.0)
         .child(icon(&BRANCH_Y, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })));
@@ -1318,9 +1527,11 @@ fn footer(at: &str, t: Tokens, key: &str, kind: FooterKind) -> El {
         .child(icon(&FORK, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
         .child(icon(&EDIT_SQ, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
         .child(icon(&PIN_DIAG, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
-        // Time ink x609 in the 8b581ff ref; the 19px
-        // icon gap alone landed it at x614.
-        .child(label(at, 12.5, 400.0, t.dim(0.54)).ml(-5.0))
+        // v1 Turn.tsx 4dcaca7: clock in
+        // textSecondary behind a borderLight
+        // divider (marginLeft 6, paddingLeft 10).
+        .child(el().w(1.0).h(14.0).fill(t.border_light()).ml(-13.0))
+        .child(label(at, 12.5, 400.0, t.dim(0.58)).ml(-9.0))
 }
 
 /// v1 UserBubble footer marker (#111): Plan/Debug name
@@ -1346,7 +1557,9 @@ fn user_footer(at: &str, mode: &str, t: Tokens) -> El {
         footer = footer.child(label(marker, 12.0, 500.0, t.accent_fg()));
     }
     footer
-        .child(label(at, 12.5, 400.0, t.dim(0.54)))
+        // v1 bubble.tsx 4dcaca7: clock reads
+        // textSecondary, not muted at 0.45.
+        .child(label(at, 12.5, 400.0, t.dim(0.58)))
         .child(icon(&COPY, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
         .child(icon(&FORK, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
 }
@@ -1393,6 +1606,126 @@ fn tool_icon(tool: &ToolCall, t: Tokens) -> El {
         return icon(glyph, 13.0).color(color);
     }
     icon(&FILE_ICON, 13.0).color(t.dim(0.58))
+}
+
+/// Preview bounds (v1 `TOOL_RESULT_LINE_LIMIT` /
+/// `TOOL_RESULT_CHAR_LIMIT`): the card mounts at most
+/// 32 lines and 8192 chars; the rest is one press away
+/// in the viewer, copy still gets the full string.
+const RESULT_PREVIEW_LINES: usize = 32;
+const RESULT_PREVIEW_CHARS: usize = 8192;
+
+/// The tool result card body (see member_rows): header
+/// bar, bounded mono preview, hidden-more footer.
+fn tool_result_card(tool: &ToolCall, output: String, t: Tokens) -> El {
+    let trimmed = output.trim_end_matches('\n');
+    let total_lines = trimmed.lines().count();
+    let mut preview: String = trimmed
+        .lines()
+        .take(RESULT_PREVIEW_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if preview.chars().count() > RESULT_PREVIEW_CHARS {
+        preview = preview.chars().take(RESULT_PREVIEW_CHARS).collect();
+    }
+    let hidden = total_lines.saturating_sub(RESULT_PREVIEW_LINES);
+    let expand_output = output.clone();
+    let copy_output = output.clone();
+    let mut card = col()
+        .key(format!("tool-result-{}", tool.id))
+        .w_full()
+        .radius(crate::output_view::CARD_RADIUS)
+        .border(1.0, t.border_light())
+        .fill(t.code_bg)
+        .clip_rounded(crate::output_view::CARD_RADIUS)
+        .child(
+            crate::output_view::code_bar(t)
+                .child(icon(tool_icon_glyph(tool), 14.0).color(t.dim(0.58)))
+                .child(
+                    label("Tool output", 12.0, 600.0, t.text)
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(
+                    el().key(format!("tool-result-copy-{}", tool.id))
+                        .role("button")
+                        .label("Copy output")
+                        .size(28.0, 28.0)
+                        .radius(7.0)
+                        .center()
+                        .hover(t.wash(0.06))
+                        .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                            tx.copy(copy_output.clone());
+                        })
+                        .child(icon(&crate::output_view::COPY_GLYPH, 14.0).color(t.dim(0.68))),
+                )
+                .child(
+                    el().key(format!("tool-result-expand-{}", tool.id))
+                        .role("button")
+                        .label("Expand output")
+                        .size(28.0, 28.0)
+                        .radius(7.0)
+                        .center()
+                        .hover(t.wash(0.06))
+                        .on_press(move |s: &mut State| {
+                            s.output_view = Some(crate::output_view::Viewer::new(
+                                "Tool output",
+                                expand_output.clone(),
+                            ));
+                        })
+                        .child(icon(&crate::output_view::EXPAND_GLYPH, 14.0).color(t.dim(0.68))),
+                ),
+        )
+        .child(
+            text(preview)
+                .font(
+                    font(crate::output_view::CODE_SIZE, 400.0)
+                        .mono()
+                        .lh(crate::output_view::CODE_LINE),
+                )
+                .color(if tool.is_error && !tool.result_unknown {
+                    t.red
+                } else {
+                    t.text
+                })
+                .wrap()
+                .selectable(true)
+                .px(12.0)
+                .pt(10.0)
+                .pb(if hidden > 0 { 4.0 } else { 10.0 }),
+        );
+    if hidden > 0 || output.len() > RESULT_PREVIEW_CHARS {
+        card = card.child(
+            row()
+                .key(format!("tool-result-more-{}", tool.id))
+                .role("button")
+                .label("Show full tool output")
+                .items_center()
+                .gap(6.0)
+                .px(12.0)
+                .pt(8.0)
+                .pb(10.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_light())
+                .hover(t.wash(0.037))
+                .on_press(move |s: &mut State| {
+                    s.output_view = Some(crate::output_view::Viewer::new(
+                        "Tool output",
+                        output.clone(),
+                    ));
+                })
+                .child(icon(&crate::output_view::EXPAND_GLYPH, 12.0).color(t.dim(0.68)))
+                .child(label("Show full output", 12.0, 400.0, t.dim(0.68))),
+        );
+    }
+    card
+}
+
+/// Header glyph for the result card: terminal for
+/// command rows, file otherwise (v1 preview glyphs
+/// narrow further by preview kind, not ported yet).
+fn tool_icon_glyph(tool: &ToolCall) -> &'static Icon {
+    if tool.command { &TERM } else { &FILE_ICON }
 }
 
 /// Member rows under a fold/run, nested by the work
@@ -1500,6 +1833,27 @@ fn member_rows(tools: &[ToolCall], t: Tokens, find: &mut Option<FindPaint>, tens
                     .pl(indent)
                     .pb(4.0)
                     .child(diff_block(diff, ctx.t, find)),
+            );
+        }
+        // Tool result card (v1 rows.tsx ToolResult on
+        // the unified shell, feac857): codeBar header
+        // with copy + expand, a 32-line / 8192-char
+        // preview, and the Show-full-output footer when
+        // more is hidden. Expand/footer open the
+        // OutputView. A diff body already paints above,
+        // so the card only carries non-diff output;
+        // structured previews (ToolPreviewBody) are not
+        // ported yet (docs/chat-cards-r67.md).
+        if diff.is_none()
+            && let Some(output) = output_text(&parse_input(&tool.output), 0)
+                .map(|text| strip_ansi(&text))
+                .filter(|text| !text.trim().is_empty())
+        {
+            out = out.child(
+                col()
+                    .pl(indent)
+                    .pb(4.0)
+                    .child(tool_result_card(tool, output, ctx.t)),
             );
         }
         if let Some(kids) = ctx.children.get(&tool.id) {
@@ -1716,7 +2070,14 @@ fn live_work(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Fi
                 .child(icon(chevron, 12.0).color(t.dim(0.45))),
         );
     if !summary.label.is_empty() {
-        line = line.child(label(&summary.label, 13.0, 400.0, t.dim(0.68)));
+        // Unified disclosure tone (feac857 WorkRun):
+        // open reads full text ink, closed secondary.
+        line = line.child(label(
+            &summary.label,
+            13.0,
+            400.0,
+            if turn.work_open { t.text } else { t.dim(0.68) },
+        ));
     }
     if let Some(live) = &summary.live {
         if !summary.label.is_empty() {
@@ -1847,14 +2208,13 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
             "edited-card-prev"
         })
         .w_full()
-        .radius(12.0)
+        .radius(crate::output_view::CARD_RADIUS)
         // Ref card interior is the content surface; only
-        // the hairline border/divider paint.
+        // the hairline border/divider paint. Unified
+        // shell (feac857): the edge is borderLight in
+        // both variants, no dark-alpha discount.
         .fill(Color::TRANSPARENT)
-        // Hairline measured off the 62b5248 refs: 228 on
-        // the 241 content light, 27 on 21 dark — one ink
-        // for border and row dividers alike.
-        .border(1.0, t.wash(if t.dark { 0.026 } else { 0.057 }));
+        .border(1.0, t.border_light());
     if header {
         card = card.child(
             row()
@@ -1868,12 +2228,12 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                 // Header band fill: 237 light / 23 dark
                 // on the 241/21 content surface.
                 .fill(t.wash(if t.dark { 0.009 } else { 0.018 }))
-                .child(icon(&FILE_ICON, 14.0).color(t.dim(0.55)))
+                .child(icon(&FILE_ICON, 16.0).color(t.dim(0.68)))
                 .child(
                     col()
                         .grow(1.0)
                         .gap(1.0)
-                        .child(label("Edited 4 files", 13.5, 400.0, t.text))
+                        .child(label("Edited 4 files", 13.5, 600.0, t.text))
                         .child(
                             row()
                                 .gap(6.0)
@@ -2065,11 +2425,15 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
             .child(
                 row()
                     .max_w(560.0)
-                    .min_h(37.0)
+                    // v1 bubble.tsx 4dcaca7: px12 py9,
+                    // radius 12, 1px borderLight rim
+                    // (was px13 py8 r14, no border).
+                    .min_h(39.0)
                     .items_center()
-                    .px(13.0)
-                    .py(8.0)
-                    .radius(14.0)
+                    .px(12.0)
+                    .py(9.0)
+                    .radius(12.0)
+                    .border(1.0, t.border_light())
                     .fill(bubble_fill)
                     .child(paint_find(
                         text(turn.user.clone())
@@ -2086,9 +2450,46 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
             // Overlay below-right of the bubble, over the next
             // turn's first line, like the rich-bottom ref.
             bubble_row = bubble_row
-                .child(user_footer(&turn.user_at, &turn.interaction_mode, t).absolute(548.0, 40.0));
+                .child(user_footer(&turn.user_at, &turn.interaction_mode, t).absolute(548.0, 42.0));
         }
         col_el = col_el.child(bubble_row);
+    }
+    if !turn.retry_notice.is_empty() {
+        // Provider retry row (v1 rows.tsx notice
+        // arm): alert glyph in a 20px box, muted
+        // words on one clipped line (180 chars,
+        // v1 `retryNoticeText` oneLine), py4 gap8.
+        // The live countdown is not ported yet;
+        // the daemon's settled words paint as-is.
+        let line: String = turn
+            .retry_notice
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(180)
+            .collect();
+        col_el = col_el.child(
+            row()
+                .key(format!("retry-notice-{idx}"))
+                .items_start()
+                .gap(8.0)
+                .py(4.0)
+                .child(
+                    el().size(20.0, 24.0)
+                        .center()
+                        .child(icon(&ALERT, 16.0).color(t.muted(1.0))),
+                )
+                .child(
+                    label(&line, 14.0, 400.0, t.muted(1.0))
+                        .font(font(14.0, 400.0).lh(24.0))
+                        .truncate()
+                        .grow(1.0),
+                ),
+        );
     }
     // Working indicators only on the latest turn (cf90a56):
     // older segments settle into the fold even when their
@@ -2158,6 +2559,30 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
             400.0,
             t.dim(0.68),
         )));
+    }
+    if turn.failed
+        && !live
+        && let Some(failure) = &turn.failure
+    {
+        // v1 `TurnProblem`: the failed turn's problem row
+        // under the answer (flush ProblemRow geometry as
+        // pals_memory's card); a limit body leads with
+        // the reset time the daemon named (4dcaca7).
+        let provider = s
+            .thread_at(s.selected)
+            .map_or("", |th| th.provider_kind.as_str());
+        let (title, body) = failure.view(provider);
+        col_el = col_el.child(
+            col()
+                .key(format!("turn-problem-{idx}"))
+                .gap(6.0)
+                .padding(14.0)
+                .radius(12.0)
+                .fill(t.settings_card)
+                .border(1.0, t.wash(if t.dark { 0.082 } else { 0.072 }))
+                .child(label(&title, 13.0, 600.0, t.text))
+                .child(label(&body, 13.0, 400.0, t.dim(0.75)).wrap()),
+        );
     }
     if turn.edited_card {
         // Card top 371 in every 62b5248 framing (body ink
@@ -7001,6 +7426,39 @@ fn prompt_token(part: &serde_json::Value, seen: &mut Vec<(String, String)>) -> S
     }
 }
 
+/// Drop a turn's provider retry row once the retry
+/// has landed (v1 `clearRetryNotices`, 4dcaca7):
+/// root output in the row's own turn clears it,
+/// output in another turn or from a subagent
+/// never does. An unattributed entry (no turn id
+/// on either side) counts as the same turn, as
+/// the fold has only the last turn to attach to.
+fn clear_retry_notice(turns: &mut [Turn], entry: &serde_json::Value) {
+    let root = entry
+        .get("origin")
+        .and_then(|origin| origin.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(|kind| kind == "root");
+    if !root {
+        return;
+    }
+    let turn_id = entry
+        .get("turn_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let last = turns.len().saturating_sub(1);
+    for (idx, turn) in turns.iter_mut().enumerate() {
+        if !turn.retry_notice.is_empty()
+            && (turn.retry_turn_id == turn_id
+                || (turn_id.is_empty() && idx == last)
+                || (turn.retry_turn_id.is_empty() && idx == last))
+        {
+            turn.retry_notice.clear();
+            turn.retry_turn_id.clear();
+        }
+    }
+}
+
 /// Folds `threads.get` transcript entries (fakedaemon/v1
 /// shapes: user message parts, assistant text/parts,
 /// turn_summary) into turns. Unknown roles/parts are skipped,
@@ -7085,6 +7543,9 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                 });
             }
             Some("assistant") => {
+                // First root output after a retry row
+                // means the retry landed (4dcaca7).
+                clear_retry_notice(&mut turns, entry);
                 if turns
                     .last()
                     .is_none_or(|t| !t.assistant.is_empty() || t.end)
@@ -7203,6 +7664,7 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                 turn.at = at;
             }
             Some("tool_call") => {
+                clear_retry_notice(&mut turns, entry);
                 // Real v1 projection: {role:"tool_call",
                 // call:{id,name,input}} as its own entry.
                 if turns.is_empty() || turns.last().is_some_and(|t| t.end) {
@@ -7269,11 +7731,55 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                         .unwrap_or_default(),
                 });
             }
+            Some("notice") => {
+                // Provider retry row (v1 notice block
+                // `data.kind == "provider_retry"`):
+                // repeats merge into the standing row
+                // showing the latest attempt (the
+                // projection merges consecutive ones;
+                // a page boundary can split them, so
+                // the fold merges again). Other
+                // notice kinds keep their existing
+                // Rune handling (dropped here).
+                let kind = entry
+                    .pointer("/data/kind")
+                    .and_then(serde_json::Value::as_str);
+                if kind == Some("provider_retry")
+                    && let Some(text) = entry.get("text").and_then(serde_json::Value::as_str)
+                    && !text.is_empty()
+                {
+                    if turns.is_empty() {
+                        turns.push(Turn::default());
+                    }
+                    if let Some(turn) = turns.last_mut() {
+                        turn.retry_notice = text.to_owned();
+                        turn.retry_turn_id = entry
+                            .get("turn_id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        turn.last_ms = turn.last_ms.max(at_ms);
+                    }
+                }
+            }
             Some("pal_consultation") => {
                 // fcd3d08: a tagged Pal's answer rides the
                 // turn whose prompt named it.
                 let consultation = crate::pal_consult::from_entry(entry, &at);
                 crate::pal_consult::attach(&mut turns, consultation);
+            }
+            Some("notice") => {
+                // An error notice carries its problem (v1
+                // notice block); it only names the failure
+                // when no summary does, so a retry notice
+                // that later lands never paints stale —
+                // the row paints only on a failed turn.
+                if entry.get("level").and_then(serde_json::Value::as_str) == Some("error")
+                    && let Some(turn) = turns.last_mut()
+                    && turn.failure.is_none()
+                {
+                    turn.failure = TurnFailure::parse(entry, "text");
+                }
             }
             Some("turn_summary") => {
                 if let Some(turn) = turns.last_mut() {
@@ -7281,6 +7787,18 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                     turn.running = false;
                     let stop = entry.get("stop_reason").and_then(serde_json::Value::as_str);
                     turn.failed = stop == Some("error");
+                    // A clean turn end clears the retry
+                    // row; a failed turn keeps it beside
+                    // the failure (4dcaca7).
+                    if !turn.failed {
+                        turn.retry_notice.clear();
+                        turn.retry_turn_id.clear();
+                    }
+                    if turn.failed
+                        && let Some(failure) = TurnFailure::parse(entry, "error")
+                    {
+                        turn.failure = Some(failure);
+                    }
                     turn.stopped = stop == Some("interrupted");
                     turn.last_ms = turn.last_ms.max(at_ms);
                     if !turn.tools.is_empty() {
@@ -7637,6 +8155,87 @@ mod tests {
         ];
         let turns = fold_entries(&entries);
         assert_eq!((turns[0].user_seq, turns[0].assistant_seq), (41, 42));
+    }
+
+    #[test]
+    fn fold_retry_notice_clears_on_recovery_keeps_on_failure() {
+        // v1 retryNotices.test (4dcaca7): a
+        // recovered retry clears live and on
+        // reload, a failed turn keeps its row,
+        // output in another turn does not clear
+        // it, repeats merge to the latest attempt.
+        let user = json!({"role":"user","turn_id":"turn-1",
+            "at":"2026-12-17T00:00:00Z",
+            "message":{"parts":[{"type":"text","text":"hi"}]}});
+        let notice = |text: &str| {
+            json!({"role":"notice","turn_id":"turn-1","seq":2,
+                "at":"2026-12-17T00:00:00Z","level":"warning",
+                "text":text,
+                "data":{"kind":"provider_retry","key":"rate_limit"}})
+        };
+        let row = "Rate limited. Retrying in 13 s (attempt 1 of 10).";
+        // Standing while the turn waits; repeats
+        // merge to the latest attempt.
+        let turns = fold_entries(&[
+            user.clone(),
+            notice("Retrying in 1 s (attempt 1 of 10)."),
+            notice(row),
+        ]);
+        assert_eq!(turns[0].retry_notice, row);
+        // First root assistant output clears it.
+        let turns = fold_entries(&[
+            user.clone(),
+            notice(row),
+            json!({"role":"assistant","turn_id":"turn-1","seq":3,
+                "at":"2026-12-17T00:00:01Z","text":"Back."}),
+        ]);
+        assert_eq!(turns[0].retry_notice, "");
+        assert_eq!(turns[0].assistant, "Back.");
+        // A root tool call clears it too.
+        let turns = fold_entries(&[
+            user.clone(),
+            notice(row),
+            json!({"role":"tool_call","turn_id":"turn-1","seq":3,
+                "at":"2026-12-17T00:00:01Z",
+                "call":{"id":"c1","name":"Bash","input":{}}}),
+        ]);
+        assert_eq!(turns[0].retry_notice, "");
+        // Clean turn end clears; failed keeps.
+        let turns = fold_entries(&[
+            user.clone(),
+            notice(row),
+            json!({"role":"turn_summary","duration_ms":1000}),
+        ]);
+        assert_eq!(turns[0].retry_notice, "");
+        let turns = fold_entries(&[
+            user.clone(),
+            notice(row),
+            json!({"role":"turn_summary","duration_ms":1000,
+                "stop_reason":"error"}),
+        ]);
+        assert_eq!(turns[0].retry_notice, row);
+        assert!(turns[0].failed);
+        // Output in another turn does not clear
+        // this turn's row.
+        let turns = fold_entries(&[
+            user.clone(),
+            notice(row),
+            json!({"role":"user","turn_id":"turn-2",
+                "at":"2026-12-17T00:01:00Z",
+                "message":{"parts":[{"type":"text","text":"again"}]}}),
+            json!({"role":"assistant","turn_id":"turn-2","seq":5,
+                "at":"2026-12-17T00:01:01Z","text":"Other."}),
+        ]);
+        assert_eq!(turns[0].retry_notice, row);
+        // Subagent output does not clear it.
+        let turns = fold_entries(&[
+            user,
+            notice(row),
+            json!({"role":"assistant","turn_id":"turn-1","seq":3,
+                "origin":{"kind":"subagent"},
+                "at":"2026-12-17T00:00:01Z","text":"child"}),
+        ]);
+        assert_eq!(turns[0].retry_notice, row);
     }
 
     #[test]
@@ -8951,6 +9550,65 @@ mod tests {
         let mut live = turn.clone();
         live.tools[0].complete = false;
         assert!(has_live_work(&live));
+    }
+
+    #[test]
+    fn fold_names_the_limit_reset_time_in_the_thread() {
+        // 4dcaca7: a limit failure's problem hint names
+        // the reset; the summary carries error + problem
+        // and the row body leads with that sentence (v1
+        // describeTurnFailure rate_limit arm).
+        let problem = json!({"kind":"permission","subject":"rate_limit",
+            "hint":"Your limit resets at 2026-11-22 11:00 UTC. Switch to another account or model, or send your message again then.",
+            "detail":"429","retryable":true});
+        let turns = fold_entries(&[
+            json!({"role":"user","at":"2026-12-09T09:15:00Z",
+                   "message":{"parts":[{"type":"text","text":"go"}]}}),
+            json!({"role":"notice","at":"2026-12-09T09:16:00Z","level":"error",
+                   "text":"429","problem":problem.clone()}),
+            json!({"role":"turn_summary","at":"2026-12-09T09:16:05Z",
+                   "stop_reason":"error","duration_ms":5000,
+                   "error":"429","problem":problem.clone()}),
+        ]);
+        let turn = &turns[0];
+        assert!(turn.failed && turn.end);
+        let failure = turn.failure.as_ref().expect("failure decoded");
+        assert_eq!(failure.error, "429");
+        let (title, body) = failure.view("antigravity");
+        assert_eq!(title, "Antigravity reached its usage limit");
+        assert_eq!(
+            body,
+            "Your limit resets at 2026-11-22 11:00 UTC. Wait for the limit to reset, or use another account or model, then send your message again."
+        );
+        // No reset named: the generic wait line only, the
+        // short default pause is never displayed as one.
+        let untimed = TurnFailure {
+            error: "429".to_owned(),
+            problem: Some(TurnProblem {
+                kind: "permission".to_owned(),
+                subject: Some("rate_limit".to_owned()),
+                ..TurnProblem::default()
+            }),
+        };
+        assert_eq!(
+            untimed.view("codex"),
+            (
+                "Codex reached its usage limit".to_owned(),
+                "Wait for the limit to reset, or use another account or model, then send your message again.".to_owned(),
+            )
+        );
+        // A retry notice that lands: turn settles clean,
+        // failure stays decoded but never paints (paint
+        // gates on `failed`).
+        let turns = fold_entries(&[
+            json!({"role":"user","at":"2026-12-09T09:15:00Z",
+                   "message":{"parts":[{"type":"text","text":"go"}]}}),
+            json!({"role":"notice","at":"2026-12-09T09:16:00Z","level":"error",
+                   "text":"429","problem":problem.clone()}),
+            json!({"role":"turn_summary","at":"2026-12-09T09:17:00Z",
+                   "stop_reason":"completed","duration_ms":60000}),
+        ]);
+        assert!(!turns[0].failed);
     }
 
     #[test]

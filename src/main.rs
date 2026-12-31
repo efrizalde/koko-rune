@@ -39,6 +39,7 @@
 
 mod agent_browser;
 mod agent_toasts;
+mod attached;
 mod attachment_name;
 mod attention;
 mod background;
@@ -73,6 +74,7 @@ mod onboarding;
 mod onboarding_hero;
 mod onboarding_style;
 mod orbital;
+mod output_view;
 mod pal_consult;
 mod pals_create;
 mod pals_detail;
@@ -4079,16 +4081,22 @@ struct Attachment {
 fn media_type_for(name: &str) -> &'static str {
     let ext = name.rsplit('.').next().unwrap_or_default().to_lowercase();
     match ext.as_str() {
-        "png" => "image/png",
-        // `.jfif` is JPEG whatever the platform reports (v1).
-        "jpg" | "jpeg" | "jfif" => "image/jpeg",
+        // Animated PNG claims its real format (daemon
+        // `claims_image` at 4dcaca7); it validates and
+        // stores as PNG.
+        "png" | "apng" => "image/png",
+        // `.jfif` is JPEG whatever the platform reports (v1);
+        // `.jpe` is the short JPEG name the daemon claims.
+        "jpg" | "jpeg" | "jfif" | "jpe" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
-        "avif" => "image/avif",
+        "avif" | "avifs" => "image/avif",
         "heic" => "image/heic",
-        "heif" => "image/heif",
+        "heics" => "image/heic-sequence",
+        "heif" | "hif" => "image/heif",
+        "heifs" => "image/heif-sequence",
         "svg" => "image/svg+xml",
-        "bmp" => "image/bmp",
+        "bmp" | "dib" => "image/bmp",
         "tif" | "tiff" => "image/tiff",
         // Unambiguous audio names (v1 AUDIO_MEDIA_TYPES).
         "wav" => "audio/wav",
@@ -5390,6 +5398,10 @@ struct State {
     /// Open read-image viewer (v1 `ImageViewer`);
     /// `None` = closed. Seeded scenes never open it.
     image_viewer: Option<image_viewer::Viewer>,
+    /// Open tool-output / changed-files viewer (v1
+    /// `OutputView`, feac857); `None` = closed. While
+    /// open it owns the Find shortcut (95c64dd).
+    output_view: Option<output_view::Viewer>,
     /// Epoch ms stamped by poll while a turn is live, so
     /// "Working for {elapsed}" ticks once a second.
     live_epoch_ms: i64,
@@ -5693,6 +5705,7 @@ impl Default for State {
             checklist_open: false,
             stopping: false,
             image_viewer: None,
+            output_view: None,
             live_epoch_ms: 0,
             orbit_ms: 0.0,
             steered_ids: Vec::new(),
@@ -7136,18 +7149,39 @@ impl State {
                 if settle_group_upload(self, key, &result) {
                     // The group batch took it.
                 } else if let Some(att) = self.attachments.iter_mut().find(|a| a.key == key) {
+                    // The daemon's refusal speaks verbatim
+                    // (empty, pointer stub, too large, the
+                    // name already stripped of control/bidi
+                    // marks daemon-side at 4dcaca7); the
+                    // chip alone only says "failed".
+                    let refusal = match &result {
+                        Err(reason) => Some(reason.clone()),
+                        Ok(_) => None,
+                    };
                     att.state = match result {
-                        Ok(asset) => AttachState::Ready {
-                            asset_id: asset.id,
-                            media_type: if asset.media_type.is_empty() {
+                        Ok(asset) => {
+                            let media_type = if asset.media_type.is_empty() {
                                 media_type_for(&att.name).to_owned()
                             } else {
                                 asset.media_type
-                            },
-                            size: asset.size,
-                        },
+                            };
+                            // The stored copy decides: a
+                            // resized/converted image (APNG,
+                            // BMP, oversized still) is an
+                            // image chip whatever the pick's
+                            // name claimed.
+                            att.image = media_type.starts_with("image/");
+                            AttachState::Ready {
+                                asset_id: asset.id,
+                                media_type,
+                                size: asset.size,
+                            }
+                        }
                         Err(reason) => AttachState::Failed(reason),
                     };
+                    if let Some(reason) = refusal {
+                        self.rest.notice = Some(reason);
+                    }
                 }
             }
         }
@@ -10234,21 +10268,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
     let section = section.child(el().grow(1.0));
     // Trailing cluster at 24px pitch like the project
     // header (ref ink centres 239/263/287).
-    let mut trailing = row().items_center();
-    if ui.view == projects::View::Activity {
-        trailing = trailing.child(press_button(
-            "activity-new-thread",
-            &CHAT_PLUS,
-            t,
-            t.pack(0x006C_B4EE),
-            |s: &mut State| {
-                s.record_nav();
-                enter_new_chat(s);
-                s.pals_ui.close_group();
-                s.transcript.clear();
-            },
-        ));
-    }
+    let trailing = row().items_center();
     // v1 mark-all-read holds its slot dimmed at zero,
     // tooltip naming the scope either way.
     let mark_all = rest::mark_all_read_count(s);
@@ -10281,7 +10301,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 t,
                 // v1 kit IconButton active: accent tint bg,
                 // accentFg glyph.
-                if ui.filtering() || ui.hide_empty {
+                if ui.dimensions() || (ui.view == projects::View::Projects && ui.hide_empty) {
                     t.accent_fg()
                 } else {
                     t.pack(0x006E_B6F0)
@@ -10294,11 +10314,13 @@ fn sidebar(s: &State, t: Tokens) -> El {
                     };
                 },
             )
-            .fill(if ui.filtering() || ui.hide_empty {
-                t.accent().alpha(if t.dark { 0.16 } else { 0.11 })
-            } else {
-                Color::TRANSPARENT
-            }),
+            .fill(
+                if ui.dimensions() || (ui.view == projects::View::Projects && ui.hide_empty) {
+                    t.accent().alpha(if t.dark { 0.16 } else { 0.11 })
+                } else {
+                    Color::TRANSPARENT
+                },
+            ),
         )
         .child(
             press_button(
@@ -10324,6 +10346,24 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 Color::TRANSPARENT
             }),
         );
+    // v1 SectionLabel trailing order: mark-all, filter,
+    // add project, then Activity's New thread last.
+    let trailing = if ui.view == projects::View::Activity {
+        trailing.child(press_button(
+            "activity-new-thread",
+            &CHAT_PLUS,
+            t,
+            t.pack(0x006C_B4EE),
+            |s: &mut State| {
+                s.record_nav();
+                enter_new_chat(s);
+                s.pals_ui.close_group();
+                s.transcript.clear();
+            },
+        ))
+    } else {
+        trailing
+    };
     let section = section.child(trailing);
     let list = if ui.view == projects::View::Activity {
         projects::activity_list(s, t)
@@ -11091,12 +11131,21 @@ fn attachments_row(s: &State, t: Tokens) -> El {
                 .fill(t.wash(0.05))
                 .border(1.0, t.wash(0.07))
                 .child({
-                    let (glyph, color) = file_icons::paint_for_attachment(
-                        &att.name,
-                        Some(media_type_for(&att.name)),
-                        t,
-                    );
-                    icon(glyph, 14.0).color(color)
+                    // A removable pasted-text chip carries
+                    // the pencil (v1 AttachmentStrip at
+                    // 4dcaca7: `paste && item.remove ?
+                    // G.pencil : G.file`); it opens for
+                    // editing, a plain file does not.
+                    if att.name == "pasted-text.txt" {
+                        icon(&DRAFT_PENCIL, 14.0).color(t.dim(0.72))
+                    } else {
+                        let (glyph, color) = file_icons::paint_for_attachment(
+                            &att.name,
+                            Some(media_type_for(&att.name)),
+                            t,
+                        );
+                        icon(glyph, 14.0).color(color)
+                    }
                 })
                 .child(
                     label(
@@ -11238,26 +11287,43 @@ fn queued_tray(s: &State, t: Tokens) -> El {
         .fill(t.composer)
         .border(1.0, t.wash(0.08))
         .child(
+            // v1 TrayHeader at 4dcaca7: 36 header, hairline
+            // under it while open, the toggle itself a 28
+            // hover row inset 4, summary 13 in full text ink.
             row()
-                .key("composer-tray-toggle")
-                .role("button")
-                .label(format!(
-                    "{summary}. {} details",
-                    if open { "Hide" } else { "Show" }
-                ))
-                .a11y_selected(open)
                 .h(36.0)
                 .items_center()
-                .gap(8.0)
-                .pl(14.0)
-                .pr(8.0)
-                .on_press(move |s: &mut State| {
-                    let now_open = s.features.tray_open.unwrap_or(s.features.queued.len() <= 7);
-                    s.features.tray_open = Some(!now_open);
-                })
-                .child(icon(&CLOCK_Q, 14.0).color(t.dim(0.5)))
-                .child(label(&summary, 12.0, 500.0, t.dim(0.85)).grow(1.0))
-                .child(icon(if open { &CHEV_U } else { &CHEV_D }, 12.0).color(t.dim(0.45))),
+                .border_sides(
+                    [0.0, 0.0, if open { 1.0 } else { 0.0 }, 0.0],
+                    t.border_light(),
+                )
+                .child(
+                    row()
+                        .key("composer-tray-toggle")
+                        .role("button")
+                        .label(format!(
+                            "{summary}. {} details",
+                            if open { "Hide" } else { "Show" }
+                        ))
+                        .a11y_selected(open)
+                        .h(28.0)
+                        .grow(1.0)
+                        .mx(4.0)
+                        .items_center()
+                        .gap(8.0)
+                        .pl(10.0)
+                        .pr(8.0)
+                        .radius(8.0)
+                        .hover(t.wash(0.045))
+                        .on_press(move |s: &mut State| {
+                            let now_open =
+                                s.features.tray_open.unwrap_or(s.features.queued.len() <= 7);
+                            s.features.tray_open = Some(!now_open);
+                        })
+                        .child(icon(&CLOCK_Q, 14.0).color(t.dim(0.5)))
+                        .child(label(&summary, 13.0, 500.0, t.text).grow(1.0))
+                        .child(icon(if open { &CHEV_U } else { &CHEV_D }, 12.0).color(t.dim(0.45))),
+                ),
         );
     if let Some(error) = &f.queue_error {
         card = card.child(
@@ -20834,6 +20900,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s.image_viewer = None;
                 return true;
             }
+            // Output viewer: Escape closes its find bar
+            // first, then the viewer (v1 OutputView
+            // interceptKeys + Dialog close), never
+            // stopping the turn behind it.
+            if ev.key == Key::Escape
+                && let Some(viewer) = &mut s.output_view
+            {
+                if viewer.find_open() {
+                    viewer.close_find();
+                } else {
+                    s.output_view = None;
+                }
+                return true;
+            }
             // New Pal dialog: Escape closes it (v1 Dialog).
             if ev.key == Key::Escape && s.features.plan_edit.is_some() {
                 s.features.plan_edit = None;
@@ -21141,6 +21221,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(corner);
     }
     if let Some(overlay) = image_viewer::overlay(s, t) {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = output_view::overlay(s, t) {
         root = root.child(overlay);
     }
     if let Some(overlay) = network_intro::overlay(s, t) {
@@ -25430,6 +25513,63 @@ mod tests {
         assert_eq!(media_type_for("scan.tif"), "image/tiff");
         assert_eq!(media_type_for("scan.tiff"), "image/tiff");
         assert_eq!(media_type_for("SHOT.PNG"), "image/png");
+        // Names the daemon claims at 4dcaca7 must not
+        // land as generic files on the client either.
+        assert_eq!(media_type_for("sticker.apng"), "image/png");
+        assert_eq!(media_type_for("photo.jpe"), "image/jpeg");
+        assert_eq!(media_type_for("burst.heics"), "image/heic-sequence");
+        assert_eq!(media_type_for("live.heifs"), "image/heif-sequence");
+        assert_eq!(media_type_for("photo.hif"), "image/heif");
+        assert_eq!(media_type_for("seq.avifs"), "image/avif");
+        assert_eq!(media_type_for("scan.dib"), "image/bmp");
+    }
+
+    #[test]
+    fn upload_refusal_speaks_verbatim_and_stored_copy_decides_image() {
+        let mut s = State::default();
+        s.attachments.push(Attachment {
+            key: 1,
+            name: "sticker.apng".to_owned(),
+            image: true,
+            state: AttachState::Uploading,
+            borrowed: false,
+        });
+        s.attachments.push(Attachment {
+            key: 2,
+            name: "photo.heic".to_owned(),
+            image: true,
+            state: AttachState::Uploading,
+            borrowed: false,
+        });
+        // The daemon's specific refusal (pointer stub,
+        // too large, ...) reaches the person unchanged.
+        let refusal = "[attached image photo.heic could not be sent: it is a \
+                       large-file-storage pointer, not the image itself.]"
+            .to_owned();
+        s.apply(daemon::Event::UploadSettled {
+            key: 2,
+            result: Err(refusal.clone()),
+        });
+        assert_eq!(s.rest.notice.as_deref(), Some(refusal.as_str()));
+        assert!(matches!(
+            s.attachments[1].state,
+            AttachState::Failed(ref reason) if reason == &refusal
+        ));
+        // An APNG stores as PNG; the chip stays an image.
+        s.apply(daemon::Event::UploadSettled {
+            key: 1,
+            result: Ok(daemon::AssetRow {
+                id: "asset-apng".to_owned(),
+                name: "sticker.apng".to_owned(),
+                media_type: "image/png".to_owned(),
+                size: 10,
+            }),
+        });
+        assert!(s.attachments[0].image);
+        assert!(matches!(
+            s.attachments[0].state,
+            AttachState::Ready { ref media_type, .. } if media_type == "image/png"
+        ));
     }
 
     #[test]
