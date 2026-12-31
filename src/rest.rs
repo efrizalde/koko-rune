@@ -10263,6 +10263,12 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         s.rest.notice = Some("Edit cancelled, the text stays as a draft".to_owned());
         return true;
     }
+    // Request-card keys (v1 choices.tsx onKey): digits /
+    // arrows / engaged Return / Esc / cmd-ctrl-E, guarded
+    // inside against overlays and a typed composer.
+    if crate::settings::request_key(s, ev) {
+        return true;
+    }
     if ev.is_command('n') && ev.mods.shift && !ev.mods.alt {
         // v1 Cmd/Ctrl+Shift+N: quick capture anywhere.
         s.rest.close_palette();
