@@ -31,16 +31,16 @@ use crate::dock_rpc::{
     EntryRow, FIND_FILE_CAP, FileData, FileVerb, FindLineKind, FindMatch, GitAction, GitFileStatus,
     GitRow, LINKED_SORTS, LinkedSort, LinksData, LinksKind, NoteDetail, NoteRow, PatchRow,
     PrDetail, PrTimeline, ReasonTone, ReportArtifact, ReportFile, SelectionClick, TIMELINE_LIMIT,
-    Truncated, TurnRow, append_issues_page, append_timeline_page, base_matches, batch_verb_label,
-    binary_status_label, cap_report_headings, commit_date, diff_file_open, diff_range_for,
-    discard_batch_warning, discard_warning, find_count_text, find_in_visible_patches,
-    format_byte_delta, format_bytes, format_hex_rows, git_write_blocker, hide_whitespace_only,
-    hunk_patch, hunk_stageable, issue_matches, line_range_patch, next_file_selection, parse_hex,
-    parse_patch_rows, patch_copy_verdict, picked_rows, prune_file_selection, pull_matches,
-    relative_time, repo_label, report_artifact_label, report_file_label, report_kind_word,
-    report_size, save_conflicted, save_convert_encoding, selected_batch_paths,
-    selection_blocker_line, set_all_diff_files_open, sort_linked_pulls, staging_blocker,
-    title_from_text, toggle_diff_file_open, whitespace_hidden_label,
+    TimelineEvent, Truncated, TurnRow, append_issues_page, append_timeline_page, base_matches,
+    batch_verb_label, binary_status_label, cap_report_headings, commit_date, diff_file_open,
+    diff_range_for, discard_batch_warning, discard_warning, find_count_text,
+    find_in_visible_patches, format_byte_delta, format_bytes, format_hex_rows, git_write_blocker,
+    hide_whitespace_only, hunk_patch, hunk_stageable, issue_matches, line_range_patch,
+    next_file_selection, parse_hex, parse_patch_rows, patch_copy_verdict, picked_rows,
+    prune_file_selection, pull_matches, relative_time, repo_label, report_artifact_label,
+    report_file_label, report_kind_word, report_size, save_conflicted, save_convert_encoding,
+    selected_batch_paths, selection_blocker_line, set_all_diff_files_open, sort_linked_pulls,
+    staging_blocker, title_from_text, toggle_diff_file_open, whitespace_hidden_label,
 };
 use crate::file_preview::{
     CellSelection, HtmlBlock, PreviewKind, SortDir, TABLE_PAGE_ROWS, parse_html_preview,
@@ -1403,6 +1403,9 @@ pub struct Dock {
     pr_detail: Load<PrDetail>,
     /// `github.pr.page` timeline for the open pull request.
     pr_timeline: Load<PrTimeline>,
+    /// Timeline filter chip (v1 `TimelineFilter`); a new
+    /// detail starts on All.
+    pr_timeline_filter: TimelineFilter,
     /// Published check reports for the open pull
     /// request's head (v1 `Reports`); boxed, Dock rides
     /// inside State on the stack.
@@ -1615,6 +1618,7 @@ impl Default for Dock {
             links_detail: None,
             pr_detail: Load::Idle,
             pr_timeline: Load::Idle,
+            pr_timeline_filter: TimelineFilter::All,
             pr_reports: None,
             artifacts: Load::Idle,
             artifacts_next: None,
@@ -3360,6 +3364,7 @@ impl Dock {
         self.links_detail = None;
         self.pr_detail = Load::Idle;
         self.pr_timeline = Load::Idle;
+        self.pr_timeline_filter = TimelineFilter::All;
         self.pr_reports = None;
         self.artifacts = Load::Idle;
         self.artifacts_next = None;
@@ -3896,6 +3901,7 @@ impl Dock {
         self.links_detail = Some(detail);
         self.pr_detail = Load::Idle;
         self.pr_timeline = Load::Idle;
+        self.pr_timeline_filter = TimelineFilter::All;
         self.pr_reports = None;
         if fetch {
             self.queue_pr_detail();
@@ -4057,6 +4063,7 @@ impl Dock {
         self.links_detail = None;
         self.pr_detail = Load::Idle;
         self.pr_timeline = Load::Idle;
+        self.pr_timeline_filter = TimelineFilter::All;
         self.pr_reports = None;
     }
 
@@ -15494,6 +15501,96 @@ fn pr_report_file(reports: &PrReports, file: &ReportFile, t: Tokens) -> El {
     body
 }
 
+/// Timeline filter (v1 `TimelineFilter` /
+/// `TIMELINE_FILTERS`, pulls/timeline/model.ts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TimelineFilter {
+    #[default]
+    All,
+    Comments,
+    Reviews,
+    Commits,
+}
+
+impl TimelineFilter {
+    const ALL: [(Self, &'static str, &'static str); 4] = [
+        (Self::All, "all", "All"),
+        (Self::Comments, "comments", "Comments"),
+        (Self::Reviews, "reviews", "Reviews"),
+        (Self::Commits, "commits", "Commits"),
+    ];
+
+    /// v1 `matchesFilter`: pushes and their force pushes
+    /// are the Commits view.
+    fn matches(self, kind: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Comments => kind == "comment",
+            Self::Reviews => kind == "review",
+            Self::Commits => kind == "commit" || kind == "force_push",
+        }
+    }
+
+    fn value(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(filter, _, _)| *filter == self)
+            .map(|(_, value, _)| *value)
+            .unwrap_or("all")
+    }
+}
+
+/// What the timeline list draws (v1 `TimelineItem`): one
+/// event, or a run of commits by one author.
+enum TimelineItem<'a> {
+    Event(&'a TimelineEvent),
+    Push {
+        author: &'a str,
+        commits: Vec<&'a TimelineEvent>,
+    },
+}
+
+/// v1 `timelineItems`: filter first, then consecutive
+/// commits by the same author collapse into one push;
+/// any other event, or another author, ends it.
+fn timeline_items(events: &[TimelineEvent], filter: TimelineFilter) -> Vec<TimelineItem<'_>> {
+    let mut items: Vec<TimelineItem<'_>> = Vec::new();
+    for event in events.iter().filter(|event| filter.matches(&event.kind)) {
+        if event.kind != "commit" {
+            items.push(TimelineItem::Event(event));
+            continue;
+        }
+        match items.last_mut() {
+            Some(TimelineItem::Push { author, commits }) if *author == event.author => {
+                commits.push(event);
+            }
+            _ => items.push(TimelineItem::Push {
+                author: &event.author,
+                commits: vec![event],
+            }),
+        }
+    }
+    items
+}
+
+/// Filter chip counts from what is held (v1
+/// `filterCounts` without the detail's
+/// `timeline_counts`, which the detail parse does not
+/// carry yet): All is comments + reviews + commits, and
+/// force pushes count in neither.
+fn timeline_filter_counts(events: &[TimelineEvent]) -> [usize; 4] {
+    let (mut comments, mut reviews, mut commits) = (0, 0, 0);
+    for event in events {
+        match event.kind.as_str() {
+            "comment" => comments += 1,
+            "review" => reviews += 1,
+            "commit" => commits += 1,
+            _ => {}
+        }
+    }
+    [comments + reviews + commits, comments, reviews, commits]
+}
+
 /// PR/issue detail (row press): back to the list, the
 /// row snapshot at once, then `github.pr.detail` state /
 /// body / checks and the `github.pr.page` timeline for
@@ -15841,66 +15938,117 @@ fn link_detail_pane(
             None if dock.pr_timeline.loading() => {
                 body = body.child(label("Loading timeline\u{2026}", 12.0, 400.0, t.dim(0.62)));
             }
-            Some(timeline) if timeline.events.is_empty() && !dock.pr_timeline.loading() => {
-                body = body.child(
-                    label(
-                        "Nothing has happened on this pull request yet.",
-                        12.0,
-                        400.0,
-                        t.dim(0.62),
-                    )
-                    .wrap(),
-                );
-            }
             Some(timeline) => {
-                for event in &timeline.events {
-                    let author = if event.author.is_empty() {
-                        "Someone"
+                // Filter chips with held counts (v1
+                // Segmented + `filterCounts`); counts show
+                // once anything has loaded.
+                let counts = timeline_filter_counts(&timeline.events);
+                let mut chips = row().gap(6.0);
+                for (at, (filter, value, text)) in TimelineFilter::ALL.into_iter().enumerate() {
+                    let chosen = dock.pr_timeline_filter == filter;
+                    let text = if timeline.events.is_empty() {
+                        text.to_owned()
                     } else {
-                        &event.author
+                        format!("{text} {}", counts[at])
                     };
-                    let mut headline = format!("{author} {}", event.headline());
-                    if event.kind == "force_push" && !event.before_sha.is_empty() {
-                        let before: String = event.before_sha.chars().take(7).collect();
-                        let after: String = event.sha.chars().take(7).collect();
-                        headline = format!("{headline} {before} \u{2192} {after}");
-                    }
-                    // Merged timeline dot/headline purple
-                    // (v1 Timeline `merged` tone, #2439).
-                    let headline_ink = if event.kind == "merged" {
-                        t.pr_merged
-                    } else {
-                        t.text
-                    };
-                    body = body.child(label(&headline, 12.0, 500.0, headline_ink).wrap());
-                    if !event.body.trim().is_empty() {
-                        if event.kind == "commit" {
-                            let text = if event.sha.is_empty() {
-                                event.body.trim().to_owned()
-                            } else {
-                                let short: String = event.sha.chars().take(7).collect();
-                                format!("{short} {}", event.body.trim())
-                            };
-                            body = body.child(label(&text, 12.0, 400.0, t.dim(0.62)).wrap());
+                    chips = chips.child(button(
+                        &format!("dock-link-timeline-filter-{value}"),
+                        &text,
+                        t,
+                        if chosen {
+                            ButtonKind::Secondary
                         } else {
-                            body = body.child(pr_markdown(
-                                &format!("dock-link-timeline-body-{}", event.id),
-                                event.body.trim(),
-                                t,
-                            ));
-                        }
-                    }
-                    if let Some(inline) = event.inline_count.filter(|count| *count > 0) {
-                        body = body.child(label(
-                            &if inline == 1 {
-                                "1 inline comment".to_owned()
+                            ButtonKind::Ghost
+                        },
+                        move |s: &mut State| s.dock.pr_timeline_filter = filter,
+                    ));
+                }
+                body = body.child(chips);
+                let items = timeline_items(&timeline.events, dock.pr_timeline_filter);
+                if items.is_empty() && !dock.pr_timeline.loading() {
+                    // v1 `emptyText`, per filter.
+                    let filter = dock.pr_timeline_filter;
+                    let text = if filter == TimelineFilter::All {
+                        "Nothing has happened on this pull request yet.".to_owned()
+                    } else if timeline.has_more {
+                        format!("No {} in what has loaded so far.", filter.value())
+                    } else {
+                        format!("No {} on this pull request.", filter.value())
+                    };
+                    body = body.child(label(&text, 12.0, 400.0, t.dim(0.62)).wrap());
+                }
+                for item in items {
+                    match item {
+                        TimelineItem::Push { author, commits } => {
+                            let author = if author.is_empty() { "Someone" } else { author };
+                            let verb = if commits.len() == 1 {
+                                "pushed 1 commit".to_owned()
                             } else {
-                                format!("{inline} inline comments")
-                            },
-                            12.0,
-                            400.0,
-                            t.dim(0.62),
-                        ));
+                                format!("pushed {} commits", commits.len())
+                            };
+                            body = body.child(
+                                label(&format!("{author} {verb}"), 12.0, 500.0, t.text).wrap(),
+                            );
+                            // v1 `CommitList`: at most six
+                            // rows, then "and N more".
+                            for commit in commits.iter().take(6) {
+                                let text = if commit.sha.is_empty() {
+                                    commit.body.trim().to_owned()
+                                } else {
+                                    let short: String = commit.sha.chars().take(7).collect();
+                                    format!("{short} {}", commit.body.trim())
+                                };
+                                body = body.child(label(&text, 12.0, 400.0, t.dim(0.62)).wrap());
+                            }
+                            if commits.len() > 6 {
+                                body = body.child(label(
+                                    &format!("and {} more", commits.len() - 6),
+                                    12.0,
+                                    400.0,
+                                    t.dim(0.62),
+                                ));
+                            }
+                        }
+                        TimelineItem::Event(event) => {
+                            let author = if event.author.is_empty() {
+                                "Someone"
+                            } else {
+                                &event.author
+                            };
+                            let mut headline = format!("{author} {}", event.headline());
+                            if event.kind == "force_push" && !event.before_sha.is_empty() {
+                                let before: String = event.before_sha.chars().take(7).collect();
+                                let after: String = event.sha.chars().take(7).collect();
+                                headline = format!("{headline} {before} \u{2192} {after}");
+                            }
+                            // Merged timeline dot/headline purple
+                            // (v1 Timeline `merged` tone, #2439).
+                            let headline_ink = if event.kind == "merged" {
+                                t.pr_merged
+                            } else {
+                                t.text
+                            };
+                            body = body.child(label(&headline, 12.0, 500.0, headline_ink).wrap());
+                            if !event.body.trim().is_empty() {
+                                body = body.child(pr_markdown(
+                                    &format!("dock-link-timeline-body-{}", event.id),
+                                    event.body.trim(),
+                                    t,
+                                ));
+                            }
+                            if let Some(inline) = event.inline_count.filter(|count| *count > 0) {
+                                body = body.child(label(
+                                    &if inline == 1 {
+                                        "1 inline comment".to_owned()
+                                    } else {
+                                        format!("{inline} inline comments")
+                                    },
+                                    12.0,
+                                    400.0,
+                                    t.dim(0.62),
+                                ));
+                            }
+                        }
                     }
                 }
                 if timeline.has_more {
@@ -18198,6 +18346,45 @@ mod tests {
         );
         dock.close_link_detail();
         assert!(dock.pr_reports.is_none());
+    }
+
+    #[test]
+    fn timeline_filters_and_collapses_pushes() {
+        // v1 timeline/model.ts: filter first (force pushes
+        // ride Commits), then same-author commit runs
+        // collapse; counts exclude force pushes and All is
+        // comments + reviews + commits.
+        let event = |id: &str, kind: &str, author: &str| TimelineEvent {
+            id: id.into(),
+            kind: kind.into(),
+            author: author.into(),
+            ..TimelineEvent::default()
+        };
+        let events = vec![
+            event("1", "comment", "ana"),
+            event("2", "commit", "ana"),
+            event("3", "commit", "ana"),
+            event("4", "commit", "bo"),
+            event("5", "force_push", "ana"),
+            event("6", "review", "bo"),
+            event("7", "merged", "ana"),
+        ];
+        assert_eq!(timeline_filter_counts(&events), [5, 1, 1, 3]);
+        let all = timeline_items(&events, TimelineFilter::All);
+        assert_eq!(all.len(), 6);
+        match &all[1] {
+            TimelineItem::Push { author, commits } => {
+                assert_eq!(*author, "ana");
+                assert_eq!(commits.len(), 2);
+            }
+            TimelineItem::Event(_) => panic!("ana commits collapse"),
+        }
+        // Filtering first joins commits a comment separated.
+        let commits = timeline_items(&events, TimelineFilter::Commits);
+        assert_eq!(commits.len(), 3);
+        assert!(matches!(&commits[2], TimelineItem::Event(e) if e.kind == "force_push"));
+        assert_eq!(timeline_items(&events, TimelineFilter::Comments).len(), 1);
+        assert_eq!(timeline_items(&events, TimelineFilter::Reviews).len(), 1);
     }
 
     #[test]
