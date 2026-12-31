@@ -3269,7 +3269,7 @@ impl Client<'_> {
                         fingerprint,
                     })?;
                 }
-                if crate::agent_toasts::parse(event, "The agent").is_some() {
+                if crate::agent_toasts::parse(event, "The agent", "").is_some() {
                     self.post(Event::Agent(Box::new(event.clone())))?;
                 }
             }

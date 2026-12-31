@@ -4763,11 +4763,57 @@ pub fn queued_preview(message_json: &str) -> (String, Option<String>, usize, boo
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        // v1 `structuredMessageBody`: one line per agent,
+        // `Title: Done \u{2014} preview`; the preview is
+        // `resultPreview` (error leads a failed/interrupted
+        // child, a named terminal reason leads both, so a
+        // quota-exhausted delegate says so, not just its
+        // title).
         let detail = items
             .iter()
-            .map(|item| item.get("title").and_then(Value::as_str).unwrap_or(""))
+            .map(|item| {
+                let word = match item.get("status").and_then(Value::as_str) {
+                    Some("running") => "Working",
+                    Some("failed") => "Failed",
+                    Some("cancelled") => "Stopped",
+                    Some("interrupted") => "Interrupted",
+                    _ => "Done",
+                };
+                let label = match item.get("terminal_reason").and_then(Value::as_str) {
+                    Some("model_unavailable") => "Model unavailable",
+                    Some("quota_exhausted") => "Quota exhausted",
+                    _ => "",
+                };
+                let text = |key: &str| item.get(key).and_then(Value::as_str).unwrap_or("");
+                let preview = if matches!(word, "Failed" | "Interrupted") || !label.is_empty() {
+                    let error = plain_line(text("error"), 100);
+                    if !label.is_empty()
+                        && !error.is_empty()
+                        && !error.to_lowercase().contains(&label.to_lowercase())
+                    {
+                        plain_line(&format!("{label}: {error}"), 100)
+                    } else if !error.is_empty() {
+                        error
+                    } else {
+                        label.to_owned()
+                    }
+                } else {
+                    let result = plain_line(text("result"), 100);
+                    if result.is_empty() {
+                        plain_line(text("error"), 100)
+                    } else {
+                        result
+                    }
+                };
+                let title = text("title");
+                if preview.is_empty() {
+                    format!("{title}: {word}")
+                } else {
+                    format!("{title}: {word} \u{2014} {preview}")
+                }
+            })
             .collect::<Vec<_>>()
-            .join(", ");
+            .join("\n");
         return (
             if items.len() == 1 {
                 "Result from 1 agent".to_owned()
@@ -11132,11 +11178,23 @@ mod tests {
             queued_preview(&results.to_string()),
             (
                 "Results from 2 agents".to_owned(),
-                Some("Audit, Fix".to_owned()),
+                Some("Audit: Done\nFix: Done".to_owned()),
                 1,
                 false,
                 true
             )
+        );
+        // A quota-exhausted delegate names the reason
+        // ahead of its error (v1 `resultPreview`).
+        let quota = json!({ "parts": [
+            { "type": "agent_results", "items": [
+                { "title": "Audit", "status": "failed",
+                  "terminal_reason": "quota_exhausted",
+                  "error": "usage limit reached" } ] },
+        ] });
+        assert_eq!(
+            queued_preview(&quota.to_string()).1.as_deref(),
+            Some("Audit: Failed \u{2014} Quota exhausted: usage limit reached")
         );
         let one = json!({ "parts": [
             { "type": "agent_results", "items": [{ "title": "Audit" }] },
