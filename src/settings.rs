@@ -1722,6 +1722,11 @@ pub struct Request {
     pub tool: String,
     /// Thread the request belongs to.
     pub thread_id: String,
+    /// Harness kind of that thread (v1
+    /// `threadProvider`); empty on seeded rows. Names
+    /// the agent in decline copy and decides whether a
+    /// decline note forwards as the deny `reason`.
+    pub provider: String,
     /// Secret question: typed answers are never kept or
     /// returned (v1 2919c24).
     pub secret: bool,
@@ -1791,6 +1796,7 @@ pub fn seed_requests() -> Vec<Request> {
             prefill: String::new(),
             summary: String::new(),
             card: None,
+            provider: String::new(),
         },
         Request {
             id: "r4-approval-2".to_owned(),
@@ -1816,6 +1822,7 @@ pub fn seed_requests() -> Vec<Request> {
             prefill: String::new(),
             summary: String::new(),
             card: None,
+            provider: String::new(),
         },
         Request {
             id: "r4-approval-3".to_owned(),
@@ -1838,6 +1845,7 @@ pub fn seed_requests() -> Vec<Request> {
             prefill: String::new(),
             summary: String::new(),
             card: None,
+            provider: String::new(),
         },
     ]
 }
@@ -3769,7 +3777,97 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
             .to_owned(),
         summary: get("summary").to_owned(),
         card,
+        provider: String::new(),
     }
+}
+
+/// The harness's name in card copy (v1 model.ts
+/// `agentName`): "Decline and tell Claude …".
+pub fn request_agent_name(provider: &str) -> &'static str {
+    match provider {
+        "claude-code" => "Claude",
+        "codex" => "Codex",
+        "opencode" => "OpenCode",
+        "pi" | "omp" => "Pi",
+        "cursor" => "Cursor",
+        "antigravity" => "Antigravity",
+        "grok-build" => "Grok",
+        "muse" => "Muse",
+        _ => "the agent",
+    }
+}
+
+/// Name the asking thread's harness on a mapped card
+/// (v1 `threadProvider` + `agentName`): the decline
+/// row stops saying Claude on a Codex thread.
+pub fn name_request_agent(request: &mut Request, provider: &str) {
+    if provider.is_empty() {
+        return;
+    }
+    request.provider = provider.to_owned();
+    let agent = request_agent_name(provider);
+    for (label, kind) in &mut request.options {
+        if kind == "decline" {
+            *label = label.replace("tell Claude", &format!("tell {agent}"));
+        }
+    }
+}
+
+/// Whether picking Decline opens its note field (v1
+/// actions.ts `chooseRow` on a row card): question /
+/// form cards decline at once (their typed answer
+/// returns to the composer), prompt cards keep their
+/// own buttons.
+fn decline_opens_note(front: &Request) -> bool {
+    !front.custom
+        && !matches!(
+            front.tool.as_str(),
+            "AskUserQuestion" | "ui_input" | "ui_editor" | "koko_askpass"
+        )
+        && front
+            .card
+            .as_ref()
+            .is_none_or(|card| card.placeholder.is_empty())
+}
+
+/// Whether the front card's decline note is open (v1
+/// CardUi `note`).
+fn request_note_open(st: &Settings, front: &Request) -> bool {
+    !front.id.is_empty() && st.request_note_for == front.id && decline_opens_note(front)
+}
+
+/// Whether a deny's `reason` reaches the agent (v1
+/// model.ts `forwardsDeclineReason`): the daemon's own
+/// consent cards read it, Claude's driver forwards it;
+/// other harnesses drop it, so the note also goes as
+/// the next message.
+fn forwards_decline_reason(front: &Request) -> bool {
+    matches!(
+        front.tool.as_str(),
+        "koko_computer_use" | "koko_browser_use" | "koko_notes_tasks"
+    ) || front.provider == "claude-code"
+}
+
+/// `text` with a leading fixed denial sentence removed
+/// (v1 approvalOutcome.ts `stripFixedDenial`): the
+/// denied tool result already carries it, the follow-up
+/// message carries only the user's own words.
+fn strip_fixed_denial(text: &str) -> String {
+    let rest = text.trim();
+    for fixed in [
+        "The user declined this action.",
+        "The user declined this tool call.",
+        "The user declined.",
+        "The user rejected this tool call.",
+    ] {
+        if rest
+            .get(..fixed.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(fixed))
+        {
+            return rest[fixed.len()..].trim().to_owned();
+        }
+    }
+    rest.to_owned()
 }
 
 /// A daemon write a control queued; `poll` drains these into
@@ -3785,7 +3883,15 @@ pub enum Out {
         id: String,
         decision: String,
         response: Option<serde_json::Value>,
+        /// Decline note riding a `deny` (v1
+        /// `{decision: 'deny', reason}`); `None` is a
+        /// plain deny.
+        reason: Option<String>,
     },
+    /// Decline note as the next message (v1
+    /// `sendDecline` follow-up for a harness that drops
+    /// a deny's `reason`): `queue.add` on the thread.
+    DeclineNote { thread_id: String, text: String },
     /// `threads.interrupt` for the front request's thread
     /// (v1 requests/actions.ts `cancelTurn`).
     Interrupt { thread_id: String },
@@ -5844,6 +5950,15 @@ pub struct Settings {
     /// arrows move focus to the card, so Return then
     /// chooses; Return in the composer never approves).
     pub request_keys_for: String,
+    /// Front card id whose decline note field is open
+    /// (v1 CardUi `note`, keyed by request id).
+    pub request_note_for: String,
+    /// The decline note as typed (v1 CardUi
+    /// `noteText`); kept when Esc goes back.
+    pub request_note: TextEdit,
+    /// Request id `request_note` belongs to: opening
+    /// another card's note starts empty.
+    pub request_note_text_for: String,
     /// Kept question drafts (v1 questionDrafts store).
     pub question_drafts: Vec<QuestionDraft>,
     /// Drafts were loaded from disk (live only): only then
@@ -6070,6 +6185,9 @@ impl Default for Settings {
             request_highlight: 0,
             request_highlight_for: String::new(),
             request_keys_for: String::new(),
+            request_note_for: String::new(),
+            request_note: TextEdit::default(),
+            request_note_text_for: String::new(),
             question_drafts: Vec::new(),
             drafts_loaded: false,
             answered: Vec::new(),
@@ -9391,6 +9509,35 @@ impl Settings {
     /// with nothing typed returns `None` and leaves the
     /// composer untouched.
     pub fn answer(&mut self, i: usize) -> Option<DeclinedReturn> {
+        self.answer_row(i, None, false)
+    }
+
+    /// The decline note went in (Return in the field, v1
+    /// actions.ts `sendDecline`): a deny carrying the
+    /// trimmed note, an empty note a plain deny. False
+    /// when no note is open on the front card.
+    pub fn send_decline(&mut self) -> bool {
+        let Some(front) = self.requests.first() else {
+            return false;
+        };
+        if !request_note_open(self, front) {
+            return false;
+        }
+        let Some(at) = front.options.iter().position(|(_, kind)| kind == "decline") else {
+            return false;
+        };
+        let reason = self.request_note.text.trim().to_owned();
+        let before = self.answered.len();
+        self.answer_row(at, (!reason.is_empty()).then_some(reason), true);
+        self.answered.len() > before
+    }
+
+    fn answer_row(
+        &mut self,
+        i: usize,
+        decline_reason: Option<String>,
+        sending_decline: bool,
+    ) -> Option<DeclinedReturn> {
         if self.requests.is_empty() {
             return None;
         }
@@ -9419,6 +9566,23 @@ impl Settings {
         if kind_probe == "submit_secret" && self.request_custom.text.is_empty() {
             // v1 Send disabled with no value.
             return None;
+        }
+        // Picking Decline on a row card opens its note
+        // field in place (v1 `chooseRow`); only Return
+        // in the field sends the deny (`send_decline`).
+        // Picking it again while open does nothing.
+        if kind_probe == "decline" && !sending_decline {
+            let front = self.requests.first().expect("checked non-empty");
+            if decline_opens_note(front) {
+                if self.request_note_text_for != front.id {
+                    self.request_note = TextEdit::default();
+                    self.request_note_text_for = front.id.clone();
+                }
+                self.request_note_for = front.id.clone();
+                self.request_highlight = i;
+                self.request_highlight_for = front.id.clone();
+                return None;
+            }
         }
         let front = self.requests.remove(0);
         let kind = front
@@ -9453,11 +9617,34 @@ impl Settings {
             ),
             _ => (kind.clone(), None),
         };
+        let reason = (kind == "decline")
+            .then(|| decline_reason.clone())
+            .flatten();
         self.outbox.push(Out::Respond {
             id: front.id.clone(),
             decision,
             response,
+            reason: reason.clone(),
         });
+        // A harness that drops a deny's `reason` gets the
+        // note as the next message instead (v1
+        // `sendDecline`); one that reads it must not also
+        // get the message. No thread, no follow-up faked.
+        if let Some(note) = reason {
+            let follow_up = strip_fixed_denial(&note);
+            if !follow_up.is_empty()
+                && !forwards_decline_reason(&front)
+                && !front.thread_id.is_empty()
+            {
+                self.outbox.push(Out::DeclineNote {
+                    thread_id: front.thread_id.clone(),
+                    text: follow_up,
+                });
+            }
+        }
+        self.request_note_for = String::new();
+        self.request_note = TextEdit::default();
+        self.request_note_text_for = String::new();
         self.answered.push(kind.clone());
         if self.requests.is_empty() {
             self.requests_open = false;
@@ -25062,7 +25249,7 @@ fn request_well_expandable(st: &Settings, front: &Request) -> bool {
 pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
     use rune::Key;
     // Front-card facts, owned so answering can mutate.
-    let (id, count, custom, expandable, expanded, highlight, engaged) = {
+    let (id, count, custom, expandable, expanded, highlight, engaged, note_open) = {
         let st = &s.settings;
         if !st.requests_open
             || st.open
@@ -25093,6 +25280,7 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
             st.request_well_expanded_for == front.id && !front.id.is_empty(),
             request_highlight(st, front),
             st.request_keys_for == front.id,
+            request_note_open(st, front),
         )
     };
     // Expand shortcut (v1 ExpandLink "or press cmd-E").
@@ -25104,6 +25292,18 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
         return true;
     }
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
+        return false;
+    }
+    // The decline note field owns its keys (v1
+    // `handleCardKey` stands down while `ui.note`):
+    // typing, digits and Return stay in the field, Esc
+    // goes back to the rows keeping the typed note —
+    // it does not cancel the turn.
+    if note_open {
+        if ev.key == Key::Escape {
+            s.settings.request_note_for = String::new();
+            return true;
+        }
         return false;
     }
     if ev.key == Key::Escape {
@@ -25763,65 +25963,146 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
         .is_some_and(|card| !card.placeholder.is_empty());
     let mut rows = col().mt(10.0).mx(-8.0).gap(2.0);
     let highlight = request_highlight(st, front);
-    for (i, (name, _kind)) in front.options.iter().enumerate() {
+    let note_open = request_note_open(st, front);
+    // Note placeholder names the agent (v1 NoteField
+    // `Tell ${agent} what to do instead`).
+    let note_agent = if front.provider.is_empty() {
+        front
+            .options
+            .iter()
+            .find(|(_, kind)| kind == "decline")
+            .and_then(|(label, _)| {
+                label
+                    .split("tell ")
+                    .nth(1)
+                    .and_then(|rest| rest.split(" what to").next())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "the agent".to_owned())
+    } else {
+        request_agent_name(&front.provider).to_owned()
+    };
+    for (i, (name, kind)) in front.options.iter().enumerate() {
         let highlighted = i == highlight;
         let fg = if highlighted { accent_fg(t) } else { t.text };
-        rows = rows.child(
-            row()
-                .key(format!("request-option-{i}"))
-                .role("button")
-                .label(name.clone())
-                .min_h(32.0)
-                .items_center()
-                .gap(10.0)
-                .px(8.0)
-                .py(7.0)
-                .radius(8.0)
-                .fill(if highlighted {
-                    accent(t).alpha(if t.dark { 0.17 } else { 0.09 })
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(t.wash(0.045))
-                .on_press(move |s: &mut State| {
-                    if let Some(id) = s.settings.requests.first().map(|front| front.id.clone()) {
-                        s.settings.request_highlight = i;
-                        s.settings.request_highlight_for = id;
-                    }
+        let open = note_open && kind == "decline";
+        let mut option = col()
+            .key(format!("request-option-{i}"))
+            .role("button")
+            .label(name.clone())
+            .min_h(32.0)
+            .px(8.0)
+            .py(7.0)
+            .radius(8.0)
+            .fill(if highlighted {
+                accent(t).alpha(if t.dark { 0.17 } else { 0.09 })
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(t.wash(0.045))
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                if let Some(id) = s.settings.requests.first().map(|front| front.id.clone()) {
+                    s.settings.request_highlight = i;
+                    s.settings.request_highlight_for = id;
+                }
+                // Clicking the open decline row does
+                // nothing (v1 `if (!open) chooseRow`);
+                // the field inside it keeps the click.
+                let already_open = s.settings.requests.first().is_some_and(|front| {
+                    request_note_open(&s.settings, front)
+                        && front.options.get(i).is_some_and(|(_, k)| k == "decline")
+                });
+                if !already_open {
                     crate::answer_request(s, i);
-                })
-                .child(
-                    el().w(24.0).h(18.0).center().child(
-                        el().size(18.0, 18.0)
-                            .radius(5.0)
-                            .center()
-                            .border(
-                                1.0,
-                                if highlighted {
-                                    accent(t).alpha(0.6)
-                                } else {
-                                    t.wash(0.12)
+                    if s.settings
+                        .requests
+                        .first()
+                        .is_some_and(|front| request_note_open(&s.settings, front))
+                    {
+                        tx.focus_when_shown("request-note-input", false);
+                    }
+                }
+            })
+            .child(
+                row()
+                    .items_center()
+                    .gap(10.0)
+                    .child(
+                        el().w(24.0).h(18.0).center().child(
+                            el().size(18.0, 18.0)
+                                .radius(5.0)
+                                .center()
+                                .border(
+                                    1.0,
+                                    if highlighted {
+                                        accent(t).alpha(0.6)
+                                    } else {
+                                        t.wash(0.12)
+                                    },
+                                )
+                                .child(label(
+                                    &format!("{}", i + 1),
+                                    11.0,
+                                    600.0,
+                                    if highlighted { fg } else { t.dim(0.62) },
+                                )),
+                        ),
+                    )
+                    .child(
+                        option_label(name, fg, if highlighted { 600.0 } else { 500.0 }, t)
+                            .grow(1.0)
+                            .shrink(),
+                    )
+                    .child(if highlighted && !open {
+                        label("↵", 13.0, 400.0, fg)
+                    } else {
+                        el().size(13.0, 13.0)
+                    }),
+            );
+        if open {
+            // Decline note field inside the row (v1
+            // Card.tsx NoteField: under the label, 7
+            // above, 30 high, radius 8; Return sends,
+            // Esc goes back).
+            let placeholder = format!("Tell {note_agent} what to do instead");
+            option = option.child(
+                row()
+                    .key("request-note")
+                    .h(30.0)
+                    .mt(7.0)
+                    .ml(34.0)
+                    .items_center()
+                    .px(10.0)
+                    .radius(8.0)
+                    .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+                    .border(1.0, t.wash(0.08))
+                    .child(
+                        text_input(&st.request_note, font(13.5, 400.0))
+                            .key("request-note-input")
+                            .label(placeholder.clone())
+                            .color(t.text)
+                            .single_line()
+                            .placeholder(placeholder, t.dim(0.5))
+                            .on_edit(|s: &mut State| &mut s.settings.request_note)
+                            .on_submit(|s: &mut State, _: &mut rune::Tx| {
+                                s.settings.send_decline();
+                            })
+                            .on_key_preview(
+                                |s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+                                    if ev.key == rune::Key::Escape {
+                                        s.settings.request_note_for = String::new();
+                                        true
+                                    } else {
+                                        false
+                                    }
                                 },
                             )
-                            .child(label(
-                                &format!("{}", i + 1),
-                                11.0,
-                                600.0,
-                                if highlighted { fg } else { t.dim(0.62) },
-                            )),
+                            .grow(1.0)
+                            .shrink(),
                     ),
-                )
-                .child(
-                    option_label(name, fg, if highlighted { 600.0 } else { 500.0 }, t)
-                        .grow(1.0)
-                        .shrink(),
-                )
-                .child(if highlighted {
-                    label("↵", 13.0, 400.0, fg)
-                } else {
-                    el().size(13.0, 13.0)
-                }),
-        );
+            );
+        }
+        rows = rows.child(option);
     }
     if !is_prompt {
         body = body.child(rows);
@@ -25837,7 +26118,29 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             .child(label(keys, 11.0, 500.0, t.dim(0.50)))
     };
     let hint = |text: &str| label(text, 12.0, 400.0, t.dim(0.36));
-    if !is_prompt {
+    if !is_prompt && note_open {
+        // v1 ApprovalCard note hints: a harness that
+        // drops the deny's reason gets the note as the
+        // next message, and the hint says so first.
+        body = body.child(
+            row()
+                .mt(8.0)
+                .pt(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_light())
+                .min_h(22.0)
+                .items_center()
+                .gap(5.0)
+                .child(kbd("↵"))
+                .child(hint(if forwards_decline_reason(front) {
+                    "to send your note"
+                } else {
+                    "to send it as your next message"
+                }))
+                .child(hint("·"))
+                .child(kbd("esc"))
+                .child(hint("to go back")),
+        );
+    } else if !is_prompt {
         body = body.child(
             row()
                 .mt(8.0)
@@ -28231,7 +28534,10 @@ mod tests {
         st.answer(0);
         assert_eq!(st.answered, vec!["allow_once".to_owned()]);
         assert_eq!(st.requests.len(), 2);
+        // Decline opens its note field; Return sends it.
         st.answer(2);
+        assert_eq!(st.requests.len(), 2, "note open, not answered");
+        assert!(st.send_decline());
         st.answer(1);
         assert_eq!(st.answered.len(), 3);
         assert!(st.requests.is_empty());
@@ -28278,16 +28584,20 @@ mod tests {
             st.doc.as_ref().unwrap()["generate_titles"],
             serde_json::json!(true)
         );
-        // Answer queues approvals.respond with deny for decline.
+        // Decline opens the note field; sending an empty
+        // note queues approvals.respond with a plain deny.
         st.requests = seed_requests();
         st.requests_open = true;
         st.answer(2);
+        assert_eq!(st.outbox.last(), Some(&Out::SettingsDoc));
+        assert!(st.send_decline());
         assert_eq!(
             st.outbox.last(),
             Some(&Out::Respond {
                 id: "r4-approval-1".to_owned(),
                 decision: "deny".to_owned(),
                 response: None,
+                reason: None,
             })
         );
     }
@@ -29188,6 +29498,107 @@ mod tests {
         );
         assert!(request_key(&mut s, &expand));
         assert!(s.settings.request_well_expanded_for.is_empty());
+    }
+
+    #[test]
+    fn decline_note_matches_v1_send_decline() {
+        use rune::{Key, KeyEvent, Mods};
+        let key = |key: Key| KeyEvent {
+            key,
+            mods: Mods::NONE,
+        };
+        // Digit on Decline opens the note, sends nothing;
+        // typing keys stay in the field, Esc goes back
+        // keeping the note and never cancels the turn.
+        let mut s = State::default();
+        s.settings.requests = seed_requests();
+        s.settings.requests_open = true;
+        s.settings.requests[0].thread_id = "thread-7".to_owned();
+        assert!(request_key(&mut s, &key(Key::Text("3".to_owned()))));
+        assert_eq!(s.settings.request_note_for, "r4-approval-1");
+        assert!(s.settings.answered.is_empty());
+        assert!(s.settings.outbox.is_empty());
+        s.settings.request_note = TextEdit::new("use sqlite instead");
+        assert!(!request_key(&mut s, &key(Key::Text("1".to_owned()))));
+        assert!(!request_key(&mut s, &key(Key::Enter)));
+        assert!(request_key(&mut s, &key(Key::Escape)));
+        assert!(s.settings.request_note_for.is_empty());
+        assert_eq!(s.settings.request_note.text, "use sqlite instead");
+        assert!(s.settings.outbox.is_empty(), "Esc went back, no cancel");
+        // Reopening keeps the typed note; Return sends a
+        // deny carrying it. Seeded provider is unknown, so
+        // the note also queues as the next message (v1
+        // non-forwarding harness), fixed denial stripped.
+        assert!(request_key(&mut s, &key(Key::Text("3".to_owned()))));
+        assert_eq!(s.settings.request_note.text, "use sqlite instead");
+        s.settings.request_note = TextEdit::new("  The user declined. use sqlite  ");
+        assert!(s.settings.send_decline());
+        assert_eq!(s.settings.answered, vec!["decline".to_owned()]);
+        assert_eq!(
+            s.settings.outbox,
+            vec![
+                Out::Respond {
+                    id: "r4-approval-1".to_owned(),
+                    decision: "deny".to_owned(),
+                    response: None,
+                    reason: Some("The user declined. use sqlite".to_owned()),
+                },
+                Out::DeclineNote {
+                    thread_id: "thread-7".to_owned(),
+                    text: "use sqlite".to_owned(),
+                },
+            ]
+        );
+        // Claude forwards the reason: no follow-up message,
+        // and the decline row names Claude; Codex renames
+        // the row and gets the follow-up instead.
+        let mut st = Settings {
+            requests: seed_requests(),
+            requests_open: true,
+            ..Settings::default()
+        };
+        st.requests[0].thread_id = "thread-7".to_owned();
+        name_request_agent(&mut st.requests[0], "claude-code");
+        st.answer(2);
+        st.request_note = TextEdit::new("nope");
+        assert!(st.send_decline());
+        assert_eq!(st.outbox.len(), 1, "forwarded, no follow-up");
+        let mut codex = seed_requests().remove(0);
+        name_request_agent(&mut codex, "codex");
+        assert_eq!(
+            codex.options[2].0,
+            "Decline and tell Codex what to do instead"
+        );
+        assert!(!forwards_decline_reason(&codex));
+        // Empty note is a plain deny; a question card's
+        // decline still answers at once (no note field).
+        let mut st = Settings {
+            requests: seed_requests(),
+            requests_open: true,
+            ..Settings::default()
+        };
+        st.answer(2);
+        assert!(st.send_decline());
+        assert!(matches!(
+            st.outbox.last(),
+            Some(Out::Respond { reason: None, .. })
+        ));
+        let question = request_from_approval(
+            &serde_json::json!({
+                "id": "q1", "tool_name": "AskUserQuestion", "thread_id": "t1",
+                "input": {"questions": [{"question": "Which?", "options": [{"label": "A"}]}]},
+            }),
+            "/seed",
+        );
+        let mut st = Settings {
+            requests: vec![question],
+            requests_open: true,
+            ..Settings::default()
+        };
+        let decline_at = st.requests[0].options.len() - 1;
+        st.answer(decline_at);
+        assert_eq!(st.answered, vec!["decline".to_owned()]);
+        assert!(st.request_note_for.is_empty());
     }
 
     #[test]
@@ -31772,6 +32183,7 @@ mod tests {
                 id: "a1".to_owned(),
                 decision: "submit".to_owned(),
                 response: Some(serde_json::json!({"scope": "always"})),
+                reason: None,
             })
         );
         let hand = request_from_approval(
@@ -31840,6 +32252,7 @@ mod tests {
                 id: "c1".to_owned(),
                 decision: "submit".to_owned(),
                 response: Some(serde_json::json!({"scope": "always"})),
+                reason: None,
             })
         );
         // Foreground: no always row, cursor-takeover copy.
@@ -31926,6 +32339,7 @@ mod tests {
                     "action": "accept", "content": {},
                     "_meta": {"persist": "session"}
                 })),
+                reason: None,
             })
         );
         // No session scope offered -> no session row; the
@@ -32038,6 +32452,7 @@ mod tests {
                 id: "p1".to_owned(),
                 decision: "submit".to_owned(),
                 response: Some(serde_json::json!({"secret": "hunter2"})),
+                reason: None,
             })
         );
         // Decline returns nothing typed.
