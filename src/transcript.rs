@@ -1569,12 +1569,126 @@ fn code_key(lang: &str, body: &str) -> String {
     content_key("code", lang, body)
 }
 
+/// v1 `lineChunks` (markdown.tsx at 4dcaca7): pieces
+/// of at most 32 lines or 8192 UTF-16 units
+/// (`TOOL_RESULT_LINE_LIMIT`/`_CHAR_LIMIT`); a piece
+/// ends after its 32nd newline when that newline is
+/// inside the char bound, else at the bound, never
+/// splitting a surrogate pair. Empty text is one
+/// empty piece, as v1.
+fn line_chunks(text: &str) -> Vec<&str> {
+    const LINE_LIMIT: usize = 32;
+    const CHAR_LIMIT: usize = 8192;
+    // Byte offset per UTF-16 unit index; a surrogate
+    // pair's second unit maps to the char's start, so
+    // v1's `end++` past a high surrogate lands on the
+    // byte after the whole char.
+    let mut byte_at: Vec<usize> = Vec::with_capacity(text.len() + 1);
+    let mut newlines: Vec<usize> = Vec::new();
+    let mut unit = 0usize;
+    for (byte, ch) in text.char_indices() {
+        if ch == '\n' {
+            newlines.push(unit);
+        }
+        for _ in 0..ch.len_utf16() {
+            byte_at.push(byte);
+            unit += 1;
+        }
+    }
+    byte_at.push(text.len());
+    let total = unit;
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut next_newline = 0usize;
+    while start < total {
+        let mut end = total.min(start + CHAR_LIMIT);
+        let mut lines = 1usize;
+        while next_newline < newlines.len() && newlines[next_newline] < end {
+            if lines == LINE_LIMIT {
+                end = newlines[next_newline] + 1;
+            }
+            lines += 1;
+            next_newline += 1;
+        }
+        // v1: a high surrogate at the cut extends it by
+        // one unit so the pair stays in this piece.
+        if end < total && end > start {
+            let last_byte = byte_at[end - 1];
+            if text[last_byte..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.len_utf16() == 2)
+                && byte_at[end] == last_byte
+            {
+                end += 1;
+                if next_newline < newlines.len() && newlines[next_newline] == end - 1 {
+                    next_newline += 1;
+                }
+            }
+        }
+        chunks.push(&text[byte_at[start]..byte_at[end]]);
+        start = end;
+    }
+    if chunks.is_empty() {
+        chunks.push("");
+    }
+    chunks
+}
+
+/// v1 `codeMoreLabel`: a char-bound cut through one
+/// line reads "Show remaining code"; a line-bound
+/// preview counts the hidden lines.
+fn code_more_label(text: &str, preview: &str) -> String {
+    if !preview.ends_with('\n') {
+        return "Show remaining code".to_owned();
+    }
+    let mut lines = usize::from(!text.ends_with('\n'));
+    let mut rest = &text[preview.len()..];
+    while let Some(at) = rest.find('\n') {
+        lines += 1;
+        rest = &rest[at + 1..];
+    }
+    format!(
+        "Show {lines} more {}",
+        if lines == 1 { "line" } else { "lines" }
+    )
+}
+
+/// v1 kit Button ghost sm (dock.rs `button` metrics):
+/// h24, px8, radius 8, 12/500 dim ink, wash hover.
+fn code_ghost_button(
+    key: &'static str,
+    text: String,
+    t: Tokens,
+    stretch: bool,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut button = row()
+        .key(key)
+        .role("button")
+        .label(text.clone())
+        .h(24.0)
+        .items_center()
+        .justify_center()
+        .px(8.0)
+        .radius(8.0)
+        .hover(t.wash(0.08))
+        .press_fill(t.wash(0.10))
+        .on_press(on_press)
+        .child(label(&text, 12.0, 500.0, t.dim(0.68)));
+    if stretch {
+        button = button.w_full();
+    }
+    button
+}
+
 fn code_block(
     lang: &str,
     body: &str,
     t: Tokens,
     find: &mut Option<FindPaint>,
     wrap_state: Option<&CodeWrap>,
+    expanded_state: Option<&CodeWrap>,
 ) -> El {
     // v1 Transcript.tsx at 4dcaca7: desktop code
     // starts unwrapped; the header toggle flips the
@@ -1587,12 +1701,33 @@ fn code_block(
         .and_then(|state| state.get(&key))
         .copied()
         .unwrap_or(false);
+    // v1 Transcript.tsx at 4dcaca7: a fence longer
+    // than one `lineChunks` piece paints only the
+    // first piece until the reader expands it (header
+    // Show more/less, footer `CodeMore`). Preview
+    // surfaces carry no row state, so there the whole
+    // fence paints, as with wrap above.
+    let chunks = line_chunks(body);
+    let chunked = chunks.len() > 1 && expanded_state.is_some();
+    let expanded = expanded_state
+        .and_then(|state| state.get(&key))
+        .copied()
+        .unwrap_or(false);
+    let shown: &str = if chunked && !expanded {
+        chunks[0]
+    } else {
+        body
+    };
     let mut wrap_button = el()
         .size(14.0, 14.0)
         .radius(4.0)
         .role("button")
         // v1 `CodeHeader` toggle words.
-        .label(if wrap { "Disable line wrap" } else { "Wrap lines" })
+        .label(if wrap {
+            "Disable line wrap"
+        } else {
+            "Wrap lines"
+        })
         .child(icon(&WRAP_ICON, 14.0).color(if wrap { t.accent_fg() } else { t.dim(0.58) }));
     if wrap {
         // v1 IconButton `active`: accent tint behind
@@ -1608,7 +1743,7 @@ fn code_block(
     // 38, pl12 pr8 py5, gap6, borderLight rule
     // under; language 12/18 weight 500
     // textSecondary mono, truncated.
-    let header = row()
+    let mut header = row()
         .key("code-header")
         .h(38.0)
         .items_center()
@@ -1620,20 +1755,32 @@ fn code_block(
                 .font(font(12.0, 500.0).mono().lh(18.0))
                 .truncate(),
         )
-        .child(el().grow(1.0))
-        .child(wrap_button)
-        .child(
-            el().size(14.0, 14.0)
-                .role("button")
-                .label("Copy code")
-                .on_press({
-                    let body = body.to_owned();
-                    move |_: &mut State, tx: &mut rune::Tx| tx.copy(body.clone())
-                })
-                .child(icon(&COPY, 14.0).color(t.dim(0.58))),
-        );
+        .child(el().grow(1.0));
+    if chunked {
+        // v1 `CodeHeader` expand toggle, before wrap.
+        let expand_key = key.clone();
+        header = header.child(code_ghost_button(
+            "code-expand",
+            if expanded { "Show less" } else { "Show more" }.to_owned(),
+            t,
+            false,
+            move |s: &mut State| {
+                s.code_expanded.insert(expand_key.clone(), !expanded);
+            },
+        ));
+    }
+    let header = header.child(wrap_button).child(
+        el().size(14.0, 14.0)
+            .role("button")
+            .label("Copy code")
+            .on_press({
+                let body = body.to_owned();
+                move |_: &mut State, tx: &mut rune::Tx| tx.copy(body.clone())
+            })
+            .child(icon(&COPY, 14.0).color(t.dim(0.58))),
+    );
     let mut lines: Vec<El> = Vec::new();
-    for line in body.lines() {
+    for line in shown.lines() {
         let (plain, spans) = highlight(line, t);
         let line_el = rich(plain.clone(), spans)
             .font(font(13.0, 400.0).mono().lh(20.0))
@@ -1652,7 +1799,7 @@ fn code_block(
     for line in lines {
         body_el = body_el.child(line);
     }
-    col()
+    let mut shell = col()
         .key("code-block")
         .w_full()
         // CODE.radius 12 (4dcaca7, was 10.4) on the
@@ -1664,7 +1811,25 @@ fn code_block(
         .fill(t.code_bg)
         .child(header)
         .child(el().h(1.0).w_full().fill(t.border_light()))
-        .child(body_el)
+        .child(body_el);
+    if chunked && !expanded {
+        // v1 `CodeMore`: borderLight rule over a
+        // padding-4 row holding the stretch ghost
+        // button that expands the fence.
+        let more_key = key.clone();
+        shell = shell
+            .child(el().h(1.0).w_full().fill(t.border_light()))
+            .child(col().key("code-more").padding(4.0).child(code_ghost_button(
+                "code-more-button",
+                code_more_label(body, chunks[0]),
+                t,
+                true,
+                move |s: &mut State| {
+                    s.code_expanded.insert(more_key.clone(), true);
+                },
+            )));
+    }
+    shell
 }
 
 /// A `suggestion` fence tag (v1 `specialFences.ts`
@@ -1974,7 +2139,7 @@ pub(crate) fn markdown_el(key: &str, src: &str, t: Tokens) -> El {
         // No row state in the preview surfaces: a
         // details block paints its `open` default and
         // its toggle carries no press there.
-        body = body.child(block_el(&block, t, &mut find, None, None));
+        body = body.child(block_el(&block, t, &mut find, None, None, None));
     }
     body
 }
@@ -1995,6 +2160,7 @@ fn block_el(
     find: &mut Option<FindPaint>,
     details: Option<&DetailsOpen>,
     code_wrap: Option<&CodeWrap>,
+    code_expanded: Option<&CodeWrap>,
 ) -> El {
     match block {
         Block::Para(src) => prose(src, t, 14.0, t.text, find),
@@ -2050,7 +2216,7 @@ fn block_el(
             } else if lang == "diff" {
                 diff_block(body, t, find)
             } else {
-                code_block(lang, body, t, find, code_wrap)
+                code_block(lang, body, t, find, code_wrap, code_expanded)
             }
         }
         Block::Table { rows, aligns } => table(rows, aligns, t, find),
@@ -2058,7 +2224,16 @@ fn block_el(
             summary,
             body,
             open,
-        } => details_block(summary, body, *open, t, find, details, code_wrap),
+        } => details_block(
+            summary,
+            body,
+            *open,
+            t,
+            find,
+            details,
+            code_wrap,
+            code_expanded,
+        ),
         Block::Rule => el().h(1.0).w_full().fill(t.border_light()),
     }
 }
@@ -2096,6 +2271,7 @@ fn details_block(
     find: &mut Option<FindPaint>,
     details: Option<&DetailsOpen>,
     code_wrap: Option<&CodeWrap>,
+    code_expanded: Option<&CodeWrap>,
 ) -> El {
     let key = details_key(summary, body);
     let expanded = details
@@ -2146,7 +2322,7 @@ fn details_block(
             .pt(2.0)
             .pb(10.0);
         for block in parse_blocks(body) {
-            inner = inner.child(block_el(&block, t, find, details, code_wrap));
+            inner = inner.child(block_el(&block, t, find, details, code_wrap, code_expanded));
         }
         shell = shell.child(inner);
     }
@@ -3210,6 +3386,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
             find,
             Some(&s.details_open),
             Some(&s.code_wrap),
+            Some(&s.code_expanded),
         ));
     }
     col_el = col_el.child(body);
@@ -8887,6 +9064,37 @@ mod tests {
         assert_ne!(code_key("rust", "x"), code_key("go", "x"));
         assert_ne!(code_key("rust", "x"), code_key("rust", "y"));
         assert_ne!(code_key("rust", "x"), details_key("rust", "x"));
+    }
+
+    #[test]
+    fn line_chunks_and_code_more_label_follow_v1() {
+        // Short fence: one piece, empty too.
+        assert_eq!(line_chunks("a\nb"), ["a\nb"]);
+        assert_eq!(line_chunks(""), [""]);
+        // 40 lines: first piece is 32 lines, the
+        // footer counts the 8 hidden ones.
+        let body: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+        let chunks = line_chunks(&body);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].lines().count(), 32);
+        assert_eq!(chunks.concat(), body);
+        assert_eq!(code_more_label(&body, chunks[0]), "Show 8 more lines");
+        // Exactly 32 lines stays one piece; the 33rd
+        // line hides behind "Show 1 more line".
+        let body32: String = (1..=32).map(|n| format!("line {n}\n")).collect();
+        assert_eq!(line_chunks(&body32).len(), 1);
+        let body33 = format!("{body32}last\n");
+        let chunks = line_chunks(&body33);
+        assert_eq!(code_more_label(&body33, chunks[0]), "Show 1 more line");
+        // One line past the char bound cuts mid-line:
+        // "Show remaining code", pieces rejoin exactly,
+        // and a surrogate pair at the cut is not split.
+        let long = "x".repeat(8191) + "\u{1f600}" + &"y".repeat(100);
+        let chunks = line_chunks(&long);
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks[0].ends_with('\u{1f600}'));
+        assert_eq!(chunks.concat(), long);
+        assert_eq!(code_more_label(&long, chunks[0]), "Show remaining code");
     }
 
     #[test]
