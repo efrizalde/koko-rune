@@ -382,12 +382,7 @@ impl QueuedEditHolds {
     /// only a failed call (the connection is still
     /// down) keeps it for the next resend (v1
     /// `PendingQueueUnlocks::flush`).
-    pub fn unlock_settled(
-        &mut self,
-        receipt: &Receipt,
-        landed: bool,
-        now_ms: u64,
-    ) -> Vec<Action> {
+    pub fn unlock_settled(&mut self, receipt: &Receipt, landed: bool, now_ms: u64) -> Vec<Action> {
         self.unlocks_in_flight
             .retain(|session| session != &receipt.session_id);
         if landed {
@@ -460,15 +455,9 @@ mod tests {
         // No release on unmount: the renew beats keep
         // landing on the same session.
         assert!(holds.tick(4).is_empty());
-        assert_eq!(
-            holds.tick(5),
-            vec![lock("thread-1", "q1", "session-1")]
-        );
+        assert_eq!(holds.tick(5), vec![lock("thread-1", "q1", "session-1")]);
         confirm(&mut holds, "thread-1", "q1", "session-1", 5);
-        assert_eq!(
-            holds.tick(11),
-            vec![lock("thread-1", "q1", "session-1")]
-        );
+        assert_eq!(holds.tick(11), vec![lock("thread-1", "q1", "session-1")]);
         confirm(&mut holds, "thread-1", "q1", "session-1", 11);
         assert_eq!(
             holds.release_all(),
@@ -485,10 +474,7 @@ mod tests {
         // retry takes it.
         assert!(holds.has("thread-1", "q1"));
         assert!(holds.tick(4).is_empty());
-        assert_eq!(
-            holds.tick(5),
-            vec![lock("thread-1", "q1", "session-1")]
-        );
+        assert_eq!(holds.tick(5), vec![lock("thread-1", "q1", "session-1")]);
         confirm(&mut holds, "thread-1", "q1", "session-1", 5);
         assert_eq!(
             holds.release("thread-1", "q1"),
@@ -511,8 +497,7 @@ mod tests {
         let mut holds = QueuedEditHolds::new(10_000, 5);
         holds.acquire("thread-1", "q1", None, "session-1".into(), 0);
         assert!(holds.release("thread-1", "q1").is_empty());
-        let actions =
-            holds.lock_settled("thread-1", "q1", "session-1", Ok("v9".to_owned()), 1);
+        let actions = holds.lock_settled("thread-1", "q1", "session-1", Ok("v9".to_owned()), 1);
         assert_eq!(actions, vec![unlock("thread-1", "q1", "session-1", "v9")]);
     }
 

@@ -175,7 +175,10 @@ mod tests {
         assert_eq!(format_bytes(1536), "1.5 KB");
         assert_eq!(paste_meta("one"), "1 line · 3 B");
         assert_eq!(paste_meta("a\nb\nc"), "3 lines · 5 B");
-        assert_eq!(paste_preview("\n\n  hello world  \nnext"), "  hello world  ");
+        assert_eq!(
+            paste_preview("\n\n  hello world  \nnext"),
+            "  hello world  "
+        );
         assert_eq!(editor_meta("a\nb"), "2 lines · 3 characters");
         assert_eq!(editor_meta("x"), "1 line · 1 characters");
     }

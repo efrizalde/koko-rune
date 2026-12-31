@@ -9383,9 +9383,10 @@ impl Features {
                 result,
             ) => {
                 let now_ms = crate::thread_cue::now_ms();
-                let fresh = self.queued_edit_pending.as_ref().is_some_and(|pending| {
-                    pending.thread_id == *thread_id && pending.id == *id
-                });
+                let fresh = self
+                    .queued_edit_pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.thread_id == *thread_id && pending.id == *id);
                 match result {
                     Ok(value) => {
                         let queue_version = value
@@ -9440,9 +9441,9 @@ impl Features {
             }
             (Call::QueueEditUnlock { receipt }, result) => {
                 let now_ms = crate::thread_cue::now_ms();
-                let actions =
-                    self.queued_holds
-                        .unlock_settled(receipt, result.is_ok(), now_ms);
+                let actions = self
+                    .queued_holds
+                    .unlock_settled(receipt, result.is_ok(), now_ms);
                 self.queue_hold_actions(actions);
                 None
             }

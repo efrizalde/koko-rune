@@ -101,11 +101,11 @@ mod projects;
 // Protocol delta recognition (a29d4c6); pub keeps the
 // not-yet-surfaced shapes out of the dead-code gate
 // until their UI lanes consume them.
+mod pasted_text;
 pub mod protocol;
 mod pull_follow;
-mod pasted_text;
-mod quote;
 mod queued_edit_hold;
+mod quote;
 mod recall;
 mod report_dialog;
 mod rest;
@@ -1509,12 +1509,8 @@ pub(crate) fn edit_queued(s: &mut State, id: &str, message: &str) {
             draft_text: s.draft.text.clone(),
             draft_keys: s.attachments.iter().map(|att| att.key).collect(),
         });
-        s.features.hold_queued_edit(
-            &thread_id,
-            id,
-            Some(&fingerprint),
-            thread_cue::now_ms(),
-        );
+        s.features
+            .hold_queued_edit(&thread_id, id, Some(&fingerprint), thread_cue::now_ms());
         return;
     }
     open_queued_edit(s, id, message);
@@ -15155,17 +15151,15 @@ fn text_editor_overlay(s: &State, t: Tokens) -> Option<El> {
                     .on_edit(|s: &mut State| {
                         // Typing clears the discard ask
                         // and the last refusal (v1).
-                        let editor = s
-                            .text_editor
-                            .get_or_insert_with(|| TextAttachmentEditor {
-                                key: 0,
-                                name: String::new(),
-                                original: String::new(),
-                                draft: TextEdit::default(),
-                                busy: false,
-                                error: String::new(),
-                                discard: false,
-                            });
+                        let editor = s.text_editor.get_or_insert_with(|| TextAttachmentEditor {
+                            key: 0,
+                            name: String::new(),
+                            original: String::new(),
+                            draft: TextEdit::default(),
+                            busy: false,
+                            error: String::new(),
+                            discard: false,
+                        });
                         editor.discard = false;
                         editor.error.clear();
                         &mut editor.draft
