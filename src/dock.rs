@@ -31,9 +31,9 @@ use crate::dock_rpc::{
     EntryRow, FIND_FILE_CAP, FileData, FileVerb, FindLineKind, FindMatch, GitAction, GitFileStatus,
     GitRow, LINKED_SORTS, LinkedSort, LinksData, LinksKind, NoteDetail, NoteRow, PatchRow,
     PrDetail, PrTimeline, ReasonTone, ReportArtifact, ReportFile, SelectionClick, TIMELINE_LIMIT,
-    TimelineEvent, Truncated, TurnRow, append_issues_page, append_timeline_page, base_matches,
-    batch_verb_label, binary_status_label, cap_report_headings, commit_date, diff_file_open,
-    diff_range_for, discard_batch_warning, discard_warning, find_count_text,
+    TimelineCounts, TimelineEvent, Truncated, TurnRow, append_issues_page, append_timeline_page,
+    base_matches, batch_verb_label, binary_status_label, cap_report_headings, commit_date,
+    diff_file_open, diff_range_for, discard_batch_warning, discard_warning, find_count_text,
     find_in_visible_patches, format_byte_delta, format_bytes, format_hex_rows, git_write_blocker,
     hide_whitespace_only, hunk_patch, hunk_stageable, issue_matches, line_range_patch,
     next_file_selection, parse_hex, parse_patch_rows, patch_copy_verdict, picked_rows,
@@ -15597,22 +15597,29 @@ fn timeline_items(events: &[TimelineEvent], filter: TimelineFilter) -> Vec<Timel
     items
 }
 
-/// Filter chip counts from what is held (v1
-/// `filterCounts` without the detail's
-/// `timeline_counts`, which the detail parse does not
-/// carry yet): All is comments + reviews + commits, and
-/// force pushes count in neither.
-fn timeline_filter_counts(events: &[TimelineEvent]) -> [usize; 4] {
-    let (mut comments, mut reviews, mut commits) = (0, 0, 0);
-    for event in events {
-        match event.kind.as_str() {
-            "comment" => comments += 1,
-            "review" => reviews += 1,
-            "commit" => commits += 1,
-            _ => {}
+/// Filter chip counts (v1 `filterCounts`): the detail's
+/// `timeline_counts` when it arrived (it covers events
+/// not loaded yet), else what is held. All is comments +
+/// reviews + commits, and force pushes count in neither.
+fn timeline_filter_counts(events: &[TimelineEvent], counts: Option<TimelineCounts>) -> [u64; 4] {
+    let counts = counts.unwrap_or_else(|| {
+        let mut held = TimelineCounts::default();
+        for event in events {
+            match event.kind.as_str() {
+                "comment" => held.comments += 1,
+                "review" => held.reviews += 1,
+                "commit" => held.commits += 1,
+                _ => {}
+            }
         }
-    }
-    [comments + reviews + commits, comments, reviews, commits]
+        held
+    });
+    [
+        counts.comments + counts.reviews + counts.commits,
+        counts.comments,
+        counts.reviews,
+        counts.commits,
+    ]
 }
 
 /// PR/issue detail (row press): back to the list, the
@@ -15963,14 +15970,16 @@ fn link_detail_pane(
                 body = body.child(label("Loading timeline\u{2026}", 12.0, 400.0, t.dim(0.62)));
             }
             Some(timeline) => {
-                // Filter chips with held counts (v1
-                // Segmented + `filterCounts`); counts show
-                // once anything has loaded.
-                let counts = timeline_filter_counts(&timeline.events);
+                // Filter chips (v1 Segmented +
+                // `filterCounts`): full totals from the
+                // detail when it carried them, else held;
+                // counts show once either source exists.
+                let totals = fetched.and_then(|fetched| fetched.timeline_counts);
+                let counts = timeline_filter_counts(&timeline.events, totals);
                 let mut chips = row().gap(6.0);
                 for (at, (filter, value, text)) in TimelineFilter::ALL.into_iter().enumerate() {
                     let chosen = dock.pr_timeline_filter == filter;
-                    let text = if timeline.events.is_empty() {
+                    let text = if timeline.events.is_empty() && totals.is_none() {
                         text.to_owned()
                     } else {
                         format!("{text} {}", counts[at])
@@ -18414,7 +18423,18 @@ mod tests {
             event("6", "review", "bo"),
             event("7", "merged", "ana"),
         ];
-        assert_eq!(timeline_filter_counts(&events), [5, 1, 1, 3]);
+        assert_eq!(timeline_filter_counts(&events, None), [5, 1, 1, 3]);
+        // The detail's totals cover unloaded events and
+        // win over what is held (v1 `filterCounts`).
+        let totals = TimelineCounts {
+            comments: 9,
+            reviews: 2,
+            commits: 14,
+        };
+        assert_eq!(
+            timeline_filter_counts(&events, Some(totals)),
+            [25, 9, 2, 14]
+        );
         let all = timeline_items(&events, TimelineFilter::All);
         assert_eq!(all.len(), 6);
         match &all[1] {
