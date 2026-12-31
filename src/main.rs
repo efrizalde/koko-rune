@@ -4525,12 +4525,30 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
         // gets its own name, never a colliding chip.
         let name = pasted_text::pasted_text_name(s.attachments.iter().map(|att| att.name.as_str()));
         attach_bytes(s, name, content.text().as_bytes().to_vec());
+        // A conversion that cannot even start its
+        // upload (no daemon, over the size cap)
+        // stays inline, named (v1 `addPastedText`
+        // budget refusal): no failed chip, the
+        // editor pastes the text as usual.
+        if let Some(att) = s.attachments.last()
+            && let AttachState::Failed(reason) = &att.state
+        {
+            let reason = reason.clone();
+            s.attachments.pop();
+            s.rest.notice = Some(reason);
+            return false;
+        }
         // Conversion is never silent (v1
         // `PasteNotice`): the notice stays until
         // the file is kept, put back inline, or
         // removed, and its chip leaves the strip.
+        // The original text rides along until the
+        // upload settles, so a failed upload puts
+        // it back inline (v1 `addPastedText`).
         if let Some(att) = s.attachments.last() {
             s.paste_notices.push(att.key);
+            s.paste_conversions
+                .push((att.key, content.text().to_owned()));
         }
         return true;
     }
@@ -5745,6 +5763,13 @@ struct State {
     /// noticed chip shows in the notice row, not
     /// the strip, until kept / inlined / removed.
     paste_notices: Vec<u64>,
+    /// Converted large pastes whose upload has not
+    /// settled (v1 `addPastedText`): key + original
+    /// text, so a failed upload restores the text
+    /// inline instead of stranding a failed chip.
+    /// Dropped when the upload lands, or when the
+    /// user inlines/removes first (v1 cancelled).
+    paste_conversions: Vec<(u64, String)>,
     /// Group composer attach batch in flight (v1
     /// `uploadGroupFiles`): picks upload one at a
     /// time in order; the batch lands as chips only
@@ -6047,6 +6072,7 @@ impl Default for State {
             next_attach_key: 1,
             text_editor: None,
             paste_notices: Vec::new(),
+            paste_conversions: Vec::new(),
             group_attach: None,
             quotes: Vec::new(),
             next_quote_key: 1,
@@ -7643,6 +7669,9 @@ impl State {
                     }
                 } else if settle_group_upload(self, key, &result) {
                     // The group batch took it.
+                } else if settle_paste_conversion(self, key, &result) {
+                    // A failed large-paste upload put
+                    // its text back inline (v1).
                 } else if let Some(att) = self.attachments.iter_mut().find(|a| a.key == key) {
                     // The daemon's refusal speaks verbatim
                     // (empty, pointer stub, too large, the
@@ -11808,17 +11837,73 @@ fn save_quote_comment(s: &mut State) {
 fn finish_paste_notice(s: &mut State, key: u64, action: PasteNoticeAction) {
     s.paste_notices.retain(|k| *k != key);
     match action {
+        // Keeping the file does not settle the
+        // upload: a later failure still restores
+        // the text inline (v1 kept pastes).
         PasteNoticeAction::Keep => {}
         PasteNoticeAction::Inline | PasteNoticeAction::Remove => {
+            // Inlining/removing before the upload
+            // settles cancels the conversion (v1
+            // `cancelledPastes`): its failure must
+            // not resurrect the text. The tracked
+            // original wins over the chip text,
+            // which a NUL-bearing paste never gets.
+            let original = take_paste_conversion(s, key);
             if let Some(i) = s.attachments.iter().position(|att| att.key == key) {
                 let att = s.attachments.remove(i);
                 if action == PasteNoticeAction::Inline
-                    && let Some(text) = att.text
+                    && let Some(text) = original.or(att.text)
                 {
                     s.draft.insert(&text);
                 }
             }
         }
+    }
+}
+
+/// Take a tracked conversion's original text.
+fn take_paste_conversion(s: &mut State, key: u64) -> Option<String> {
+    let at = s.paste_conversions.iter().position(|(k, _)| *k == key)?;
+    Some(s.paste_conversions.remove(at).1)
+}
+
+/// A converted large paste's upload settled (v1
+/// `addPastedText`): success drops the tracking
+/// and the generic settle marks the chip ready;
+/// failure dismisses the notice, drops the chip,
+/// and puts the text back inline, refusal named,
+/// so nothing is lost. Returns whether it fully
+/// handled the settle. A chip parked in another
+/// thread's draft keeps its tracking (restoring
+/// into this draft would misplace the text); a
+/// chip already gone was cancelled, so its
+/// failure restores nothing.
+fn settle_paste_conversion(
+    s: &mut State,
+    key: u64,
+    result: &Result<daemon::AssetRow, String>,
+) -> bool {
+    if !s.paste_conversions.iter().any(|(k, _)| *k == key) {
+        return false;
+    }
+    let Err(reason) = result else {
+        take_paste_conversion(s, key);
+        return false;
+    };
+    if s.attachments.iter().any(|att| att.key == key) {
+        let reason = reason.clone();
+        finish_paste_notice(s, key, PasteNoticeAction::Inline);
+        s.rest.notice = Some(reason);
+        true
+    } else {
+        let parked = s
+            .draft_attachments
+            .iter()
+            .any(|(_, chips)| chips.iter().any(|att| att.key == key));
+        if !parked {
+            take_paste_conversion(s, key);
+        }
+        false
     }
 }
 
@@ -28739,6 +28824,112 @@ mod tests {
             s.attachments.last().unwrap().state,
             AttachState::Failed(_)
         ));
+    }
+
+    #[test]
+    fn large_paste_upload_failure_restores_text_inline() {
+        // v1 `addPastedText`: a failed upload puts
+        // the text back inline and dismisses the
+        // notice, even after Keep file; inlining
+        // first cancels, so the failure cannot
+        // resurrect it; a conversion that cannot
+        // start stays inline, named.
+        let mut s = State::default();
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        s.draft = TextEdit::new("hi ");
+        s.draft.anchor = 3;
+        s.draft.focus = 3;
+        let large = "a".repeat(LARGE_PASTE_BYTES);
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new(large.clone())
+        ));
+        let key = s.attachments.last().unwrap().key;
+        let _ = commands_rx.try_recv().unwrap();
+        finish_paste_notice(&mut s, key, PasteNoticeAction::Keep);
+        s.apply(daemon::Event::UploadSettled {
+            key,
+            result: Err("Upload failed (413)".to_owned()),
+        });
+        assert!(s.attachments.is_empty(), "failed chip dropped");
+        assert_eq!(s.draft.text, format!("hi {large}"));
+        assert_eq!(s.rest.notice.as_deref(), Some("Upload failed (413)"));
+        assert!(s.paste_conversions.is_empty());
+        // Inlined before settle: cancelled, the
+        // later failure restores nothing twice.
+        let second = "b".repeat(LARGE_PASTE_BYTES);
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new(second.clone())
+        ));
+        let key = s.attachments.last().unwrap().key;
+        let _ = commands_rx.try_recv().unwrap();
+        finish_paste_notice(&mut s, key, PasteNoticeAction::Inline);
+        s.apply(daemon::Event::UploadSettled {
+            key,
+            result: Err("Upload failed (500)".to_owned()),
+        });
+        assert_eq!(s.draft.text.matches(&second).count(), 1);
+        assert!(s.paste_conversions.is_empty());
+        // A dropped file that happens to share the
+        // pasted name is not a conversion: its
+        // failure keeps the failed chip.
+        attach_bytes(
+            &mut s,
+            "pasted-text.txt".to_owned(),
+            "c".repeat(LARGE_PASTE_BYTES).into_bytes(),
+        );
+        let key = s.attachments.last().unwrap().key;
+        let _ = commands_rx.try_recv().unwrap();
+        let draft_before = s.draft.text.clone();
+        s.apply(daemon::Event::UploadSettled {
+            key,
+            result: Err("Upload failed (413)".to_owned()),
+        });
+        assert!(matches!(
+            s.attachments.last().unwrap().state,
+            AttachState::Failed(_)
+        ));
+        assert_eq!(s.draft.text, draft_before);
+        // Success drops the tracking; the chip
+        // lands ready as before.
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new("d".repeat(LARGE_PASTE_BYTES))
+        ));
+        let key = s.attachments.last().unwrap().key;
+        let _ = commands_rx.try_recv().unwrap();
+        s.apply(daemon::Event::UploadSettled {
+            key,
+            result: Ok(daemon::AssetRow {
+                id: "asset-paste".to_owned(),
+                name: "pasted-text-2.txt".to_owned(),
+                media_type: "text/plain".to_owned(),
+                size: LARGE_PASTE_BYTES as u64,
+            }),
+        });
+        assert!(s.paste_conversions.is_empty());
+        assert!(matches!(
+            s.attachments.last().unwrap().state,
+            AttachState::Ready { .. }
+        ));
+        // No daemon: the paste is not taken, no
+        // failed chip, the refusal is named and
+        // the editor pastes the text inline.
+        s.client = None;
+        let chips = s.attachments.len();
+        assert!(!paste_into_composer(
+            &mut s,
+            &ClipboardContent::new("e".repeat(LARGE_PASTE_BYTES))
+        ));
+        assert_eq!(s.attachments.len(), chips);
+        assert_eq!(s.rest.notice.as_deref(), Some("Not connected to kokod."));
+        assert!(s.paste_conversions.is_empty());
     }
 
     #[test]
