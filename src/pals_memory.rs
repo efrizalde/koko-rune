@@ -1,16 +1,23 @@
 //! Pals saved memories + Settings > Memory (v1
-//! `6b5042c` `pals/SavedMemories.tsx`,
+//! `44e1640` `pals/SavedMemories.tsx`,
 //! `pals/memory.ts`, `settings/Memory.tsx`, and the
 //! Memory page of `pals/PalSettings.tsx`): one
 //! scope's entries grouped About you / Preferences /
-//! Projects / References with title + opening line,
-//! `memory.search`, and an entry opened in place to
-//! read/edit, saving as you type (800ms debounce,
-//! `expected_updated_at` conflict -> "Use latest" /
-//! "Keep my changes"). Settings offers every scope
-//! from `memory.scopes` (About you first, then each
-//! Pal's); the Pal drawer shows the Pal's own list
-//! plus the shared About-you list.
+//! Projects / References (a project's own by
+//! Preferences / Decisions / Fixes / Finished work)
+//! with title + opening line, `memory.search`, and
+//! an entry opened in place to read/edit, saving as
+//! you type (800ms debounce, `expected_updated_at`
+//! conflict -> "Use latest" / "Keep my changes").
+//! Settings offers every scope from `memory.scopes`
+//! (About you first, then each Pal's, then each
+//! project's; #2357), the experimental project
+//! memory switch (`settings.project_memory`, absent
+//! when the daemon has none), and Delete all for a
+//! project scope (`memory.clear`); the Pal drawer
+//! shows the Pal's own list plus the shared
+//! About-you list. Capture/distill is daemon-side
+//! and ships via the bundled kokod.
 //!
 //! Disjoint from the rest of Pals (other r36 lanes):
 //! this module owns the memory state, wire shapes
@@ -31,7 +38,7 @@
 use rune::{Color, El, Icon, TextEdit, col, el, icon, row, text_input};
 use serde_json::{Value, json};
 
-use crate::settings::{button, section, select, setting_row};
+use crate::settings::{On, button, section, section_title_accessory, select, setting_row, switch};
 use crate::{CHECK, SEARCH, State, Tokens, font, glyph, label};
 
 pub(crate) static BRAIN: Icon = glyph(
@@ -59,6 +66,7 @@ const SEARCH_DELAY_SECS: f64 = 0.25;
 pub enum Scope {
     User,
     Pal(String),
+    Project(String),
 }
 
 impl Scope {
@@ -67,6 +75,7 @@ impl Scope {
         match self {
             Self::User => "user".to_owned(),
             Self::Pal(id) => format!("pal:{id}"),
+            Self::Project(id) => format!("project:{id}"),
         }
     }
 
@@ -74,6 +83,7 @@ impl Scope {
         match self {
             Self::User => json!({ "kind": "user" }),
             Self::Pal(id) => json!({ "kind": "pal", "pal_id": id }),
+            Self::Project(id) => json!({ "kind": "project", "project_id": id }),
         }
     }
 
@@ -84,8 +94,73 @@ impl Scope {
                 .get("pal_id")
                 .and_then(Value::as_str)
                 .map(|id| Self::Pal(id.to_owned())),
+            Some("project") => v
+                .get("project_id")
+                .and_then(Value::as_str)
+                .map(|id| Self::Project(id.to_owned())),
             _ => None,
         }
+    }
+
+    /// v1 `READERS`: who reads this scope.
+    fn readers(&self) -> &'static str {
+        match self {
+            Self::User => "Shared by every Pal.",
+            Self::Pal(_) => "Only this Pal reads them.",
+            Self::Project(_) => "Shared by every agent in this project.",
+        }
+    }
+
+    /// v1 `FORGETS`: who loses a deleted entry.
+    fn forgets(&self) -> &'static str {
+        match self {
+            Self::User => "Every Pal",
+            Self::Pal(_) => "This Pal",
+            Self::Project(_) => "Every agent in this project",
+        }
+    }
+}
+
+/// A project entry's provenance (v1
+/// `ProjectMemoryDetails`, #2357).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectDetails {
+    /// `preference` / `decision` / `fix` / `goal`.
+    pub kind: String,
+    /// Koko's rules wrote it from a chat.
+    pub automatic: bool,
+    /// The chat it came from, which may be gone.
+    pub thread_id: Option<String>,
+    /// How many older versions it replaced.
+    pub replaces: u64,
+}
+
+impl ProjectDetails {
+    fn parse(v: &Value) -> Option<Self> {
+        Some(Self {
+            kind: v.get("kind").and_then(Value::as_str)?.to_owned(),
+            automatic: v.get("automatic").and_then(Value::as_bool).unwrap_or(false),
+            thread_id: v
+                .get("thread_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            replaces: v.get("replaces").and_then(Value::as_u64).unwrap_or(0),
+        })
+    }
+}
+
+/// Who wrote a project's entry, and what it replaced
+/// (v1 `projectMemorySource`).
+pub fn project_source(details: &ProjectDetails) -> String {
+    let by = if details.automatic {
+        "Koko saved this from a chat."
+    } else {
+        "Saved by an agent or edited by you."
+    };
+    match details.replaces {
+        0 => by.to_owned(),
+        1 => format!("{by} It replaced an older version."),
+        n => format!("{by} It replaced {n} older versions."),
     }
 }
 
@@ -99,6 +174,8 @@ pub struct Entry {
     pub description: String,
     pub updated_at: String,
     pub body: String,
+    /// Only on an entry of a project's memory.
+    pub project: Option<ProjectDetails>,
 }
 
 impl Entry {
@@ -115,6 +192,7 @@ impl Entry {
             description: text("description"),
             updated_at: text("updated_at"),
             body: text("body"),
+            project: v.get("project").and_then(ProjectDetails::parse),
         })
     }
 }
@@ -191,6 +269,13 @@ pub enum MemCall {
         expected: Option<String>,
         force: Force,
     },
+    /// Delete everything one scope holds (v1
+    /// `clearMemory`, Settings project scope only);
+    /// label/count ride along for the toast/dialog.
+    Clear {
+        scope: Scope,
+        label: String,
+    },
 }
 
 impl MemCall {
@@ -241,13 +326,20 @@ impl MemCall {
                 }
                 ("memory.delete", params)
             }
+            Self::Clear { scope, .. } => (
+                "memory.clear",
+                json!({ "scope": scope.json(), "confirm": true }),
+            ),
         }
     }
 
     /// Reads may drop silently offline; mutations
     /// must settle named (settings `Call` contract).
     pub fn is_mutation(&self) -> bool {
-        matches!(self, Self::Update { .. } | Self::Delete { .. })
+        matches!(
+            self,
+            Self::Update { .. } | Self::Delete { .. } | Self::Clear { .. }
+        )
     }
 }
 
@@ -259,15 +351,39 @@ const GROUPS: [(&str, &str); 4] = [
     ("reference", "References"),
 ];
 
+/// v1 `PROJECT_MEMORY_GROUPS`: a project's memory
+/// is grouped by what it holds instead.
+const PROJECT_GROUPS: [(&str, &str); 4] = [
+    ("preference", "Preferences"),
+    ("decision", "Decisions"),
+    ("fix", "Fixes"),
+    ("goal", "Finished work"),
+];
+
 /// v1 `groupMemoryEntries`: grouped in `GROUPS`
-/// order, newest first in each (name breaks ties);
-/// empty groups and unknown types are left out.
+/// order (or `PROJECT_GROUPS` when any entry carries
+/// project details), newest first in each (name
+/// breaks ties); empty groups and unknown types are
+/// left out.
 pub fn group_entries(entries: &[Entry]) -> Vec<(&'static str, Vec<&Entry>)> {
-    GROUPS
+    let groups = if entries.iter().any(|entry| entry.project.is_some()) {
+        &PROJECT_GROUPS
+    } else {
+        &GROUPS
+    };
+    groups
         .iter()
         .filter_map(|(kind, label)| {
-            let mut items: Vec<&Entry> =
-                entries.iter().filter(|entry| entry.kind == *kind).collect();
+            let mut items: Vec<&Entry> = entries
+                .iter()
+                .filter(|entry| {
+                    entry
+                        .project
+                        .as_ref()
+                        .map_or(entry.kind.as_str(), |project| project.kind.as_str())
+                        == *kind
+                })
+                .collect();
             items.sort_by(|a, b| {
                 b.updated_at
                     .cmp(&a.updated_at)
@@ -294,13 +410,20 @@ pub fn preview(entry: &Entry) -> &str {
 }
 
 /// v1 `useMemoryScopes` order: About you first,
-/// then each Pal's by label.
+/// then each Pal's, then each project's, by label
+/// within a kind.
 pub fn sort_scopes(scopes: &mut [ScopeInfo]) {
-    scopes.sort_by(|a, b| match (&a.scope, &b.scope) {
-        (Scope::User, Scope::User) => std::cmp::Ordering::Equal,
-        (Scope::User, Scope::Pal(_)) => std::cmp::Ordering::Less,
-        (Scope::Pal(_), Scope::User) => std::cmp::Ordering::Greater,
-        (Scope::Pal(_), Scope::Pal(_)) => a.label.cmp(&b.label),
+    fn rank(scope: &Scope) -> u8 {
+        match scope {
+            Scope::User => 0,
+            Scope::Pal(_) => 1,
+            Scope::Project(_) => 2,
+        }
+    }
+    scopes.sort_by(|a, b| {
+        rank(&a.scope)
+            .cmp(&rank(&b.scope))
+            .then_with(|| a.label.cmp(&b.label))
     });
 }
 
@@ -510,8 +633,17 @@ pub struct MemoryState {
     pub scopes_loaded: bool,
     pub scopes_unsupported: bool,
     scopes_requested: bool,
-    /// Chosen scope key (v1 `chosen`, default user).
+    /// Chosen scope key (v1 `chosen`; empty until
+    /// picked, so the first scope holding something
+    /// shows instead of an empty "About you").
     pub chosen: String,
+    /// Scope key last shown with entries (v1
+    /// `shown`): stays shown when another scope gets
+    /// its first memory meanwhile.
+    shown: Option<String>,
+    /// Delete-all confirm open (v1 `DeleteAll`
+    /// AlertDialog, project scope only).
+    pub confirm_clear: bool,
     pub settings: Saved,
     /// Pal drawer lists (scope set by the drawer
     /// via `open_pal`); user list is the shared one.
@@ -546,7 +678,9 @@ impl Default for MemoryState {
             scopes_loaded: false,
             scopes_unsupported: false,
             scopes_requested: false,
-            chosen: "user".to_owned(),
+            chosen: String::new(),
+            shown: None,
+            confirm_clear: false,
             settings: Saved::new(Scope::User),
             pal: Saved::new(Scope::Pal(String::new())),
             user: Saved::new(Scope::User),
@@ -582,6 +716,10 @@ impl MemoryState {
     /// Escape on the delete AlertDialog (v1 innermost
     /// layer): close the confirm, keep the editor.
     pub fn close_delete_confirm(&mut self) -> bool {
+        if self.confirm_clear {
+            self.confirm_clear = false;
+            return true;
+        }
         for slot in [Slot::Receipt, Slot::Pal, Slot::User, Slot::Settings] {
             if let Some(editor) = &mut self.slot(slot).open
                 && editor.confirm_delete
@@ -593,12 +731,17 @@ impl MemoryState {
         false
     }
 
-    /// The scope Settings paints: the chosen one,
-    /// else the first (v1 `current`).
+    /// The scope Settings paints (v1 `current`): the
+    /// chosen one, else the one last shown holding
+    /// something, else the first that holds
+    /// something, else the first.
     pub fn current(&self) -> Option<&ScopeInfo> {
-        self.scopes
-            .iter()
-            .find(|info| info.scope.key() == self.chosen)
+        let by_key = |key: Option<&str>| {
+            key.and_then(|key| self.scopes.iter().find(|info| info.scope.key() == key))
+        };
+        by_key(Some(&self.chosen))
+            .or_else(|| by_key(self.shown.as_deref()))
+            .or_else(|| self.scopes.iter().find(|info| info.entries > 0))
             .or_else(|| self.scopes.first())
     }
 
@@ -703,7 +846,10 @@ impl MemoryState {
         let Some(info) = self.scopes.iter().find(|info| info.scope.key() == key) else {
             return Vec::new();
         };
-        if info.scope == self.settings.scope && self.chosen == key {
+        if info.scope == self.settings.scope {
+            // Already shown (v1: same `scopeKey`, no
+            // remount); the pick still sticks.
+            self.chosen = info.scope.key();
             return Vec::new();
         }
         self.chosen = info.scope.key();
@@ -751,6 +897,9 @@ impl MemoryState {
         let wanted = scope.map(|scope| match scope {
             crate::pals_rpc::MemoryScope::User => Scope::User,
             crate::pals_rpc::MemoryScope::Pal { pal_id } => Scope::Pal(pal_id.clone()),
+            crate::pals_rpc::MemoryScope::Project { project_id } => {
+                Scope::Project(project_id.clone())
+            }
         });
         let mut calls = Vec::new();
         if self.scopes_loaded && !self.scopes_unsupported {
@@ -846,6 +995,13 @@ impl MemoryState {
                 self.scopes = parse_scopes(&value);
                 self.scopes_loaded = true;
                 self.scopes_unsupported = false;
+                // v1 render: a shown scope holding
+                // something stays the shown one.
+                if let Some(info) = self.current()
+                    && info.entries > 0
+                {
+                    self.shown = Some(info.scope.key());
+                }
                 // Keep the painted list on the chosen
                 // scope once scopes are known.
                 if let Some(info) = self.current()
@@ -996,6 +1152,21 @@ impl MemoryState {
                 }
                 Vec::new()
             }
+            (MemCall::Clear { scope, label }, Ok(_)) => {
+                self.confirm_clear = false;
+                if self.settings.scope == *scope {
+                    self.settings.entries.clear();
+                    self.settings.hits = None;
+                    self.settings.open = None;
+                }
+                self.notice = Some(format!("Deleted the memory of {label}"));
+                self.refresh(Slot::Settings)
+            }
+            (MemCall::Clear { .. }, Err(reason)) => {
+                self.confirm_clear = false;
+                self.notice = Some(reason);
+                Vec::new()
+            }
         }
     }
 
@@ -1018,6 +1189,7 @@ impl MemoryState {
             description: desc.to_owned(),
             updated_at: at.to_owned(),
             body: desc.to_owned(),
+            project: None,
         };
         self.scopes = vec![
             ScopeInfo {
@@ -1037,6 +1209,7 @@ impl MemoryState {
         ];
         self.scopes_loaded = true;
         self.scopes_requested = true;
+        self.chosen = "user".to_owned();
         self.settings.loaded = true;
         self.settings.requested = true;
         self.pal.scope = Scope::Pal("riri".to_owned());
@@ -1119,6 +1292,7 @@ impl MemoryState {
             description: "Keep answers brief unless asked to go deep.".to_owned(),
             updated_at: "2026-12-25T09:00:00Z".to_owned(),
             body: "Keep answers brief unless asked to go deep.".to_owned(),
+            project: None,
         });
         self.receipt.open = Some(editor);
         self.receipt_open = true;
@@ -1144,9 +1318,58 @@ fn format_count(n: u64) -> String {
     out
 }
 
+/// v1 `memoryCount`.
+fn memory_count(entries: u64) -> String {
+    if entries == 1 {
+        "1 memory".to_owned()
+    } else {
+        format!("{} memories", format_count(entries))
+    }
+}
+
+/// Beside every heading only about project memory
+/// (v1 `Experimental`, kit `Badge` info: 18 tall,
+/// radius 6, info tint 8% light / 16% dark).
+fn experimental_badge(t: Tokens) -> El {
+    row()
+        .key("memory-experimental")
+        .h(18.0)
+        .items_center()
+        .px(3.0)
+        .radius(6.0)
+        .fill(t.accent().alpha(if t.dark { 0.16 } else { 0.08 }))
+        .child(label("Experimental", 11.0, 500.0, t.accent_fg()))
+}
+
+/// The project memory switch (v1
+/// `ProjectMemorySwitch`); absent when the
+/// machine's Koko has no project memory.
+fn project_memory_section(s: &State, t: Tokens) -> Option<El> {
+    let enabled = crate::settings::project_memory_doc(s.settings.doc.as_ref())?;
+    Some(section_title_accessory(
+        "Project memory",
+        experimental_badge(t),
+        vec![setting_row(
+            "Remember what agents learn",
+            "Koko saves the rules you give, decisions, fixes and finished work from your chats, and starts every new session in the same project with them, whichever agent runs it. It can still miss or misread things. Memories are kept on this machine.",
+            switch(
+                "project-memory-enabled",
+                On::from(enabled),
+                t,
+                move |s: &mut State| {
+                    crate::settings::patch_project_memory(s, On::from(!enabled));
+                },
+            ),
+            t,
+        )],
+        t,
+    ))
+}
+
 /// Settings > Memory pane (v1 `settings/Memory.tsx`):
-/// "Whose memories" scope card, then "Saved
-/// memories" list for the chosen scope.
+/// project memory switch, "Whose memories" scope
+/// card, then "Saved memories" list for the chosen
+/// scope.
 pub fn pane(s: &State, t: Tokens) -> Vec<El> {
     let memory = &s.settings.memory;
     if memory.scopes_unsupported {
@@ -1160,8 +1383,9 @@ pub fn pane(s: &State, t: Tokens) -> Vec<El> {
             .wrap(),
         ];
     }
+    let mut sections: Vec<El> = project_memory_section(s, t).into_iter().collect();
     let Some(current) = memory.current() else {
-        return vec![
+        sections.push(
             label(
                 if memory.scopes_loaded {
                     "Nothing saved yet."
@@ -1173,43 +1397,51 @@ pub fn pane(s: &State, t: Tokens) -> Vec<El> {
                 t.dim(0.7),
             )
             .wrap(),
-        ];
+        );
+        return sections;
     };
-    let title = if current.scope == Scope::User {
-        "About you".to_owned()
+    let title = scope_title(current);
+    // The switch above says whether a project's
+    // memory is on: the list was read before a
+    // change to it (v1 `enabled`).
+    let enabled = if matches!(current.scope, Scope::Project(_)) {
+        crate::settings::project_memory_doc(s.settings.doc.as_ref()).unwrap_or(current.enabled)
     } else {
-        current.label.clone()
-    };
-    let entries = if current.entries == 1 {
-        "1 memory".to_owned()
-    } else {
-        format!("{} memories", format_count(current.entries))
+        current.enabled
     };
     let desc = format!(
-        "{entries}. {}{}",
-        if current.scope == Scope::User {
-            "Shared by every Pal."
-        } else {
-            "Only this Pal reads them."
-        },
-        if current.enabled {
+        "{}. {}{}",
+        memory_count(current.entries),
+        current.scope.readers(),
+        if enabled {
             ""
+        } else if matches!(current.scope, Scope::Project(_)) {
+            " Project memory is off, so agents don\u{2019}t read them."
         } else {
             " Memory is off for it."
         }
     );
-    let mut sections = vec![section(
-        "Whose memories",
-        vec![setting_row(
-            &title,
-            &desc,
-            select("memory-scope", &title, t, |s: &mut State| {
-                s.settings.memory.toggle_scope_menu();
-            }),
+    let mut control = row().items_center().gap(8.0);
+    if matches!(current.scope, Scope::Project(_)) {
+        control = control.child(ghost_button(
+            "memory-delete-all".to_owned(),
+            "Delete all",
+            None,
+            t.red,
             t,
-        )],
+            |s: &mut State| {
+                s.settings.memory.confirm_clear = true;
+            },
+        ));
+    }
+    control = control.child(select("memory-scope", &title, t, |s: &mut State| {
+        s.settings.memory.toggle_scope_menu();
+    }));
+    sections.push(section(
+        "Whose memories",
+        vec![setting_row(&title, &desc, control, t)],
         t,
-    )];
+    ));
     // Zero-height anchor at the card's bottom edge,
     // always mounted: its layout origin positions
     // the root-overlay menu (see `scope_overlay`)
@@ -1227,20 +1459,25 @@ pub fn pane(s: &State, t: Tokens) -> Vec<El> {
     if let Some(notice) = &memory.notice {
         sections.push(label(notice, 13.0, 400.0, t.dim(0.75)).wrap().pb(12.0));
     }
-    // v1 SectionHeading "Saved memories" + PageBlock
-    // list (not a card): header pitch matches section.
-    sections.push(
-        col()
-            .pb(30.0)
-            .child(
-                row()
-                    .h(36.0)
-                    .pb(10.0)
-                    .items_center()
-                    .child(label("Saved memories", 14.0, 600.0, t.text).pl(2.0)),
-            )
-            .child(saved_view(s, t, Slot::Settings, "Nothing saved yet")),
-    );
+    // v1 SectionHeading "Saved memories" (with the
+    // Experimental badge on a project scope) +
+    // PageBlock list (not a card): header pitch
+    // matches section, title accessory gap 10.
+    let mut heading = row()
+        .h(36.0)
+        .pb(10.0)
+        .items_center()
+        .gap(10.0)
+        .child(label("Saved memories", 14.0, 600.0, t.text).pl(2.0));
+    if matches!(current.scope, Scope::Project(_)) {
+        heading = heading.child(experimental_badge(t));
+    }
+    sections.push(col().pb(30.0).child(heading).child(saved_view(
+        s,
+        t,
+        Slot::Settings,
+        "Nothing saved yet",
+    )));
     sections
 }
 
@@ -1754,6 +1991,41 @@ fn editor_view(s: &State, t: Tokens, slot: Slot, back_label: &str) -> El {
     if let SaveState::Error(reason) = &editor.save {
         body = body.child(label(reason, 12.0, 400.0, t.red).wrap());
     }
+    // Project entry provenance (v1 `entry.project`):
+    // who wrote it, and Open chat while that chat
+    // still exists.
+    if let Some(details) = editor
+        .entry
+        .as_ref()
+        .and_then(|entry| entry.project.as_ref())
+    {
+        let mut source = row().items_center().gap(8.0).child(
+            label(&project_source(details), 12.0, 400.0, t.dim(0.68))
+                .wrap()
+                .grow(1.0)
+                .shrink(),
+        );
+        if let Some(thread_id) = &details.thread_id
+            && s.projects
+                .iter()
+                .flat_map(|project| project.threads.iter())
+                .chain(s.recents.iter())
+                .any(|thread| &thread.id == thread_id)
+        {
+            let thread_id = thread_id.clone();
+            source = source.child(ghost_button(
+                format!("memory-chat-{slot:?}"),
+                "Open chat",
+                None,
+                t.text,
+                t,
+                move |s: &mut State| {
+                    crate::open_thread_by_id(s, &thread_id);
+                },
+            ));
+        }
+        body = body.child(source);
+    }
     if editor.entry.is_some() {
         let title_issue = title_problem(&editor.title.text);
         let body_issue = body_problem(&editor.body.text);
@@ -1832,6 +2104,100 @@ fn editor_view(s: &State, t: Tokens, slot: Slot, back_label: &str) -> El {
     body
 }
 
+/// Delete-all confirm (v1 `DeleteAll` AlertDialog,
+/// 420 wide): every agent in the project forgets
+/// all its memories; confirming closes at once and
+/// queues `memory.clear`.
+fn clear_overlay(s: &State, t: Tokens) -> Option<El> {
+    use crate::pals_ui::{DialogKind, dialog_button, dialog_scrim};
+    let memory = &s.settings.memory;
+    if !memory.confirm_clear {
+        return None;
+    }
+    let current = memory.current()?;
+    let scope = current.scope.clone();
+    let label_text = current.label.clone();
+    let count = if current.entries == 1 {
+        "its 1 memory".to_owned()
+    } else {
+        format!("all {}", memory_count(current.entries))
+    };
+    let panel = col()
+        .key("memory-delete-all-dialog")
+        .role("alertdialog")
+        .label(format!(
+            "Delete everything saved for \u{201c}{label_text}\u{201d}?"
+        ))
+        .focus_return("memory-delete-all")
+        .w(420.0)
+        .child(
+            col()
+                .gap(6.0)
+                .px(16.0)
+                .pt(16.0)
+                .pb(8.0)
+                .child(
+                    label(
+                        &format!(
+                            "Delete everything saved for \u{201c}{label_text}\u{201d}?"
+                        ),
+                        18.0,
+                        600.0,
+                        t.text,
+                    )
+                    .wrap(),
+                )
+                .child(
+                    label(
+                        &format!(
+                            "Every agent in this project forgets {count}. This can\u{2019}t be undone."
+                        ),
+                        14.0,
+                        400.0,
+                        t.dim(0.68),
+                    )
+                    .wrap(),
+                ),
+        )
+        .child(
+            row()
+                .items_center()
+                .justify_end()
+                .gap(8.0)
+                .px(16.0)
+                .pt(8.0)
+                .pb(16.0)
+                .child(dialog_button(
+                    "memory-delete-all-cancel",
+                    "Cancel",
+                    DialogKind::Ghost,
+                    On::No,
+                    t,
+                    move |s: &mut State, _tx: &mut rune::Tx| {
+                        s.settings.memory.confirm_clear = false;
+                    },
+                ))
+                .child(dialog_button(
+                    "memory-delete-all-confirm",
+                    "Delete all",
+                    DialogKind::Destructive,
+                    On::No,
+                    t,
+                    move |s: &mut State, _tx: &mut rune::Tx| {
+                        s.settings.memory.confirm_clear = false;
+                        queue(
+                            s,
+                            vec![MemCall::Clear {
+                                scope: scope.clone(),
+                                label: label_text.clone(),
+                            }],
+                        );
+                    },
+                )),
+        );
+    Some(dialog_scrim("memory-delete-all-scrim", panel, t))
+}
+
 /// Delete confirm (v1 `SavedMemories` AlertDialog,
 /// 420 wide): scrim over whichever surface mounted
 /// the editor (Settings, Pal drawer, receipt sheet);
@@ -1840,6 +2206,9 @@ fn editor_view(s: &State, t: Tokens, slot: Slot, back_label: &str) -> El {
 /// the delete.
 pub fn delete_overlay(s: &State, t: Tokens) -> Option<El> {
     use crate::pals_ui::{DialogKind, dialog_button, dialog_scrim};
+    if let Some(overlay) = clear_overlay(s, t) {
+        return Some(overlay);
+    }
     let memory = &s.settings.memory;
     let (slot, saved, editor) = [Slot::Receipt, Slot::Pal, Slot::User, Slot::Settings]
         .into_iter()
@@ -1856,11 +2225,20 @@ pub fn delete_overlay(s: &State, t: Tokens) -> Option<El> {
     } else {
         editor.title.text.clone()
     };
-    let scope_note = if saved.scope == Scope::User {
-        "Every Pal forgets it. This can\u{2019}t be undone."
-    } else {
-        "This Pal forgets it. This can\u{2019}t be undone."
-    };
+    let replaces = editor
+        .entry
+        .as_ref()
+        .and_then(|entry| entry.project.as_ref())
+        .is_some_and(|details| details.replaces > 0);
+    let scope_note = format!(
+        "{} forgets it{}. This can\u{2019}t be undone.",
+        saved.scope.forgets(),
+        if replaces {
+            ", with the older versions it replaced"
+        } else {
+            ""
+        }
+    );
     let panel = col()
         .key(format!("memory-delete-dialog-{slot:?}"))
         .role("alertdialog")
@@ -1882,7 +2260,7 @@ pub fn delete_overlay(s: &State, t: Tokens) -> Option<El> {
                     )
                     .wrap(),
                 )
-                .child(label(scope_note, 14.0, 400.0, t.dim(0.68)).wrap()),
+                .child(label(&scope_note, 14.0, 400.0, t.dim(0.68)).wrap()),
         )
         .child(
             row()
@@ -1974,6 +2352,7 @@ mod tests {
             description: String::new(),
             updated_at: at.to_owned(),
             body: String::new(),
+            project: None,
         }
     }
 
@@ -1991,6 +2370,88 @@ mod tests {
         assert_eq!(labels, ["About you", "Preferences", "Projects"]);
         let projects: Vec<&str> = groups[2].1.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(projects, ["c", "b"]);
+    }
+
+    #[test]
+    fn project_entries_group_by_kind_and_source() {
+        let project = |name: &str, kind: &str, at: &str| {
+            let mut e = entry(name, "project", at);
+            e.project = Some(ProjectDetails {
+                kind: kind.to_owned(),
+                automatic: true,
+                thread_id: Some("t1".to_owned()),
+                replaces: 2,
+            });
+            e
+        };
+        let entries = vec![
+            project("fix-a", "fix", "2026-01-02"),
+            project("pref-a", "preference", "2026-01-01"),
+            project("goal-a", "goal", "2026-01-03"),
+            project("dec-a", "decision", "2026-01-04"),
+            entry("plain", "user", "2026-01-05"),
+        ];
+        let labels: Vec<&str> = group_entries(&entries)
+            .iter()
+            .map(|(label, _)| *label)
+            .collect();
+        assert_eq!(
+            labels,
+            ["Preferences", "Decisions", "Fixes", "Finished work"]
+        );
+        let details = entries[0].project.as_ref().expect("details");
+        assert_eq!(
+            project_source(details),
+            "Koko saved this from a chat. It replaced 2 older versions."
+        );
+        assert_eq!(Scope::Project("p1".into()).key(), "project:p1".to_owned());
+        let (method, params) = MemCall::Clear {
+            scope: Scope::Project("p1".into()),
+            label: "koko".into(),
+        }
+        .rpc();
+        assert_eq!(method, "memory.clear");
+        assert_eq!(
+            params,
+            json!({"scope": {"kind": "project", "project_id": "p1"}, "confirm": true})
+        );
+    }
+
+    #[test]
+    fn current_prefers_first_scope_holding_something() {
+        let mut state = MemoryState::default();
+        // Empty About you must not hide a project's
+        // saved memories (v1 `current`).
+        let follow = state.apply(
+            &MemCall::Scopes,
+            Ok(json!({"scopes": [
+                {"scope": {"kind": "user"}, "label": "About you", "entries": 0, "index_bytes": 0, "enabled": true},
+                {"scope": {"kind": "project", "project_id": "p1"}, "label": "koko", "entries": 3, "index_bytes": 0, "enabled": false},
+                {"scope": {"kind": "pal", "pal_id": "riri"}, "label": "Riri", "entries": 0, "index_bytes": 0, "enabled": true}
+            ]})),
+        );
+        // Sorted user, pal, project; list retargets to
+        // the project scope and reads it.
+        let labels: Vec<&str> = state.scopes.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["About you", "Riri", "koko"]);
+        assert_eq!(
+            follow,
+            [MemCall::List {
+                slot: Slot::Settings,
+                scope: Scope::Project("p1".into()),
+            }]
+        );
+        // Clear settles: notice names the project,
+        // list + scopes re-read.
+        state.settings.entries = vec![entry("a", "project", "")];
+        let clear = MemCall::Clear {
+            scope: Scope::Project("p1".into()),
+            label: "koko".into(),
+        };
+        let follow = state.apply(&clear, Ok(json!({})));
+        assert_eq!(follow.len(), 2);
+        assert!(state.settings.entries.is_empty());
+        assert_eq!(state.notice.as_deref(), Some("Deleted the memory of koko"));
     }
 
     #[test]

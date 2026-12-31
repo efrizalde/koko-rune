@@ -530,9 +530,16 @@ const SEARCH_ENTRIES: &[SearchEntry] = &[
         "Readability tint",
         "scrim overlay dim contrast readability background",
     ),
-    // Memory (v1 sections.ts at 7d6028d): the two
+    // Memory (v1 sections.ts at 44e1640): the three
     // Settings > Memory sections, titles/keywords
     // verbatim, landing on the Memory tab.
+    SearchEntry {
+        id: "memory-project",
+        section: "memory-project",
+        title: "Project memory",
+        keywords: "experimental beta learn agents project rules decisions fixes shared remember",
+        tab: MEMORY_TAB,
+    },
     SearchEntry {
         id: "memory-scope",
         section: "memory-scope",
@@ -8769,11 +8776,17 @@ pub(crate) fn section(title: &str, rows: Vec<El>, t: Tokens) -> El {
 /// without moving flow. Taller appearance/agent rows
 /// already paint on the ref line and keep `section`.
 fn section_general(title: &str, rows: Vec<El>, t: Tokens) -> El {
-    section_inner(title, None, rows, t, true)
+    section_inner(title, None, None, rows, t, true)
 }
 
 fn section_trailing(title: &str, trailing: Option<El>, rows: Vec<El>, t: Tokens) -> El {
-    section_inner(title, trailing, rows, t, false)
+    section_inner(title, None, trailing, rows, t, false)
+}
+
+/// Section with an accessory right beside the title
+/// (v1 `titleAccessory`, gap 10), not right-aligned.
+pub(crate) fn section_title_accessory(title: &str, accessory: El, rows: Vec<El>, t: Tokens) -> El {
+    section_inner(title, Some(accessory), None, rows, t, false)
 }
 
 #[expect(
@@ -8782,6 +8795,7 @@ fn section_trailing(title: &str, trailing: Option<El>, rows: Vec<El>, t: Tokens)
 )]
 fn section_inner(
     title: &str,
+    title_accessory: Option<El>,
     trailing: Option<El>,
     rows: Vec<El>,
     t: Tokens,
@@ -8812,11 +8826,14 @@ fn section_inner(
     }
     // v1 Section header: min-height 24 + margin-bottom 12
     // (Rune `h` is the border box, padding included).
-    let mut header = row()
-        .h(36.0)
-        .pb(10.0)
-        .items_center()
-        .child(label(title, 14.0, 600.0, t.text).pl(2.0).grow(1.0));
+    let mut header = row().h(36.0).pb(10.0).items_center().gap(10.0).child(
+        label(title, 14.0, 600.0, t.text)
+            .pl(2.0)
+            .grow(if title_accessory.is_some() { 0.0 } else { 1.0 }),
+    );
+    if let Some(accessory) = title_accessory {
+        header = header.child(accessory).child(el().grow(1.0));
+    }
     if let Some(trailing) = trailing {
         header = header.child(trailing);
     }
@@ -15624,6 +15641,39 @@ fn patch_browser(s: &mut State, patch: serde_json::Value) -> bool {
 /// Browser-use enable flip (Pal detail Device tab).
 pub fn patch_browser_enabled(s: &mut State, enabled: On) -> bool {
     patch_browser(s, serde_json::json!({ "enabled": enabled == On::Yes }))
+}
+
+/// The daemon document's `project_memory.enabled`
+/// (v1 `ProjectMemorySettings`, #2357); `None` when
+/// the machine's Koko has no project memory, which
+/// hides the switch entirely.
+pub fn project_memory_doc(doc: Option<&serde_json::Value>) -> Option<bool> {
+    doc.and_then(|doc| doc.get("project_memory"))
+        .and_then(|section| section.get("enabled"))
+        .and_then(serde_json::Value::as_bool)
+}
+
+/// Flip `project_memory.enabled` and queue the
+/// whole-document `settings.update` (v1
+/// `updateSettings({ project_memory: { enabled } })`).
+/// False with no document or no such section.
+pub fn patch_project_memory(s: &mut State, enabled: On) -> bool {
+    let Some(doc) = &mut s.settings.doc else {
+        return false;
+    };
+    let Some(section) = doc
+        .as_object_mut()
+        .and_then(|obj| obj.get_mut("project_memory"))
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return false;
+    };
+    section.insert(
+        "enabled".to_owned(),
+        serde_json::Value::Bool(enabled == On::Yes),
+    );
+    s.settings.outbox.push(Out::SettingsDoc);
+    true
 }
 
 /// Drop one allowed site (Pal detail Device tab).
@@ -27686,6 +27736,14 @@ mod tests {
         assert!(read.enabled);
         assert_eq!(read.allowed_sites, ["docs.rs"]);
         assert_eq!(read.blocked_sites, ["ads.example"]);
+    }
+
+    #[test]
+    fn project_memory_doc_absent_hides_switch() {
+        assert_eq!(project_memory_doc(None), None);
+        assert_eq!(project_memory_doc(Some(&serde_json::json!({}))), None);
+        let doc = serde_json::json!({ "project_memory": { "enabled": false } });
+        assert_eq!(project_memory_doc(Some(&doc)), Some(false));
     }
 
     #[test]
