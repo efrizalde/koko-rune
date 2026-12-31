@@ -438,6 +438,13 @@ pub struct Ui {
     /// and prefs never carry it, so a relaunch also
     /// starts Settled closed.
     pub activity_settled_open: bool,
+    /// Threads whose nested children the reader
+    /// expanded or folded (v1 nav `sidebarExpanded`):
+    /// session-only, absent reads open in Activity
+    /// (v1 `activityRows` passes `() => true` as the
+    /// default), so only a fold is ever recorded
+    /// against the default.
+    pub children_expanded: std::collections::HashMap<String, bool>,
     /// Group each project's threads by worktree (v1
     /// nav `groupByWorktree`, a29d4c6 #267): main-checkout
     /// threads keep the plain list, each worktree follows
@@ -2156,6 +2163,121 @@ pub fn child_root_id(
     }
 }
 
+/// One nested row under an Activity root (v1
+/// `nestedThreadRows` item): depth below the root,
+/// its direct child count, and whether its own
+/// branch is open. The root itself rides as depth 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NestedRow {
+    pub idx: usize,
+    pub depth: usize,
+    pub child_count: usize,
+    pub open: bool,
+}
+
+/// A root's nested branch (v1 `activityRows` +
+/// `nestedThreadRows([thread, ...kids], expanded,
+/// selected, () => true)` at 4dcaca7): the root row
+/// facts plus the visible descendants in tree order.
+/// A folded branch hides its descendants (never
+/// promoted); a branch the reader never touched is
+/// open. Children keep list order: v1 sorts by the
+/// child's start stamp, which Rune does not parse
+/// yet. Cycles attach nowhere reachable, and a
+/// repeated id paints once.
+pub fn activity_children(
+    root_idx: usize,
+    root_id: &str,
+    children: &[(usize, &crate::Thread)],
+    expanded: &std::collections::HashMap<String, bool>,
+) -> (NestedRow, Vec<NestedRow>) {
+    fn direct<'a>(
+        parent_id: &str,
+        children: &[(usize, &'a crate::Thread)],
+    ) -> Vec<(usize, &'a crate::Thread)> {
+        children
+            .iter()
+            .filter(|(_, th)| th.parent_thread_id.as_deref() == Some(parent_id))
+            .copied()
+            .collect()
+    }
+    fn walk(
+        parent_id: &str,
+        depth: usize,
+        visible: bool,
+        children: &[(usize, &crate::Thread)],
+        expanded: &std::collections::HashMap<String, bool>,
+        visited: &mut std::collections::HashSet<String>,
+        rows: &mut Vec<NestedRow>,
+    ) {
+        for (idx, th) in direct(parent_id, children) {
+            if !visited.insert(th.id.clone()) {
+                continue;
+            }
+            let open = expanded.get(&th.id).copied().unwrap_or(true);
+            if visible {
+                rows.push(NestedRow {
+                    idx,
+                    depth,
+                    child_count: direct(&th.id, children).len(),
+                    open,
+                });
+            }
+            walk(
+                &th.id,
+                depth + 1,
+                visible && open,
+                children,
+                expanded,
+                visited,
+                rows,
+            );
+        }
+    }
+    let open = expanded.get(root_id).copied().unwrap_or(true);
+    let root = NestedRow {
+        idx: root_idx,
+        depth: 0,
+        child_count: direct(root_id, children).len(),
+        open,
+    };
+    let mut rows = Vec::new();
+    if root.child_count > 0 {
+        walk(
+            root_id,
+            1,
+            open,
+            children,
+            expanded,
+            &mut std::collections::HashSet::new(),
+            &mut rows,
+        );
+    }
+    (root, rows)
+}
+
+/// The expand control for a row's nested children
+/// (v1 `ChildToggle`): a chevron on the mark slot,
+/// down when open. Pressing records the reader's
+/// choice in `children_expanded` and selects
+/// nothing.
+fn child_toggle(id: &str, nested: &NestedRow, words: String, t: Tokens) -> El {
+    let id = id.to_owned();
+    let open = nested.open;
+    el().key(format!("children-{id}"))
+        .role("button")
+        .label(words)
+        .a11y_selected(open)
+        .size(16.0, 24.0)
+        .radius(6.0)
+        .center()
+        .hover(t.wash(0.075))
+        .on_press(move |s: &mut State| {
+            s.projects_ui.children_expanded.insert(id.clone(), !open);
+        })
+        .child(icon(if open { &CHEV_D } else { &CHEV_R }, 14.0).color(t.dim(0.85)))
+}
+
 /// The row's provider mark (v1 `ProviderMark
 /// kind={thread.provider.kind} size={12}`): the real
 /// brand mark per kind; Claude and seed rows (no kind
@@ -2168,17 +2290,23 @@ fn provider_mark_el(th: &crate::Thread, size: f32, t: Tokens) -> El {
 }
 
 /// One nested child under its Activity root (v1
-/// `ChildRow` at 4dcaca7): 28px, provider mark, title
-/// a step quieter than the parent (ink 0.82, settled
-/// ink in the Settled section), result glyph at the
-/// right while it is not working — failed octagon, else
-/// the check. No pin/settle reveal: v1's child reveal
-/// is Dismiss, which needs the dismissed-children
-/// store Rune does not keep yet.
+/// `ChildRow` at 4dcaca7): 28px, indented
+/// `8 + 20 * depth` (depth capped at 3, v1
+/// `MAX_DEPTH`), provider mark, title a step quieter
+/// than the parent (ink 0.82, settled ink in the
+/// Settled section), result glyph at the right while
+/// it is not working — failed octagon, else the
+/// check. A child with children of its own wears the
+/// expand chevron in the indent before its mark (v1
+/// `ChildToggle` on the parent stem). No pin/settle
+/// reveal: v1's child reveal is Dismiss, which needs
+/// the dismissed-children store Rune does not keep
+/// yet.
 fn activity_child_row(
     idx: usize,
     th: &crate::Thread,
     settled_section: bool,
+    nested: &NestedRow,
     s: &State,
     t: Tokens,
 ) -> El {
@@ -2195,6 +2323,14 @@ fn activity_child_row(
     } else {
         t.dim(0.82)
     };
+    // v1 `rowIndent(level) = 8 + level * 20`; the
+    // toggle slot (16 + the 4 gap) comes out of the
+    // indent so the mark never moves.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "depth is capped at 3 before the cast"
+    )]
+    let indent = 8.0 + 20.0 * nested.depth.min(3) as f32;
     let mut row_ = row()
         .key(format!("thread-{idx}"))
         .opacity(if th.machine_offline { 0.5 } else { 1.0 })
@@ -2205,7 +2341,11 @@ fn activity_child_row(
         .w_full()
         .items_center()
         .gap(4.0)
-        .pl(28.0)
+        .pl(if nested.child_count > 0 {
+            indent - 20.0
+        } else {
+            indent
+        })
         .pr(8.0)
         .radius(8.0)
         .fill(if selected {
@@ -2222,7 +2362,22 @@ fn activity_child_row(
             } else if s.projects_ui.hover_thread == Some(idx) {
                 s.projects_ui.hover_thread = None;
             }
-        })
+        });
+    if nested.child_count > 0 {
+        let kind = if th.subagent { "subagent" } else { "agent" };
+        row_ = row_.child(child_toggle(
+            &th.id,
+            nested,
+            format!(
+                "{} {} nested {kind}{}",
+                if nested.open { "Collapse" } else { "Expand" },
+                nested.child_count,
+                if nested.child_count == 1 { "" } else { "s" }
+            ),
+            t,
+        ));
+    }
+    row_ = row_
         .child(
             el().size(16.0, 16.0)
                 .center()
@@ -2246,6 +2401,7 @@ fn activity_row(
     th: &crate::Thread,
     project: &str,
     busy: bool,
+    nested: &NestedRow,
     s: &State,
     t: Tokens,
 ) -> El {
@@ -2516,11 +2672,34 @@ fn activity_row(
                 crate::rest::open_thread_menu(s, idx, e.window_x, e.window_y);
             },
         )
-        .child(
+        // v1 `showToggle`: a root with nested children
+        // swaps its mark for the disclosure on hover.
+        .child(if nested.child_count > 0 && hovered && !renaming {
+            child_toggle(
+                &th.id,
+                nested,
+                format!(
+                    "{} {} nested {} of {}",
+                    if nested.open { "Collapse" } else { "Expand" },
+                    nested.child_count,
+                    if nested.child_count == 1 {
+                        "thread"
+                    } else {
+                        "threads"
+                    },
+                    if th.title.is_empty() {
+                        "Untitled"
+                    } else {
+                        &th.title
+                    }
+                ),
+                t,
+            )
+        } else {
             el().size(16.0, 16.0)
                 .center()
-                .child(provider_mark_el(th, 12.0, t)),
-        )
+                .child(provider_mark_el(th, 12.0, t))
+        })
         .child(col().grow(1.0).shrink().child(top).child(bottom))
 }
 
@@ -2747,22 +2926,41 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
         }
         for (at, th, project) in rows {
             let busy = !th.id.is_empty() && busy_roots.iter().any(|root| root == &th.id);
+            // Tree order + folds (v1 `nestedThreadRows`):
+            // descendants paint depth-first under their
+            // parent, a folded branch hides its subtree.
+            let (nested, descendants) = if th.id.is_empty() {
+                (
+                    NestedRow {
+                        idx: at,
+                        depth: 0,
+                        child_count: 0,
+                        open: true,
+                    },
+                    Vec::new(),
+                )
+            } else {
+                activity_children(at, &th.id, &children, &s.projects_ui.children_expanded)
+            };
             list = list
-                .child(activity_row(at, th, project, busy, s, t))
+                .child(activity_row(at, th, project, busy, &nested, s, t))
                 .child(el().h(2.0).key(format!("activity-gap-{at}")));
-            for (child_at, child) in &children {
-                if !th.id.is_empty()
-                    && child_root_id(child, &children).as_deref() == Some(th.id.as_str())
-                {
+            for row in &descendants {
+                let child = children
+                    .iter()
+                    .find(|(child_at, _)| *child_at == row.idx)
+                    .map(|(_, child)| *child);
+                if let Some(child) = child {
                     list = list
                         .child(activity_child_row(
-                            *child_at,
+                            row.idx,
                             child,
                             section == "settled",
+                            row,
                             s,
                             t,
                         ))
-                        .child(el().h(2.0).key(format!("activity-gap-{child_at}")));
+                        .child(el().h(2.0).key(format!("activity-gap-{}", row.idx)));
                 }
             }
         }
@@ -3188,6 +3386,82 @@ mod tests {
             .filter(|(_, th)| is_nested_child(th))
             .collect();
         assert_eq!(child_root_id(&s.projects[0].threads[2], &children), None);
+    }
+
+    #[test]
+    fn nested_rows_fold_by_branch_and_keep_depth() {
+        // v1 nestedThreadRows + sidebarExpanded at
+        // 4dcaca7: descendants paint depth-first at
+        // their true depth, branches start open in
+        // Activity, folding a branch hides only its
+        // subtree, folding the root hides every
+        // descendant, and a parent cycle paints
+        // nothing under an unrelated root.
+        let mut s = State::default();
+        let extra = s.projects[0].threads[1].clone();
+        s.projects[0].threads.push(extra);
+        s.projects[0].threads[0].id = "root-1".to_owned();
+        for (at, id, parent) in [
+            (1, "child-1", "root-1"),
+            (2, "grand-1", "child-1"),
+            (3, "child-2", "root-1"),
+        ] {
+            let th = &mut s.projects[0].threads[at];
+            th.id = id.to_owned();
+            th.parent_thread_id = Some(parent.to_owned());
+            th.machine_id = Some("vps".to_owned());
+        }
+        let children: Vec<(usize, &crate::Thread)> = s.projects[0]
+            .threads
+            .iter()
+            .enumerate()
+            .filter(|(_, th)| is_nested_child(th))
+            .collect();
+        let expanded = std::collections::HashMap::new();
+        let (root, rows) = activity_children(0, "root-1", &children, &expanded);
+        assert_eq!(
+            root,
+            NestedRow {
+                idx: 0,
+                depth: 0,
+                child_count: 2,
+                open: true
+            }
+        );
+        assert_eq!(
+            rows,
+            vec![
+                NestedRow {
+                    idx: 1,
+                    depth: 1,
+                    child_count: 1,
+                    open: true
+                },
+                NestedRow {
+                    idx: 2,
+                    depth: 2,
+                    child_count: 0,
+                    open: true
+                },
+                NestedRow {
+                    idx: 3,
+                    depth: 1,
+                    child_count: 0,
+                    open: true
+                },
+            ]
+        );
+        let folded = std::collections::HashMap::from([("child-1".to_owned(), false)]);
+        let (_, rows) = activity_children(0, "root-1", &children, &folded);
+        assert_eq!(rows.iter().map(|row| row.idx).collect::<Vec<_>>(), [1, 3]);
+        assert!(!rows[0].open);
+        let folded = std::collections::HashMap::from([("root-1".to_owned(), false)]);
+        let (root, rows) = activity_children(0, "root-1", &children, &folded);
+        assert!(!root.open);
+        assert!(rows.is_empty());
+        let (root, rows) = activity_children(0, "elsewhere", &children, &expanded);
+        assert_eq!(root.child_count, 0);
+        assert!(rows.is_empty());
     }
 
     #[test]
