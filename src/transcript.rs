@@ -1660,10 +1660,9 @@ fn code_ghost_button(
     key: &'static str,
     text: String,
     t: Tokens,
-    stretch: bool,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    let mut button = row()
+    row()
         .key(key)
         .role("button")
         .label(text.clone())
@@ -1675,11 +1674,7 @@ fn code_ghost_button(
         .hover(t.wash(0.08))
         .press_fill(t.wash(0.10))
         .on_press(on_press)
-        .child(label(&text, 12.0, 500.0, t.dim(0.68)));
-    if stretch {
-        button = button.w_full();
-    }
-    button
+        .child(label(&text, 12.0, 500.0, t.dim(0.68)))
 }
 
 fn code_block(
@@ -1763,7 +1758,6 @@ fn code_block(
             "code-expand",
             if expanded { "Show less" } else { "Show more" }.to_owned(),
             t,
-            false,
             move |s: &mut State| {
                 s.code_expanded.insert(expand_key.clone(), !expanded);
             },
