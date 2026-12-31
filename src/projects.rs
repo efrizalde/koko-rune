@@ -438,6 +438,10 @@ pub struct Ui {
     /// Worktree clusters folded shut, by
     /// [`worktree_fold_key`] (v1 `worktreeFolded`).
     pub worktree_folded: std::collections::BTreeSet<String>,
+    /// Recents (free chats) folded shut (v1
+    /// `collapsed[FREE_CHAT_PROJECT_ID]`); a filter
+    /// or the bell forces the section open.
+    pub recents_collapsed: bool,
     /// The reader's project order (v1 nav
     /// `projectOrder`): ids in sidebar order;
     /// projects it does not mention follow
@@ -953,6 +957,75 @@ impl Ui {
     }
 }
 
+/// Top-level rows a project (or Recents) paints
+/// before its Show-more row (v1
+/// `MAX_PROJECT_THREADS`, sidebar/model.ts).
+pub const MAX_PROJECT_THREADS: usize = 8;
+
+/// The plain-list cap (v1 `buildRows`): the first
+/// [`MAX_PROJECT_THREADS`] top-level rows paint, a
+/// child row rides with the top-level row above it
+/// (cut with it), and the rest wait behind Show
+/// more. `show_all` (the reader opened it, or a
+/// filter/bell lists every match) paints all.
+/// Returns kept row positions and the hidden
+/// top-level count for the Show-more label.
+pub fn capped_rows(top_level: &[bool], show_all: bool) -> (Vec<usize>, usize) {
+    let top = top_level.iter().filter(|&&top| top).count();
+    if show_all || top <= MAX_PROJECT_THREADS {
+        return ((0..top_level.len()).collect(), 0);
+    }
+    let mut kept = Vec::new();
+    let mut counted = 0;
+    let mut cutting = false;
+    for (row, &is_top) in top_level.iter().enumerate() {
+        if is_top {
+            cutting = counted >= MAX_PROJECT_THREADS;
+            if !cutting {
+                counted += 1;
+            }
+        }
+        if !cutting {
+            kept.push(row);
+        }
+    }
+    (kept, top - MAX_PROJECT_THREADS)
+}
+
+/// Whether a thread leaves the plain list for its
+/// project's Snoozed disclosure (v1 `buildRows`):
+/// snoozed and not awaiting approval, and only on
+/// the plain list — a filter or the bell lists
+/// every match flat. The coordinator exemption has
+/// no local field yet.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
+pub fn snoozed_grouped(snoozed: bool, awaiting_approval: bool, filtering: bool) -> bool {
+    snoozed && !awaiting_approval && !filtering
+}
+
+/// Snoozed order (v1 `compareSnoozed`): soonest
+/// wake first, indefinite (or no deadline) last,
+/// then most recently updated. Deadlines are wire
+/// ISO stamps, so text order is time order.
+pub fn snoozed_order(rows: &[(bool, Option<&str>, &str)]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (a_indef, a_until, a_updated) = rows[a];
+        let (b_indef, b_until, b_updated) = rows[b];
+        let wake = |indef: bool, until: Option<&str>| match until {
+            Some(until) if !indef => (0, until),
+            _ => (1, ""),
+        };
+        wake(a_indef, a_until)
+            .cmp(&wake(b_indef, b_until))
+            .then_with(|| b_updated.cmp(a_updated))
+    });
+    order
+}
+
 /// v1 `menuDescription` (`nav/overlay.tsx` fa16153): a
 /// described menu row's second line, whitespace collapsed
 /// to one line and capped at 120 chars (119 + ellipsis,
@@ -1151,6 +1224,8 @@ pub fn submit_create(s: &mut State) {
         archived: false,
         collapsed: false,
         settled_open: false,
+        snoozed_open: false,
+        show_all: false,
         group,
         is_git: false,
         checkout_machines: Some(Vec::new()),
@@ -1360,6 +1435,8 @@ fn add_repository(s: &mut State, path: String, extra_folders: Vec<String>) {
         archived: false,
         collapsed: false,
         settled_open: false,
+        snoozed_open: false,
+        show_all: false,
         group: false,
         is_git: false,
         checkout_machines: Some(Vec::new()),
@@ -1514,6 +1591,8 @@ pub fn submit_sheet(s: &mut State) {
         archived: false,
         collapsed: false,
         settled_open: false,
+        snoozed_open: false,
+        show_all: false,
         group: true,
         is_git: false,
         checkout_machines: Some(Vec::new()),
@@ -2764,6 +2843,8 @@ mod tests {
             archived: false,
             collapsed: false,
             settled_open: false,
+            snoozed_open: false,
+            show_all: false,
             group: false,
             is_git: false,
             checkout_machines: Some(Vec::new()),
@@ -2941,6 +3022,8 @@ mod tests {
             archived: false,
             collapsed: false,
             settled_open: false,
+            snoozed_open: false,
+            show_all: false,
             group: false,
             is_git: false,
             checkout_machines: Some(Vec::new()),
@@ -3080,6 +3163,36 @@ mod tests {
         assert!(!bad.group_by_worktree);
         assert!(bad.worktree_open("p", "/w/one"));
         assert!(!bad.worktree_open("p", "/w/two"));
+    }
+
+    #[test]
+    fn plain_list_cap_and_snoozed_group_match_v1() {
+        // Cap: 8 top-level rows paint, the 9th and its
+        // child wait behind Show more; show-all and a
+        // short list paint everything.
+        let mut rows = vec![true; 9];
+        rows.push(false);
+        rows.push(true);
+        let (kept, hidden) = capped_rows(&rows, false);
+        assert_eq!(kept, (0..8).collect::<Vec<_>>());
+        assert_eq!(hidden, 2);
+        assert_eq!(capped_rows(&rows, true).1, 0);
+        assert_eq!(capped_rows(&[true, false], false), (vec![0, 1], 0));
+        // Snoozed leaves only the plain list, never
+        // while awaiting approval (v1 buildRows).
+        assert!(snoozed_grouped(true, false, false));
+        assert!(!snoozed_grouped(true, true, false));
+        assert!(!snoozed_grouped(true, false, true));
+        assert!(!snoozed_grouped(false, false, false));
+        // Soonest wake first, indefinite last, then
+        // most recent (v1 compareSnoozed).
+        let order = snoozed_order(&[
+            (true, None, "2027-01-03"),
+            (false, Some("2027-01-02T09:00:00Z"), "2027-01-01"),
+            (false, Some("2027-01-01T09:00:00Z"), "2027-01-01"),
+            (false, Some("2027-01-02T09:00:00Z"), "2027-01-02"),
+        ]);
+        assert_eq!(order, [2, 3, 1, 0]);
     }
 
     #[test]
