@@ -318,6 +318,13 @@ impl Viewer {
         self.selected = next;
         Some(hits[next].line)
     }
+
+    /// The active match's line, if any (v1 `active`).
+    fn active_line(&self) -> Option<usize> {
+        let hits = self.hits();
+        hits.get(self.selected.min(hits.len().saturating_sub(1)))
+            .map(|hit| hit.line)
+    }
 }
 
 /// Reveal a find line: scroll the list so the line sits
@@ -339,19 +346,38 @@ fn reveal(viewer: &mut Viewer, line: usize, tx: &mut rune::Tx) {
     clippy::fn_params_excessive_bools,
     reason = "v1 model port; bool fields mirror v1"
 )]
-fn icon_btn(key: &str, glyph: &'static Icon, name: &str, active: bool, t: Tokens) -> El {
+fn icon_btn(
+    key: &str,
+    glyph: &'static Icon,
+    name: &str,
+    active: bool,
+    disabled: bool,
+    t: Tokens,
+) -> El {
     let mut btn = el()
         .key(key.to_owned())
         .role("button")
         .label(name.to_owned())
+        .disabled(disabled)
         .size(28.0, 28.0)
         .radius(7.0)
-        .center()
-        .hover(t.wash(0.06));
+        .center();
+    if !disabled {
+        btn = btn.hover(t.wash(0.06));
+    }
     if active {
         btn = btn.fill(t.wash(0.08));
     }
-    btn.child(icon(glyph, 15.0).color(if active { t.text } else { t.dim(0.68) }))
+    // v1 IconButton disabled fg is textTertiary, the
+    // same dim the thread find bar's dead chevrons use.
+    let ink = if disabled {
+        t.dim(0.34)
+    } else if active {
+        t.text
+    } else {
+        t.dim(0.68)
+    };
+    btn.child(icon(glyph, 15.0).color(ink))
 }
 
 /// The viewer overlay: scrim, panel (radius 12,
@@ -420,18 +446,24 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
     header = header
         .child(el().grow(1.0))
         .child(
-            icon_btn("output-find", &SEARCH, "Find in text", viewer.find_open, t).on_press(
-                |s: &mut State, tx: &mut rune::Tx| {
-                    if let Some(viewer) = &mut s.output_view {
-                        if viewer.find_open {
-                            viewer.find_open = false;
-                        } else {
-                            viewer.claim_find();
-                            tx.focus("output-query", false);
-                        }
+            icon_btn(
+                "output-find",
+                &SEARCH,
+                "Find in text",
+                viewer.find_open,
+                false,
+                t,
+            )
+            .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                if let Some(viewer) = &mut s.output_view {
+                    if viewer.find_open {
+                        viewer.find_open = false;
+                    } else {
+                        viewer.claim_find();
+                        tx.focus("output-query", false);
                     }
-                },
-            ),
+                }
+            }),
         )
         .child(
             icon_btn(
@@ -443,11 +475,19 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
                     "Wrap lines"
                 },
                 viewer.wrap,
+                false,
                 t,
             )
-            .on_press(|s: &mut State| {
+            .on_press(|s: &mut State, tx: &mut rune::Tx| {
                 if let Some(viewer) = &mut s.output_view {
                     viewer.wrap = !viewer.wrap;
+                    // v1 re-scrolls to the active match
+                    // when wrap flips (its reveal effect
+                    // depends on `wrap`): wrapped heights
+                    // move the line, so place it again.
+                    if let Some(line) = viewer.active_line() {
+                        reveal(viewer, line, tx);
+                    }
                 }
             }),
         )
@@ -457,6 +497,7 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
                 &COPY_GLYPH,
                 if viewer.copied { "Copied" } else { "Copy all" },
                 viewer.copied,
+                false,
                 t,
             )
             .on_press(|s: &mut State, tx: &mut rune::Tx| {
@@ -476,6 +517,7 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
                     "Expand viewer"
                 },
                 viewer.full,
+                false,
                 t,
             )
             .on_press(|s: &mut State| {
@@ -485,7 +527,7 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
             }),
         )
         .child(
-            icon_btn("output-close", &X, "Close", false, t)
+            icon_btn("output-close", &X, "Close", false, false, t)
                 .on_press(|s: &mut State| s.output_view = None),
         );
 
@@ -525,12 +567,14 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
             .grow(1.0)
             .shrink()
             .min_w(64.0)
-            .h(30.0)
+            // v1 TextField md: 28 high, radius 9, ink
+            // field fill (light .04 / dark .06), no
+            // resting edge.
+            .h(28.0)
             .items_center()
             .px(10.0)
-            .radius(8.0)
-            .fill(t.code_bg)
-            .border(1.0, t.border_light())
+            .radius(9.0)
+            .fill(t.wash(if t.dark { 0.06 } else { 0.04 }))
             .child(
                 text_input(edit, font(13.0, 400.0).lh(16.0))
                     .single_line()
@@ -576,26 +620,38 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
                 .child(field)
                 .child(label(&count, 12.0, 400.0, t.dim(0.68)))
                 .child(
-                    icon_btn("output-find-prev", &CHEV_U, "Previous match", false, t).on_press(
-                        |s: &mut State, tx: &mut rune::Tx| {
-                            if let Some(viewer) = &mut s.output_view
-                                && let Some(line) = viewer.step(-1)
-                            {
-                                reveal(viewer, line, tx);
-                            }
-                        },
-                    ),
+                    icon_btn(
+                        "output-find-prev",
+                        &CHEV_U,
+                        "Previous match",
+                        false,
+                        active.is_none(),
+                        t,
+                    )
+                    .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                        if let Some(viewer) = &mut s.output_view
+                            && let Some(line) = viewer.step(-1)
+                        {
+                            reveal(viewer, line, tx);
+                        }
+                    }),
                 )
                 .child(
-                    icon_btn("output-find-next", &CHEV_D, "Next match", false, t).on_press(
-                        |s: &mut State, tx: &mut rune::Tx| {
-                            if let Some(viewer) = &mut s.output_view
-                                && let Some(line) = viewer.step(1)
-                            {
-                                reveal(viewer, line, tx);
-                            }
-                        },
-                    ),
+                    icon_btn(
+                        "output-find-next",
+                        &CHEV_D,
+                        "Next match",
+                        false,
+                        active.is_none(),
+                        t,
+                    )
+                    .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                        if let Some(viewer) = &mut s.output_view
+                            && let Some(line) = viewer.step(1)
+                        {
+                            reveal(viewer, line, tx);
+                        }
+                    }),
                 ),
         );
     }
@@ -775,6 +831,10 @@ mod tests {
         assert_eq!(viewer.step(1), Some(3));
         assert_eq!(viewer.step(1), Some(1));
         assert_eq!(viewer.step(-1), Some(3));
+        // The wrap toggle re-reveals this line.
+        assert_eq!(viewer.active_line(), Some(3));
+        viewer.find_query = TextEdit::new("absent");
+        assert_eq!(viewer.active_line(), None);
     }
 
     #[test]
