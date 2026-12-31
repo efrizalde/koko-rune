@@ -5835,6 +5835,15 @@ pub struct Settings {
     /// (v1 CardUi `expanded`, keyed by request id: a
     /// new front card starts clamped).
     pub request_well_expanded_for: String,
+    /// Highlighted option row on the front card (v1
+    /// CardUi `highlight`, keyed by request id: a new
+    /// front card starts at row 0).
+    pub request_highlight: usize,
+    pub request_highlight_for: String,
+    /// Front card id the arrow keys have engaged (v1
+    /// arrows move focus to the card, so Return then
+    /// chooses; Return in the composer never approves).
+    pub request_keys_for: String,
     /// Kept question drafts (v1 questionDrafts store).
     pub question_drafts: Vec<QuestionDraft>,
     /// Drafts were loaded from disk (live only): only then
@@ -6058,6 +6067,9 @@ impl Default for Settings {
             request_seen_for: String::new(),
             request_seen_at: None,
             request_well_expanded_for: String::new(),
+            request_highlight: 0,
+            request_highlight_for: String::new(),
+            request_keys_for: String::new(),
             question_drafts: Vec::new(),
             drafts_loaded: false,
             answered: Vec::new(),
@@ -24987,6 +24999,143 @@ fn tools_sheet(s: &State, t: Tokens) -> Option<El> {
     Some(layer)
 }
 
+/// Highlighted row of the front card (v1 CardUi
+/// `highlight` starts 0, keyed by approval id).
+fn request_highlight(st: &Settings, front: &Request) -> usize {
+    if st.request_highlight_for == front.id && !front.options.is_empty() {
+        st.request_highlight.min(front.options.len() - 1)
+    } else {
+        0
+    }
+}
+
+/// Whether the front well paints an ExpandLink, so the
+/// expand shortcut has something to toggle (v1 Card.tsx
+/// ExpandLink conditions, as painted in `requests_view`).
+fn request_well_expandable(st: &Settings, front: &Request) -> bool {
+    if front.card.is_some() && front.well.is_empty() {
+        return false;
+    }
+    if st.request_well_expanded_for == front.id && !front.id.is_empty() {
+        return true;
+    }
+    let is_command = matches!(front.tool.as_str(), "Bash" | "bash" | "shell")
+        || (front.tool.is_empty() && front.title == "Run this command?");
+    if is_command {
+        clamp_command_rows(command_rows(&front.well), Some(6)).2
+    } else if front.tool == "koko_notes_tasks" {
+        false
+    } else {
+        let limit = if front.tool == "ExitPlanMode" || front.mono_well {
+            6
+        } else {
+            8
+        };
+        clamped_well(&front.well, limit, false).1.is_some()
+    }
+}
+
+/// Request-card keys (v1 requests/choices.tsx `onKey` +
+/// ui.ts routing + keys.verify.ts): digits and arrows
+/// arrive from the empty composer, arrows engage the
+/// card so Return then chooses the highlighted row
+/// (Return in the composer never approves), Esc cancels
+/// the turn, cmd/ctrl-E toggles a clamped well. Prompt
+/// cards (password/browser consent) keep their own
+/// field and buttons; a typed-answer card keeps its
+/// digits and arrows for the field.
+pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
+    use rune::Key;
+    let st = &s.settings;
+    if !st.requests_open
+        || st.open
+        || s.rest.page != crate::rest::Page::Home
+        || s.rest.palette_open
+        || s.rest.dialog.is_some()
+        || s.rest.find_open
+        || s.rest.term_focused
+        || s.sessions.open
+    {
+        return false;
+    }
+    let Some(front) = st.requests.first() else {
+        return false;
+    };
+    if front
+        .card
+        .as_ref()
+        .is_some_and(|card| !card.placeholder.is_empty())
+    {
+        return false;
+    }
+    let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+    // Expand shortcut (v1 ExpandLink "or press cmd-E").
+    if ev.is_command('e') && !ev.mods.alt && !ev.mods.shift {
+        if !request_well_expandable(st, front) {
+            return false;
+        }
+        let expanded = st.request_well_expanded_for == front.id && !front.id.is_empty();
+        let id = front.id.clone();
+        s.settings.request_well_expanded_for = if expanded { String::new() } else { id };
+        return true;
+    }
+    if !plain {
+        return false;
+    }
+    if ev.key == Key::Escape {
+        return s.settings.cancel_turn();
+    }
+    // Digits/arrows/Return only from the empty composer
+    // (v1 `someoneIsTyping`): typed text is never an
+    // answer, and a custom-answer field keeps its keys.
+    if !s.draft.text.is_empty() || front.custom {
+        return false;
+    }
+    let count = front.options.len();
+    if count == 0 {
+        return false;
+    }
+    match &ev.key {
+        Key::Up | Key::Down => {
+            // v1 stepHighlight wraps at both ends.
+            let dir: isize = if ev.key == Key::Down { 1 } else { -1 };
+            let from = request_highlight(st, front) as isize;
+            let next = (from + dir).rem_euclid(count as isize) as usize;
+            let id = front.id.clone();
+            s.settings.request_highlight = next;
+            s.settings.request_highlight_for = id.clone();
+            s.settings.request_keys_for = id;
+            true
+        }
+        Key::Enter => {
+            if st.request_keys_for != front.id {
+                return false;
+            }
+            let at = request_highlight(st, front);
+            crate::answer_request(s, at);
+            true
+        }
+        Key::Text(text) => {
+            let mut chars = text.chars();
+            let (Some(digit), None) = (chars.next(), chars.next()) else {
+                return false;
+            };
+            let Some(at) = digit.to_digit(10).and_then(|n| n.checked_sub(1)) else {
+                return false;
+            };
+            let at = at as usize;
+            if at >= count {
+                return false;
+            }
+            s.settings.request_highlight = at;
+            s.settings.request_highlight_for = front.id.clone();
+            crate::answer_request(s, at);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Requests surface: queue slivers + the front card over the
 /// composer column (v1 StackedPanel + ApprovalCard). Only
 /// the front request paints; answering advances the queue.
@@ -25596,8 +25745,9 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
         .as_ref()
         .is_some_and(|card| !card.placeholder.is_empty());
     let mut rows = col().mt(10.0).mx(-8.0).gap(2.0);
+    let highlight = request_highlight(st, front);
     for (i, (name, _kind)) in front.options.iter().enumerate() {
-        let highlighted = i == 0;
+        let highlighted = i == highlight;
         let fg = if highlighted { accent_fg(t) } else { t.text };
         rows = rows.child(
             row()
@@ -25616,7 +25766,13 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                     Color::TRANSPARENT
                 })
                 .hover(t.wash(0.045))
-                .on_press(move |s: &mut State| crate::answer_request(s, i))
+                .on_press(move |s: &mut State| {
+                    if let Some(front) = s.settings.requests.first() {
+                        s.settings.request_highlight = i;
+                        s.settings.request_highlight_for = front.id.clone();
+                    }
+                    crate::answer_request(s, i);
+                })
                 .child(
                     el().w(24.0).h(18.0).center().child(
                         el().size(18.0, 18.0)
@@ -28950,6 +29106,71 @@ mod tests {
         assert_eq!(st.patches, vec!["request_cancel=turn".to_owned()]);
         // The card stays until the daemon settles the turn.
         assert_eq!(st.requests.len(), 3);
+    }
+
+    #[test]
+    fn request_keys_match_v1_choices() {
+        use rune::{Key, KeyEvent, Mods};
+        let key = |key: Key| KeyEvent {
+            key,
+            mods: Mods::NONE,
+        };
+        let mut s = State::default();
+        s.settings.requests = seed_requests();
+        s.settings.requests_open = true;
+        // Return in the composer never approves: unengaged
+        // Enter passes through, nothing answered.
+        assert!(!request_key(&mut s, &key(Key::Enter)));
+        assert!(s.settings.answered.is_empty());
+        // Arrows wrap (v1 stepHighlight) and engage the
+        // card; Return then chooses the highlighted row.
+        assert!(request_key(&mut s, &key(Key::Up)));
+        assert_eq!(s.settings.request_highlight, 2);
+        assert!(request_key(&mut s, &key(Key::Down)));
+        assert_eq!(s.settings.request_highlight, 0);
+        assert!(request_key(&mut s, &key(Key::Down)));
+        assert!(request_key(&mut s, &key(Key::Enter)));
+        assert_eq!(s.settings.answered, vec!["allow_always".to_owned()]);
+        // New front card starts at row 0, unengaged.
+        assert_eq!(request_highlight(&s.settings, &s.settings.requests[0]), 0);
+        assert!(!request_key(&mut s, &key(Key::Enter)));
+        // A digit picks the visible row; out of range and
+        // a typed composer pass through unanswered.
+        assert!(!request_key(&mut s, &key(Key::Text("9".to_owned()))));
+        s.draft = TextEdit::new("2");
+        assert!(!request_key(&mut s, &key(Key::Text("1".to_owned()))));
+        assert_eq!(s.settings.answered.len(), 1);
+        s.draft = TextEdit::default();
+        assert!(request_key(&mut s, &key(Key::Text("1".to_owned()))));
+        assert_eq!(s.settings.answered.len(), 2);
+        // Esc cancels the turn only with a thread to
+        // interrupt (seeded rows fake nothing).
+        assert!(!request_key(&mut s, &key(Key::Escape)));
+        s.settings.requests[0].thread_id = "thread-7".to_owned();
+        assert!(request_key(&mut s, &key(Key::Escape)));
+        assert!(matches!(
+            s.settings.outbox.last(),
+            Some(Out::Interrupt { .. })
+        ));
+        // Cmd/ctrl-E toggles only a clamped well.
+        let expand = KeyEvent {
+            key: Key::Text("e".to_owned()),
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::NONE
+            },
+        };
+        assert!(!request_key(&mut s, &expand), "short well");
+        s.settings.requests[0].tool = "Bash".to_owned();
+        s.settings.requests[0].well = "a\nb\nc\nd\ne\nf\ng\nh".to_owned();
+        assert!(request_key(&mut s, &expand));
+        assert_eq!(
+            s.settings.request_well_expanded_for,
+            s.settings.requests[0].id
+        );
+        assert!(request_key(&mut s, &expand));
+        assert!(s.settings.request_well_expanded_for.is_empty());
     }
 
     #[test]
