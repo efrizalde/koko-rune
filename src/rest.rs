@@ -10124,7 +10124,8 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         && !s.settings.open
         && !s.rest.term_focused
     {
-        s.features.queued_editing = None;
+        let thread_id = crate::current_thread_id(s);
+        s.features.end_queued_edit(&thread_id);
         s.rest.notice = Some("Edit cancelled, the text stays as a draft".to_owned());
         return true;
     }

@@ -103,7 +103,9 @@ mod projects;
 // until their UI lanes consume them.
 pub mod protocol;
 mod pull_follow;
+mod pasted_text;
 mod quote;
+mod queued_edit_hold;
 mod recall;
 mod report_dialog;
 mod rest;
@@ -1458,8 +1460,9 @@ pub(crate) fn stash_current(s: &mut State) -> bool {
     s.stash_deleted = None;
     // Stashing ends any queued edit (v1
     // `stashCurrent`): the words now live in the
-    // stash, not in an in-place edit.
-    s.features.queued_editing = None;
+    // stash, not in an in-place edit. Ending the
+    // edit releases its daemon hold.
+    s.features.end_queued_edit(&thread_id);
     s.draft = TextEdit::default();
     s.attachments.clear();
     s.quotes.retain(|quote| quote.thread_id != thread_id);
@@ -1487,15 +1490,51 @@ pub(crate) fn edit_queued(s: &mut State, id: &str, message: &str) {
             Some("Already editing this follow-up: Enter saves it in place, Esc cancels".to_owned());
         return;
     }
+    // The daemon hold is confirmed first, so the row
+    // cannot dispatch half-edited, including after
+    // switching threads; an older daemon without the
+    // hold opens the edit unlocked, as before (v1
+    // `editQueuedItem`). A second Edit press while
+    // the hold lands does nothing.
+    let thread_id = current_thread_id(s);
+    if !thread_id.is_empty() && s.features.queue_edit_lock_supported {
+        if s.features.queued_edit_pending.is_some() {
+            return;
+        }
+        let fingerprint = drafts::queued_edit_ref(id, message).fingerprint;
+        s.features.queued_edit_pending = Some(features::PendingQueuedEdit {
+            thread_id: thread_id.clone(),
+            id: id.to_owned(),
+            message: message.to_owned(),
+            draft_text: s.draft.text.clone(),
+            draft_keys: s.attachments.iter().map(|att| att.key).collect(),
+        });
+        s.features.hold_queued_edit(
+            &thread_id,
+            id,
+            Some(&fingerprint),
+            thread_cue::now_ms(),
+        );
+        return;
+    }
+    open_queued_edit(s, id, message);
+}
+
+/// Load a held (or unlocked, older daemon) queued
+/// follow-up into the composer. False when the edit
+/// did not open; the caller then releases the hold
+/// instead of wedging the queue on an edit nobody
+/// opened.
+fn open_queued_edit(s: &mut State, id: &str, message: &str) -> bool {
     // Parse before stashing: a row that cannot
     // round-trip refuses with the draft untouched.
     let Some(draft) = features::queued_draft(message) else {
         s.features.queue_error =
             Some("This follow-up carries parts that cannot be edited here yet.".to_owned());
-        return;
+        return false;
     };
     if !composer_empty(s) && !stash_current(s) {
-        return;
+        return false;
     }
     s.recall = recall::Recall::default();
     s.draft = TextEdit::new(&draft.text);
@@ -1515,13 +1554,17 @@ pub(crate) fn edit_queued(s: &mut State, id: &str, message: &str) {
                     size: seed.size,
                 },
                 borrowed: true,
+                text: None,
             }
         })
         .collect();
-    s.features.queued_editing = Some(drafts::queued_edit_ref(id, message));
+    let thread_id = current_thread_id(s);
+    s.features
+        .set_queued_editing(&thread_id, Some(drafts::queued_edit_ref(id, message)));
     s.send_error = None;
     s.rest.notice =
         Some("Editing queued follow-up: Enter saves it in place, Esc cancels".to_owned());
+    true
 }
 
 /// Restore a stash entry; it leaves the stash (v1
@@ -1567,6 +1610,7 @@ fn restore_stash(s: &mut State, id: u64) {
                     }
                 },
                 borrowed: a.borrowed,
+                text: None,
             }
         })
         .collect();
@@ -2983,6 +3027,7 @@ fn apply_declined_return(
                     size: 0,
                 },
                 borrowed: false,
+                text: None,
             });
         } else if let Some(path) = &item.path {
             if s.attachments.iter().any(|att| att.name == item.name) {
@@ -3127,7 +3172,8 @@ fn send_with(s: &mut State, steer_once: Option<DeliveryPick>) {
             id: edit.id,
             message: serde_json::json!({ "parts": parts }).to_string(),
         });
-        s.features.queued_editing = None;
+        // Saving ends the edit and releases its hold.
+        s.features.end_queued_edit(&thread_id);
         s.draft = TextEdit::default();
         s.attachments.clear();
         s.quotes.retain(|quote| quote.thread_id != thread_id);
@@ -4072,6 +4118,14 @@ struct Attachment {
     /// never deletes the file. False on a fresh pick;
     /// sending references the same asset either way.
     borrowed: bool,
+    /// Known text of a pasted/dropped text chip (v1
+    /// the data-URI path): what the preview editor
+    /// opens and Save re-uploads as a new asset, so
+    /// the original upload or file never changes.
+    /// `None` when the bytes are not local (restored
+    /// or borrowed chips); those stay read-only here
+    /// until an asset-bytes fetch exists.
+    text: Option<String>,
 }
 
 /// MIME type by extension (v1 `uploadMediaType` fallback).
@@ -4123,6 +4177,7 @@ fn attach_paths(s: &mut State, files: &[std::path::PathBuf]) {
                     image: false,
                     state: AttachState::Failed("File is larger than 25 MB.".to_owned()),
                     borrowed: false,
+                    text: None,
                 });
             }
             _ => match std::fs::read(path) {
@@ -4136,6 +4191,7 @@ fn attach_paths(s: &mut State, files: &[std::path::PathBuf]) {
                         image: false,
                         state: AttachState::Failed(format!("Could not read file: {err}")),
                         borrowed: false,
+                        text: None,
                     });
                 }
             },
@@ -4148,6 +4204,18 @@ fn attach_paths(s: &mut State, files: &[std::path::PathBuf]) {
 /// size cap the chip lands failed, named, never uploaded.
 fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
     let media_type = media_type_for(&name).to_owned();
+    // A text chip keeps its known text so the preview
+    // can edit it as a draft copy (v1 `feac857`);
+    // only a lossless full text qualifies.
+    let text = if media_type.starts_with("text/") {
+        pasted_text::editable_attachment_text(
+            &bytes,
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        )
+        .ok()
+    } else {
+        None
+    };
     let key = s.next_attach_key;
     s.next_attach_key += 1;
     let image = media_type.starts_with("image/");
@@ -4158,6 +4226,7 @@ fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
             image,
             state: AttachState::Failed("File is larger than 25 MB.".to_owned()),
             borrowed: false,
+            text: text.clone(),
         });
         return;
     }
@@ -4168,6 +4237,7 @@ fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
             image,
             state: AttachState::Failed("Not connected to kokod.".to_owned()),
             borrowed: false,
+            text: text.clone(),
         });
         return;
     };
@@ -4191,6 +4261,7 @@ fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
             AttachState::Failed("Daemon client stopped.".to_owned())
         },
         borrowed: false,
+        text,
     });
 }
 
@@ -4365,6 +4436,149 @@ fn chip_title(att: &Attachment) -> &str {
         "Pasted text"
     } else {
         &att.name
+    }
+}
+
+/// Open pasted-text editor (v1
+/// `AttachmentTextPreview` edit mode): editing a
+/// draft creates a new upload only on Save; sent
+/// attachments stay read-only. Dirty close asks
+/// Discard/Keep editing; Cancel closes at once and
+/// leaves the last save intact.
+#[derive(Debug, Clone)]
+struct TextAttachmentEditor {
+    /// Chip key being edited (position kept).
+    key: u64,
+    /// Chip title at open; an edited file keeps its
+    /// original name.
+    name: String,
+    /// Text at open; dirty is value != original.
+    original: String,
+    /// Editor field.
+    draft: TextEdit,
+    /// Save upload in flight.
+    busy: bool,
+    /// Last save refusal, named in the footer.
+    error: String,
+    /// Discard confirmation showing.
+    discard: bool,
+}
+
+/// Open the editor for a text chip whose bytes are
+/// local (v1 Edit on the paste notice / preview).
+/// Stale or moving chips offer no edit; Rune chips
+/// carry no stale/moving state, so Ready + known
+/// text is the gate.
+fn open_text_editor(s: &mut State, key: u64) {
+    let Some(att) = s.attachments.iter().find(|att| att.key == key) else {
+        return;
+    };
+    let Some(text) = att.text.clone() else {
+        return;
+    };
+    if !matches!(att.state, AttachState::Ready { .. }) {
+        return;
+    }
+    s.text_editor = Some(TextAttachmentEditor {
+        key,
+        name: chip_title(att).to_owned(),
+        draft: TextEdit::new(&text),
+        original: text,
+        busy: false,
+        error: String::new(),
+        discard: false,
+    });
+}
+
+/// Close the editor; dirty asks first (v1 `close`).
+fn close_text_editor(s: &mut State) {
+    let Some(editor) = &mut s.text_editor else {
+        return;
+    };
+    if editor.busy {
+        return;
+    }
+    if editor.draft.text != editor.original && !editor.discard {
+        editor.discard = true;
+        return;
+    }
+    s.text_editor = None;
+}
+
+/// Save the edited text (v1 `saveAttachmentText`):
+/// validate, upload a new asset under the same
+/// name/media type, and only then swap the chip —
+/// a borrowed upload or the file on disk never
+/// changes. The settle lands in `UploadSettled`.
+fn save_text_editor(s: &mut State) {
+    let Some(editor) = &s.text_editor else {
+        return;
+    };
+    let value = editor.draft.text.clone();
+    if !pasted_text::can_save(true, value != editor.original, &value, editor.busy) {
+        return;
+    }
+    let key = editor.key;
+    let source = s.attachments.iter().find(|att| att.key == key);
+    let others: Vec<Option<&str>> = s
+        .attachments
+        .iter()
+        .filter(|att| att.key != key)
+        .map(|att| att.text.as_deref())
+        .collect();
+    let used: u64 = s
+        .attachments
+        .iter()
+        .filter(|att| att.key != key)
+        .map(|att| match &att.state {
+            AttachState::Ready { size, .. } => *size,
+            _ => 0,
+        })
+        .sum();
+    let valid = pasted_text::validate_save(
+        source.is_some(),
+        false,
+        false,
+        &value,
+        &others,
+        Some(MAX_ATTACHMENT_BYTES.saturating_sub(used)),
+    );
+    if let Err(reason) = valid {
+        if let Some(editor) = &mut s.text_editor {
+            editor.error = reason;
+        }
+        return;
+    }
+    let Some(source) = source else { return };
+    let (name, media_type) = (
+        source.name.clone(),
+        match &source.state {
+            AttachState::Ready { media_type, .. } => media_type.clone(),
+            _ => media_type_for(&source.name).to_owned(),
+        },
+    );
+    let Some(client) = &s.client else {
+        if let Some(editor) = &mut s.text_editor {
+            editor.error = "Not connected to kokod.".to_owned();
+        }
+        return;
+    };
+    let queued = client
+        .commands
+        .send(daemon::Command::Upload(Box::new(daemon::UploadRequest {
+            key,
+            name,
+            media_type,
+            bytes: value.into_bytes(),
+        })))
+        .is_ok();
+    if let Some(editor) = &mut s.text_editor {
+        if queued {
+            editor.busy = true;
+            editor.error.clear();
+        } else {
+            editor.error = "Daemon client stopped.".to_owned();
+        }
     }
 }
 
@@ -5409,6 +5623,9 @@ struct State {
     draft: TextEdit,
     attachments: Vec<Attachment>,
     next_attach_key: u64,
+    /// Open pasted-text editor (v1
+    /// `AttachmentTextPreview` edit mode), when up.
+    text_editor: Option<TextAttachmentEditor>,
     /// Group composer attach batch in flight (v1
     /// `uploadGroupFiles`): picks upload one at a
     /// time in order; the batch lands as chips only
@@ -5702,6 +5919,7 @@ impl Default for State {
             draft: TextEdit::default(),
             attachments: Vec::new(),
             next_attach_key: 1,
+            text_editor: None,
             group_attach: None,
             quotes: Vec::new(),
             next_quote_key: 1,
@@ -6183,6 +6401,9 @@ impl State {
                     .any(|f| f == crate::storage_rpc::WORKTREES_FEATURE);
                 self.features.queue_pause_supported =
                     features.iter().any(|f| f == "queue.pause.v1");
+                self.features.queue_edit_lock_supported = features
+                    .iter()
+                    .any(|f| f == queued_edit_hold::QUEUE_EDIT_LOCK_FEATURE);
                 self.features.pal_queue_join_supported = features::supports_pal_join(&features);
                 self.settings.environment_id = environment_id;
                 self.settings.access_writes = scopes.iter().any(|scope| scope == "access_write");
@@ -6613,7 +6834,36 @@ impl State {
             daemon::Event::AccountLogin(value) => {
                 self.features.account_login_changed(&value);
             }
-            daemon::Event::QueueChanged { thread_id } => {
+            daemon::Event::QueueChanged {
+                thread_id,
+                kind,
+                message_id,
+                fingerprint,
+            } => {
+                // A held row that leaves, merges away,
+                // dispatches, or changes elsewhere ends
+                // its edit hold here, even while its
+                // composer is switched away; the edited
+                // text then stays a plain draft, as the
+                // composer reports on return (v1 store).
+                match kind.as_str() {
+                    "message_removed" | "message_queue_merged" | "turn_started" => {
+                        self.features.release_queued_hold(&thread_id, &message_id);
+                    }
+                    "message_queue_updated" => {
+                        if let Some(fingerprint) = &fingerprint {
+                            self.features.note_queued_row_changed(
+                                &thread_id,
+                                &message_id,
+                                fingerprint,
+                            );
+                        }
+                    }
+                    "thread_archived" => {
+                        self.features.release_queued_thread_holds(&thread_id);
+                    }
+                    _ => {}
+                }
                 if thread_id == self.features.queued_thread || thread_id == current_thread_id(self)
                 {
                     self.features.queue_requested = false;
@@ -6923,6 +7173,37 @@ impl State {
                 if let Some(announce) = self.features.apply(&call, result, &prefs) {
                     announce_notice(self, announce);
                 }
+                // A fresh queued edit whose hold just
+                // confirmed opens now (v1
+                // `editQueuedItem` after the await).
+                if let Some(pending) = self.features.queued_edit_settled.take() {
+                    if current_thread_id(self) != pending.thread_id {
+                        // Left before the hold landed and
+                        // no draft remembers this edit
+                        // yet: release it instead of
+                        // wedging the queue.
+                        self.features
+                            .release_queued_hold(&pending.thread_id, &pending.id);
+                    } else if self.draft.text != pending.draft_text
+                        || self
+                            .attachments
+                            .iter()
+                            .map(|att| att.key)
+                            .collect::<Vec<_>>()
+                            != pending.draft_keys
+                    {
+                        // Words typed while the hold
+                        // landed are a newer draft; the
+                        // edit waits for another click.
+                        self.features
+                            .release_queued_hold(&pending.thread_id, &pending.id);
+                        self.rest.notice =
+                            Some("Draft changed, edit the follow-up again".to_owned());
+                    } else if !open_queued_edit(self, &pending.id, &pending.message) {
+                        self.features
+                            .release_queued_hold(&pending.thread_id, &pending.id);
+                    }
+                }
                 // Pricing save returned the saved document
                 // (v1 setSettings): adopt it whole.
                 if let Some(doc) = self.features.saved_settings.take() {
@@ -7132,7 +7413,59 @@ impl State {
                 }
             },
             daemon::Event::UploadSettled { key, result } => {
-                if settle_group_upload(self, key, &result) {
+                if self
+                    .text_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.key == key && editor.busy)
+                {
+                    // Edited-text save settle (v1
+                    // `saveAttachmentText`): validate
+                    // again, then swap the chip in
+                    // place — same position and name,
+                    // new asset, no longer borrowed.
+                    // A failure keeps the editor open
+                    // with the refusal named; the chip
+                    // is untouched until the new
+                    // upload lands.
+                    let value = self
+                        .text_editor
+                        .as_ref()
+                        .map(|editor| editor.draft.text.clone())
+                        .unwrap_or_default();
+                    match result {
+                        Ok(asset) if self.attachments.iter().any(|att| att.key == key) => {
+                            if let Some(att) =
+                                self.attachments.iter_mut().find(|att| att.key == key)
+                            {
+                                att.state = AttachState::Ready {
+                                    asset_id: asset.id,
+                                    media_type: if asset.media_type.is_empty() {
+                                        media_type_for(&att.name).to_owned()
+                                    } else {
+                                        asset.media_type
+                                    },
+                                    size: asset.size,
+                                };
+                                att.borrowed = false;
+                                att.text = Some(value);
+                            }
+                            self.text_editor = None;
+                        }
+                        Ok(_) => {
+                            if let Some(editor) = &mut self.text_editor {
+                                editor.busy = false;
+                                editor.error =
+                                    "The attachment changed. Open it again to edit.".to_owned();
+                            }
+                        }
+                        Err(reason) => {
+                            if let Some(editor) = &mut self.text_editor {
+                                editor.busy = false;
+                                editor.error = reason;
+                            }
+                        }
+                    }
+                } else if settle_group_upload(self, key, &result) {
                     // The group batch took it.
                 } else if let Some(att) = self.attachments.iter_mut().find(|a| a.key == key) {
                     att.state = match result {
@@ -11078,6 +11411,8 @@ fn attachments_row(s: &State, t: Tokens) -> El {
         .gap(6.0)
         .pb(6.0);
     for (i, att) in s.attachments.iter().enumerate() {
+        let att_key = att.key;
+        let editable = att.text.is_some() && matches!(att.state, AttachState::Ready { .. });
         row_ = row_.child(
             row()
                 .key(format!("attachment-{i}"))
@@ -11104,9 +11439,21 @@ fn attachments_row(s: &State, t: Tokens) -> El {
                         // stays whole (202px chip budget
                         // at 13px, the sent-chip cap).
                         &match &att.state {
-                            AttachState::Ready { .. } => {
-                                attachment_name::fit_attachment_name(chip_title(att), 202.0, 13.0)
-                            }
+                            AttachState::Ready { .. } => match &att.text {
+                                // Paste-notice meta (v1
+                                // `PasteNotice`): lines and
+                                // bytes beside the title.
+                                Some(text) if att.name == "pasted-text.txt" => format!(
+                                    "{} \u{b7} {}",
+                                    chip_title(att),
+                                    pasted_text::paste_meta(text)
+                                ),
+                                _ => attachment_name::fit_attachment_name(
+                                    chip_title(att),
+                                    202.0,
+                                    13.0,
+                                ),
+                            },
                             AttachState::Uploading => format!(
                                 "{} · uploading",
                                 attachment_name::fit_attachment_name(chip_title(att), 202.0, 13.0)
@@ -11127,6 +11474,22 @@ fn attachments_row(s: &State, t: Tokens) -> El {
                     .shrink()
                     .truncate(),
                 )
+                .child(if editable {
+                    // Edit the pasted/draft text as a
+                    // copy (v1 `paste-edit`); the chip
+                    // and its position stay.
+                    el().key(format!("attachment-{i}-edit"))
+                        .role("button")
+                        .label(format!("Edit {}", att.name))
+                        .size(20.0, 20.0)
+                        .radius(6.0)
+                        .center()
+                        .hover(t.wash(0.07))
+                        .on_press(move |s: &mut State| open_text_editor(s, att_key))
+                        .child(icon(&DRAFT_PENCIL, 11.0).color(t.dim(0.6)))
+                } else {
+                    el().size(0.0, 0.0)
+                })
                 .child(
                     el().key(format!("attachment-{i}-remove"))
                         .role("button")
@@ -12838,7 +13201,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                 .child(icon(&DRAFT_PENCIL, 13.0).color(t.dim(0.62)))
                 .child(
                     label(
-                        "Editing queued follow-up: Enter saves it in place",
+                        "Editing queued follow-up \u{b7} Enter to save",
                         12.0,
                         400.0,
                         t.dim(0.62),
@@ -12858,7 +13221,8 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                             // Cancel keeps the words as an
                             // ordinary draft (v1), never
                             // discards them.
-                            s.features.queued_editing = None;
+                            let thread_id = current_thread_id(s);
+                            s.features.end_queued_edit(&thread_id);
                             s.rest.notice =
                                 Some("Edit cancelled, the text stays as a draft".to_owned());
                         })
@@ -14728,6 +15092,162 @@ fn goal_overlay(s: &State, t: Tokens) -> Option<El> {
     Some(
         col()
             .key("goal-overlay")
+            .w_full()
+            .h_full()
+            .center()
+            .items_center()
+            .fill(Color::BLACK.alpha(0.32))
+            .child(body)
+            .absolute(0.0, 0.0),
+    )
+}
+
+/// Pasted-text editor dialog (v1
+/// `AttachmentTextPreview` edit mode at `4dcaca7`):
+/// pencil + name header, mono editor, footer with
+/// lines/characters and Cancel/Save; dirty close
+/// asks Discard/Keep editing. Sent attachments
+/// stay read-only — this only opens from a draft
+/// chip, and Save uploads a new asset.
+fn text_editor_overlay(s: &State, t: Tokens) -> Option<El> {
+    let editor = s.text_editor.as_ref()?;
+    let dirty = editor.draft.text != editor.original;
+    let can_save = pasted_text::can_save(true, dirty, &editor.draft.text, editor.busy);
+    let mut body = col()
+        .key("attachment-text-preview")
+        .w(760.0)
+        .radius(12.0)
+        .fill(t.content)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.18))
+        .child(
+            row()
+                .items_center()
+                .gap(6.0)
+                .padding(10.0)
+                .pl(14.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], t.wash(0.08))
+                .child(icon(&DRAFT_PENCIL, 15.0).color(t.dim(0.62)))
+                .child(
+                    label(&editor.name, 14.0, 600.0, t.text)
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(
+                    el().key("attachment-text-close")
+                        .role("button")
+                        .label("Close".to_owned())
+                        .size(24.0, 24.0)
+                        .radius(6.0)
+                        .center()
+                        .hover(t.wash(0.07))
+                        .on_press(|s: &mut State| close_text_editor(s))
+                        .child(icon(&X, 12.0).color(t.dim(0.62))),
+                ),
+        )
+        .child(
+            auto_grow(
+                text_input(&editor.draft, font(13.0, 400.0).mono().lh(20.0))
+                    .key("attachment-text-editor")
+                    .label(editor.name.clone())
+                    .color(t.text)
+                    .on_edit(|s: &mut State| {
+                        // Typing clears the discard ask
+                        // and the last refusal (v1).
+                        let editor = s
+                            .text_editor
+                            .get_or_insert_with(|| TextAttachmentEditor {
+                                key: 0,
+                                name: String::new(),
+                                original: String::new(),
+                                draft: TextEdit::default(),
+                                busy: false,
+                                error: String::new(),
+                                discard: false,
+                            });
+                        editor.discard = false;
+                        editor.error.clear();
+                        &mut editor.draft
+                    }),
+                8,
+                24,
+            )
+            .padding(12.0),
+        );
+    if !editor.error.is_empty() {
+        body = body.child(
+            label(&editor.error, 12.0, 400.0, t.red)
+                .padding(10.0)
+                .wrap(),
+        );
+    }
+    let mut footer = row()
+        .items_center()
+        .gap(8.0)
+        .padding(10.0)
+        .pl(14.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.wash(0.08))
+        .child(
+            label(
+                &if editor.discard {
+                    "Discard your edits?".to_owned()
+                } else {
+                    pasted_text::editor_meta(&editor.draft.text)
+                },
+                12.0,
+                400.0,
+                t.dim(0.55),
+            )
+            .grow(1.0)
+            .shrink()
+            .truncate(),
+        );
+    if editor.discard {
+        footer = footer
+            .child(dialog_button(
+                "attachment-text-keep",
+                "Keep editing",
+                DialogButton::Secondary,
+                settings::On::Yes,
+                t,
+                |s: &mut State| {
+                    if let Some(editor) = &mut s.text_editor {
+                        editor.discard = false;
+                    }
+                },
+            ))
+            .child(dialog_button(
+                "attachment-text-discard",
+                "Discard",
+                DialogButton::Secondary,
+                settings::On::Yes,
+                t,
+                |s: &mut State| s.text_editor = None,
+            ));
+    } else {
+        footer = footer
+            .child(dialog_button(
+                "attachment-text-cancel",
+                "Cancel",
+                DialogButton::Secondary,
+                (!editor.busy).into(),
+                t,
+                |s: &mut State| s.text_editor = None,
+            ))
+            .child(dialog_button(
+                "attachment-text-save",
+                if editor.busy { "Saving…" } else { "Save" },
+                DialogButton::Primary,
+                can_save.into(),
+                t,
+                |s: &mut State| save_text_editor(s),
+            ));
+    }
+    body = body.child(footer);
+    Some(
+        col()
+            .key("attachment-text-overlay")
             .w_full()
             .h_full()
             .center()
@@ -21073,6 +21593,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(overlay) = goal_overlay(s, t) {
         root = root.child(overlay);
     }
+    if let Some(overlay) = text_editor_overlay(s, t) {
+        root = root.child(overlay);
+    }
     if let Some(overlay) = queue_merge_overlay(s, t) {
         root = root.child(overlay);
     }
@@ -21462,6 +21985,7 @@ fn load_draft_attachments(s: &mut State, key: &str) {
                     }
                 },
                 borrowed: a.borrowed,
+                text: None,
             }
         })
         .collect();
@@ -21485,7 +22009,8 @@ fn sync_stored_drafts(s: &mut State) {
         && s.attachments.is_empty()
         && current_quotes(s).is_empty()
     {
-        s.features.queued_editing = None;
+        let thread_id = current_thread_id(s);
+        s.features.end_queued_edit(&thread_id);
         s.rest.notice = Some("Queued edit cleared, the follow-up is unchanged".to_owned());
     }
     let free = if s.new_chat {
@@ -22864,6 +23389,32 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 .outbox
                 .push(features::Call::QueueList { thread_id: tid });
         }
+        // A remembered edit restored after a restart
+        // (or a remount) takes the hold again; the row
+        // stays held while the edit is open, wherever
+        // the person goes in the window. A failure
+        // keeps retrying behind the scenes and the
+        // queue-list validation still converts a gone
+        // or changed row to a draft (v1 effect).
+        if s.features.queue_edit_lock_supported {
+            let tid = current_thread_id(s);
+            if !tid.is_empty()
+                && let Some(edit) = s.features.queued_editing.clone()
+                && s.features.queued_hold_acquired_for.as_ref()
+                    != Some(&(tid.clone(), edit.id.clone()))
+            {
+                s.features.hold_queued_edit(
+                    &tid,
+                    &edit.id,
+                    Some(&edit.fingerprint),
+                    thread_cue::now_ms(),
+                );
+            }
+            s.features.tick_queued_holds(thread_cue::now_ms());
+            if !s.features.queued_holds.is_empty() {
+                tx.request_poll();
+            }
+        }
         // Rail rings read the same limits (v1 askLimits at
         // startup + on usage.limits.changed), so the fetch
         // is not gated on the Usage page being open.
@@ -23540,6 +24091,7 @@ fn seed_composer(s: &mut State, mode: Mode) {
                 size: 0,
             },
             borrowed: false,
+            text: None,
         },
         Attachment {
             key: 2,
@@ -23551,6 +24103,7 @@ fn seed_composer(s: &mut State, mode: Mode) {
                 size: 0,
             },
             borrowed: false,
+            text: None,
         },
     ];
     s.agent = 0;
@@ -26408,6 +26961,7 @@ mod tests {
             image: true,
             state: AttachState::Uploading,
             borrowed: false,
+            text: None,
         });
         assert!(!can_send(&s), "uploading chip blocks send");
         s.apply(daemon::Event::UploadSettled {
@@ -26456,6 +27010,7 @@ mod tests {
             image: true,
             state: AttachState::Uploading,
             borrowed: false,
+            text: None,
         });
         s.apply(daemon::Event::SendSettled(Ok(daemon::SendOutcome {
             thread_id: "t-new".to_owned(),
@@ -28818,6 +29373,7 @@ mod tests {
                 size: 7,
             },
             borrowed: false,
+            text: None,
         };
         let mut s = State {
             selected: 0,
@@ -29009,6 +29565,219 @@ mod tests {
         assert_eq!(s.draft.text, "keep me");
         assert!(s.features.queued_editing.is_none());
         assert!(s.features.queue_error.is_some());
+    }
+
+    #[test]
+    fn queued_edit_waits_for_the_daemon_hold_and_releases_on_save() {
+        // v1 ff7cd7a/8897ed6: with `queue.edit_lock.v1`
+        // the edit opens only once the hold confirms; a
+        // failed hold opens nothing, names the refusal,
+        // and re-reads the tray; saving releases.
+        let message = r#"{"parts":[{"type":"text","text":"later"}]}"#;
+        let mut s = State {
+            open_thread: "thread-1".to_owned(),
+            ..State::default()
+        };
+        s.features.queue_edit_lock_supported = true;
+        edit_queued(&mut s, "q1", message);
+        assert!(s.features.queued_editing.is_none(), "not open unheld");
+        assert_eq!(s.draft.text, "");
+        let lock = s
+            .features
+            .outbox
+            .iter()
+            .find_map(|call| match call {
+                features::Call::QueueEditLock {
+                    thread_id,
+                    id,
+                    session_id,
+                } => Some((thread_id.clone(), id.clone(), session_id.clone())),
+                _ => None,
+            })
+            .expect("queue.edit_lock queued");
+        assert_eq!(lock.0, "thread-1");
+        assert_eq!(lock.1, "q1");
+        // A second Edit press while the hold lands is a
+        // no-op, not a second lock.
+        edit_queued(&mut s, "q1", message);
+        assert_eq!(
+            s.features
+                .outbox
+                .iter()
+                .filter(|call| matches!(call, features::Call::QueueEditLock { .. }))
+                .count(),
+            1
+        );
+        s.apply(daemon::Event::Feature {
+            call: Box::new(features::Call::QueueEditLock {
+                thread_id: lock.0.clone(),
+                id: lock.1.clone(),
+                session_id: lock.2.clone(),
+            }),
+            result: Ok(serde_json::json!({ "queue_version": "v7" })),
+        });
+        assert!(s.features.queued_editing.is_some(), "held edit opens");
+        assert_eq!(s.draft.text, "later");
+        assert!(s.features.queued_holds.has("thread-1", "q1"));
+        // Saving in place releases the confirmed receipt.
+        s.draft = TextEdit::new("edited");
+        send(&mut s);
+        assert!(s.features.queued_editing.is_none());
+        assert!(!s.features.queued_holds.has("thread-1", "q1"));
+        assert!(
+            s.features.outbox.iter().any(|call| matches!(
+                call,
+                features::Call::QueueEditUnlock { receipt }
+                    if receipt.queue_version == "v7" && receipt.session_id == lock.2
+            )),
+            "unlock carries the confirmed receipt"
+        );
+        // A hold that cannot land: no edit, refusal
+        // named, tray re-reads, retry cancelled.
+        let mut s = State {
+            open_thread: "thread-1".to_owned(),
+            ..State::default()
+        };
+        s.features.queue_edit_lock_supported = true;
+        s.features.queue_requested = true;
+        edit_queued(&mut s, "q9", message);
+        let lock = s
+            .features
+            .outbox
+            .iter()
+            .find_map(|call| match call {
+                features::Call::QueueEditLock {
+                    thread_id,
+                    id,
+                    session_id,
+                } => Some((thread_id.clone(), id.clone(), session_id.clone())),
+                _ => None,
+            })
+            .expect("lock queued");
+        s.apply(daemon::Event::Feature {
+            call: Box::new(features::Call::QueueEditLock {
+                thread_id: lock.0,
+                id: lock.1,
+                session_id: lock.2,
+            }),
+            result: Err("already sending".to_owned()),
+        });
+        assert!(s.features.queued_editing.is_none());
+        assert!(s.features.queued_edit_pending.is_none());
+        assert!(!s.features.queued_holds.has("thread-1", "q9"));
+        assert!(
+            s.features
+                .queue_error
+                .as_deref()
+                .is_some_and(|line| line.contains("already sending")),
+            "refusal named"
+        );
+        assert!(!s.features.queue_requested, "tray re-reads");
+    }
+
+    #[test]
+    fn pasted_text_edit_saves_a_new_asset_and_cancel_keeps_the_save() {
+        // v1 feac857: edit a draft text chip as a copy;
+        // Save uploads a new asset and swaps the chip
+        // in place, cancelling leaves the last save.
+        let mut s = State {
+            open_thread: "thread-1".to_owned(),
+            ..State::default()
+        };
+        s.attachments.push(Attachment {
+            key: 7,
+            name: "pasted-text.txt".to_owned(),
+            image: false,
+            state: AttachState::Ready {
+                asset_id: "a-old".to_owned(),
+                media_type: "text/plain".to_owned(),
+                size: 5,
+            },
+            borrowed: true,
+            text: Some("hello".to_owned()),
+        });
+        open_text_editor(&mut s, 7);
+        assert!(s.text_editor.is_some());
+        if let Some(editor) = &mut s.text_editor {
+            editor.draft = TextEdit::new("hello, edited");
+        }
+        // Dirty close asks; Keep editing stays.
+        close_text_editor(&mut s);
+        assert!(s.text_editor.as_ref().is_some_and(|e| e.discard));
+        if let Some(editor) = &mut s.text_editor {
+            editor.discard = false;
+        }
+        // No client: Save names it and stays open.
+        save_text_editor(&mut s);
+        assert!(
+            s.text_editor
+                .as_ref()
+                .is_some_and(|e| !e.busy && e.error.contains("Not connected"))
+        );
+        // With a client the save uploads under the chip
+        // key; the settle swaps asset + text in place
+        // and clears borrowed.
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        save_text_editor(&mut s);
+        assert!(s.text_editor.as_ref().is_some_and(|e| e.busy));
+        let sent = commands_rx.try_recv().expect("upload queued");
+        assert!(matches!(sent, daemon::Command::Upload(_)));
+        s.apply(daemon::Event::UploadSettled {
+            key: 7,
+            result: Ok(daemon::AssetRow {
+                id: "a-new".to_owned(),
+                name: "pasted-text.txt".to_owned(),
+                media_type: "text/plain".to_owned(),
+                size: 13,
+            }),
+        });
+        assert!(s.text_editor.is_none(), "saving closes the editor");
+        assert_eq!(s.attachments.len(), 1, "chip kept in place");
+        assert!(!s.attachments[0].borrowed);
+        assert_eq!(s.attachments[0].text.as_deref(), Some("hello, edited"));
+        assert!(matches!(
+            &s.attachments[0].state,
+            AttachState::Ready { asset_id, .. } if asset_id == "a-new"
+        ));
+        // Reopen shows the saved text; Cancel (close
+        // without saving) keeps it.
+        open_text_editor(&mut s, 7);
+        assert_eq!(
+            s.text_editor.as_ref().map(|e| e.draft.text.as_str()),
+            Some("hello, edited")
+        );
+        if let Some(editor) = &mut s.text_editor {
+            editor.draft = TextEdit::new("discard this");
+        }
+        s.text_editor = None;
+        assert_eq!(s.attachments[0].text.as_deref(), Some("hello, edited"));
+        // Duplicate text refuses by name.
+        s.attachments.push(Attachment {
+            key: 8,
+            name: "notes.txt".to_owned(),
+            image: false,
+            state: AttachState::Ready {
+                asset_id: "a2".to_owned(),
+                media_type: "text/plain".to_owned(),
+                size: 5,
+            },
+            borrowed: false,
+            text: Some("other".to_owned()),
+        });
+        open_text_editor(&mut s, 8);
+        if let Some(editor) = &mut s.text_editor {
+            editor.draft = TextEdit::new("hello, edited");
+        }
+        save_text_editor(&mut s);
+        assert_eq!(
+            s.text_editor.as_ref().map(|e| e.error.as_str()),
+            Some("This text is already attached.")
+        );
     }
 
     #[test]
@@ -29376,6 +30145,7 @@ mod tests {
                 size: 3,
             },
             borrowed,
+            text: None,
         };
         s.attachments = vec![chip(1, "theirs.png", true), chip(2, "mine.png", false)];
         assert!(stash_current(&mut s));

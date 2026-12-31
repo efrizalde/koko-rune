@@ -4478,6 +4478,27 @@ pub struct QueuedItem {
     pub blocked_reason: Option<String>,
 }
 
+/// A fresh queued edit waiting on its daemon hold
+/// (v1 `editQueuedItem`'s awaited `holdQueuedEdit`):
+/// the edit opens only once the hold confirms, so
+/// the row cannot dispatch half-edited. The draft
+/// snapshot is v1's draft token: words typed while
+/// the hold lands are a newer draft, and stashing
+/// the stale copy would lose them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingQueuedEdit {
+    /// Owning thread.
+    pub thread_id: String,
+    /// Queued message id.
+    pub id: String,
+    /// `UserMessage` JSON to load once held.
+    pub message: String,
+    /// Draft text when Edit was pressed.
+    pub draft_text: String,
+    /// Attachment chip keys when Edit was pressed.
+    pub draft_keys: Vec<u64>,
+}
+
 /// Whole-queue pause (v1 `QueueHold`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueHold {
@@ -5517,6 +5538,23 @@ pub enum Call {
         /// Replacement `UserMessage` JSON.
         message: String,
     },
+    /// `queue.edit_lock {thread_id, id, session_id}`:
+    /// hold one queued follow-up against dispatch
+    /// while it is edited (v1 `queuedEditHold.ts`).
+    QueueEditLock {
+        /// Owning thread.
+        thread_id: String,
+        /// Queued message id.
+        id: String,
+        /// Hold session id.
+        session_id: String,
+    },
+    /// `queue.edit_unlock` with the confirmed
+    /// receipt; resent unlock-only until it lands.
+    QueueEditUnlock {
+        /// Confirmed hold receipt.
+        receipt: crate::queued_edit_hold::Receipt,
+    },
     /// Steer one queued follow-up now: `queue.remove`
     /// then `threads.steer`, sequenced by the client
     /// (v1 `steerQueued`).
@@ -5972,6 +6010,23 @@ impl Call {
                     "thread_id": thread_id,
                     "message": serde_json::from_str::<Value>(message)
                         .unwrap_or_else(|_| json!({ "parts": [] })),
+                }),
+            ),
+            Self::QueueEditLock {
+                thread_id,
+                id,
+                session_id,
+            } => (
+                "queue.edit_lock",
+                json!({ "thread_id": thread_id, "id": id, "session_id": session_id }),
+            ),
+            Self::QueueEditUnlock { receipt } => (
+                "queue.edit_unlock",
+                json!({
+                    "thread_id": receipt.thread_id,
+                    "id": receipt.id,
+                    "session_id": receipt.session_id,
+                    "queue_version": receipt.queue_version,
                 }),
             ),
             Self::QueueSteer { thread_id, id, .. } => {
@@ -6442,6 +6497,26 @@ pub struct Features {
     /// composer, with its parts fingerprint (v1
     /// `queuedEdit.ts`); persisted with the draft.
     pub queued_editing: Option<crate::drafts::QueuedEditRef>,
+    /// Daemon edit holds behind open queued edits
+    /// (v1 `queuedEditHolds`); outlives the composer,
+    /// so switching threads never lets a row dispatch
+    /// half-edited. Only the edit ending releases.
+    pub queued_holds: crate::queued_edit_hold::QueuedEditHolds,
+    /// Daemon carries `queue.edit_lock.v1`; without
+    /// it a queued edit opens unlocked, as before.
+    pub queue_edit_lock_supported: bool,
+    /// Fresh edit waiting on its hold to confirm.
+    pub queued_edit_pending: Option<PendingQueuedEdit>,
+    /// Confirmed fresh edit for main to open (the
+    /// draft/thread checks live with the composer).
+    pub queued_edit_settled: Option<PendingQueuedEdit>,
+    /// Hold session sequence (session ids are opaque).
+    pub queued_hold_seq: u64,
+    /// (thread, row) the restored-edit acquire last
+    /// ran for: v1's effect re-runs on thread/edit
+    /// change only, so a hold released by a row
+    /// change is not silently re-taken by poll.
+    pub queued_hold_acquired_for: Option<(String, String)>,
     /// Daemon carries `queue.pause.v1`.
     pub queue_pause_supported: bool,
     /// Daemon carries `pals.queue.join.v1`: Pal queued
@@ -6602,6 +6677,12 @@ impl Default for Features {
             queue_focus: None,
             queue_merge_confirm: None,
             queued_editing: None,
+            queued_holds: crate::queued_edit_hold::QueuedEditHolds::default(),
+            queue_edit_lock_supported: false,
+            queued_edit_pending: None,
+            queued_edit_settled: None,
+            queued_hold_seq: 0,
+            queued_hold_acquired_for: None,
             queue_pause_supported: false,
             pal_queue_join_supported: false,
             follow: crate::pull_follow::Follow::default(),
@@ -6638,6 +6719,110 @@ impl Default for Features {
 }
 
 impl Features {
+    /// Queue hold-machine actions as daemon calls.
+    fn queue_hold_actions(&mut self, actions: Vec<crate::queued_edit_hold::Action>) {
+        for action in actions {
+            self.outbox.push(match action {
+                crate::queued_edit_hold::Action::Lock {
+                    thread_id,
+                    id,
+                    session_id,
+                } => Call::QueueEditLock {
+                    thread_id,
+                    id,
+                    session_id,
+                },
+                crate::queued_edit_hold::Action::Unlock(receipt) => {
+                    Call::QueueEditUnlock { receipt }
+                }
+            });
+        }
+    }
+
+    /// Take (or renew) the daemon hold for a queued
+    /// edit (v1 `holdQueuedEdit`). False when an
+    /// older daemon has no hold and the edit opens
+    /// unlocked, as before.
+    pub fn hold_queued_edit(
+        &mut self,
+        thread_id: &str,
+        id: &str,
+        fingerprint: Option<&str>,
+        now_ms: u64,
+    ) -> bool {
+        if !self.queue_edit_lock_supported {
+            return false;
+        }
+        self.queued_hold_acquired_for = Some((thread_id.to_owned(), id.to_owned()));
+        self.queued_hold_seq += 1;
+        let session_id = format!(
+            "{:x}-{:x}-{:x}",
+            now_ms,
+            std::process::id(),
+            self.queued_hold_seq
+        );
+        let actions = self
+            .queued_holds
+            .acquire(thread_id, id, fingerprint, session_id, now_ms);
+        self.queue_hold_actions(actions);
+        true
+    }
+
+    /// End the hold for one queued edit (save,
+    /// cancel, or the row leaving or changing).
+    pub fn release_queued_hold(&mut self, thread_id: &str, id: &str) {
+        let actions = self.queued_holds.release(thread_id, id);
+        self.queue_hold_actions(actions);
+    }
+
+    /// Set the open queued edit on its own thread:
+    /// ending the previous edit, however it ends,
+    /// releases its hold (v1 `setEditingQueued`).
+    /// Thread switches restore the arriving thread's
+    /// edit by direct assignment instead, so the
+    /// leaving thread's hold survives the switch.
+    pub fn set_queued_editing(
+        &mut self,
+        thread_id: &str,
+        next: Option<crate::drafts::QueuedEditRef>,
+    ) {
+        if let Some(previous) = &self.queued_editing
+            && next.as_ref().is_none_or(|next| next.id != previous.id)
+        {
+            let previous_id = previous.id.clone();
+            self.release_queued_hold(thread_id, &previous_id);
+        }
+        self.queued_editing = next;
+    }
+
+    /// End the open queued edit on its thread,
+    /// releasing its hold.
+    pub fn end_queued_edit(&mut self, thread_id: &str) {
+        self.set_queued_editing(thread_id, None);
+    }
+
+    /// A queued row changed elsewhere: its hold ends
+    /// when the parts no longer match the edit.
+    pub fn note_queued_row_changed(&mut self, thread_id: &str, id: &str, fingerprint: &str) {
+        let actions = self
+            .queued_holds
+            .note_row_changed(thread_id, id, fingerprint);
+        self.queue_hold_actions(actions);
+    }
+
+    /// Archiving a thread releases only its holds.
+    pub fn release_queued_thread_holds(&mut self, thread_id: &str) {
+        let actions = self.queued_holds.release_thread(thread_id);
+        self.queue_hold_actions(actions);
+    }
+
+    /// Renew/retry beat for open holds and pending
+    /// unlocks (v1's timers, driven by poll).
+    pub fn tick_queued_holds(&mut self, now_ms: u64) {
+        let actions = self.queued_holds.tick(now_ms);
+        self.queue_hold_actions(actions);
+    }
+
     /// Cards for one thread, oldest first.
     pub fn asides_of(&self, thread_id: &str) -> Vec<&Aside> {
         self.asides
@@ -9176,7 +9361,8 @@ impl Features {
                             Some(_) => None,
                         };
                         if let Some(words) = state {
-                            self.queued_editing = None;
+                            let thread_id = thread_id.clone();
+                            self.end_queued_edit(&thread_id);
                             return Some(crate::notify::Announce::plain(words.to_owned()));
                         }
                     }
@@ -9186,6 +9372,78 @@ impl Features {
             (Call::QueueList { .. }, Err(_)) => {
                 // Older daemons have no queue (v1 loadQueue
                 // catch): rows stay as painted, no error line.
+                None
+            }
+            (
+                Call::QueueEditLock {
+                    thread_id,
+                    id,
+                    session_id,
+                },
+                result,
+            ) => {
+                let now_ms = crate::thread_cue::now_ms();
+                let fresh = self.queued_edit_pending.as_ref().is_some_and(|pending| {
+                    pending.thread_id == *thread_id && pending.id == *id
+                });
+                match result {
+                    Ok(value) => {
+                        let queue_version = value
+                            .get("queue_version")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let actions = self.queued_holds.lock_settled(
+                            thread_id,
+                            id,
+                            session_id,
+                            Ok(queue_version),
+                            now_ms,
+                        );
+                        self.queue_hold_actions(actions);
+                        if fresh {
+                            // The hold confirms first; main
+                            // opens the edit (or releases
+                            // it if the composer moved on).
+                            self.queued_edit_settled = self.queued_edit_pending.take();
+                        }
+                    }
+                    Err(reason) => {
+                        let actions = self.queued_holds.lock_settled(
+                            thread_id,
+                            id,
+                            session_id,
+                            Err(reason.clone()),
+                            now_ms,
+                        );
+                        self.queue_hold_actions(actions);
+                        if fresh {
+                            // The row is already sending,
+                            // removed, or unreachable: no
+                            // edit opens unheld, the retry
+                            // is cancelled, and the tray
+                            // re-reads so it shows the row
+                            // as it stands (v1).
+                            self.queued_edit_pending = None;
+                            let (thread_id, id) = (thread_id.clone(), id.clone());
+                            self.release_queued_hold(&thread_id, &id);
+                            self.queue_error = Some(format!(
+                                "Couldn't hold that follow-up for editing. {reason}"
+                            ));
+                            self.queue_requested = false;
+                        }
+                        // A restored edit keeps wanting
+                        // the hold; the retry takes it.
+                    }
+                }
+                None
+            }
+            (Call::QueueEditUnlock { receipt }, result) => {
+                let now_ms = crate::thread_cue::now_ms();
+                let actions =
+                    self.queued_holds
+                        .unlock_settled(receipt, result.is_ok(), now_ms);
+                self.queue_hold_actions(actions);
                 None
             }
             (Call::QueueMerge { .. }, Ok(_)) => {

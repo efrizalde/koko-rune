@@ -954,6 +954,17 @@ pub enum Event {
     QueueChanged {
         /// Thread whose queue may have changed.
         thread_id: String,
+        /// Event kind, for the queued-edit hold
+        /// release rules (v1 `onThreadEvent`).
+        kind: String,
+        /// Row the event names: removed / merged /
+        /// dispatched / updated message id, if any.
+        message_id: String,
+        /// Fingerprint of an updated row's parts,
+        /// read from its message (the queue-updated
+        /// event carries a queued message, so its
+        /// parts live one level down).
+        fingerprint: Option<String>,
     },
     /// An agent-toast-relevant thread event (turn settled/
     /// failed, approval/question, resumed, reply, resolved;
@@ -3185,10 +3196,38 @@ impl Client<'_> {
                         | "turn_failed"
                         | "turn_started"
                         | "turn_resumed"
+                        | "thread_archived"
                 ) && let Some(thread_id) = event.get("thread_id").and_then(Value::as_str)
                 {
+                    // Hold-release identity (v1 store
+                    // `onThreadEvent`): removed and
+                    // dispatched rows name `message_id`,
+                    // a merge names `merged_id`, an
+                    // update carries the queued message
+                    // whose own `message.parts` are the
+                    // changed row parts.
+                    let message_id = match kind.as_str() {
+                        "message_queue_merged" => str_field(event, "merged_id"),
+                        "message_queue_updated" => event
+                            .get("message")
+                            .map(|message| str_field(message, "id"))
+                            .unwrap_or_default(),
+                        _ => str_field(event, "message_id"),
+                    }
+                    .to_owned();
+                    let fingerprint = (kind == "message_queue_updated").then(|| {
+                        let message = event
+                            .get("message")
+                            .and_then(|message| message.get("message"))
+                            .map(Value::to_string)
+                            .unwrap_or_default();
+                        crate::drafts::fingerprint_message(&message)
+                    });
                     self.post(Event::QueueChanged {
                         thread_id: thread_id.to_owned(),
+                        kind: kind.clone(),
+                        message_id,
+                        fingerprint,
                     })?;
                 }
                 if crate::agent_toasts::parse(event, "The agent").is_some() {
