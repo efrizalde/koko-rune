@@ -8591,7 +8591,7 @@ const CUSTOM_WRITING_STYLE_MAX: usize = 2000;
 /// `true`/`false`/absent as the select value.
 #[allow(
     dead_code,
-    reason = "v1 model port; its row is owed, see docs/projects-r67.md"
+    reason = "v1 model port; its row is owed, see docs/settings-projects-r67.md"
 )]
 fn worktree_default_choice(value: Option<bool>) -> &'static str {
     match value {
@@ -8605,7 +8605,7 @@ fn worktree_default_choice(value: Option<bool>) -> &'static str {
 /// wire override (`inherit` clears it with null).
 #[allow(
     dead_code,
-    reason = "v1 model port; its row is owed, see docs/projects-r67.md"
+    reason = "v1 model port; its row is owed, see docs/settings-projects-r67.md"
 )]
 fn worktree_default_value(choice: &str) -> Option<bool> {
     match choice {
@@ -8619,7 +8619,7 @@ fn worktree_default_value(choice: &str) -> Option<bool> {
 /// uppercased; the error copy is v1's.
 #[allow(
     dead_code,
-    reason = "v1 model port; its row is owed, see docs/projects-r67.md"
+    reason = "v1 model port; its row is owed, see docs/settings-projects-r67.md"
 )]
 fn validate_task_prefix(input: &str) -> Result<String, &'static str> {
     let normalized = input.trim().to_uppercase();
@@ -8634,7 +8634,7 @@ fn validate_task_prefix(input: &str) -> Result<String, &'static str> {
 /// worktree with no thread.
 #[allow(
     dead_code,
-    reason = "v1 model port; its row is owed, see docs/projects-r67.md"
+    reason = "v1 model port; its row is owed, see docs/settings-projects-r67.md"
 )]
 fn folder_name(path: &str) -> &str {
     path.split(['\\', '/'])
@@ -8732,7 +8732,7 @@ fn project_summary_badges(
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(
     dead_code,
-    reason = "v1 model port; roots rows owed, see docs/projects-r67.md"
+    reason = "v1 model port; roots rows owed, see docs/settings-projects-r67.md"
 )]
 pub struct ProjectRootRow {
     pub id: String,
@@ -8747,7 +8747,7 @@ pub struct ProjectRootRow {
 /// access, `remove` drops one root.
 #[allow(
     dead_code,
-    reason = "v1 model port; its row is owed, see docs/projects-r67.md"
+    reason = "v1 model port; its row is owed, see docs/settings-projects-r67.md"
 )]
 fn roots_apply_params(
     project_id: &str,
@@ -8783,7 +8783,7 @@ fn roots_apply_params(
 /// build-output folder stayed, after "Kept <folder>: ".
 #[allow(
     dead_code,
-    reason = "v1 model port; its row is owed, see docs/projects-r67.md"
+    reason = "v1 model port; its row is owed, see docs/settings-projects-r67.md"
 )]
 fn skip_why(reason: &str, detail: Option<&str>) -> String {
     match reason {
@@ -16051,7 +16051,7 @@ fn project_badge(badge: &ProjectBadge, t: Tokens) -> El {
 /// task prefix, worktree override/seed, brief,
 /// coordinator, OMP profile) and the
 /// `cleanup.worktrees` list stay owed — see
-/// docs/projects-r67.md. Nothing paints invented data.
+/// docs/settings-projects-r67.md. Nothing paints invented data.
 fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
     if s.settings.projects_page == 1 {
         return global_defaults_pane(s, t);
@@ -16633,27 +16633,23 @@ fn project_accordion(
                 .position(|(id, _)| *id == current)
                 .unwrap_or(0);
             let pid = project.id.clone();
+            let trigger = format!("project-space-{key}");
             segments.push(setting_row(
                 "Space",
                 "Organizes this project in the sidebar.",
-                select(
-                    &format!("project-space-{key}"),
-                    current_name,
-                    t,
-                    move |s: &mut State| {
-                        s.settings.select_anchor = card_at;
-                        s.settings.toggle_dynamic_select_menu_sized(
-                            SelectMenu::ProjectSpace,
-                            options.clone(),
-                            selected,
-                            pid.clone(),
-                            -820.0,
-                            190.0,
-                            0.0,
-                            &format!("project-space-{key}"),
-                        );
-                    },
-                )
+                select(&trigger, current_name, t, move |s: &mut State| {
+                    s.settings.select_anchor = card_at;
+                    s.settings.toggle_dynamic_select_menu_sized(
+                        SelectMenu::ProjectSpace,
+                        options.clone(),
+                        selected,
+                        pid.clone(),
+                        -820.0,
+                        190.0,
+                        0.0,
+                        &trigger,
+                    );
+                })
                 .w(190.0),
                 t,
             ));
@@ -16752,7 +16748,7 @@ fn project_settle_rows(s: &State, project: &crate::Project, card_at: usize, t: T
         rows.push(setting_row(
             "Auto-settle inactive threads",
             "Threads in this project with no new turn settle into the Settled group. Pinned, working, waiting and unread threads stay active.",
-            select(&trigger, label_text, t, move |s: &mut State| {
+            select(&trigger.clone(), label_text, t, move |s: &mut State| {
                 let options = std::iter::once((
                     "inherit".to_owned(),
                     "Use the global default".to_owned(),
@@ -16798,7 +16794,7 @@ fn project_settle_rows(s: &State, project: &crate::Project, card_at: usize, t: T
         rows.push(setting_row(
             "Settle threads",
             "A thread settles when you archive it, or after it sits idle this long. Finishing a turn never settles it.",
-            select(&trigger, label_text, t, move |s: &mut State| {
+            select(&trigger.clone(), label_text, t, move |s: &mut State| {
                 let options = SETTLE_AFTER_CHOICES
                     .iter()
                     .map(|(value, label)| ((*value).to_owned(), (*label).to_owned()))
