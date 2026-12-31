@@ -6615,6 +6615,35 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         {
             continue;
         }
+        // v1 page gating (`Palette.tsx` 4dcaca7): Notes
+        // and Tasks have no dock; Split right / Mark
+        // unread / Next attention need home (Split and
+        // Mark also a selected thread, Mark also
+        // `canMarkUnread`: no parent/subagent/archived/
+        // awaiting-approval/failed); Copy surface needs
+        // home or pulls. Notes/pulls have no page here
+        // (dock tab / no surface), so Tasks is the only
+        // dock-less page and home the only copy page.
+        let home = s.rest.page == Page::Home;
+        let gated = match action {
+            PaletteAction::ToggleDock => s.rest.page == Page::Tasks,
+            PaletteAction::SplitRight => !home || s.new_chat,
+            PaletteAction::MarkUnread => {
+                !home
+                    || s.new_chat
+                    || s.thread_at(s.selected).is_none_or(|th| {
+                        th.archived
+                            || th.subagent
+                            || th.parent_thread_id.is_some()
+                            || matches!(th.status, Status::Pending | Status::Failed)
+                    })
+            }
+            PaletteAction::NextAttention | PaletteAction::CopySurface => !home,
+            _ => false,
+        };
+        if gated {
+            continue;
+        }
         // v1 `secret-add` paints only with a workspace
         // (selected thread, or a draft project).
         if matches!(action, PaletteAction::AddSecret) && secret_workspace(s).is_none() {
@@ -25017,6 +25046,54 @@ mod tests {
         run_palette(&mut state, PaletteAction::NewSpace);
         assert_eq!(state.rest.dialog, Some(Dialog::NewSpace));
         assert!(state.rest.intents.is_empty());
+    }
+
+    #[test]
+    fn palette_page_gating_matches_v1() {
+        // v1 `Palette.tsx` 4dcaca7: dock off Tasks, Split/
+        // Mark/Next/Copy home-only, Mark also canMarkUnread.
+        let mut s = State::default();
+        let has = |s: &State, label: &str| palette_items(s).iter().any(|i| i.label == label);
+        for label in [
+            "Toggle right sidebar",
+            "Split right",
+            "Mark thread unread",
+            "Next thread needing attention",
+            "Copy link or path of this surface",
+        ] {
+            assert!(has(&s, label), "{label} on home");
+        }
+        s.rest.page = Page::Tasks;
+        for label in [
+            "Toggle right sidebar",
+            "Split right",
+            "Mark thread unread",
+            "Next thread needing attention",
+            "Copy link or path of this surface",
+        ] {
+            assert!(!has(&s, label), "{label} hidden on Tasks");
+        }
+        // Usage keeps the dock (v1 hides it only on
+        // notes/tasks); the home-only rows stay hidden.
+        s.rest.page = Page::Usage;
+        assert!(has(&s, "Toggle right sidebar"));
+        assert!(!has(&s, "Copy link or path of this surface"));
+        s.rest.page = Page::Home;
+        // No selected thread (new chat): Split/Mark hide,
+        // Next/Copy stay.
+        s.new_chat = true;
+        assert!(!has(&s, "Split right"));
+        assert!(!has(&s, "Mark thread unread"));
+        assert!(has(&s, "Next thread needing attention"));
+        s.new_chat = false;
+        // canMarkUnread refusals hide Mark unread.
+        for status in [Status::Pending, Status::Failed] {
+            s.thread_at_mut(s.selected).unwrap().status = status;
+            assert!(!has(&s, "Mark thread unread"));
+        }
+        s.thread_at_mut(s.selected).unwrap().status = Status::Idle;
+        s.thread_at_mut(s.selected).unwrap().archived = true;
+        assert!(!has(&s, "Mark thread unread"));
     }
 
     #[test]
