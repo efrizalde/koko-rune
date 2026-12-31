@@ -25671,12 +25671,18 @@ fn request_well_expandable(st: &Settings, front: &Request) -> bool {
 /// (Return in the composer never approves), Esc cancels
 /// the turn, cmd/ctrl-E toggles a clamped well. Prompt
 /// cards (password/browser consent) keep their own
-/// field and buttons; a typed-answer card keeps its
-/// digits and arrows for the field.
+/// field and buttons. A custom-answer question card
+/// (v1 Question.tsx `QuestionCard.onKey`) routes the
+/// same keys once arrows engage it — its arrows clamp
+/// at both ends instead of wrapping, and typing a
+/// non-digit disengages so the answer field takes the
+/// keys back; before engagement digits and Return stay
+/// with the field/composer, never an answer. Form
+/// cards (ui_input/ui_editor/secret) keep their field.
 pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
     use rune::Key;
     // Front-card facts, owned so answering can mutate.
-    let (id, count, custom, expandable, expanded, highlight, engaged, note_open) = {
+    let (id, count, custom, question, expandable, expanded, highlight, engaged, note_open) = {
         let st = &s.settings;
         if !st.requests_open
             || st.open
@@ -25703,6 +25709,7 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
             front.id.clone(),
             front.options.len(),
             front.custom,
+            front.custom && front.tool == "AskUserQuestion",
             request_well_expandable(st, front),
             st.request_well_expanded_for == front.id && !front.id.is_empty(),
             request_highlight(st, front),
@@ -25738,15 +25745,33 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
     }
     // Digits/arrows/Return only from the empty composer
     // (v1 `someoneIsTyping`): typed text is never an
-    // answer, and a custom-answer field keeps its keys.
-    if !s.draft.text.is_empty() || custom || count == 0 {
+    // answer. A form card's field keeps its keys; a
+    // custom-answer question routes them once engaged
+    // (below), so its painted 1-N/Enter hint is live.
+    if !s.draft.text.is_empty() || (custom && !question) || count == 0 {
+        return false;
+    }
+    // Typing on an engaged question hands the keys back
+    // to its answer field (v1: typing on the free row
+    // starts the answer there; digits still choose).
+    if question
+        && engaged
+        && matches!(&ev.key, Key::Text(text) if !text.bytes().all(|b| b.is_ascii_digit()))
+    {
+        s.settings.request_keys_for = String::new();
         return false;
     }
     match &ev.key {
         Key::Up | Key::Down => {
-            // v1 stepHighlight wraps at both ends.
+            // Row cards wrap (v1 stepHighlight); a
+            // question's cursor clamps (v1 QuestionCard
+            // `Math.min(total - 1, Math.max(0, cursor ± 1))`).
             let dir: isize = if ev.key == Key::Down { 1 } else { -1 };
-            let next = (highlight as isize + dir).rem_euclid(count as isize) as usize;
+            let next = if question {
+                (highlight as isize + dir).clamp(0, count as isize - 1) as usize
+            } else {
+                (highlight as isize + dir).rem_euclid(count as isize) as usize
+            };
             s.settings.request_highlight = next;
             s.settings.request_highlight_for = id.clone();
             s.settings.request_keys_for = id;
@@ -25760,6 +25785,12 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
             true
         }
         Key::Text(text) => {
+            // A question's digits choose only once arrows
+            // engaged it; before that a digit is typed
+            // answer text (v1 field editing), not a pick.
+            if question && !engaged {
+                return false;
+            }
             let mut chars = text.chars();
             let (Some(digit), None) = (chars.next(), chars.next()) else {
                 return false;
@@ -29997,6 +30028,77 @@ mod tests {
         );
         assert!(request_key(&mut s, &expand));
         assert!(s.settings.request_well_expanded_for.is_empty());
+    }
+
+    #[test]
+    fn question_keys_match_v1_custom_routing() {
+        use rune::{Key, KeyEvent, Mods};
+        let key = |key: Key| KeyEvent {
+            key,
+            mods: Mods::NONE,
+        };
+        let question = || {
+            request_from_approval(
+                &serde_json::json!({
+                    "id": "q1", "tool_name": "AskUserQuestion", "thread_id": "t1",
+                    "input": {"questions": [{"question": "Which?",
+                        "options": [{"label": "A"}, {"label": "B"}]}]},
+                }),
+                "/seed",
+            )
+        };
+        let mut s = State::default();
+        s.settings.requests = vec![question()];
+        s.settings.requests_open = true;
+        assert!(s.settings.requests[0].custom);
+        // Unengaged: digits and Return are typed-answer
+        // text, never a pick (v1 field editing).
+        assert!(!request_key(&mut s, &key(Key::Text("2".to_owned()))));
+        assert!(!request_key(&mut s, &key(Key::Enter)));
+        assert!(s.settings.answered.is_empty());
+        // Arrows engage and clamp at both ends (v1
+        // QuestionCard cursor), unlike row-card wrap:
+        // options are A, B, Decline as painted.
+        assert!(request_key(&mut s, &key(Key::Up)));
+        assert_eq!(s.settings.request_highlight, 0, "clamped, no wrap");
+        assert!(request_key(&mut s, &key(Key::Down)));
+        assert!(request_key(&mut s, &key(Key::Down)));
+        assert!(request_key(&mut s, &key(Key::Down)));
+        assert_eq!(s.settings.request_highlight, 2, "clamped at Decline");
+        // Typing a letter disengages: the field takes
+        // the keys back, digits type again.
+        assert!(!request_key(&mut s, &key(Key::Text("x".to_owned()))));
+        assert!(!request_key(&mut s, &key(Key::Text("1".to_owned()))));
+        assert!(s.settings.answered.is_empty());
+        // Engaged Return answers the highlighted row
+        // (v1 Enter runs the primary); engaged digit
+        // chooses its row at once, as a click does.
+        assert!(request_key(&mut s, &key(Key::Down)));
+        assert!(request_key(&mut s, &key(Key::Enter)));
+        assert_eq!(s.settings.answered, vec!["allow_once".to_owned()]);
+        s.settings.requests = vec![question()];
+        s.settings.requests_open = true;
+        assert!(request_key(&mut s, &key(Key::Down)));
+        assert!(request_key(&mut s, &key(Key::Text("3".to_owned()))));
+        assert_eq!(
+            s.settings.answered,
+            vec!["allow_once".to_owned(), "decline".to_owned()],
+            "question decline answers at once, no note field"
+        );
+        // A form card (ui_input) keeps its field keys:
+        // arrows do not engage it.
+        let form = request_from_approval(
+            &serde_json::json!({
+                "id": "f1", "tool_name": "ui_input", "thread_id": "t1",
+                "summary": "Name?", "input": {},
+            }),
+            "/seed",
+        );
+        s.settings.requests = vec![form];
+        s.settings.requests_open = true;
+        assert!(!request_key(&mut s, &key(Key::Down)));
+        assert!(!request_key(&mut s, &key(Key::Text("1".to_owned()))));
+        assert_eq!(s.settings.answered.len(), 2);
     }
 
     #[test]
