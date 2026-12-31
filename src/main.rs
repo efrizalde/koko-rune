@@ -4558,7 +4558,31 @@ const LARGE_PASTE_BYTES: usize = 4 * 1024;
 /// at the pin reads all three forms (`Forms::All` for a
 /// field with `on_input_paste`, incl. Windows CF_HDROP /
 /// DIB-to-PNG), so no upstream blocker.
+/// The paste chord (v1 `isPrimaryChord` with Shift
+/// `any`, Alt off): `Some(inline)` when this press
+/// pastes, inline when Shift rides it. Rune reports
+/// the primary modifier as `mods.cmd` on every
+/// platform (Ctrl off macOS, as `agent_browser`
+/// notes); the other command key (Super off macOS,
+/// Ctrl on it) and Alt (AltGr text off macOS) keep
+/// the press from counting as a paste.
+fn paste_chord_inline(ev: &KeyEvent) -> Option<bool> {
+    let mods = ev.mods;
+    (ev.is_command('v')
+        && mods.cmd
+        && !mods.alt
+        && !mods.logo
+        && !(cfg!(target_os = "macos") && mods.ctrl))
+        .then_some(mods.shift)
+}
+
 fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
+    // Shift on the paste chord (v1 `pasteText`
+    // inline): the text lands as-is and stays
+    // inline however large. Taken here so it
+    // covers exactly this paste; files and images
+    // still attach, as v1 tries those first.
+    let inline = std::mem::take(&mut s.paste_inline_pending);
     // A pasted prompt link opens as a prefilled draft
     // (never sent), like following the link itself.
     if let Some(link) = features::parse_prompt_link(content.text()) {
@@ -4584,7 +4608,8 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
     let sel_start = s.draft.anchor.min(s.draft.focus).min(s.draft.text.len());
     let sel_end = s.draft.anchor.max(s.draft.focus).min(s.draft.text.len());
     let before = format!("{}{}", &s.draft.text[..sel_start], &s.draft.text[sel_end..]);
-    if content.text().len() >= LARGE_PASTE_BYTES
+    if !inline
+        && content.text().len() >= LARGE_PASTE_BYTES
         && secret::find_secret(content.text()).is_none()
         && !pasted_text::paste_inside_fenced_code(&before, sel_start)
     {
@@ -5890,6 +5915,12 @@ struct State {
     /// stays inline instead of naming a chip
     /// that may never land (v1 `addPastedText`).
     cancelled_pastes: Vec<(u64, String, String)>,
+    /// Shift held on the paste chord landing now
+    /// (v1 `pasteInlinePending`): its text stays
+    /// inline however large, instead of attaching.
+    /// Set by the editor's key preview, taken by
+    /// the paste intake that follows it.
+    paste_inline_pending: bool,
     /// Group composer attach batch in flight (v1
     /// `uploadGroupFiles`): picks upload one at a
     /// time in order; the batch lands as chips only
@@ -6195,6 +6226,7 @@ impl Default for State {
             paste_notices: Vec::new(),
             paste_conversions: Vec::new(),
             cancelled_pastes: Vec::new(),
+            paste_inline_pending: false,
             group_attach: None,
             quotes: Vec::new(),
             next_quote_key: 1,
@@ -13530,6 +13562,15 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                 }
                 if skill_menu_key(s, ev) {
                     return true;
+                }
+                // Paste chord: remember Shift for the
+                // intake that follows (v1 paste-inline
+                // shortcut), then let the native paste
+                // land. A plain chord clears a stale
+                // flag from a paste that never landed.
+                if let Some(inline) = paste_chord_inline(ev) {
+                    s.paste_inline_pending = inline;
+                    return false;
                 }
                 // Steer-or-send-and-advance dispatches
                 // through the binding table in
@@ -29246,6 +29287,90 @@ mod tests {
             &ClipboardContent::new(cancelled)
         ));
         assert_eq!(s.attachments.len(), chips + 1);
+    }
+
+    #[test]
+    fn shift_paste_stays_inline() {
+        // v1 paste-inline shortcut: Shift with the
+        // paste chord keeps even a large text in
+        // the draft (no chip, no duplicate feedback);
+        // files and images still attach, and the
+        // flag covers exactly one paste.
+        let chord = |mods: rune::Mods| KeyEvent {
+            key: Key::Text("v".into()),
+            mods,
+        };
+        let primary = rune::Mods {
+            cmd: true,
+            ..rune::Mods::default()
+        };
+        assert_eq!(paste_chord_inline(&chord(primary)), Some(false));
+        assert_eq!(
+            paste_chord_inline(&chord(rune::Mods {
+                shift: true,
+                ..primary
+            })),
+            Some(true)
+        );
+        // Alt (AltGr text) and Super are not pastes.
+        assert_eq!(
+            paste_chord_inline(&chord(rune::Mods {
+                alt: true,
+                shift: true,
+                ..primary
+            })),
+            None
+        );
+        assert_eq!(
+            paste_chord_inline(&chord(rune::Mods {
+                logo: true,
+                ..primary
+            })),
+            None
+        );
+        assert_eq!(paste_chord_inline(&chord(rune::Mods::default())), None);
+
+        let mut s = State::default();
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        let large = "a".repeat(LARGE_PASTE_BYTES);
+        s.paste_inline_pending = true;
+        assert!(!paste_into_composer(
+            &mut s,
+            &ClipboardContent::new(large.clone())
+        ));
+        assert!(s.attachments.is_empty(), "no chip for a shift paste");
+        assert!(!s.paste_inline_pending, "flag taken by that paste");
+        assert!(commands_rx.try_recv().is_err(), "no upload");
+        // The next plain paste of the same text
+        // converts as usual.
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new(large.clone())
+        ));
+        assert_eq!(s.attachments.len(), 1);
+        let _ = commands_rx.try_recv().unwrap();
+        // Shift-pasting the now-attached text stays
+        // inline silently, never duplicate feedback.
+        s.rest.notice = None;
+        s.paste_inline_pending = true;
+        assert!(!paste_into_composer(&mut s, &ClipboardContent::new(large)));
+        assert_eq!(s.attachments.len(), 1);
+        assert_eq!(s.rest.notice, None);
+        // An image under Shift still attaches (v1
+        // tries attachments before the text half).
+        let image = rune::ClipboardImage::from_rgba(1, 1, &[0, 255, 0, 255]).unwrap();
+        s.paste_inline_pending = true;
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new("").with_image(image)
+        ));
+        assert_eq!(s.attachments.len(), 2);
+        assert!(!s.paste_inline_pending, "flag taken even when attaching");
     }
 
     #[test]
