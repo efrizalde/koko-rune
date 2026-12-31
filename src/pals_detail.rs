@@ -3143,6 +3143,7 @@ mod tests {
             model_ready: true,
             model_label: String::new(),
             draft: String::new(),
+            heartbeat: None,
         };
         let row = |id: &str, thread_id: &str| crate::settings::ScheduleRow {
             id: id.into(),

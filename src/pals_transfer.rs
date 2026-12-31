@@ -811,6 +811,7 @@ fn summary_pal(summary: &PalPackageSummary) -> Pal {
         model_ready: false,
         model_label: String::new(),
         draft: String::new(),
+        heartbeat: None,
     }
 }
 
@@ -1146,6 +1147,7 @@ mod tests {
             model_ready: true,
             model_label: String::new(),
             draft: String::new(),
+            heartbeat: None,
         }
     }
 

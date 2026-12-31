@@ -354,6 +354,11 @@ pub(crate) fn quote_json(quote: &TerminalQuote) -> Value {
         "command": quote.command,
         "exit_code": quote.exit_code,
         "omitted": quote.omitted,
+        "source": match quote.source {
+            crate::quote::Source::Message => "message",
+            crate::quote::Source::Terminal => "terminal",
+        },
+        "source_id": quote.source_id,
     })
 }
 
@@ -438,6 +443,13 @@ pub(crate) fn parse_quote(row: &Value) -> Option<TerminalQuote> {
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(0),
         expanded: false,
+        // Rows saved before message quotes read as
+        // terminal chips, as they were.
+        source: match text_of(row, "source") {
+            Some("message") => crate::quote::Source::Message,
+            _ => crate::quote::Source::Terminal,
+        },
+        source_id: text_of(row, "source_id").unwrap_or_default().to_owned(),
     })
 }
 

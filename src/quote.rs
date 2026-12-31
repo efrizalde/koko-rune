@@ -54,9 +54,20 @@ impl Intent {
     }
 }
 
-/// One staged terminal selection (v1 `Quote` with a
-/// `terminal` source; message/file quotes are not
-/// ported surfaces yet).
+/// Where a chip's words came from (v1 `Quote`):
+/// a terminal selection, or an assistant message
+/// (the Pal Heartbeat Reply, 44e1640 #2447).
+/// File/side quotes are not ported surfaces yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Source {
+    /// Terminal selection (v1 `terminal` source).
+    #[default]
+    Terminal,
+    /// Assistant message (v1 `role: 'assistant'`).
+    Message,
+}
+
+/// One staged selection (v1 `Quote`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalQuote {
     /// Chip identity (composer-local).
@@ -85,6 +96,13 @@ pub struct TerminalQuote {
     /// Chip face expanded to the full selection
     /// (v1 QuoteChip local state).
     pub expanded: bool,
+    /// Terminal or assistant-message source.
+    pub source: Source,
+    /// Source message id (v1 `Quote.id` for a
+    /// message quote; empty for terminal chips).
+    /// Re-quoting the same message merges (v1
+    /// `mergeQuote` same-id leg).
+    pub source_id: String,
 }
 
 /// UTF-16 length, v1's `String.length`.
@@ -150,6 +168,43 @@ pub fn make_terminal_quote(
         command,
         exit_code,
         expanded: false,
+        source: Source::Terminal,
+        source_id: String::new(),
+    })
+}
+
+/// An assistant message as a chip (v1 `makeQuote`
+/// with `role: 'assistant'`, sourceSeq 0 — the
+/// Heartbeat Reply): trimmed, capped, no preset
+/// comment. A blank message makes no chip.
+pub fn make_message_quote(
+    id: u64,
+    source_id: String,
+    thread_id: String,
+    selected: &str,
+) -> Option<TerminalQuote> {
+    let trimmed = selected.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let text = cap_chars(trimmed);
+    if text.is_empty() {
+        return None;
+    }
+    Some(TerminalQuote {
+        id,
+        thread_id,
+        truncated: utf16_len(trimmed) > MAX_QUOTE_CHARS,
+        text,
+        comment: String::new(),
+        intent: Intent::Explain,
+        cwd: String::new(),
+        command: None,
+        exit_code: None,
+        omitted: 0,
+        expanded: false,
+        source: Source::Message,
+        source_id,
     })
 }
 
@@ -157,9 +212,10 @@ impl TerminalQuote {
     /// The chip's source line (v1 `quoteSourceLabel`
     /// terminal leg).
     pub fn source_label(&self) -> String {
-        let whose = match self.exit_code {
-            Some(code) => format!("Terminal · exit {code}"),
-            None => "Terminal".to_owned(),
+        let whose = match (self.source, self.exit_code) {
+            (Source::Message, _) => "Assistant reply".to_owned(),
+            (Source::Terminal, Some(code)) => format!("Terminal · exit {code}"),
+            (Source::Terminal, None) => "Terminal".to_owned(),
         };
         if self.truncated {
             format!("{whose} · truncated")
@@ -198,6 +254,23 @@ impl TerminalQuote {
     /// blockquoted, then the comment in the user's
     /// own voice.
     pub fn serialize(&self) -> String {
+        if self.source == Source::Message {
+            // v1 `serializeQuote` assistant leg.
+            let head = if self.truncated {
+                "Quoting part of the assistant's earlier reply (selection truncated):"
+            } else {
+                "Quoting the assistant's earlier reply:"
+            };
+            let mut parts: Vec<String> = vec![head.to_owned()];
+            for line in self.text.split('\n') {
+                parts.push(format!("> {line}"));
+            }
+            if !self.comment.trim().is_empty() {
+                parts.push(String::new());
+                parts.push(self.comment.trim().to_owned());
+            }
+            return parts.join("\n");
+        }
         let mut parts: Vec<String> = vec![
             "Terminal output I selected:".to_owned(),
             format!("Working directory: {}", self.cwd),
@@ -406,6 +479,28 @@ mod tests {
             ]
             .join("\n")
         );
+    }
+
+    #[test]
+    fn message_quote_serializes_like_v1() {
+        // v1 Heartbeat Reply: makeQuote(id, text,
+        // thread, 0) then serializeQuote assistant leg.
+        let quote = make_message_quote(
+            3,
+            "hb-1".into(),
+            "thread-riri".into(),
+            "  Pick one task.\nBreak it down.  ",
+        )
+        .expect("chip");
+        assert_eq!(quote.source_label(), "Assistant reply");
+        assert_eq!(quote.source_id, "hb-1");
+        assert_eq!(
+            quote.serialize(),
+            "Quoting the assistant's earlier reply:\n> Pick one task.\n> Break it down."
+        );
+        assert!(make_message_quote(4, "hb-2".into(), "t".into(), "  ").is_none());
+        let back = parse_quotes(&quotes_json(std::slice::from_ref(&quote)));
+        assert_eq!(back, vec![quote]);
     }
 
     #[test]

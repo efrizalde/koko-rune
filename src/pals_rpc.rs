@@ -993,6 +993,18 @@ pub fn explore_heartbeat(text: &str) -> String {
     format!("Explore this idea and suggest a next step. Ask before taking any action.\n\n{text}")
 }
 
+/// v1 `formatHeartbeatInterval` (44e1640 #2447):
+/// "30m", "1h", "1h 30m", "24h".
+pub fn format_heartbeat_interval(minutes: u32) -> String {
+    if minutes >= 60 && minutes.is_multiple_of(60) {
+        format!("{}h", minutes / 60)
+    } else if minutes > 60 {
+        format!("{}h {}m", minutes / 60, minutes % 60)
+    } else {
+        format!("{minutes}m")
+    }
+}
+
 /// v1 `heartbeatHour`: "08:00".
 pub fn heartbeat_hour(hour: u32) -> String {
     format!("{hour:02}:00")
@@ -5050,5 +5062,11 @@ mod tests {
         off.heartbeat.as_mut().unwrap().enabled = false;
         assert!(heartbeat_card(Some(&off), "thread-1").is_none());
         assert!(explore_heartbeat("idea").ends_with("\n\nidea"));
+        // v1 Heartbeat.test interval cases (44e1640).
+        assert_eq!(format_heartbeat_interval(30), "30m");
+        assert_eq!(format_heartbeat_interval(60), "1h");
+        assert_eq!(format_heartbeat_interval(90), "1h 30m");
+        assert_eq!(format_heartbeat_interval(240), "4h");
+        assert_eq!(format_heartbeat_interval(1440), "24h");
     }
 }
