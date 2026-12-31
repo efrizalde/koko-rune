@@ -2206,12 +2206,18 @@ pub fn child_root_id(
 /// `nestedThreadRows` item): depth below the root,
 /// its direct child count, and whether its own
 /// branch is open. The root itself rides as depth 0.
+/// `last` and `rails` are the tree-connector facts
+/// (v1 `flatTree`): no later sibling at this depth,
+/// and a bit per outer level whose stem runs on
+/// past this row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NestedRow {
     pub idx: usize,
     pub depth: usize,
     pub child_count: usize,
     pub open: bool,
+    pub last: bool,
+    pub rails: u32,
 }
 
 /// A root's nested branch (v1 `activityRows` +
@@ -2260,6 +2266,8 @@ pub fn activity_children(
                     depth,
                     child_count: direct(&th.id, children).len(),
                     open,
+                    last: true,
+                    rails: 0,
                 });
             }
             walk(
@@ -2279,6 +2287,8 @@ pub fn activity_children(
         depth: 0,
         child_count: direct(root_id, children).len(),
         open,
+        last: true,
+        rails: 0,
     };
     let mut rows = Vec::new();
     if root.child_count > 0 {
@@ -2292,7 +2302,152 @@ pub fn activity_children(
             &mut rows,
         );
     }
+    // Connector facts over the painted rows (v1
+    // `flatTree` on the whole sidebar list; a depth-0
+    // row closes every level, so one root's group
+    // reads the same alone): scan from the bottom,
+    // remembering which depths still have a row to
+    // come before a shallower row closes them.
+    let mut seen: Vec<bool> = Vec::new();
+    for row in rows.iter_mut().rev() {
+        row.last = !seen.get(row.depth).copied().unwrap_or(false);
+        row.rails = (0..row.depth.saturating_sub(1).min(32))
+            .filter(|level| seen.get(level + 1).copied().unwrap_or(false))
+            .fold(0u32, |bits, level| bits | (1u32 << level));
+        if seen.len() <= row.depth {
+            seen.resize(row.depth + 1, false);
+        }
+        seen[row.depth] = true;
+        seen.truncate(row.depth + 1);
+    }
     (root, rows)
+}
+
+/// One painted tree-connector piece (v1
+/// `tree/geometry.ts` `Segment`): a hairline box in
+/// the row's coordinates. `border` is the CSS-order
+/// side widths; the elbow carries left + bottom
+/// with a rounded bottom-left corner, every other
+/// piece one side of a 2px box (v1 `hairline`, so
+/// the 0.5 line snaps to one device pixel).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TreeSegment {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub border: [f32; 4],
+    pub elbow: bool,
+}
+
+/// The connector pieces of one Activity row (v1
+/// `rows.tsx` `rowTree` + `treeSegments` at
+/// 4dcaca7): outer stems that run on past the row,
+/// the branch to the parent's stem (tee, toggle
+/// break, or the last child's elbow), and the stem
+/// leaving below an open branch. A parent at level
+/// L hangs its children from the stem under its
+/// mark (`16 + 20 * L` in row coordinates, the
+/// child indent's mark centre); each tick stops
+/// 3px short of the child's mark glyph. `anchor`
+/// is the mark's centre line and `height` the row
+/// plus the 2px gap under it, so continuing stems
+/// stay one hairline into the next row. Motion
+/// (draw-in) is not ported; pieces paint at rest.
+pub fn tree_segments(nested: &NestedRow, anchor: f32, height: f32) -> Vec<TreeSegment> {
+    const HAIRLINE: f32 = 0.5;
+    const ELBOW: f32 = 6.0;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "level is capped at 3 before the cast"
+    )]
+    let stem = |level: usize| 16.0 + 20.0 * level.min(3) as f32;
+    let level = nested.depth.min(3);
+    let mut out = Vec::new();
+    let mut vertical = |x: f32, top: f32, bottom: f32| {
+        out.push(TreeSegment {
+            left: x - HAIRLINE,
+            top,
+            width: 2.0,
+            height: (bottom - top).max(0.0),
+            border: [0.0, 0.0, 0.0, HAIRLINE],
+            elbow: false,
+        });
+    };
+    for outer in 0..level.saturating_sub(1) {
+        if nested.rails & (1u32 << outer) != 0 {
+            vertical(stem(outer), 0.0, height);
+        }
+    }
+    if nested.depth > 0 {
+        let x = stem(level - 1);
+        let tick_end = stem(level) - 6.0 - 3.0;
+        let knee = anchor - ELBOW;
+        vertical(x, 0.0, knee);
+        if nested.child_count > 0 {
+            // The chevron sits on the junction: the
+            // stem breaks around it, the tick runs on
+            // from its far side.
+            if !nested.last {
+                vertical(x, anchor + ELBOW, height);
+            }
+            out.push(TreeSegment {
+                left: x + ELBOW,
+                top: anchor - HAIRLINE,
+                width: (tick_end - x - ELBOW).max(0.0),
+                height: 2.0,
+                border: [HAIRLINE, 0.0, 0.0, 0.0],
+                elbow: false,
+            });
+        } else if nested.last {
+            out.push(TreeSegment {
+                left: x - HAIRLINE,
+                top: knee,
+                width: ELBOW.max(tick_end - x + HAIRLINE),
+                height: ELBOW,
+                border: [0.0, 0.0, HAIRLINE, HAIRLINE],
+                elbow: true,
+            });
+        } else {
+            vertical(x, knee, height);
+            out.push(TreeSegment {
+                left: x,
+                top: anchor - HAIRLINE,
+                width: (tick_end - x).max(0.0),
+                height: 2.0,
+                border: [HAIRLINE, 0.0, 0.0, 0.0],
+                elbow: false,
+            });
+        }
+    }
+    if nested.open && nested.child_count > 0 {
+        vertical(stem(level), anchor + 6.0 + 3.0, height);
+    }
+    out
+}
+
+/// Paint a row's connectors over its fill (v1
+/// `TreeLines`, colour `treeLine`: ink 0.22 light /
+/// 0.2 dark; the contrast-theme 0.42 has no Tokens
+/// flag yet). Passive: no role, no press.
+fn tree_lines(idx: usize, nested: &NestedRow, anchor: f32, height: f32, t: Tokens) -> Vec<El> {
+    let color = t.dim(if t.dark { 0.2 } else { 0.22 });
+    tree_segments(nested, anchor, height)
+        .into_iter()
+        .enumerate()
+        .map(|(at, seg)| {
+            let piece = el()
+                .key(format!("tree-{idx}-{at}"))
+                .size(seg.width, seg.height)
+                .border_sides(seg.border, color)
+                .absolute(seg.left, seg.top);
+            if seg.elbow {
+                piece.corners([0.0, 0.0, 0.0, 6.0])
+            } else {
+                piece
+            }
+        })
+        .collect()
 }
 
 /// The expand control for a row's nested children
@@ -2453,6 +2608,12 @@ fn activity_child_row(
                 icon(&CHECK, 12.0).color(t.dim(0.55))
             },
         ));
+    }
+    // Tree connectors over the fill (v1 `TreeLines`
+    // after the row body): anchor is the mark centre
+    // of the 28px row, height runs through the gap.
+    for piece in tree_lines(idx, nested, 14.0, 30.0, t) {
+        row_ = row_.child(piece);
     }
     row_
 }
@@ -2653,7 +2814,7 @@ fn activity_row(
             .justify_end()
             .child(trailing),
     );
-    row()
+    let mut row_ = row()
         .key(format!("thread-{idx}"))
         // An offline machine's cached rows dim whole
         // (v1 rows.tsx `remote.offline` opacity 0.5).
@@ -2761,7 +2922,15 @@ fn activity_row(
                 .center()
                 .child(provider_mark_el(th, 12.0, t))
         })
-        .child(col().grow(1.0).shrink().child(top).child(bottom))
+        .child(col().grow(1.0).shrink().child(top).child(bottom));
+    // The stem below an open branch (v1 `TreeLines`
+    // on the nested root): anchor is the mark centre
+    // of the 46px row, height runs through the gap
+    // into the first child. No children, no pieces.
+    for piece in tree_lines(idx, nested, 23.0, 48.0, t) {
+        row_ = row_.child(piece);
+    }
+    row_
 }
 
 fn now_secs() -> i64 {
@@ -3009,6 +3178,8 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
                         depth: 0,
                         child_count: 0,
                         open: true,
+                        last: true,
+                        rails: 0,
                     },
                     Vec::new(),
                 )
@@ -3498,9 +3669,15 @@ mod tests {
                 idx: 0,
                 depth: 0,
                 child_count: 2,
-                open: true
+                open: true,
+                last: true,
+                rails: 0
             }
         );
+        // Connector facts (v1 `flatTree`): child-1 has
+        // a later sibling, grand-1 ends child-1's stem
+        // while the root's stem runs on past it to
+        // child-2, and child-2 ends the root's stem.
         assert_eq!(
             rows,
             vec![
@@ -3508,19 +3685,25 @@ mod tests {
                     idx: 1,
                     depth: 1,
                     child_count: 1,
-                    open: true
+                    open: true,
+                    last: false,
+                    rails: 0
                 },
                 NestedRow {
                     idx: 2,
                     depth: 2,
                     child_count: 0,
-                    open: true
+                    open: true,
+                    last: true,
+                    rails: 1
                 },
                 NestedRow {
                     idx: 3,
                     depth: 1,
                     child_count: 0,
-                    open: true
+                    open: true,
+                    last: true,
+                    rails: 0
                 },
             ]
         );
@@ -3535,6 +3718,72 @@ mod tests {
         let (root, rows) = activity_children(0, "elsewhere", &children, &expanded);
         assert_eq!(root.child_count, 0);
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn tree_connectors_match_v1_geometry() {
+        // v1 `rowTree` + `treeSegments` at 4dcaca7,
+        // in Rune row coordinates (anchor 14, height
+        // 30 through the gap for a child row).
+        let row = |depth, child_count, open, last, rails| NestedRow {
+            idx: 0,
+            depth,
+            child_count,
+            open,
+            last,
+            rails,
+        };
+        let piece = |left, top, width, height, border, elbow| TreeSegment {
+            left,
+            top,
+            width,
+            height,
+            border,
+            elbow,
+        };
+        let stem = [0.0, 0.0, 0.0, 0.5];
+        let tick = [0.5, 0.0, 0.0, 0.0];
+        // Last depth-1 child: stem to the knee, then
+        // the rounded elbow ticking to its mark.
+        assert_eq!(
+            tree_segments(&row(1, 0, true, true, 0), 14.0, 30.0),
+            vec![
+                piece(15.5, 0.0, 2.0, 8.0, stem, false),
+                piece(15.5, 8.0, 11.5, 6.0, [0.0, 0.0, 0.5, 0.5], true),
+            ]
+        );
+        // Open depth-1 parent with a later sibling:
+        // stem breaks around the chevron, tick runs
+        // from its far side, and its own stem leaves
+        // below the mark through the gap.
+        assert_eq!(
+            tree_segments(&row(1, 1, true, false, 0), 14.0, 30.0),
+            vec![
+                piece(15.5, 0.0, 2.0, 8.0, stem, false),
+                piece(15.5, 20.0, 2.0, 10.0, stem, false),
+                piece(22.0, 13.5, 5.0, 2.0, tick, false),
+                piece(35.5, 23.0, 2.0, 7.0, stem, false),
+            ]
+        );
+        // Depth-2 last child under a continuing root
+        // stem: the outer rail runs the full height
+        // beside its own elbow.
+        assert_eq!(
+            tree_segments(&row(2, 0, true, true, 1), 14.0, 30.0),
+            vec![
+                piece(15.5, 0.0, 2.0, 30.0, stem, false),
+                piece(35.5, 0.0, 2.0, 8.0, stem, false),
+                piece(35.5, 8.0, 11.5, 6.0, [0.0, 0.0, 0.5, 0.5], true),
+            ]
+        );
+        // Folded root and childless root paint
+        // nothing; an open root leaves only its stem.
+        assert!(tree_segments(&row(0, 2, false, true, 0), 23.0, 48.0).is_empty());
+        assert!(tree_segments(&row(0, 0, true, true, 0), 23.0, 48.0).is_empty());
+        assert_eq!(
+            tree_segments(&row(0, 2, true, true, 0), 23.0, 48.0),
+            vec![piece(15.5, 32.0, 2.0, 16.0, stem, false)]
+        );
     }
 
     #[test]
