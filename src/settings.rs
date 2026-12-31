@@ -5655,6 +5655,10 @@ pub struct Settings {
     pub coordinator_autonomy: String,
     pub coordinator_workspace: String,
     pub coordinator_push: bool,
+    /// Per-role model defaults (v1 `orchestration`
+    /// `role_defaults`, `COORDINATOR_ROLES` order);
+    /// `None` = Same as the Coordinator.
+    pub role_defaults: [Option<RoleDefault>; 5],
     /// Behavior > Delegation rows beside
     /// `max_active_children` (v1 `orchestration`
     /// `lead_max_children` 1..16 / `max_depth` 1..4 /
@@ -6099,6 +6103,7 @@ impl Default for Settings {
             coordinator_autonomy: "propose_large".to_owned(),
             coordinator_workspace: "shared".to_owned(),
             coordinator_push: false,
+            role_defaults: [None, None, None, None, None],
             lead_max_children: 6,
             max_depth: 2,
             rotation_budget_tokens: 200_000,
@@ -6332,6 +6337,15 @@ pub enum SelectMenu {
     CoordinatorAutonomy,
     /// Coordinator > Agents work in (dynamic).
     CoordinatorWorkspace,
+    /// Coordinator > per-role agent (dynamic,
+    /// target = role wire value).
+    RoleAgent,
+    /// Coordinator > per-role model (dynamic,
+    /// target = role wire value).
+    RoleModel,
+    /// Coordinator > per-role effort (dynamic,
+    /// target = role wire value).
+    RoleEffort,
 }
 
 impl SelectMenu {
@@ -6365,6 +6379,9 @@ impl SelectMenu {
             | Self::StorageProject
             | Self::CoordinatorAutonomy
             | Self::CoordinatorWorkspace
+            | Self::RoleAgent
+            | Self::RoleModel
+            | Self::RoleEffort
             | Self::MaxAgents
             | Self::LeadMaxAgents
             | Self::RotationBudget
@@ -6392,6 +6409,9 @@ impl SelectMenu {
                 | Self::StorageProject
                 | Self::CoordinatorAutonomy
                 | Self::CoordinatorWorkspace
+                | Self::RoleAgent
+                | Self::RoleModel
+                | Self::RoleEffort
                 | Self::MaxAgents
                 | Self::LeadMaxAgents
                 | Self::RotationBudget
@@ -6815,6 +6835,47 @@ impl Settings {
                     self.patch("lead_workspace", &next);
                 }
             }
+            // Per-role picks compare values, not the
+            // highlighted index: a saved kind/model the
+            // catalog no longer lists highlights the
+            // default row, and picking that row must
+            // still clear it (v1 value compare).
+            SelectMenu::RoleAgent => {
+                let role = self.select_target.clone();
+                let kind = self.select_options[index].0.clone();
+                let current_kind = self
+                    .role_default(&role)
+                    .map(|entry| entry.kind.clone())
+                    .unwrap_or_default();
+                if kind != current_kind {
+                    // v1 agent pick replaces the whole
+                    // entry (model/effort reset); the
+                    // empty pick clears it.
+                    let next = (!kind.is_empty()).then(|| RoleDefault {
+                        kind,
+                        instance: "default".to_owned(),
+                        model: None,
+                        effort: None,
+                    });
+                    self.set_role_default(&role, next);
+                }
+            }
+            SelectMenu::RoleModel | SelectMenu::RoleEffort => {
+                let role = self.select_target.clone();
+                let value = self.select_options[index].0.clone();
+                if let Some(mut entry) = self.role_default(&role).cloned() {
+                    let next = (!value.is_empty()).then_some(value);
+                    let field = if menu == SelectMenu::RoleModel {
+                        &mut entry.model
+                    } else {
+                        &mut entry.effort
+                    };
+                    if *field != next {
+                        *field = next;
+                        self.set_role_default(&role, Some(entry));
+                    }
+                }
+            }
             SelectMenu::StorageProject => {
                 let value = self.select_options[index].0.clone();
                 let next = (!value.is_empty()).then_some(value);
@@ -6828,6 +6889,29 @@ impl Settings {
             }
             _ => {}
         }
+    }
+
+    /// The saved default for a role wire value.
+    fn role_default(&self, role: &str) -> Option<&RoleDefault> {
+        COORDINATOR_ROLES
+            .iter()
+            .position(|(wire, _)| *wire == role)
+            .and_then(|at| self.role_defaults[at].as_ref())
+    }
+
+    /// Write one role's default (v1
+    /// `withGlobalRoleDefault`): state first, then
+    /// the nested document patch; `None` clears.
+    fn set_role_default(&mut self, role: &str, next: Option<RoleDefault>) {
+        let Some(at) = COORDINATOR_ROLES.iter().position(|(wire, _)| *wire == role) else {
+            return;
+        };
+        let value = next
+            .as_ref()
+            .map(|entry| role_default_json(entry).to_string())
+            .unwrap_or_default();
+        self.role_defaults[at] = next;
+        self.patch(&format!("role_defaults.{role}"), &value);
     }
 
     /// Title-agent option index: 0 = Thread's agent,
@@ -7729,6 +7813,15 @@ impl Settings {
             .pointer("/orchestration/lead_push_without_asking")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        // Per-role defaults (v1 `role_defaults`):
+        // each known role cleaned as v1 cleans it;
+        // absent/empty reads as Same as the
+        // Coordinator.
+        for (slot, (role, _)) in self.role_defaults.iter_mut().zip(COORDINATOR_ROLES) {
+            *slot = doc
+                .pointer(&format!("/orchestration/role_defaults/{role}"))
+                .and_then(clean_role_default);
+        }
         if let Some(list) = doc
             .get("disabled_providers")
             .and_then(serde_json::Value::as_array)
@@ -10491,6 +10584,87 @@ const COORDINATOR_AUTONOMY: [(&str, &str, &str); 3] = [
 const COORDINATOR_WORKSPACE: [(&str, &str); 2] =
     [("shared", "This checkout"), ("worktree", "Own worktree")];
 
+/// v1 `COORDINATOR_ROLES` (koko-client
+/// coordinatorSettings.ts): role wire value + row
+/// label, in listing order.
+const COORDINATOR_ROLES: [(&str, &str); 5] = [
+    ("research", "Research"),
+    ("implementation", "Implementation"),
+    ("review", "Review"),
+    ("design", "Design"),
+    ("test", "Test"),
+];
+
+/// One v1 `RoleDefault`: the agent a role delegates
+/// to, with optional model/effort overrides. A
+/// model/effort-only entry (no agent) is kept as
+/// read, as v1 keeps it until an agent pick
+/// replaces the whole entry.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RoleDefault {
+    /// Provider kind; empty = no agent chosen.
+    pub kind: String,
+    /// Account instance (`default` when unset).
+    pub instance: String,
+    /// Model selector; `None` = Default model.
+    pub model: Option<String>,
+    /// Effort value; `None` = Default effort.
+    pub effort: Option<String>,
+}
+
+/// v1 `cleanRoleDefault` over a document entry:
+/// empty fields dropped, model/effort trimmed, an
+/// entry with nothing left reads as no default.
+fn clean_role_default(value: &serde_json::Value) -> Option<RoleDefault> {
+    let provider = value.get("provider");
+    let kind = provider
+        .and_then(|p| p.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let instance = provider
+        .and_then(|p| p.get("instance"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("default")
+        .to_owned();
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    };
+    let entry = RoleDefault {
+        kind,
+        instance,
+        model: text("model"),
+        effort: text("effort"),
+    };
+    (!entry.kind.is_empty() || entry.model.is_some() || entry.effort.is_some()).then_some(entry)
+}
+
+/// The document shape of a cleaned role default
+/// (v1 `withGlobalRoleDefault` write): unset fields
+/// omitted, never null.
+fn role_default_json(entry: &RoleDefault) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    if !entry.kind.is_empty() {
+        out.insert(
+            "provider".into(),
+            serde_json::json!({"kind": entry.kind, "instance": entry.instance}),
+        );
+    }
+    if let Some(model) = &entry.model {
+        out.insert("model".into(), serde_json::Value::String(model.clone()));
+    }
+    if let Some(effort) = &entry.effort {
+        out.insert("effort".into(), serde_json::Value::String(effort.clone()));
+    }
+    serde_json::Value::Object(out)
+}
+
 /// v1 `ROTATION_BUDGET_OPTIONS` (koko-client
 /// rotation.ts): budget tokens + label.
 const ROTATION_BUDGET: [(u64, &str); 4] = [
@@ -11145,6 +11319,38 @@ fn apply_patch_to_doc(doc: &mut serde_json::Value, key: &str, value: &str) {
                                     map.remove(kind);
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+        // Per-role default (v1 `withGlobalRoleDefault`):
+        // key `role_defaults.<role>`, value the cleaned
+        // entry as JSON, empty clears the role. The
+        // `role_defaults` object itself stays (v1
+        // writes `{}` when the last role clears);
+        // siblings kept, no orchestration object
+        // writes nothing, as the rows above.
+        _ if key.starts_with("role_defaults.") => {
+            let role = &key["role_defaults.".len()..];
+            if COORDINATOR_ROLES.iter().any(|(wire, _)| *wire == role)
+                && let Some(orch) = obj
+                    .get_mut("orchestration")
+                    .and_then(serde_json::Value::as_object_mut)
+            {
+                let roles = orch
+                    .entry("role_defaults".to_owned())
+                    .or_insert_with(|| serde_json::json!({}));
+                if !roles.is_object() {
+                    *roles = serde_json::json!({});
+                }
+                if let Some(roles) = roles.as_object_mut() {
+                    match serde_json::from_str::<serde_json::Value>(value) {
+                        Ok(entry) if entry.is_object() => {
+                            roles.insert(role.to_owned(), entry);
+                        }
+                        _ => {
+                            roles.remove(role);
                         }
                     }
                 }
@@ -16798,6 +17004,153 @@ fn delegation_row(
     )
 }
 
+/// One Coordinator per-role row (v1 `RoleRow`):
+/// agent select always, model select once an agent
+/// is chosen and listed, effort select when that
+/// agent reports efforts; stacked gap 6, 190-wide
+/// triggers like the rows above. `below` is the
+/// summed pitch of the role rows under this one,
+/// for the popover centres (anchor after the
+/// section, 30 pad, as the Coordinator page).
+/// Returns the row and its pitch (32 row pad +
+/// stacked 28 triggers).
+fn role_row(s: &State, at: usize, below: f32, t: Tokens) -> (El, f32) {
+    let (role, label) = COORDINATOR_ROLES[at];
+    let entry = s.settings.role_defaults[at].as_ref();
+    let kind = entry.map(|e| e.kind.as_str()).unwrap_or_default();
+    // v1 `selectableProviders`: Cursor lists only
+    // while it is the saved choice, or while it
+    // works and Grok Build does not.
+    let grok = s.catalog.iter().find(|p| p.kind == "grok-build");
+    let providers: Vec<&crate::daemon::ProviderRow> = s
+        .catalog
+        .iter()
+        .filter(|p| match grok {
+            None => true,
+            Some(grok) => {
+                kind == "cursor" || p.kind != "cursor" || (p.available && !grok.available)
+            }
+        })
+        .collect();
+    let chosen = providers
+        .iter()
+        .find(|p| !kind.is_empty() && p.kind == kind)
+        .copied();
+    let selects = 1 + chosen.map_or(0, |p| 1 + usize::from(!p.supported_efforts.is_empty()));
+    #[expect(clippy::cast_precision_loss, reason = "at most 3 selects")]
+    let control_h = selects as f32 * 28.0 + (selects - 1) as f32 * 6.0;
+    let center = |i: usize| {
+        #[expect(clippy::cast_precision_loss, reason = "select index < 3")]
+        let offset = i as f32 * 34.0 + 14.0;
+        -(30.0 + below + 15.0 + control_h - offset)
+    };
+    let trigger = |menu: SelectMenu,
+                   suffix: &str,
+                   options: Vec<(String, String)>,
+                   selected: usize,
+                   value: &str,
+                   i: usize|
+     -> El {
+        let key = format!("settings-role-{role}-{suffix}");
+        let role = role.to_owned();
+        let center = center(i);
+        select(&key, value, t, move |s: &mut State| {
+            s.settings.toggle_dynamic_select_menu_sized(
+                menu,
+                options.clone(),
+                selected,
+                role.clone(),
+                center,
+                190.0,
+                0.0,
+                &key,
+            );
+        })
+        .w(190.0)
+    };
+    let mut options = vec![(String::new(), "Same as the Coordinator".to_owned())];
+    options.extend(
+        providers
+            .iter()
+            .filter(|p| p.available)
+            .map(|p| (p.kind.clone(), p.display_name.clone())),
+    );
+    let selected = options
+        .iter()
+        .position(|(value, _)| value == kind)
+        .unwrap_or(0);
+    // A saved kind the catalog no longer lists paints
+    // raw, as v1's Select falls back to the value.
+    let value = if selected == 0 && !kind.is_empty() {
+        kind.to_owned()
+    } else {
+        options[selected].1.clone()
+    };
+    let mut control = col().gap(6.0).child(trigger(
+        SelectMenu::RoleAgent,
+        "agent",
+        options,
+        selected,
+        &value,
+        0,
+    ));
+    if let Some(provider) = chosen {
+        let model = entry.and_then(|e| e.model.as_deref()).unwrap_or_default();
+        let mut options = vec![(String::new(), "Default model".to_owned())];
+        options.extend(
+            provider
+                .models
+                .iter()
+                .map(|m| (m.id.clone(), m.display_name.clone())),
+        );
+        let selected = options
+            .iter()
+            .position(|(value, _)| value == model)
+            .unwrap_or(0);
+        let value = if selected == 0 && !model.is_empty() {
+            model.to_owned()
+        } else {
+            options[selected].1.clone()
+        };
+        control = control.child(trigger(
+            SelectMenu::RoleModel,
+            "model",
+            options,
+            selected,
+            &value,
+            1,
+        ));
+        if !provider.supported_efforts.is_empty() {
+            let effort = entry.and_then(|e| e.effort.as_deref()).unwrap_or_default();
+            let mut options = vec![(String::new(), "Default effort".to_owned())];
+            options.extend(
+                provider
+                    .supported_efforts
+                    .iter()
+                    .map(|e| (e.clone(), e.clone())),
+            );
+            let selected = options
+                .iter()
+                .position(|(value, _)| value == effort)
+                .unwrap_or(0);
+            let value = if selected == 0 && !effort.is_empty() {
+                effort.to_owned()
+            } else {
+                options[selected].1.clone()
+            };
+            control = control.child(trigger(
+                SelectMenu::RoleEffort,
+                "effort",
+                options,
+                selected,
+                &value,
+                2,
+            ));
+        }
+    }
+    (setting_row(label, "", control, t), 32.0 + control_h)
+}
+
 fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
     let st = &s.settings;
     match st.agent_page {
@@ -16892,15 +17245,17 @@ fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
             sections
         }
         // Coordinator defaults (v1 primary.tsx
-        // coordinator page): autonomy/workspace selects
-        // and the push switch are daemon-backed; the
-        // per-role model rows and the MCP tools section
-        // below them are still owed, so the models row
-        // says so rather than painting dead selects.
+        // coordinator page): autonomy/workspace selects,
+        // the push switch, and the per-role model rows
+        // are daemon-backed; the MCP tools section
+        // below them is still owed (its server list
+        // rides `providers.list`, which the catalog
+        // decode drops).
         // Popover centres are anchor-relative (anchor
         // after this section, 30 section pad): rows
         // below each trigger at 79.4 (one desc line) /
-        // 101.8 (two), plus half the trigger row.
+        // 101.8 (two) / the role rows' stacked pitch,
+        // plus half the trigger row.
         3 => {
             let autonomy_idx = COORDINATOR_AUTONOMY
                 .iter()
@@ -16910,83 +17265,97 @@ fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
                 .iter()
                 .position(|(v, _)| *v == st.coordinator_workspace)
                 .unwrap_or(0);
+            // Role rows first (bottom-up: each popover
+            // centre needs the pitch below it); their
+            // total shifts the centres above them.
+            let mut role_rows = Vec::new();
+            let mut roles_pitch = 0.0;
+            for at in (0..COORDINATOR_ROLES.len()).rev() {
+                let (row, pitch) = role_row(s, at, roles_pitch, t);
+                role_rows.push(row);
+                roles_pitch += pitch;
+            }
+            role_rows.reverse();
             // The propose_large hint wraps two lines;
             // the other two hints fit one.
-            let autonomy_center =
-                -(30.0 + 101.8 + 79.4 + 101.8 + if autonomy_idx == 1 { 50.9 } else { 39.7 });
-            let mut sections = vec![section(
-                "Coordinator defaults",
-                vec![
-                    setting_row(
-                        "Before starting work",
-                        COORDINATOR_AUTONOMY[autonomy_idx].2,
-                        select(
-                            "settings-coordinator-autonomy",
-                            COORDINATOR_AUTONOMY[autonomy_idx].1,
-                            t,
-                            move |s: &mut State| {
-                                let options = COORDINATOR_AUTONOMY
-                                    .iter()
-                                    .map(|(v, l, _)| ((*v).to_owned(), (*l).to_owned()))
-                                    .collect();
-                                s.settings.toggle_dynamic_select_menu_sized(
-                                    SelectMenu::CoordinatorAutonomy,
-                                    options,
-                                    autonomy_idx,
-                                    String::new(),
-                                    autonomy_center,
-                                    190.0,
-                                    0.0,
-                                    "settings-coordinator-autonomy",
-                                );
-                            },
-                        )
-                        .w(190.0),
+            let autonomy_center = -(30.0
+                + 101.8
+                + 79.4
+                + 101.8
+                + roles_pitch
+                + if autonomy_idx == 1 { 50.9 } else { 39.7 });
+            let workspace_center = -(30.0 + 79.4 + 101.8 + roles_pitch + 50.9);
+            let mut rows = vec![
+                setting_row(
+                    "Before starting work",
+                    COORDINATOR_AUTONOMY[autonomy_idx].2,
+                    select(
+                        "settings-coordinator-autonomy",
+                        COORDINATOR_AUTONOMY[autonomy_idx].1,
                         t,
-                    ),
-                    setting_row(
-                        "Agents work in",
-                        "Where the Coordinator's agents edit when it doesn't choose. An own worktree keeps parallel work apart.",
-                        select(
-                            "settings-coordinator-workspace",
-                            COORDINATOR_WORKSPACE[workspace_idx].1,
-                            t,
-                            move |s: &mut State| {
-                                let options = COORDINATOR_WORKSPACE
-                                    .iter()
-                                    .map(|(v, l)| ((*v).to_owned(), (*l).to_owned()))
-                                    .collect();
-                                s.settings.toggle_dynamic_select_menu_sized(
-                                    SelectMenu::CoordinatorWorkspace,
-                                    options,
-                                    workspace_idx,
-                                    String::new(),
-                                    -(30.0 + 101.8 + 79.4 + 50.9),
-                                    190.0,
-                                    0.0,
-                                    "settings-coordinator-workspace",
-                                );
-                            },
-                        )
-                        .w(190.0),
+                        move |s: &mut State| {
+                            let options = COORDINATOR_AUTONOMY
+                                .iter()
+                                .map(|(v, l, _)| ((*v).to_owned(), (*l).to_owned()))
+                                .collect();
+                            s.settings.toggle_dynamic_select_menu_sized(
+                                SelectMenu::CoordinatorAutonomy,
+                                options,
+                                autonomy_idx,
+                                String::new(),
+                                autonomy_center,
+                                190.0,
+                                0.0,
+                                "settings-coordinator-autonomy",
+                            );
+                        },
+                    )
+                    .w(190.0),
+                    t,
+                ),
+                setting_row(
+                    "Agents work in",
+                    "Where the Coordinator's agents edit when it doesn't choose. An own worktree keeps parallel work apart.",
+                    select(
+                        "settings-coordinator-workspace",
+                        COORDINATOR_WORKSPACE[workspace_idx].1,
                         t,
-                    ),
-                    switch_row(
-                        "Push and open pull requests without asking",
-                        "Merging a pull request always asks.",
-                        "lead_push_without_asking",
-                        st,
-                        t,
-                    ),
-                    setting_row(
-                        "Models for each kind of work",
-                        "When the Coordinator delegates without choosing a model. Each project can override these in its Project tab.",
-                        label("Not ported yet", 14.0, 400.0, t.dim(0.62)),
-                        t,
-                    ),
-                ],
-                t,
-            )];
+                        move |s: &mut State| {
+                            let options = COORDINATOR_WORKSPACE
+                                .iter()
+                                .map(|(v, l)| ((*v).to_owned(), (*l).to_owned()))
+                                .collect();
+                            s.settings.toggle_dynamic_select_menu_sized(
+                                SelectMenu::CoordinatorWorkspace,
+                                options,
+                                workspace_idx,
+                                String::new(),
+                                workspace_center,
+                                190.0,
+                                0.0,
+                                "settings-coordinator-workspace",
+                            );
+                        },
+                    )
+                    .w(190.0),
+                    t,
+                ),
+                switch_row(
+                    "Push and open pull requests without asking",
+                    "Merging a pull request always asks.",
+                    "lead_push_without_asking",
+                    st,
+                    t,
+                ),
+                setting_row(
+                    "Models for each kind of work",
+                    "When the Coordinator delegates without choosing a model. Each project can override these in its Project tab.",
+                    el().size(0.0, 0.0),
+                    t,
+                ),
+            ];
+            rows.extend(role_rows);
+            let mut sections = vec![section("Coordinator defaults", rows, t)];
             if let Some((at, menu)) = select_menu_view(st, t) {
                 sections.insert(at.min(sections.len()), menu);
             }
@@ -32402,6 +32771,147 @@ mod tests {
         assert_eq!(doc["orchestration"]["lead_max_children"], 6);
         assert_eq!(doc["orchestration"]["max_depth"], 1);
         assert_eq!(doc["orchestration"]["max_active_children"], 8);
+    }
+
+    #[test]
+    fn role_defaults_read_pick_and_patch() {
+        let mut st = Settings::default();
+        // No document: every role is Same as the
+        // Coordinator (v1 built-in `role_defaults: {}`).
+        assert!(st.role_defaults.iter().all(Option::is_none));
+        st.apply_doc(serde_json::json!({
+            "orchestration": {
+                "max_active_children": 8,
+                "role_defaults": {
+                    "research": {
+                        "provider": {"kind": "claude-code", "instance": "work"},
+                        "model": " opus ",
+                        "effort": "high",
+                    },
+                    "review": {"model": "sonnet"},
+                    "design": {"provider": {"kind": ""}, "model": "  "},
+                    "bogus": {"provider": {"kind": "codex"}},
+                },
+            },
+        }));
+        // Cleaned as v1 `cleanRoleDefault`: trimmed,
+        // instance kept, model-only kept, empty and
+        // unknown roles read as no default.
+        assert_eq!(
+            st.role_defaults[0],
+            Some(RoleDefault {
+                kind: "claude-code".to_owned(),
+                instance: "work".to_owned(),
+                model: Some("opus".to_owned()),
+                effort: Some("high".to_owned()),
+            })
+        );
+        assert_eq!(
+            st.role_defaults[2].as_ref().map(|e| e.model.as_deref()),
+            Some(Some("sonnet"))
+        );
+        assert!(st.role_defaults[3].is_none());
+        // Agent pick replaces the whole entry
+        // (model/effort reset, instance default).
+        let agents = vec![
+            (String::new(), "Same as the Coordinator".to_owned()),
+            ("codex".to_owned(), "Codex".to_owned()),
+        ];
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::RoleAgent,
+            agents.clone(),
+            0,
+            "research".to_owned(),
+            -100.0,
+            190.0,
+            0.0,
+            "settings-role-research-agent",
+        );
+        st.pick_select(1);
+        assert_eq!(
+            st.role_defaults[0],
+            Some(RoleDefault {
+                kind: "codex".to_owned(),
+                instance: "default".to_owned(),
+                model: None,
+                effort: None,
+            })
+        );
+        // Model then effort picks keep the agent;
+        // re-picking the same model patches nothing.
+        let models = vec![
+            (String::new(), "Default model".to_owned()),
+            ("gpt".to_owned(), "GPT".to_owned()),
+        ];
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::RoleModel,
+            models.clone(),
+            0,
+            "research".to_owned(),
+            -100.0,
+            190.0,
+            0.0,
+            "settings-role-research-model",
+        );
+        st.pick_select(1);
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::RoleModel,
+            models,
+            1,
+            "research".to_owned(),
+            -100.0,
+            190.0,
+            0.0,
+            "settings-role-research-model",
+        );
+        st.pick_select(1);
+        let efforts = vec![
+            (String::new(), "Default effort".to_owned()),
+            ("low".to_owned(), "low".to_owned()),
+        ];
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::RoleEffort,
+            efforts,
+            0,
+            "research".to_owned(),
+            -100.0,
+            190.0,
+            0.0,
+            "settings-role-research-effort",
+        );
+        st.pick_select(1);
+        // Clearing the agent removes the role; the
+        // `role_defaults` object and siblings stay.
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::RoleAgent,
+            agents,
+            1,
+            "research".to_owned(),
+            -100.0,
+            190.0,
+            0.0,
+            "settings-role-research-agent",
+        );
+        st.pick_select(0);
+        assert!(st.role_defaults[0].is_none());
+        assert_eq!(st.patches.len(), 4);
+        // The effort patch carries the whole cleaned
+        // entry (agent + model + effort, no nulls).
+        assert!(st.patches[2].starts_with("role_defaults.research={"));
+        assert!(st.patches[2].contains("\"kind\":\"codex\""));
+        assert!(st.patches[2].contains("\"model\":\"gpt\""));
+        assert!(st.patches[2].contains("\"effort\":\"low\""));
+        let doc = st.doc.as_ref().unwrap();
+        assert_eq!(doc["orchestration"]["max_active_children"], 8);
+        assert_eq!(
+            doc["orchestration"]["role_defaults"]["review"]["model"],
+            "sonnet"
+        );
+        assert!(
+            doc["orchestration"]["role_defaults"]
+                .get("research")
+                .is_none()
+        );
     }
 
     #[test]
