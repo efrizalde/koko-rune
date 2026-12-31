@@ -378,9 +378,9 @@ pub const APPEARANCE_TAB: usize = 1;
 /// One settings search entry (v1 `sections.ts`
 /// `SETTINGS_SECTIONS` / `SETTINGS_CONTROLS`): stable id,
 /// the section it lands on, shown title, search keywords.
-/// This lane indexes the theme-studio entries (slice 1);
-/// the full v1 index for the other tabs is still owed, so
-/// other tabs keep matching on label/keywords/description.
+/// The full v1 index (sections + controls, sections.ts
+/// at 4dcaca7) is indexed below; tabs also match on
+/// label/keywords/description.
 struct SearchEntry {
     id: &'static str,
     section: &'static str,
@@ -560,7 +560,7 @@ const SEARCH_ENTRIES: &[SearchEntry] = &[
         id: "title-agent",
         section: "general-threads",
         title: "Title agent",
-        keywords: "thread titles recaps generate provider",
+        keywords: "thread agent recaps summaries",
         tab: 0,
     },
     // Storage > Worktrees (v1 a29d4c6 sections.ts),
@@ -661,6 +661,794 @@ const SEARCH_ENTRIES: &[SearchEntry] = &[
         keywords: "clean build output settle settled target node_modules folders disk space",
         tab: PROJECTS_TAB,
     },
+    // Remaining v1 sections + controls (sections.ts at
+    // 4dcaca7), titles/keywords verbatim, in v1 order:
+    // sections first, then controls. Projects entries
+    // above (r67); duplicates of entries above skipped.
+    SearchEntry {
+        id: "general-new-threads",
+        section: "general-new-threads",
+        title: "New threads",
+        keywords: "default agent default permissions permission mode use a worktree for new threads branch folder",
+        tab: 0,
+    },
+    SearchEntry {
+        id: "general-worktrees",
+        section: "general-worktrees",
+        title: "Worktrees",
+        keywords: "remove eligible archived worktrees cleanup clean merged archive",
+        tab: 0,
+    },
+    SearchEntry {
+        id: "general-threads",
+        section: "general-threads",
+        title: "Threads",
+        keywords: "generate thread titles names older inactive tell agents about koko ask before closing close confirmation quit",
+        tab: 0,
+    },
+    SearchEntry {
+        id: "source-control",
+        section: "source-control",
+        title: "Source control",
+        keywords: "writing style commit message pull request conventional commits custom instructions git",
+        tab: 0,
+    },
+    SearchEntry {
+        id: "files",
+        section: "files",
+        title: "Files",
+        keywords: "open files in editor wrap lines file tabs",
+        tab: 0,
+    },
+    SearchEntry {
+        id: "notes",
+        section: "notes",
+        title: "Notes",
+        keywords: "global notes shared separate environments",
+        tab: 0,
+    },
+    SearchEntry {
+        id: "preview",
+        section: "preview",
+        title: "Preview",
+        keywords: "allowed folders preview folders pages outside projects",
+        tab: 0,
+    },
+    SearchEntry {
+        id: "icons",
+        section: "icons",
+        title: "Icons",
+        keywords: "icon set use animation motion line koko duotone current hugeicons duo solid bauhaus anime kawaii kubai clay glyphs",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "size",
+        section: "size",
+        title: "Size",
+        keywords: "interface size zoom scale text bigger smaller",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "motion",
+        section: "motion",
+        title: "Motion",
+        keywords: "panel animation duration reduce motion instant",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "composer-style",
+        section: "composer-style",
+        title: "Composer style",
+        keywords: "composer shape chat input attached flat legacy",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "transcript",
+        section: "transcript",
+        title: "Transcript",
+        keywords: "tool calls density hide successful failed event lines wavy model changes new session rewind",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "reading",
+        section: "reading",
+        title: "Reading",
+        keywords: "typeset math latex formulas",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "privacy",
+        section: "privacy",
+        title: "Privacy",
+        keywords: "mask sensitive details hide secrets keys tokens emails pairing code share screen record privacy",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "editor",
+        section: "editor",
+        title: "Editor",
+        keywords: "autosave delay save file typing",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "diffs",
+        section: "diffs",
+        title: "Diffs",
+        keywords: "default layout unified split side by side diff layout",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "panels",
+        section: "panels",
+        title: "Panels",
+        keywords: "open panels as work finishes proactive dock share panel width across threads right sidebar resize",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "agent-activity",
+        section: "agent-activity",
+        title: "Agent activity",
+        keywords: "show agent notifications badge count spoken status screen reader window title finishes fails input alerts sound",
+        tab: 2,
+    },
+    SearchEntry {
+        id: "terminal-activity",
+        section: "terminal-activity",
+        title: "Terminal",
+        keywords: "show terminal notifications command finishes fails program exits output stops alerts",
+        tab: 2,
+    },
+    SearchEntry {
+        id: "pull-requests",
+        section: "pull-requests",
+        title: "Pull requests",
+        keywords: "follow new pull requests auto follow checks review conflicts merge updates",
+        tab: 2,
+    },
+    SearchEntry {
+        id: "system-notifications",
+        section: "system-notifications",
+        title: "System notifications",
+        keywords: "notification access permission enable send test",
+        tab: 2,
+    },
+    SearchEntry {
+        id: "keyboard-shortcuts",
+        section: "keyboard-shortcuts",
+        title: "Shortcuts",
+        keywords: "keyboard shortcuts keybindings hotkeys record rebind unassign reset chord quote selection save selection side chat toggle read unread unassigned next tab previous tab rename next area previous area focus",
+        tab: 3,
+    },
+    SearchEntry {
+        id: "keyboard-builtins",
+        section: "keyboard-builtins",
+        title: "Built-in shortcuts",
+        keywords: "keyboard shortcuts reference cheatsheet built-in fixed chords",
+        tab: 3,
+    },
+    SearchEntry {
+        id: "agent-updates",
+        section: "agent-updates",
+        title: "Updates",
+        keywords: "update harnesses automatically harness new version daemon automatically check for updates",
+        tab: AGENTS_TAB,
+    },
+    SearchEntry {
+        id: "omp-profiles",
+        section: "omp-profiles",
+        title: "OMP profiles",
+        keywords: "default profile project overrides profile name",
+        tab: AGENTS_TAB,
+    },
+    SearchEntry {
+        id: "delegation",
+        section: "delegation",
+        title: "Delegation",
+        keywords: "active agents per thread coordinator delegation depth rotation budget limit",
+        tab: AGENTS_TAB,
+    },
+    SearchEntry {
+        id: "compaction",
+        section: "compaction",
+        title: "Compaction",
+        keywords: "compact auto-compact auto compact idle cache threshold context summarize background labs auto-compact at",
+        tab: AGENTS_TAB,
+    },
+    SearchEntry {
+        id: "questions",
+        section: "questions",
+        title: "Questions",
+        keywords: "ask deadline let agents answer longest wait default answer",
+        tab: AGENTS_TAB,
+    },
+    SearchEntry {
+        id: "coordinator-defaults",
+        section: "coordinator-defaults",
+        title: "Coordinator defaults",
+        keywords: "orchestration autonomy workspace push models roles defaults",
+        tab: AGENTS_TAB,
+    },
+    SearchEntry {
+        id: "coordinator-tools",
+        section: "coordinator-tools",
+        title: "Tools the Coordinator may use",
+        keywords: "coordinator mcp servers tools allowed",
+        tab: AGENTS_TAB,
+    },
+    SearchEntry {
+        id: "installed-agents",
+        section: "installed-agents",
+        title: "Installed agents",
+        keywords: "harness install providers binary version check for updates agents claude codex opencode pi omp grok cursor antigravity muse not installed",
+        tab: AGENTS_TAB,
+    },
+    SearchEntry {
+        id: "image-support",
+        section: "image-support",
+        title: "Image support",
+        keywords: "image images vision text-only attachments model can see pictures declare support",
+        tab: AGENTS_TAB,
+    },
+    SearchEntry {
+        id: "audio-support",
+        section: "audio-support",
+        title: "Audio support",
+        keywords: "audio recording voice note attachments model can hear declare support",
+        tab: AGENTS_TAB,
+    },
+    SearchEntry {
+        id: "acp-agents",
+        section: "acp-agents",
+        title: "More agents",
+        keywords: "browse catalog agents you can add acp registry agent client protocol add agents local command api key goose gemini",
+        tab: AGENTS_TAB,
+    },
+    SearchEntry {
+        id: "antigravity",
+        section: "antigravity",
+        title: "Antigravity",
+        keywords: "antigravity sign in login account",
+        tab: AGENTS_TAB,
+    },
+    SearchEntry {
+        id: "tools-gateway",
+        section: "tools-gateway",
+        title: "MCP gateway",
+        keywords: "mcp gateway offer servers to agents turn on off",
+        tab: TOOLS_TAB,
+    },
+    SearchEntry {
+        id: "tools-servers",
+        section: "tools-servers",
+        title: "Servers",
+        keywords: "mcp servers add server command address token secret header environment remove scope projects agents",
+        tab: TOOLS_TAB,
+    },
+    SearchEntry {
+        id: "tools-found",
+        section: "tools-found",
+        title: "Found in your agents’ settings",
+        keywords: "mcp servers found claude code codex opencode import add existing config",
+        tab: TOOLS_TAB,
+    },
+    SearchEntry {
+        id: "skills-machines",
+        section: "skills-machines",
+        title: "Machines",
+        keywords: "skills machines copy sync different missing",
+        tab: 9,
+    },
+    SearchEntry {
+        id: "skills-list",
+        section: "skills-list",
+        title: "Skills",
+        keywords: "skill.md copy sync replace missing different",
+        tab: 9,
+    },
+    SearchEntry {
+        id: "skill-folders",
+        section: "skill-folders",
+        title: "Skill folders",
+        keywords: "folders agents read skill directories paths claude codex cursor opencode pi omp",
+        tab: 9,
+    },
+    SearchEntry {
+        id: "plugins-machines",
+        section: "plugins-machines",
+        title: "Machines",
+        keywords: "plugins machines copy sync missing different",
+        tab: 10,
+    },
+    SearchEntry {
+        id: "plugins-sources",
+        section: "plugins-sources",
+        title: "Plugins and sources",
+        keywords: "plugins packages marketplaces extensions sources install",
+        tab: 10,
+    },
+    SearchEntry {
+        id: "plugins-copies",
+        section: "plugins-copies",
+        title: "Recent copies",
+        keywords: "copied plugins jobs history",
+        tab: 10,
+    },
+    SearchEntry {
+        id: "computer-access",
+        section: "computer-access",
+        title: "Access",
+        keywords: "cursor keyboard agent cursor ask first apps allowed without asking permission",
+        tab: COMPUTER_TAB,
+    },
+    SearchEntry {
+        id: "computer-setup",
+        section: "computer-setup",
+        title: "Setup",
+        keywords: "driver accessibility screen recording display session install cuadriver agent-desktop",
+        tab: COMPUTER_TAB,
+    },
+    SearchEntry {
+        id: "app-notes",
+        section: "app-notes",
+        title: "App notes",
+        keywords: "notes per app computer use",
+        tab: COMPUTER_TAB,
+    },
+    SearchEntry {
+        id: "browser-access",
+        section: "browser-access",
+        title: "Access",
+        keywords: "agents browser web pages chrome permission",
+        tab: BROWSER_TAB,
+    },
+    SearchEntry {
+        id: "browser-sites",
+        section: "browser-sites",
+        title: "Sites",
+        keywords: "allowed blocked websites domains",
+        tab: BROWSER_TAB,
+    },
+    SearchEntry {
+        id: "your-network",
+        section: "your-network",
+        title: "Your network",
+        keywords: "network tailscale tailnet find each other keep network data check doctor reachable",
+        tab: MACHINES_TAB,
+    },
+    SearchEntry {
+        id: "saved-machines",
+        section: "saved-machines",
+        title: "Saved machines",
+        keywords: "saved remote machines remove",
+        tab: MACHINES_TAB,
+    },
+    SearchEntry {
+        id: "machines-list",
+        section: "machines-list",
+        title: "Machines",
+        keywords: "machines status version pause remove glyph rename",
+        tab: MACHINES_TAB,
+    },
+    SearchEntry {
+        id: "this-machine",
+        section: "this-machine",
+        title: "This machine",
+        keywords: "share clipboard automatically clipboard sync",
+        tab: MACHINES_TAB,
+    },
+    SearchEntry {
+        id: "machines-background-sync",
+        section: "machines-background-sync",
+        title: "Background sync",
+        keywords: "other computers full light connected projects chats terminal alerts sync",
+        tab: MACHINES_TAB,
+    },
+    SearchEntry {
+        id: "machines-new-threads",
+        section: "machines-new-threads",
+        title: "New threads",
+        keywords: "balance across machines load balance new threads",
+        tab: MACHINES_TAB,
+    },
+    SearchEntry {
+        id: "name-your-machines",
+        section: "name-your-machines",
+        title: "Name your machines",
+        keywords: "machine names glyphs rename",
+        tab: MACHINES_TAB,
+    },
+    SearchEntry {
+        id: "connect-machines",
+        section: "connect-machines",
+        title: "Connect your other machines",
+        keywords: "connect setup discover other machines check again",
+        tab: MACHINES_TAB,
+    },
+    SearchEntry {
+        id: "found-on-tailnet",
+        section: "found-on-tailnet",
+        title: "Computers found on Tailscale",
+        keywords: "tailscale found add machines tailnet",
+        tab: MACHINES_TAB,
+    },
+    SearchEntry {
+        id: "add-by-code",
+        section: "add-by-code",
+        title: "Add by code",
+        keywords: "add machine pair code ssh address show a code join",
+        tab: MACHINES_TAB,
+    },
+    SearchEntry {
+        id: "outbox",
+        section: "outbox",
+        title: "Outbox",
+        keywords: "waiting queued messages sync pending",
+        tab: MACHINES_TAB,
+    },
+    SearchEntry {
+        id: "machine-updates",
+        section: "machine-updates",
+        title: "Updates",
+        keywords: "update all machines version follow updates",
+        tab: MACHINES_TAB,
+    },
+    SearchEntry {
+        id: "paired-devices",
+        section: "paired-devices",
+        title: "Pair a device",
+        keywords: "phone pair qr code ipad iphone android invitation devices paired revoke",
+        tab: DEVICES_TAB,
+    },
+    SearchEntry {
+        id: "background",
+        section: "background",
+        title: "Background",
+        keywords: "idle agents terminals power memory warm shells daemon battery keep awake sleep save power release idle",
+        tab: 16,
+    },
+    SearchEntry {
+        id: "storage",
+        section: "storage",
+        title: "Storage",
+        keywords: "disk space database size vacuum compact images files reclaim",
+        tab: STORAGE_TAB,
+    },
+    SearchEntry {
+        id: "terminal-history",
+        section: "terminal-history",
+        title: "Terminal command history",
+        keywords: "recorded commands terminal history clear",
+        tab: STORAGE_TAB,
+    },
+    SearchEntry {
+        id: "about-app",
+        section: "about-app",
+        title: "About",
+        keywords: "app version update track daemon protocol host data folder",
+        tab: ABOUT_TAB,
+    },
+    SearchEntry {
+        id: "command-line",
+        section: "command-line",
+        title: "Command line",
+        keywords: "cli path terminal command install koko command",
+        tab: ABOUT_TAB,
+    },
+    SearchEntry {
+        id: "release-history",
+        section: "release-history",
+        title: "Release history",
+        keywords: "whats new what's new changelog version notes releases history",
+        tab: ABOUT_TAB,
+    },
+    SearchEntry {
+        id: "default-agent",
+        section: "general-new-threads",
+        title: "Default agent",
+        keywords: "new thread project agent provider",
+        tab: 0,
+    },
+    SearchEntry {
+        id: "default-permissions",
+        section: "general-new-threads",
+        title: "Default permissions",
+        keywords: "permission mode supervised accept edits automatic full access ask before acting",
+        tab: 0,
+    },
+    SearchEntry {
+        id: "worktree-default",
+        section: "general-new-threads",
+        title: "Use a worktree for new threads",
+        keywords: "branch folder isolated checkout",
+        tab: 0,
+    },
+    SearchEntry {
+        id: "fetch-base-branch",
+        section: "general-worktrees",
+        title: "Fetch the base branch for new worktrees",
+        keywords: "remote newest commit behind",
+        tab: 0,
+    },
+    SearchEntry {
+        id: "archived-worktree-cleanup",
+        section: "general-worktrees",
+        title: "Remove eligible archived worktrees",
+        keywords: "cleanup clean merged archive automatic",
+        tab: 0,
+    },
+    SearchEntry {
+        id: "generate-titles",
+        section: "general-threads",
+        title: "Generate thread titles",
+        keywords: "names first message rename",
+        tab: 0,
+    },
+    SearchEntry {
+        id: "auto-settle",
+        section: "general-threads",
+        title: "Auto-settle inactive threads",
+        keywords: "settled group older inactive idle automatic",
+        tab: 0,
+    },
+    SearchEntry {
+        id: "archive-settled",
+        section: "general-threads",
+        title: "Archive settled threads",
+        keywords: "archive settled automatic cleanup old threads",
+        tab: 0,
+    },
+    SearchEntry {
+        id: "tell-agents",
+        section: "general-threads",
+        title: "Tell agents about Koko",
+        keywords: "guide sessions images notes tasks",
+        tab: 0,
+    },
+    SearchEntry {
+        id: "ask-before-closing",
+        section: "general-threads",
+        title: "Ask before closing while threads work",
+        keywords: "quit confirmation close window stop agents",
+        tab: 0,
+    },
+    SearchEntry {
+        id: "wrap-lines",
+        section: "files",
+        title: "Wrap lines",
+        keywords: "file tabs editor sideways scroll soft wrap",
+        tab: 0,
+    },
+    SearchEntry {
+        id: "interface-size",
+        section: "size",
+        title: "Interface size",
+        keywords: "zoom scale text bigger smaller actual size",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "panel-animation",
+        section: "motion",
+        title: "Panel animation",
+        keywords: "duration sidebar dock sheets instant reduce motion",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "tool-calls-density",
+        section: "transcript",
+        title: "Tool calls",
+        keywords: "density hide successful failed compact detailed",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "event-lines",
+        section: "transcript",
+        title: "Event lines",
+        keywords: "wavy lines between turns model permission changes new session rewind important none density",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "typeset-math",
+        section: "reading",
+        title: "Typeset math",
+        keywords: "latex tex formulas render source",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "open-last-message",
+        section: "reading",
+        title: "Open at your last message",
+        keywords: "thread start long reply scroll position",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "mask-sensitive",
+        section: "privacy",
+        title: "Mask sensitive details",
+        keywords: "hide secrets detected keys tokens emails pairing codes share record screen privacy",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "open-panels",
+        section: "panels",
+        title: "Open panels as work finishes",
+        keywords: "changes pull request tab dock proactive subagent",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "shared-panel-width",
+        section: "panels",
+        title: "Share panel width across threads",
+        keywords: "right panel width dock sidebar resize shared every thread window",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "autosave",
+        section: "editor",
+        title: "Autosave",
+        keywords: "save file typing editor automatic",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "autosave-delay",
+        section: "editor",
+        title: "Delay",
+        keywords: "autosave pause typing writes milliseconds",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "diff-layout",
+        section: "diffs",
+        title: "Default layout",
+        keywords: "diff unified split side by side",
+        tab: APPEARANCE_TAB,
+    },
+    SearchEntry {
+        id: "agent-notifications",
+        section: "agent-activity",
+        title: "Show agent notifications",
+        keywords: "finishes fails input alerts",
+        tab: 2,
+    },
+    SearchEntry {
+        id: "notifications-needs-you",
+        section: "agent-activity",
+        title: "Only when a thread needs you",
+        keywords: "skip finished turns approvals questions failures quiet done",
+        tab: 2,
+    },
+    SearchEntry {
+        id: "badge-count",
+        section: "agent-activity",
+        title: "Show badge count",
+        keywords: "dock badge unread count",
+        tab: 2,
+    },
+    SearchEntry {
+        id: "spoken-status",
+        section: "agent-activity",
+        title: "Spoken status",
+        keywords: "screen reader voiceover talkback accessibility announcements spoken status messages steps",
+        tab: 2,
+    },
+    SearchEntry {
+        id: "window-title-status",
+        section: "agent-activity",
+        title: "Status in window title",
+        keywords: "window title taskbar task switcher screen share working needs approval needs your input prefix",
+        tab: 2,
+    },
+    SearchEntry {
+        id: "skipped-shortcuts",
+        section: "keyboard-shortcuts",
+        title: "Some saved shortcuts were skipped",
+        keywords: "keyboard shortcuts config file malformed invalid entries open config dismiss warning",
+        tab: 3,
+    },
+    SearchEntry {
+        id: "auto-follow-pulls",
+        section: "pull-requests",
+        title: "Follow new pull requests",
+        keywords: "auto follow opened thread checks review conflicts merge updates",
+        tab: 2,
+    },
+    SearchEntry {
+        id: "pull-quiet-hours",
+        section: "pull-requests",
+        title: "Quiet hours",
+        keywords: "quiet hours night pause pull request notices checks reviews comments conflicts ready merged closed",
+        tab: 2,
+    },
+    SearchEntry {
+        id: "pull-quiet-from",
+        section: "pull-requests",
+        title: "Quiet from",
+        keywords: "quiet hours start night pull request notices",
+        tab: 2,
+    },
+    SearchEntry {
+        id: "pull-quiet-until",
+        section: "pull-requests",
+        title: "Quiet until",
+        keywords: "quiet hours end morning pull request notices",
+        tab: 2,
+    },
+    SearchEntry {
+        id: "harness-updates",
+        section: "agent-updates",
+        title: "Update harnesses automatically",
+        keywords: "daily install agent update",
+        tab: AGENTS_TAB,
+    },
+    SearchEntry {
+        id: "harness-version-notice",
+        section: "agent-updates",
+        title: "Show when a harness has a new version",
+        keywords: "release feed check versions",
+        tab: AGENTS_TAB,
+    },
+    SearchEntry {
+        id: "update-track",
+        section: "about-app",
+        title: "Update track",
+        keywords: "dev stable channel beta early",
+        tab: ABOUT_TAB,
+    },
+    SearchEntry {
+        id: "setup-again",
+        section: "about-app",
+        title: "Setup Again",
+        keywords: "onboarding welcome walkthrough restart setup first run",
+        tab: ABOUT_TAB,
+    },
+    SearchEntry {
+        id: "prewarm-new-chats",
+        section: "background",
+        title: "Prewarm new chats",
+        keywords: "prewarm first turn draft warm start session composing faster send",
+        tab: 16,
+    },
+    SearchEntry {
+        id: "project-memory-enabled",
+        section: "memory-project",
+        title: "Remember what agents learn",
+        keywords: "experimental beta project memory shared agents rules decisions fixes",
+        tab: MEMORY_TAB,
+    },
+    SearchEntry {
+        id: "browser-enabled",
+        section: "browser-access",
+        title: "Let agents use a browser",
+        keywords: "web browsing open pages click type",
+        tab: BROWSER_TAB,
+    },
+    SearchEntry {
+        id: "browser-install",
+        section: "browser-access",
+        title: "Browser",
+        keywords: "chrome for testing headless download install version",
+        tab: BROWSER_TAB,
+    },
+    SearchEntry {
+        id: "browser-asks",
+        section: "browser-access",
+        title: "When agents ask first",
+        keywords: "browser permission approve sign in payment",
+        tab: BROWSER_TAB,
+    },
+    SearchEntry {
+        id: "browser-allowed",
+        section: "browser-sites",
+        title: "Sites allowed without asking",
+        keywords: "always allow website domain",
+        tab: BROWSER_TAB,
+    },
+    SearchEntry {
+        id: "browser-blocked",
+        section: "browser-sites",
+        title: "Blocked sites",
+        keywords: "block website domain never",
+        tab: BROWSER_TAB,
+    },
 ];
 
 /// Appearance sub-page for a section id (v1
@@ -675,6 +1463,20 @@ pub fn appearance_page_for(section: Option<&str>) -> usize {
         Some("icons" | "size" | "motion" | "privacy") => 3,
         Some("composer-style" | "transcript" | "reading" | "panels" | "editor" | "diffs") => 4,
         _ => 1,
+    }
+}
+
+/// Agent providers sub-page for a section id: search
+/// and deep links open the page holding their target
+/// (0 Agents, 1 Models, 2 Behavior, 3 Coordinator,
+/// 4 Updates, matching `agent_page`).
+pub fn agent_page_for(section: &str) -> usize {
+    match section {
+        "omp-profiles" | "image-support" | "audio-support" => 1,
+        "delegation" | "compaction" | "questions" => 2,
+        "coordinator-defaults" | "coordinator-tools" => 3,
+        "agent-updates" => 4,
+        _ => 0,
     }
 }
 
@@ -7885,9 +8687,9 @@ impl Settings {
     }
 
     /// Tab indices matching the search query (label +
-    /// keywords + description, plus the theme search
-    /// entries landing on Appearance; the full v1 ranked
-    /// section/control result list is still owed).
+    /// keywords + description, plus the v1 section/
+    /// control search entries; the ranked result list
+    /// itself (v1 searchSettings rows) is still owed).
     pub fn visible_tabs(&self) -> Vec<usize> {
         let q = self.query.text.trim().to_lowercase();
         let hits = search_entries(&q);
@@ -7920,7 +8722,7 @@ impl Settings {
         if entry.tab == APPEARANCE_TAB {
             self.appearance_page = appearance_page_for(Some(entry.section));
         } else if entry.tab == AGENTS_TAB {
-            self.agent_page = 0;
+            self.agent_page = agent_page_for(entry.section);
         } else if entry.tab == PROJECTS_TAB {
             self.projects_page = project_page_for(Some(entry.section));
         }
@@ -29354,6 +30156,38 @@ mod tests {
         assert_eq!(st.projects_page, 1);
         assert!(st.open_section("project-list"));
         assert_eq!(st.projects_page, 0);
+    }
+
+    #[test]
+    fn full_search_index_lands_on_holding_pages() {
+        // v1 sections.ts at 4dcaca7: section/control
+        // queries surface their tab and deep-link onto
+        // the sub-page holding the target.
+        assert_eq!(
+            search_entries("default permissions")[0].id,
+            "default-permissions"
+        );
+        assert_eq!(search_entries("quiet hours")[0].id, "pull-quiet-hours");
+        assert_eq!(
+            search_entries("terminal command history")[0].id,
+            "terminal-history"
+        );
+        assert_eq!(search_entries("release history")[0].tab, ABOUT_TAB);
+        let mut st = Settings::default();
+        st.query = TextEdit::new("vacuum");
+        assert!(st.visible_tabs().contains(&STORAGE_TAB));
+        st.query = TextEdit::new("goose");
+        assert!(st.visible_tabs().contains(&AGENTS_TAB));
+        assert!(st.open_section("compaction"));
+        assert_eq!((st.tab, st.agent_page), (AGENTS_TAB, 2));
+        assert!(st.open_section("harness-updates"));
+        assert_eq!(st.agent_page, 4);
+        assert!(st.open_section("omp-profiles"));
+        assert_eq!(st.agent_page, 1);
+        assert!(st.open_section("coordinator-defaults"));
+        assert_eq!(st.agent_page, 3);
+        assert!(st.open_section("installed-agents"));
+        assert_eq!(st.agent_page, 0);
     }
 
     #[test]
