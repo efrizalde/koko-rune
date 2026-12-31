@@ -2428,6 +2428,38 @@ fn clamped_well(well: &str, limit: usize, expanded: bool) -> (String, Option<usi
     (lines[..limit].join("\n"), Some(lines.len()))
 }
 
+/// Note/task preview split (v1 agentItemTools.ts
+/// `splitChecklistPreview`): checklist lines leave the
+/// prose, except inside a ``` / ~~~ fence; prose is
+/// trimmed, item text trimmed, `[x]`/`[X]` checked.
+fn split_checklist_preview(preview: &str) -> (String, Vec<(String, bool)>) {
+    let mut prose: Vec<&str> = Vec::new();
+    let mut items: Vec<(String, bool)> = Vec::new();
+    let mut fenced = false;
+    for line in preview.split('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+        }
+        // v1 /^[-*+] \[([ xX])\] (.*)$/: no indent.
+        let bytes = line.as_bytes();
+        let item = (!fenced
+            && bytes.len() >= 6
+            && matches!(bytes[0], b'-' | b'*' | b'+')
+            && bytes[1] == b' '
+            && bytes[2] == b'['
+            && matches!(bytes[3], b' ' | b'x' | b'X')
+            && bytes[4] == b']'
+            && bytes[5] == b' ')
+            .then(|| (line[6..].trim().to_owned(), bytes[3] != b' '));
+        match item {
+            Some(item) => items.push(item),
+            None => prose.push(line),
+        }
+    }
+    (prose.join("\n").trim().to_owned(), items)
+}
+
 /// One command of a chain (v1 requests/shell.ts
 /// `ShellSegment`): `op` joins it to the one before
 /// (`None` first, `"\n"` for a plain new line).
@@ -25846,8 +25878,9 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
     // coloured by role, clamp counts wrapped lines);
     // other mono wells keep the $ gutter, else plain.
     // Long wells clamp with an ExpandLink (v1 CodeWell /
-    // TextWell / PlanWell); notes previews keep their own
-    // checklist clamp in v1, so they are not line-clamped.
+    // TextWell / PlanWell); a notes preview paints as v1
+    // NotesWell instead (prose clamped to 3 lines, at
+    // most 5 checklist items, indented under the title).
     let well_limit = if front.tool == "ExitPlanMode" || front.mono_well {
         6
     } else {
@@ -25937,6 +25970,70 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             lines = lines.child(line);
         }
         lines
+    } else if front.tool == "koko_notes_tasks" {
+        // v1 NotesWell: arg ink (0.8), prose 12/17.4
+        // lineClamp 3, items 12.5/19 truncated behind a
+        // 12px checkbox (rim + fill ink 0.3 when checked),
+        // first item 4 below prose, then "N more
+        // criterion/criteria" at paddingLeft 21.
+        let (prose, items) = split_checklist_preview(&front.well);
+        let shown = items.len().min(5);
+        let mut notes = col().gap(2.0);
+        if !prose.is_empty() {
+            notes = notes.child(
+                label(&prose, 12.0, 400.0, t.dim(0.80))
+                    .font(font(12.0, 400.0).lh(17.4))
+                    .wrap()
+                    .max_lines(3)
+                    .grow(1.0)
+                    .shrink(),
+            );
+        }
+        for (i, (text, checked)) in items.iter().take(shown).enumerate() {
+            notes = notes.child(
+                row()
+                    .items_center()
+                    .gap(9.0)
+                    .mt(if i == 0 && !prose.is_empty() {
+                        4.0
+                    } else {
+                        0.0
+                    })
+                    .child(
+                        el().size(12.0, 12.0)
+                            .radius(3.5)
+                            .fill(if *checked {
+                                t.dim(0.30)
+                            } else {
+                                Color::TRANSPARENT
+                            })
+                            .border(1.25, t.dim(0.30)),
+                    )
+                    .child(
+                        label(text, 12.5, 400.0, t.dim(0.80))
+                            .font(font(12.5, 400.0).lh(19.0))
+                            .truncate()
+                            .shrink(),
+                    ),
+            );
+        }
+        if items.len() > shown {
+            let more = items.len() - shown;
+            notes = notes.child(
+                label(
+                    &format!(
+                        "{more} more {}",
+                        if more == 1 { "criterion" } else { "criteria" }
+                    ),
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                )
+                .font(font(12.0, 400.0).lh(17.0))
+                .pl(21.0),
+            );
+        }
+        notes
     } else if front.mono_well {
         row()
             .gap(10.0)
@@ -25956,10 +26053,17 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 .shrink(),
         )
     };
-    if front.card.is_none() || !front.well.is_empty() {
+    if (front.card.is_none() || !front.well.is_empty())
+        && !(front.tool == "koko_notes_tasks" && front.well.is_empty())
+    {
         let mut well_col = col()
             .key("request-well")
             .mt(10.0)
+            .ml(if front.tool == "koko_notes_tasks" {
+                34.0
+            } else {
+                0.0
+            })
             .pl(10.0)
             .pr(12.0)
             .py(8.0)
@@ -32296,6 +32400,38 @@ mod tests {
         // Expanded plan caps at 60 lines (v1 PlanWell).
         let plan = vec!["x"; 70].join("\n");
         assert_eq!(clamped_well(&plan, 6, true).0.lines().count(), 60);
+    }
+
+    #[test]
+    fn notes_well_checklist_matches_v1() {
+        // Prose leaves the checklist; checked is x/X only.
+        let (prose, items) = split_checklist_preview(
+            "Ship it\n- [ ] write tests\n* [x] build\n+ [X]  ship  \n- [o] no\n  - [ ] indented",
+        );
+        assert_eq!(prose, "Ship it\n- [o] no\n  - [ ] indented");
+        assert_eq!(
+            items,
+            vec![
+                ("write tests".to_owned(), false),
+                ("build".to_owned(), true),
+                ("ship".to_owned(), true),
+            ]
+        );
+        // Fenced checklist lines stay prose (fences too).
+        let (prose, items) = split_checklist_preview("```\n- [ ] code\n```\n- [ ] real");
+        assert_eq!(prose, "```\n- [ ] code\n```");
+        assert_eq!(items, vec![("real".to_owned(), false)]);
+        // Tilde fence, prose trimmed, empty preview empty.
+        let (prose, items) = split_checklist_preview("\n~~~\n- [x] a\n~~~\n");
+        assert_eq!(prose, "~~~\n- [x] a\n~~~");
+        assert!(items.is_empty());
+        assert_eq!(split_checklist_preview(""), (String::new(), Vec::new()));
+        // Paint clamp is 5 shown; the rest is the more line.
+        let many = (1..=7)
+            .map(|n| format!("- [ ] item {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(split_checklist_preview(&many).1.len(), 7);
     }
 
     #[test]
