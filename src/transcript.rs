@@ -1608,6 +1608,126 @@ fn tool_icon(tool: &ToolCall, t: Tokens) -> El {
     icon(&FILE_ICON, 13.0).color(t.dim(0.58))
 }
 
+/// Preview bounds (v1 `TOOL_RESULT_LINE_LIMIT` /
+/// `TOOL_RESULT_CHAR_LIMIT`): the card mounts at most
+/// 32 lines and 8192 chars; the rest is one press away
+/// in the viewer, copy still gets the full string.
+const RESULT_PREVIEW_LINES: usize = 32;
+const RESULT_PREVIEW_CHARS: usize = 8192;
+
+/// The tool result card body (see member_rows): header
+/// bar, bounded mono preview, hidden-more footer.
+fn tool_result_card(tool: &ToolCall, output: String, t: Tokens) -> El {
+    let trimmed = output.trim_end_matches('\n');
+    let total_lines = trimmed.lines().count();
+    let mut preview: String = trimmed
+        .lines()
+        .take(RESULT_PREVIEW_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if preview.chars().count() > RESULT_PREVIEW_CHARS {
+        preview = preview.chars().take(RESULT_PREVIEW_CHARS).collect();
+    }
+    let hidden = total_lines.saturating_sub(RESULT_PREVIEW_LINES);
+    let expand_output = output.clone();
+    let copy_output = output.clone();
+    let mut card = col()
+        .key(format!("tool-result-{}", tool.id))
+        .w_full()
+        .radius(crate::output_view::CARD_RADIUS)
+        .border(1.0, t.border_light())
+        .fill(t.code_bg)
+        .clip_rounded(crate::output_view::CARD_RADIUS)
+        .child(
+            crate::output_view::code_bar(t)
+                .child(icon(tool_icon_glyph(tool), 14.0).color(t.dim(0.58)))
+                .child(
+                    label("Tool output", 12.0, 600.0, t.text)
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(
+                    el().key(format!("tool-result-copy-{}", tool.id))
+                        .role("button")
+                        .label("Copy output")
+                        .size(28.0, 28.0)
+                        .radius(7.0)
+                        .center()
+                        .hover(t.wash(0.06))
+                        .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                            tx.copy(copy_output.clone());
+                        })
+                        .child(icon(&crate::output_view::COPY_GLYPH, 14.0).color(t.dim(0.68))),
+                )
+                .child(
+                    el().key(format!("tool-result-expand-{}", tool.id))
+                        .role("button")
+                        .label("Expand output")
+                        .size(28.0, 28.0)
+                        .radius(7.0)
+                        .center()
+                        .hover(t.wash(0.06))
+                        .on_press(move |s: &mut State| {
+                            s.output_view = Some(crate::output_view::Viewer::new(
+                                "Tool output",
+                                expand_output.clone(),
+                            ));
+                        })
+                        .child(icon(&crate::output_view::EXPAND_GLYPH, 14.0).color(t.dim(0.68))),
+                ),
+        )
+        .child(
+            text(preview)
+                .font(
+                    font(crate::output_view::CODE_SIZE, 400.0)
+                        .mono()
+                        .lh(crate::output_view::CODE_LINE),
+                )
+                .color(if tool.is_error && !tool.result_unknown {
+                    t.red
+                } else {
+                    t.text
+                })
+                .wrap()
+                .selectable(true)
+                .px(12.0)
+                .pt(10.0)
+                .pb(if hidden > 0 { 4.0 } else { 10.0 }),
+        );
+    if hidden > 0 || output.len() > RESULT_PREVIEW_CHARS {
+        card = card.child(
+            row()
+                .key(format!("tool-result-more-{}", tool.id))
+                .role("button")
+                .label("Show full tool output")
+                .items_center()
+                .gap(6.0)
+                .px(12.0)
+                .pt(8.0)
+                .pb(10.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_light())
+                .hover(t.wash(0.037))
+                .on_press(move |s: &mut State| {
+                    s.output_view = Some(crate::output_view::Viewer::new(
+                        "Tool output",
+                        output.clone(),
+                    ));
+                })
+                .child(icon(&crate::output_view::EXPAND_GLYPH, 12.0).color(t.dim(0.68)))
+                .child(label("Show full output", 12.0, 400.0, t.dim(0.68))),
+        );
+    }
+    card
+}
+
+/// Header glyph for the result card: terminal for
+/// command rows, file otherwise (v1 preview glyphs
+/// narrow further by preview kind, not ported yet).
+fn tool_icon_glyph(tool: &ToolCall) -> &'static Icon {
+    if tool.command { &TERM } else { &FILE_ICON }
+}
+
 /// Member rows under a fold/run, nested by the work
 /// hierarchy: provider-owned calls sit under the call that
 /// launched them (v1 `buildWorkHierarchy`), unknown or
@@ -1713,6 +1833,27 @@ fn member_rows(tools: &[ToolCall], t: Tokens, find: &mut Option<FindPaint>, tens
                     .pl(indent)
                     .pb(4.0)
                     .child(diff_block(diff, ctx.t, find)),
+            );
+        }
+        // Tool result card (v1 rows.tsx ToolResult on
+        // the unified shell, feac857): codeBar header
+        // with copy + expand, a 32-line / 8192-char
+        // preview, and the Show-full-output footer when
+        // more is hidden. Expand/footer open the
+        // OutputView. A diff body already paints above,
+        // so the card only carries non-diff output;
+        // structured previews (ToolPreviewBody) are not
+        // ported yet (docs/chat-cards-r67.md).
+        if diff.is_none()
+            && let Some(output) = output_text(&parse_input(&tool.output), 0)
+                .map(|text| strip_ansi(&text))
+                .filter(|text| !text.trim().is_empty())
+        {
+            out = out.child(
+                col()
+                    .pl(indent)
+                    .pb(4.0)
+                    .child(tool_result_card(tool, output, ctx.t)),
             );
         }
         if let Some(kids) = ctx.children.get(&tool.id) {
@@ -1929,7 +2070,14 @@ fn live_work(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Fi
                 .child(icon(chevron, 12.0).color(t.dim(0.45))),
         );
     if !summary.label.is_empty() {
-        line = line.child(label(&summary.label, 13.0, 400.0, t.dim(0.68)));
+        // Unified disclosure tone (feac857 WorkRun):
+        // open reads full text ink, closed secondary.
+        line = line.child(label(
+            &summary.label,
+            13.0,
+            400.0,
+            if turn.work_open { t.text } else { t.dim(0.68) },
+        ));
     }
     if let Some(live) = &summary.live {
         if !summary.label.is_empty() {
@@ -2060,14 +2208,13 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
             "edited-card-prev"
         })
         .w_full()
-        .radius(12.0)
+        .radius(crate::output_view::CARD_RADIUS)
         // Ref card interior is the content surface; only
-        // the hairline border/divider paint.
+        // the hairline border/divider paint. Unified
+        // shell (feac857): the edge is borderLight in
+        // both variants, no dark-alpha discount.
         .fill(Color::TRANSPARENT)
-        // Hairline measured off the 62b5248 refs: 228 on
-        // the 241 content light, 27 on 21 dark — one ink
-        // for border and row dividers alike.
-        .border(1.0, t.wash(if t.dark { 0.026 } else { 0.057 }));
+        .border(1.0, t.border_light());
     if header {
         card = card.child(
             row()
@@ -2081,12 +2228,12 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                 // Header band fill: 237 light / 23 dark
                 // on the 241/21 content surface.
                 .fill(t.wash(if t.dark { 0.009 } else { 0.018 }))
-                .child(icon(&FILE_ICON, 14.0).color(t.dim(0.55)))
+                .child(icon(&FILE_ICON, 16.0).color(t.dim(0.68)))
                 .child(
                     col()
                         .grow(1.0)
                         .gap(1.0)
-                        .child(label("Edited 4 files", 13.5, 400.0, t.text))
+                        .child(label("Edited 4 files", 13.5, 600.0, t.text))
                         .child(
                             row()
                                 .gap(6.0)
