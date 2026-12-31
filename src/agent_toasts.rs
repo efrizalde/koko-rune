@@ -26,8 +26,7 @@
 //! on their root thread (this client keeps no children
 //! map), summoned-card waiting lines (visual/pick/login/
 //! prompt/permission/secret/provision) fall back to the
-//! approval summary, failure lines use the problem title
-//! or raw error (no `describeTurnFailure` fold), and idle
+//! approval summary, and idle
 //! compactions are not distinguished (their turns are
 //! quiet in v1 terms only via `quiet`, which is honoured).
 
@@ -164,12 +163,50 @@ fn blocked_body(event: &Value, agent: &str) -> String {
     }
 }
 
+/// What a failed-turn toast says (v1 `failureLine`): the
+/// `describeTurnFailure` headline when the daemon named a
+/// cause (a usage limit reads "Claude Code reached its
+/// usage limit", never the raw provider error), else the
+/// agent's own text.
+fn failure_line(event: &Value, provider_kind: &str) -> String {
+    let word = |v: &Value, key: &str| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+    };
+    let problem =
+        event
+            .get("problem")
+            .filter(|p| p.is_object())
+            .map(|p| crate::transcript::TurnProblem {
+                kind: word(p, "kind").unwrap_or_default(),
+                subject: word(p, "subject"),
+                title: word(p, "title"),
+                hint: word(p, "hint"),
+                detail: word(p, "detail"),
+            });
+    match problem {
+        Some(problem) => {
+            crate::transcript::TurnFailure {
+                error: s(event, "error"),
+                problem: Some(problem),
+            }
+            .view(provider_kind)
+            .0
+        }
+        None => format!("Failed: {}", s(event, "error")),
+    }
+}
+
 /// Parse one daemon `event` payload; `None` for kinds this
 /// lane does not announce or track. `agent` names the
-/// harness for waiting lines (thread provider, resolved by
-/// the caller once the thread is known; unknown threads
-/// pass "The agent" and are dropped before delivery).
-pub fn parse(event: &Value, agent: &str) -> Option<Raw> {
+/// harness for waiting lines and `provider_kind` is its
+/// wire kind for failure headlines (both resolved by the
+/// caller once the thread is known; unknown threads pass
+/// "The agent"/"" and are dropped before delivery).
+pub fn parse(event: &Value, agent: &str, provider_kind: &str) -> Option<Raw> {
     let kind = s(event, "kind");
     let thread_id = s(event, "thread_id");
     if thread_id.is_empty() {
@@ -201,20 +238,7 @@ pub fn parse(event: &Value, agent: &str) -> Option<Raw> {
         | "turn_completed"
         | "account_wait_ended" => {
             let (kind, body) = match kind.as_str() {
-                "turn_failed" => {
-                    let title = event
-                        .pointer("/problem/title")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|t| !t.is_empty());
-                    (
-                        Kind::Failed,
-                        title.map_or_else(
-                            || format!("Failed: {}", s(event, "error")),
-                            str::to_owned,
-                        ),
-                    )
-                }
+                "turn_failed" => (Kind::Failed, failure_line(event, provider_kind)),
                 "approval_requested" => (Kind::Blocked, blocked_body(event, agent)),
                 "user_input_requested" => (Kind::Blocked, blocked_body(event, agent)),
                 "turn_completed" => {
@@ -1127,15 +1151,31 @@ mod tests {
         let failed = parse(
             &json!({"kind":"turn_failed","thread_id":"t1","seq":1,"error":"boom"}),
             "Claude",
+            "claude-code",
         )
         .unwrap();
         assert!(
             matches!(failed, Raw::Notice { kind: Kind::Failed, ref body, .. } if body == "Failed: boom")
         );
+        // A named cause headlines in v1's words, not the
+        // raw provider error (v1 `failureLine`).
+        let limited = parse(
+            &json!({"kind":"turn_failed","thread_id":"t1","seq":9,
+                    "error":"Claude AI usage limit reached|1767225600",
+                    "problem":{"kind":"permission","subject":"rate_limit",
+                               "hint":"Your limit resets at 2026-11-22 11:00 UTC. Switch to another account or model, or send your message again then."}}),
+            "Claude", "claude-code",
+        )
+        .unwrap();
+        assert!(
+            matches!(limited, Raw::Notice { kind: Kind::Failed, ref body, .. }
+            if body == "Claude Code reached its usage limit")
+        );
         let approval = parse(
             &json!({"kind":"approval_requested","thread_id":"t1","seq":2,
                     "approval":{"id":"a1","tool_name":"Bash","summary":"Run cargo test"}}),
             "Claude",
+            "claude-code",
         )
         .unwrap();
         assert!(
@@ -1147,29 +1187,32 @@ mod tests {
                     "approval":{"id":"a2","tool_name":"AskUserQuestion","summary":"AskUserQuestion",
                                 "questions":[{"question":"Which port?\nMore"}]}}),
             "Claude",
+            "claude-code",
         )
         .unwrap();
         assert!(matches!(question, Raw::Notice { ref body, .. }
             if body == "Claude is waiting for your answer: Which port?"));
         // Quiet / non-completed / cancelled never announce.
-        assert!(parse(&json!({"kind":"turn_completed","thread_id":"t1","stop_reason":"completed","quiet":true}), "Claude").is_none());
+        assert!(parse(&json!({"kind":"turn_completed","thread_id":"t1","stop_reason":"completed","quiet":true}), "Claude", "claude-code").is_none());
         assert!(
             parse(
                 &json!({"kind":"turn_completed","thread_id":"t1","stop_reason":"interrupted"}),
-                "Claude"
+                "Claude",
+                "claude-code"
             )
             .is_none()
         );
         assert!(
             parse(
                 &json!({"kind":"account_wait_ended","thread_id":"t1","cancelled":true,"text":"x"}),
-                "Claude"
+                "Claude",
+                "claude-code"
             )
             .is_none()
         );
         let resumed = parse(
             &json!({"kind":"account_wait_ended","thread_id":"t1","seq":4,"text":"Limit reset, going again"}),
-            "Claude",
+            "Claude", "claude-code",
         )
         .unwrap();
         assert!(matches!(
@@ -1180,7 +1223,7 @@ mod tests {
             }
         ));
         // Non-root reply ignored.
-        assert!(parse(&json!({"kind":"assistant_message_completed","thread_id":"t1","origin":{"kind":"child"},"text":"hi"}), "Claude").is_none());
+        assert!(parse(&json!({"kind":"assistant_message_completed","thread_id":"t1","origin":{"kind":"child"},"text":"hi"}), "Claude", "claude-code").is_none());
     }
 
     #[test]

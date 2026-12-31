@@ -7338,7 +7338,8 @@ impl State {
                 let agent = known
                     .as_ref()
                     .map_or_else(|| "The agent".into(), |(_, _, kind)| toast_agent(kind));
-                if let Some(raw) = agent_toasts::parse(&event, &agent) {
+                let kind = known.as_ref().map_or("", |(_, _, kind)| kind.as_str());
+                if let Some(raw) = agent_toasts::parse(&event, &agent, kind) {
                     let resolved = matches!(raw, agent_toasts::Raw::Resolved { .. });
                     let enabled = self.settings.doc.is_none() || self.settings.notifications;
                     let allowed = match &raw {

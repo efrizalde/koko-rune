@@ -149,10 +149,18 @@ pub fn reminder_from_event(event: &Value, group_members: On) -> Option<MentionRe
                             items
                                 .iter()
                                 .map(|item| {
-                                    item.get("result")
-                                        .and_then(Value::as_str)
-                                        .or_else(|| item.get("error").and_then(Value::as_str))
-                                        .unwrap_or_default()
+                                    // v1 `result ?? error`: a
+                                    // present-but-empty result
+                                    // stays empty, only a
+                                    // missing/null one falls
+                                    // to the error.
+                                    match item.get("result") {
+                                        Some(Value::String(text)) => text.as_str(),
+                                        _ => item
+                                            .get("error")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default(),
+                                    }
                                 })
                                 .collect::<Vec<_>>()
                                 .join("\n")
