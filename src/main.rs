@@ -156,6 +156,9 @@ pub(crate) struct Tokens {
     pub(crate) content: Color,
     composer: Color,
     pub(crate) text: Color,
+    /// Theme ink as `0xRRGGBB` (v1 `inkRgb`): the
+    /// own-message tint converges against it (#2328).
+    pub(crate) ink_rgb: u32,
     /// Ink base for alpha washes: light rgb(13,13,13), dark rgb(252,252,252).
     ink: Color,
     card_edge: Color,
@@ -205,6 +208,7 @@ impl Tokens {
                 content: Color::srgb(0x00F1_F0EA),
                 composer: Color::WHITE,
                 text: Color::srgb(0x0015_1515),
+                ink_rgb: 0x15_1515,
                 ink: Color::srgb(0x000D_0D0D),
                 card_edge: Color::BLACK.alpha(26.0 / 255.0),
                 red: Color::srgb(0x00BA_2623),
@@ -232,6 +236,7 @@ impl Tokens {
                 content: Color::srgb(0x0015_1515),
                 composer: Color::srgb(0x002A_2A2A),
                 text: Color::srgb(0x00F1_F0EA),
+                ink_rgb: 0xF1_F0EA,
                 ink: Color::srgb(0x00FC_FCFC),
                 card_edge: Color::WHITE.alpha(20.0 / 255.0),
                 red: Color::srgb(0x00FA_423E),
@@ -277,6 +282,7 @@ impl Tokens {
             content: hue(surface),
             composer: hue(mix(surface, 0xFF_FFFF, 0.09 + c * 0.04)),
             text: hue(def.ink),
+            ink_rgb: def.ink,
             ink: hue(def.ink),
             card_edge: hue(def.ink).alpha(if dark { 20.0 / 255.0 } else { 26.0 / 255.0 }),
             red: hue(def.diff_removed),
@@ -7495,7 +7501,14 @@ fn dock_toggle(t: Tokens) -> El {
 /// toggle in every titlebar cluster (#2329). The
 /// environment panel itself is not ported yet, so the
 /// button paints its rest state and takes no press,
-/// as the inert placeholder it replaces did.
+/// as the inert placeholder it replaces did. When the
+/// panel lands its overlay fill is v1 #2440's lightened
+/// glass: `frostFill(g, 'menus', t.popover,
+/// 'frostStacked')`, not `frostMenu` — dark
+/// rgb(46,46,46) alpha 0.48, light white alpha 0.60 at
+/// default Surface opacity (scaled/capped like the
+/// composer glass below); solid scope keeps `t.popover`.
+/// See docs/tint-r66.md.
 fn thread_details_button(t: Tokens) -> El {
     chrome_button("tb-thread-details", &THREAD_DETAILS, t, t.panel_chrome())
         .role("button")

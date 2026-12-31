@@ -439,6 +439,13 @@ const SEARCH_ENTRIES: &[SearchEntry] = &[
         "Translucent composer",
         "blur messages scroll behind input controls glass",
     ),
+    // v1 sections.ts fa16153 (#2328).
+    search_entry(
+        "own-message-color",
+        "transcript",
+        "Your message color",
+        "bubble own message tint color preset custom theme",
+    ),
     search_entry(
         "background-type",
         "background-canvas",
@@ -3479,6 +3486,18 @@ pub struct Settings {
     /// The transcript filter consumer is still owed;
     /// the choice persists and paints in onboarding.
     pub transcript_density: usize,
+    /// Your message color (v1 `transcript.ownBubbleColor`
+    /// device pref, #2328): `None` = theme bubble fill.
+    pub own_bubble_color: Option<u32>,
+    /// Custom hex field open under the row (v1
+    /// `customOpen`, session-only).
+    pub own_bubble_custom_open: bool,
+    /// Custom color field expanded (quick swatches +
+    /// HSL sliders, v1 `ColorField` open state).
+    pub own_bubble_field_open: bool,
+    /// Custom hex draft (v1 `ColorField` draft, seeded
+    /// from the pick or `#0169cc`).
+    pub own_bubble_hex: TextEdit,
     /// Default diff layout is side-by-side (v1
     /// `diff.settings.layout`); the dock store owns the
     /// whole object, this mirrors the layout for paint
@@ -3893,6 +3912,10 @@ impl Default for Settings {
             icon_pack: 0,
             icon_animation: true,
             transcript_density: 0,
+            own_bubble_color: None,
+            own_bubble_custom_open: false,
+            own_bubble_field_open: false,
+            own_bubble_hex: TextEdit::new("#0169cc"),
             diff_layout_split: false,
             mask_sensitive: false,
             typeset_math: true,
@@ -4982,6 +5005,13 @@ impl Settings {
                 Some("minimal") => 3,
                 _ => 0,
             };
+            // v1 ownBubbleColor.ts: unreadable
+            // saved value keeps the theme fill.
+            self.own_bubble_color =
+                crate::theme::normalize_own_bubble_color(doc.get("transcript.ownBubbleColor"));
+            if let Some(hex) = self.own_bubble_color {
+                self.own_bubble_hex = TextEdit::new(crate::theme::hex_string(hex));
+            }
             // v1 dock/diffSettings.ts layout half; the
             // dock store normalizes the whole object.
             self.diff_layout_split = doc
@@ -5058,6 +5088,73 @@ impl Settings {
             }
         }
         self.ui_zoom
+    }
+
+    /// The tint sent bubbles paint with: a valid custom
+    /// hex draft commits live while the field is open
+    /// (v1 `ColorField` onChange per keystroke; Rune
+    /// text fields report no per-keystroke callback, so
+    /// paint derives it and `commit_own_bubble_hex`
+    /// persists on Enter/close).
+    pub fn own_bubble_effective(&self) -> Option<u32> {
+        if self.own_bubble_custom_open
+            && let Some(hex) = self.own_bubble_draft_pick()
+        {
+            return Some(hex);
+        }
+        self.own_bubble_color
+    }
+
+    /// A draft the user actually typed, as a pick: the
+    /// untouched seed (`#0169cc` with no pick, v1
+    /// `ColorField` value) is not a choice — merely
+    /// opening the custom field keeps Default until the
+    /// hex changes.
+    fn own_bubble_draft_pick(&self) -> Option<u32> {
+        let hex = own_bubble_draft_hex(&self.own_bubble_hex.text)?;
+        (self.own_bubble_color.is_some() || hex != 0x01_69CC).then_some(hex)
+    }
+
+    /// Your message color pick (v1 `setOwnBubbleColor`):
+    /// same value is a no-op, else record + persist
+    /// per-device (`transcript.ownBubbleColor`, null for
+    /// Default); seeded scenes write nothing. The hex
+    /// draft reseeds from the pick (`#0169cc` when none,
+    /// v1 `ColorField` value).
+    pub fn set_own_bubble_color(&mut self, next: Option<u32>) {
+        self.own_bubble_hex =
+            TextEdit::new(next.map_or_else(|| "#0169cc".to_owned(), crate::theme::hex_string));
+        self.store_own_bubble_color(next);
+    }
+
+    /// Persist a valid custom hex draft without touching
+    /// the draft text (Enter / field close).
+    pub fn commit_own_bubble_hex(&mut self) {
+        if let Some(hex) = self.own_bubble_draft_pick() {
+            self.store_own_bubble_color(Some(hex));
+        }
+    }
+
+    fn store_own_bubble_color(&mut self, next: Option<u32>) {
+        if next == self.own_bubble_color {
+            return;
+        }
+        self.own_bubble_color = next;
+        self.patches.push(format!(
+            "own_bubble_color={}",
+            next.map_or_else(|| "default".to_owned(), crate::theme::hex_string)
+        ));
+        if let Some(path) = self.device_prefs_path.clone()
+            && let Err(reason) = save_device_pref(
+                &path,
+                "transcript.ownBubbleColor",
+                next.map_or(serde_json::Value::Null, |hex| {
+                    serde_json::Value::String(crate::theme::hex_string(hex))
+                }),
+            )
+        {
+            eprintln!("own message color not saved: {reason}");
+        }
     }
 
     /// Background-sync pick (v1 `setBackgroundSyncMode`):
@@ -7835,6 +7932,19 @@ fn save_window_material(
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, doc.to_string()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// Custom hex draft as a color (v1 `ColorField`
+/// handleText): a missing `#` is added, then only a
+/// plain 6-digit hex commits; anything else is invalid
+/// text that just marks the field.
+fn own_bubble_draft_hex(text: &str) -> Option<u32> {
+    let text = text.trim();
+    if text.starts_with('#') || text.is_empty() {
+        crate::theme::parse_hex6(text)
+    } else {
+        crate::theme::parse_hex6(&format!("#{text}"))
+    }
 }
 
 /// Device-local switch keys and their v1 preference names
@@ -10850,6 +10960,299 @@ fn composer_style_section(s: &State, t: Tokens) -> El {
         )
 }
 
+/// One 26px preset/custom swatch (v1 `Swatch` in
+/// `OwnBubbleColor.tsx`): selected paints the 2px accent
+/// rim + 6px ink dot, custom-unselected the `+`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwatchMark {
+    Selected,
+    Plus,
+    Plain,
+}
+
+fn own_bubble_swatch(
+    t: Tokens,
+    id: &str,
+    aria: String,
+    fill: Color,
+    mark: SwatchMark,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let selected = mark == SwatchMark::Selected;
+    let mut node = row()
+        .key(format!("settings-own-bubble-{id}"))
+        .role("button")
+        .label(aria)
+        .a11y_selected(selected)
+        .size(26.0, 26.0)
+        .radius(13.0)
+        .center()
+        .fill(fill)
+        .border(
+            if selected { 2.0 } else { 1.0 },
+            if selected { accent(t) } else { t.wash(0.24) },
+        )
+        .on_press(on_press);
+    if selected {
+        node = node.child(el().size(6.0, 6.0).radius(3.0).fill(t.text));
+    } else if mark == SwatchMark::Plus {
+        node = node.child(label("+", 14.0, 400.0, t.dim(0.62)));
+    }
+    node
+}
+
+/// Your message color row (v1 fa16153 #2328
+/// `OwnBubbleColor.tsx`): Default, six preset swatches
+/// and custom, each painting the converged fill it will
+/// actually use under the current theme; picked name
+/// beside the swatches; the custom hex field opens
+/// under the row only when asked for.
+fn own_bubble_color_row(s: &State, t: Tokens) -> El {
+    let st = &s.settings;
+    let chosen = st.own_bubble_effective();
+    let preset = crate::theme::own_bubble_preset_for(chosen);
+    let custom = chosen.is_some() && preset.is_none();
+    let name = if custom {
+        "Custom"
+    } else {
+        preset.map_or("Default", |(_, label)| label)
+    };
+    let mut swatches = row().items_center().gap(8.0);
+    for (id, preset_label, hex) in crate::theme::OWN_BUBBLE_PRESETS {
+        let fill = match hex {
+            Some(hex) => hue(crate::theme::converge_own_bubble_fill(hex, t.ink_rgb)),
+            None if t.dark => t.composer,
+            None => Color::WHITE,
+        };
+        let aria = match hex {
+            Some(_) => format!("Your messages in {}", preset_label.to_lowercase()),
+            None => "Your messages in the theme color".to_owned(),
+        };
+        swatches = swatches.child(own_bubble_swatch(
+            t,
+            id,
+            aria,
+            fill,
+            if chosen == hex {
+                SwatchMark::Selected
+            } else {
+                SwatchMark::Plain
+            },
+            move |s: &mut State| {
+                s.settings.own_bubble_custom_open = false;
+                s.settings.own_bubble_field_open = false;
+                s.settings.set_own_bubble_color(hex);
+            },
+        ));
+    }
+    swatches = swatches
+        .child(own_bubble_swatch(
+            t,
+            "custom",
+            "Your messages in a custom color".to_owned(),
+            if custom {
+                hue(crate::theme::converge_own_bubble_fill(
+                    chosen.unwrap_or(0x01_69CC),
+                    t.ink_rgb,
+                ))
+            } else {
+                Color::TRANSPARENT
+            },
+            if custom {
+                SwatchMark::Selected
+            } else {
+                SwatchMark::Plus
+            },
+            |s: &mut State| {
+                if s.settings.own_bubble_custom_open {
+                    s.settings.commit_own_bubble_hex();
+                    s.settings.own_bubble_field_open = false;
+                }
+                s.settings.own_bubble_custom_open = !s.settings.own_bubble_custom_open;
+            },
+        ))
+        .child(label(name, 13.0, 400.0, t.dim(0.62)).min_w(44.0));
+    let mut col_el = col().child(setting_row(
+        "Your message color",
+        "Tint the messages you send, on this device. Strong colors soften so the text stays readable in light and dark themes.",
+        swatches,
+        t,
+    ));
+    if st.own_bubble_custom_open {
+        col_el = col_el.child(
+            col()
+                .pl(18.0)
+                .pr(18.0)
+                .pb(16.0)
+                .child(own_bubble_color_field(s, t)),
+        );
+    }
+    col_el
+}
+
+/// The custom half (v1 `ColorField` label "Custom"):
+/// swatch toggle, hex entry committing on valid hex,
+/// expanded quick swatches + HSL sliders.
+fn own_bubble_color_field(s: &State, t: Tokens) -> El {
+    let st = &s.settings;
+    let value = st.own_bubble_effective().unwrap_or(0x01_69CC);
+    let invalid = own_bubble_draft_hex(&st.own_bubble_hex.text).is_none();
+    let open = st.own_bubble_field_open;
+    let mut col_el = col().gap(6.0).child(
+        row()
+            .items_center()
+            .gap(12.0)
+            .child(label("Custom", 13.0, 500.0, t.text).grow(1.0))
+            .child(
+                el().key("settings-own-bubble-custom-hex-swatch".to_owned())
+                    .role("button")
+                    .label("Adjust Custom color".to_owned())
+                    .a11y_selected(open)
+                    .size(24.0, 24.0)
+                    .radius(6.0)
+                    .fill(hue(value))
+                    .border(1.0, if open { accent(t) } else { t.wash(0.24) })
+                    .on_press(|s: &mut State| {
+                        s.settings.own_bubble_field_open = !s.settings.own_bubble_field_open;
+                    }),
+            )
+            .child(
+                row()
+                    .w(92.0)
+                    .h(32.0)
+                    .items_center()
+                    .px(10.0)
+                    .radius(8.0)
+                    .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+                    .border(1.0, if invalid { t.red } else { t.wash(0.09) })
+                    .child(
+                        text_input(&st.own_bubble_hex, font(13.0, 400.0).mono())
+                            .single_line()
+                            .key("settings-own-bubble-custom-hex".to_owned())
+                            .label("Custom hex color".to_owned())
+                            .color(t.text)
+                            .placeholder("#151515".to_owned(), t.dim(0.4))
+                            .on_edit(|s: &mut State| &mut s.settings.own_bubble_hex)
+                            .on_submit(|s: &mut State, _: &mut rune::Tx| {
+                                s.settings.commit_own_bubble_hex();
+                            })
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            ),
+    );
+    if open {
+        const QUICK: [u32; 12] = [
+            0xD8_F795, 0x52_6D28, 0x15_1515, 0xF1_F0EA, 0x01_69CC, 0xCB_A6F7, 0x7A_A2F7, 0xFF_79C6,
+            0x40_C977, 0xFA_423E, 0xE6_B450, 0x88_C0D0,
+        ];
+        let mut swatches = row().gap(6.0).items_center();
+        for rgb in QUICK {
+            swatches = swatches.child(
+                el().key(format!("settings-own-bubble-quick-{rgb:06x}"))
+                    .role("button")
+                    .label(format!("Pick {}", crate::theme::hex_string(rgb)))
+                    .a11y_selected(value == rgb)
+                    .size(18.0, 18.0)
+                    .radius(4.0)
+                    .fill(hue(rgb))
+                    .border(
+                        if value == rgb { 2.0 } else { 1.0 },
+                        if value == rgb {
+                            accent(t)
+                        } else {
+                            t.wash(0.16)
+                        },
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.settings.set_own_bubble_color(Some(rgb));
+                    }),
+            );
+        }
+        let (h, sat, light) = crate::theme::hex_to_hsl(value);
+        let hsl_row = |label_text: &'static str,
+                       key: &str,
+                       slider_value: f32,
+                       max: f32,
+                       value_label: String,
+                       pick: fn(u16, u8, u8, f32) -> u32| {
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(label(label_text, 11.0, 400.0, t.dim(0.62)).w(64.0))
+                .child(theme_slider(
+                    key,
+                    &format!("Custom {}", label_text.to_lowercase()),
+                    slider_value,
+                    max,
+                    value_label,
+                    t,
+                    move |s: &mut State, next: f32| {
+                        let current = s.settings.own_bubble_effective().unwrap_or(0x01_69CC);
+                        let (h, sat, light) = crate::theme::hex_to_hsl(current);
+                        s.settings
+                            .set_own_bubble_color(Some(pick(h, sat, light, next)));
+                    },
+                ))
+        };
+        col_el = col_el.child(
+            col()
+                .gap(8.0)
+                .padding(10.0)
+                .radius(8.0)
+                .fill(t.wash(0.04))
+                .border(1.0, t.border_light())
+                .child(swatches)
+                .child(hsl_row(
+                    "Hue",
+                    "settings-own-bubble-hue",
+                    f32::from(h),
+                    360.0,
+                    format!("{h}°"),
+                    |_, sat, light, next| {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "slider value clamped to 0..=360"
+                        )]
+                        crate::theme::hsl_to_hex(next.round() as u16, sat, light)
+                    },
+                ))
+                .child(hsl_row(
+                    "Saturation",
+                    "settings-own-bubble-saturation",
+                    f32::from(sat),
+                    100.0,
+                    format!("{sat}%"),
+                    |h, _, light, next| {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "slider value clamped to 0..=100"
+                        )]
+                        crate::theme::hsl_to_hex(h, next.round() as u8, light)
+                    },
+                ))
+                .child(hsl_row(
+                    "Lightness",
+                    "settings-own-bubble-lightness",
+                    f32::from(light),
+                    100.0,
+                    format!("{light}%"),
+                    |h, sat, _, next| {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "slider value clamped to 0..=100"
+                        )]
+                        crate::theme::hsl_to_hex(h, sat, next.round() as u8)
+                    },
+                )),
+        );
+    }
+    col_el
+}
+
 fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
     use crate::theme::Variant;
     let st = &s.settings;
@@ -11359,6 +11762,10 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
     ];
     let workspace_page = vec![
         composer_style_section(s, t),
+        // v1 Transcript section: Tool calls / Event
+        // lines rows are still owed; Your message
+        // color (#2328) lands here in v1 order.
+        section("Transcript", vec![own_bubble_color_row(s, t)], t),
         section(
             "Reading",
             vec![switch_row(
@@ -24732,6 +25139,64 @@ mod tests {
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["badge.enabled"], serde_json::json!(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn own_bubble_color_device_pref_round_trip() {
+        let dir = std::env::temp_dir().join(format!("koko-rune-own-bubble-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("device-prefs.json");
+        // Saved pick loads (any case); draft seeds from it.
+        std::fs::write(
+            &path,
+            serde_json::json!({"transcript.ownBubbleColor": "#7AA2F7", "sibling": 1}).to_string(),
+        )
+        .unwrap();
+        let mut st = Settings::default();
+        st.load_device_prefs_from(path.clone());
+        assert_eq!(st.own_bubble_color, Some(0x7A_A2F7));
+        assert_eq!(st.own_bubble_hex.text, "#7aa2f7");
+        // Same pick is a no-op; a new pick persists.
+        st.set_own_bubble_color(Some(0x7A_A2F7));
+        assert!(st.patches.is_empty());
+        st.set_own_bubble_color(Some(0xFF_79C6));
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["transcript.ownBubbleColor"],
+            serde_json::json!("#ff79c6")
+        );
+        assert_eq!(saved["sibling"], serde_json::json!(1), "siblings kept");
+        // Default persists null (v1 writePref).
+        st.set_own_bubble_color(None);
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["transcript.ownBubbleColor"], serde_json::Value::Null);
+        // Unreadable saved value reads as Default.
+        std::fs::write(
+            &path,
+            serde_json::json!({"transcript.ownBubbleColor": "blue"}).to_string(),
+        )
+        .unwrap();
+        let mut st = Settings::default();
+        st.load_device_prefs_from(path);
+        assert_eq!(st.own_bubble_color, None);
+        // Opening custom on the untouched seed is not a
+        // pick; a typed valid draft paints live and
+        // commits on demand; invalid draft changes nothing.
+        st.own_bubble_custom_open = true;
+        st.own_bubble_hex = TextEdit::new("#0169cc");
+        assert_eq!(st.own_bubble_effective(), None);
+        st.commit_own_bubble_hex();
+        assert_eq!(st.own_bubble_color, None);
+        st.own_bubble_hex = TextEdit::new("0169cd");
+        assert_eq!(st.own_bubble_effective(), Some(0x01_69CD));
+        st.commit_own_bubble_hex();
+        assert_eq!(st.own_bubble_color, Some(0x01_69CD));
+        st.own_bubble_hex = TextEdit::new("#0169c");
+        assert_eq!(st.own_bubble_effective(), Some(0x01_69CD));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
