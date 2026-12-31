@@ -2103,6 +2103,10 @@ pub struct Rest {
     /// the scroll-to-bottom button. A report for
     /// another thread never shows it here.
     transcript_scrolled_up: Option<(String, TailGap)>,
+    /// Thread the transcript scroll state above
+    /// belongs to; a switch clears it (see
+    /// `note_open_thread`).
+    transcript_thread: String,
     /// Search fetches the main poll drains into daemon
     /// commands (the dock's pending pattern).
     pending: Vec<SearchFetch>,
@@ -2602,6 +2606,7 @@ impl Default for Rest {
             find_moved: false,
             transcript_viewport_h: 0.0,
             transcript_scrolled_up: None,
+            transcript_thread: String::new(),
             pending: Vec::new(),
             seen_palette_query: String::new(),
             palette_query_at: 0.0,
@@ -2936,6 +2941,30 @@ impl Rest {
         let changed = self.transcript_scrolled_up != next;
         self.transcript_scrolled_up = next;
         changed
+    }
+
+    /// The open thread changed (poll): the transcript
+    /// viewport keeps its element key across a switch,
+    /// so a detached offset and the scroll state keyed
+    /// to the leaving thread would otherwise carry
+    /// into the arriving one — a stale scroll-to-bottom
+    /// pill on return, a find restore aimed at the old
+    /// thread's offset, visible seqs from its rows.
+    /// Clear them; true when the thread actually
+    /// changed, so the caller re-pins the viewport to
+    /// the tail the arriving thread opens on (v1
+    /// opens a thread at its tail; a find/pin jump
+    /// queued for it reveals after, in the same poll).
+    pub fn note_open_thread(&mut self, thread_id: &str) -> bool {
+        if self.transcript_thread == thread_id {
+            return false;
+        }
+        self.transcript_thread = thread_id.to_owned();
+        self.transcript_scrolled_up = None;
+        self.find_reader = None;
+        self.find_visible_thread.clear();
+        self.find_visible.clear();
+        true
     }
 
     /// Whether `thread_id`'s transcript is scrolled up
@@ -21469,6 +21498,26 @@ mod tests {
         assert!(!rest.note_transcript_tail_gap("t1", TailGap::ScrolledUp));
         assert!(!rest.transcript_scrolled_up("t2"));
         assert!(rest.note_transcript_tail_gap("t1", TailGap::AtTail));
+        assert!(!rest.transcript_scrolled_up("t1"));
+        // A thread switch drops the leaving thread's
+        // scroll state instead of carrying it into the
+        // arriving thread (same viewport key): pill,
+        // find reader position and visible seqs clear,
+        // and only an actual change reports true, so
+        // the poll re-pins once per switch.
+        let mut rest = Rest::default();
+        assert!(rest.note_open_thread("t1"), "first open is a change");
+        assert!(!rest.note_open_thread("t1"), "same thread, no re-pin");
+        rest.note_transcript_tail_gap("t1", TailGap::ScrolledUp);
+        rest.note_transcript_scroll("t1", pos(300.0, rune::ScrollSource::Direct));
+        rest.note_turn_visible("t1", 7, true);
+        assert!(rest.transcript_scrolled_up("t1"));
+        assert!(rest.note_open_thread("t2"));
+        assert!(!rest.transcript_scrolled_up("t2"));
+        assert_eq!(rest.find_reader, None, "reader position dropped");
+        assert_eq!(rest.reading_seq("t2"), None, "visible seqs dropped");
+        // Returning does not resurrect the stale pill.
+        assert!(rest.note_open_thread("t1"));
         assert!(!rest.transcript_scrolled_up("t1"));
     }
 
