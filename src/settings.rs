@@ -6333,7 +6333,10 @@ impl SelectMenu {
             | Self::StorageProject
             | Self::CoordinatorAutonomy
             | Self::CoordinatorWorkspace
-            | Self::MaxAgents => 0,
+            | Self::MaxAgents
+            | Self::LeadMaxAgents
+            | Self::RotationBudget
+            | Self::MaxDepth => 0,
         }
     }
 
