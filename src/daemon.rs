@@ -3264,7 +3264,7 @@ impl Client<'_> {
                     });
                     self.post(Event::QueueChanged {
                         thread_id: thread_id.to_owned(),
-                        kind: kind.clone(),
+                        kind,
                         message_id,
                         fingerprint,
                     })?;
@@ -6622,6 +6622,10 @@ fn timing_line(timing: Option<&Value>) -> String {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "session loop state; a struct would only rename it"
+)]
 fn session(
     events: &Sender<Event>,
     commands: &Receiver<Command>,

@@ -12466,6 +12466,11 @@ fn archive_listing_view(dock: &Dock, listing: &ArchiveListing, size: u64, t: Tok
     } else {
         480.0
     };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "floored and clamped to at least 24 chars"
+    )]
     let name_budget = (((pane_width - 24.0 - 72.0) / 6.4).floor().max(24.0)) as usize;
     let mut rows = col().key("dock-archive-entries").w_full().pt(4.0).pb(8.0);
     for (index, entry) in listing.entries.iter().enumerate() {
@@ -17048,7 +17053,7 @@ mod tests {
         );
         assert_eq!(archive_entry_meta(&listing.entries[2]), "locked");
         let capped = ArchiveListing {
-            entries: listing.entries.clone(),
+            entries: listing.entries,
             total_entries: 1234,
             truncated: true,
         };

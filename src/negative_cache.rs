@@ -36,6 +36,7 @@ pub enum PermanentMissKind {
 
 impl PermanentMissKind {
     /// The wire/problem word for the class.
+    #[expect(dead_code, reason = "v1 model port; surface wiring owed")]
     pub fn word(self) -> &'static str {
         match self {
             Self::NotFound => "not_found",
@@ -66,6 +67,10 @@ pub struct NegativeProbe {
 /// The permanent-miss class of an HTTP status (404/410 gone,
 /// 403 denied; 401 is a token still refreshing), or `None`
 /// when it is transient and must keep retrying.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "v1 model port; surface wiring owed")
+)]
 pub fn permanent_miss_kind_status(status: u16) -> Option<PermanentMissKind> {
     match status {
         404 | 410 => Some(PermanentMissKind::NotFound),
@@ -144,6 +149,10 @@ pub fn directory_miss_key(device: &str, path: &str) -> String {
 
 /// The cache key of a media probe, scoped to the account
 /// (the cache itself) and the device.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "v1 model port; surface wiring owed")
+)]
 pub fn media_miss_key(device: &str, id: &str) -> String {
     format!("media:{device}:{id}")
 }
@@ -159,6 +168,10 @@ pub fn git_status_miss_key(device: &str, thread_id: &str, root_id: Option<&str>)
 
 /// The cache key of a project's branch read (#479), scoped
 /// to the account (the cache itself) and the project.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "v1 model port; surface wiring owed")
+)]
 pub fn branch_miss_key(project_id: &str) -> String {
     format!("branches:{project_id}")
 }
@@ -233,6 +246,10 @@ impl NegativeCache {
     /// disturb the entry). A hit never extends the window; an
     /// expired entry is dropped so the first access after the
     /// window probes again.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1 model port; bool fields mirror v1"
+    )]
     pub fn lookup(&mut self, account: &str, key: &str, explicit: bool) -> Option<NegativeEntry> {
         self.scope(account);
         if explicit {
@@ -295,6 +312,10 @@ impl NegativeCache {
 
     /// How many misses are remembered now (expired ones
     /// included until looked up).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "v1 model port; surface wiring owed")
+    )]
     pub fn size(&self) -> usize {
         self.entries.len()
     }
@@ -338,6 +359,10 @@ impl<T> GitStatusMisses<T> {
 impl<T: Clone> GitStatusMisses<T> {
     /// The remembered answer for `key` inside its window, or
     /// `None` to probe (explicit actions always probe).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1 model port; bool fields mirror v1"
+    )]
     pub fn remembered(
         &self,
         cache: &mut NegativeCache,
@@ -399,6 +424,14 @@ impl<T: Clone> GitStatusMisses<T> {
     /// One read through the cache (v1 `GitStatusMisses.read`):
     /// remembered answer inside the window, else probe and
     /// settle.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "v1 model port; surface wiring owed")
+    )]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1 model port; bool fields mirror v1"
+    )]
     pub fn read(
         &mut self,
         cache: &mut NegativeCache,
@@ -430,7 +463,7 @@ impl<T: Clone> GitStatusMisses<T> {
         self.last.retain(|(kept, _)| kept != key);
         self.last.push((key.to_owned(), answer));
         while self.last.len() > NEGATIVE_CACHE_MAX_ENTRIES {
-            self.last.remove(0);
+            drop(self.last.remove(0));
         }
     }
 }
@@ -454,6 +487,10 @@ mod tests {
         repos: Vec<String>,
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "test fixture mirrors v1 status fields"
+    )]
     fn status(is_git: bool, missing: bool) -> Status {
         Status {
             is_git,

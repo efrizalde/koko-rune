@@ -7761,14 +7761,6 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                         turn.last_ms = turn.last_ms.max(at_ms);
                     }
                 }
-            }
-            Some("pal_consultation") => {
-                // fcd3d08: a tagged Pal's answer rides the
-                // turn whose prompt named it.
-                let consultation = crate::pal_consult::from_entry(entry, &at);
-                crate::pal_consult::attach(&mut turns, consultation);
-            }
-            Some("notice") => {
                 // An error notice carries its problem (v1
                 // notice block); it only names the failure
                 // when no summary does, so a retry notice
@@ -7780,6 +7772,12 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                 {
                     turn.failure = TurnFailure::parse(entry, "text");
                 }
+            }
+            Some("pal_consultation") => {
+                // fcd3d08: a tagged Pal's answer rides the
+                // turn whose prompt named it.
+                let consultation = crate::pal_consult::from_entry(entry, &at);
+                crate::pal_consult::attach(&mut turns, consultation);
             }
             Some("turn_summary") => {
                 if let Some(turn) = turns.last_mut() {
@@ -9565,10 +9563,10 @@ mod tests {
             json!({"role":"user","at":"2026-12-09T09:15:00Z",
                    "message":{"parts":[{"type":"text","text":"go"}]}}),
             json!({"role":"notice","at":"2026-12-09T09:16:00Z","level":"error",
-                   "text":"429","problem":problem.clone()}),
+                   "text":"429","problem":problem}),
             json!({"role":"turn_summary","at":"2026-12-09T09:16:05Z",
                    "stop_reason":"error","duration_ms":5000,
-                   "error":"429","problem":problem.clone()}),
+                   "error":"429","problem":problem}),
         ]);
         let turn = &turns[0];
         assert!(turn.failed && turn.end);
@@ -9604,7 +9602,7 @@ mod tests {
             json!({"role":"user","at":"2026-12-09T09:15:00Z",
                    "message":{"parts":[{"type":"text","text":"go"}]}}),
             json!({"role":"notice","at":"2026-12-09T09:16:00Z","level":"error",
-                   "text":"429","problem":problem.clone()}),
+                   "text":"429","problem":problem}),
             json!({"role":"turn_summary","at":"2026-12-09T09:17:00Z",
                    "stop_reason":"completed","duration_ms":60000}),
         ]);

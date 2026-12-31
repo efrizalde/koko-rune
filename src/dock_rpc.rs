@@ -1134,7 +1134,9 @@ pub fn report_size(bytes: u64) -> String {
         if value >= 100.0 {
             format!("{:.0}", value.round())
         } else {
-            let text = format!("{value:.1}");
+            // v1 JS toFixed(1) rounds half up (1.25 -> 1.3);
+            // Rust {:.1} rounds half to even.
+            let text = format!("{:.1}", (value * 10.0).round() / 10.0);
             text.strip_suffix(".0").unwrap_or(&text).to_owned()
         }
     }
@@ -1226,11 +1228,10 @@ pub fn cap_report_headings(source: &str) -> String {
         if !trimmed.is_empty()
             && trimmed.bytes().all(|byte| byte == b'=')
             && out.last().is_some_and(|last| !last.trim().is_empty())
+            && let Some(last) = out.last_mut()
         {
-            if let Some(last) = out.last_mut() {
-                if !last.starts_with("**") {
-                    *last = format!("**{}**", last.trim());
-                }
+            if !last.starts_with("**") {
+                *last = format!("**{}**", last.trim());
             }
             continue;
         }

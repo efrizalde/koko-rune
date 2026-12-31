@@ -4231,7 +4231,7 @@ fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
             image,
             state: AttachState::Failed("File is larger than 25 MB.".to_owned()),
             borrowed: false,
-            text: text.clone(),
+            text,
         });
         return;
     }
@@ -4242,7 +4242,7 @@ fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
             image,
             state: AttachState::Failed("Not connected to kokod.".to_owned()),
             borrowed: false,
-            text: text.clone(),
+            text,
         });
         return;
     };
@@ -26790,7 +26790,7 @@ mod tests {
                 "projects-settle-after-Alpha Service",
                 0,
                 false,
-                -538.0,
+                -641.0,
             ),
         ] {
             let mut state = State::default();

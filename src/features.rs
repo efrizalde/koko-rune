@@ -11982,6 +11982,8 @@ mod tests {
             json!({ "antigravity": { "env": {}, "default_account": null } }),
             json!({ "antigravity": { "env": {} } }),
         ] {
+            rows[0].is_default = false;
+            rows[1].is_default = true;
             assert!(with_default_accounts(&mut rows, &providers));
             assert_eq!(
                 flags(&rows),
@@ -12009,11 +12011,13 @@ mod tests {
         // apply_local_defaults projects onto cached lists
         // and queues no accounts re-probe; a read queued
         // before the save cannot revert it when it lands.
-        let mut f = Features::default();
-        f.composer_accounts = vec![
-            row("antigravity", "default", true),
-            row("antigravity", "sbj", false),
-        ];
+        let mut f = Features {
+            composer_accounts: vec![
+                row("antigravity", "default", true),
+                row("antigravity", "sbj", false),
+            ],
+            ..Features::default()
+        };
         f.queue_account_list(None);
         let stale = f.outbox.pop().expect("queued read");
         f.apply_local_defaults(&json!({

@@ -312,7 +312,6 @@ impl Viewer {
         let index = self.selected.min(hits.len() - 1);
         #[expect(
             clippy::cast_possible_wrap,
-            clippy::cast_sign_loss,
             reason = "hit count is capped at 10000; the wrapped index lands in range"
         )]
         let next = (index as isize + by).rem_euclid(hits.len() as isize) as usize;
@@ -336,6 +335,10 @@ fn reveal(viewer: &mut Viewer, line: usize, tx: &mut rune::Tx) {
 
 /// One header icon button (v1 `IconButton size=sm`):
 /// 28px, radius 7, active wash while its toggle is on.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1 model port; bool fields mirror v1"
+)]
 fn icon_btn(key: &str, glyph: &'static Icon, name: &str, active: bool, t: Tokens) -> El {
     let mut btn = el()
         .key(key.to_owned())
@@ -625,7 +628,7 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
     if top_spacer > 0.0 {
         lines = lines.child(el().h(top_spacer));
     }
-    for line in window.clone() {
+    for line in window {
         let offset = viewer.starts[line];
         let end = viewer
             .starts

@@ -697,7 +697,11 @@ fn search_entries(query: &str) -> Vec<&'static SearchEntry> {
                 1
             } else if title.contains(query) || entry.id.contains(query) {
                 2
-            } else if entry.keywords.contains(query) {
+            } else if entry.keywords.contains(query)
+                || query
+                    .split_whitespace()
+                    .all(|word| title.contains(word) || entry.keywords.contains(word))
+            {
                 3
             } else {
                 return None;
@@ -4448,6 +4452,10 @@ pub enum SelectMenu {
     /// Notes > Global notes.
     GlobalNotes,
     /// Projects > Project picker (dynamic options).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "v1 model port; picker row wiring owed")
+    )]
     ProjectPick,
     /// Projects > Auto-settle inactive threads.
     ProjectOlderAfter,
@@ -8589,9 +8597,12 @@ const CUSTOM_WRITING_STYLE_MAX: usize = 2000;
 
 /// v1 `worktreeDefaultChoice`: per-project override
 /// `true`/`false`/absent as the select value.
-#[allow(
-    dead_code,
-    reason = "v1 model port; its row is owed, see docs/settings-projects-r67.md"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "v1 model port; its row is owed, see docs/settings-projects-r67.md"
+    )
 )]
 fn worktree_default_choice(value: Option<bool>) -> &'static str {
     match value {
@@ -8603,9 +8614,12 @@ fn worktree_default_choice(value: Option<bool>) -> &'static str {
 
 /// v1 `worktreeDefaultValue`: select value back to the
 /// wire override (`inherit` clears it with null).
-#[allow(
-    dead_code,
-    reason = "v1 model port; its row is owed, see docs/settings-projects-r67.md"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "v1 model port; its row is owed, see docs/settings-projects-r67.md"
+    )
 )]
 fn worktree_default_value(choice: &str) -> Option<bool> {
     match choice {
@@ -8617,9 +8631,12 @@ fn worktree_default_value(choice: &str) -> Option<bool> {
 
 /// v1 `validateTaskPrefix`: 2 to 5 ASCII letters A-Z,
 /// uppercased; the error copy is v1's.
-#[allow(
-    dead_code,
-    reason = "v1 model port; its row is owed, see docs/settings-projects-r67.md"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "v1 model port; its row is owed, see docs/settings-projects-r67.md"
+    )
 )]
 fn validate_task_prefix(input: &str) -> Result<String, &'static str> {
     let normalized = input.trim().to_uppercase();
@@ -8632,9 +8649,12 @@ fn validate_task_prefix(input: &str) -> Result<String, &'static str> {
 
 /// v1 `folderName`: last path component, for a
 /// worktree with no thread.
-#[allow(
-    dead_code,
-    reason = "v1 model port; its row is owed, see docs/settings-projects-r67.md"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "v1 model port; its row is owed, see docs/settings-projects-r67.md"
+    )
 )]
 fn folder_name(path: &str) -> &str {
     path.split(['\\', '/'])
@@ -8679,6 +8699,10 @@ pub struct ProjectBadge {
 /// project rows carry: group repo count, extra-folder
 /// count, space name (only past one space), and the
 /// missing-folder warning.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1 model port; bool fields mirror v1"
+)]
 fn project_summary_badges(
     group: bool,
     member_count: usize,
@@ -8730,9 +8754,12 @@ fn project_summary_badges(
 /// One extra folder as `projects.roots.apply` carries
 /// it (v1 `ProjectRoot` subset the payload needs).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "v1 model port; roots rows owed, see docs/settings-projects-r67.md"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "v1 model port; roots rows owed, see docs/settings-projects-r67.md"
+    )
 )]
 pub struct ProjectRootRow {
     pub id: String,
@@ -8745,9 +8772,12 @@ pub struct ProjectRootRow {
 /// the whole roots list rides every apply, access
 /// defaulting read-only; `change` rewrites one root's
 /// access, `remove` drops one root.
-#[allow(
-    dead_code,
-    reason = "v1 model port; its row is owed, see docs/settings-projects-r67.md"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "v1 model port; its row is owed, see docs/settings-projects-r67.md"
+    )
 )]
 fn roots_apply_params(
     project_id: &str,
@@ -8781,9 +8811,12 @@ fn roots_apply_params(
 
 /// v1 `skipWhy` (Projects.tsx WorktreeRow): why a
 /// build-output folder stayed, after "Kept <folder>: ".
-#[allow(
-    dead_code,
-    reason = "v1 model port; its row is owed, see docs/settings-projects-r67.md"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "v1 model port; its row is owed, see docs/settings-projects-r67.md"
+    )
 )]
 fn skip_why(reason: &str, detail: Option<&str>) -> String {
     match reason {
@@ -9922,10 +9955,6 @@ fn settle_row(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "settle row shape; a struct would only rename it"
-)]
 fn settle_row_id(
     title: &str,
     desc: &str,
@@ -16481,6 +16510,10 @@ fn projects_list_pane(s: &State, t: Tokens) -> Vec<El> {
 /// One project accordion card (v1 `AccordionCard` +
 /// `ProjectAccordion`): header always paints; expanded
 /// segments follow under hairline dividers.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1 model port; bool fields mirror v1"
+)]
 fn project_accordion(
     s: &State,
     project: &crate::Project,
@@ -16806,11 +16839,10 @@ fn project_settle_rows(s: &State, project: &crate::Project, card_at: usize, t: T
                     options,
                     selected,
                     pid.clone(),
-                    if s.settings.older_after.is_some() {
-                        -641.0
-                    } else {
-                        -538.0
-                    },
+                    // Anchor rides after the card, so the
+                    // centre is the same with or without
+                    // the auto-settle row above.
+                    -641.0,
                     190.0,
                     0.0,
                     &trigger,

@@ -131,6 +131,10 @@ impl QueuedEditHolds {
     }
 
     /// Whether a hold is wanted for this row.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "v1 model port; surface wiring owed")
+    )]
     pub fn has(&self, thread_id: &str, id: &str) -> bool {
         self.holds
             .iter()
@@ -301,6 +305,10 @@ impl QueuedEditHolds {
     /// Release every hold (v1 `releaseAll`, the
     /// window closing on its way out; the daemon
     /// lease is the backstop).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "v1 model port; surface wiring owed")
+    )]
     pub fn release_all(&mut self) -> Vec<Action> {
         let rows: Vec<(String, String)> = self
             .holds
@@ -382,6 +390,10 @@ impl QueuedEditHolds {
     /// only a failed call (the connection is still
     /// down) keeps it for the next resend (v1
     /// `PendingQueueUnlocks::flush`).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1 model port; bool fields mirror v1"
+    )]
     pub fn unlock_settled(&mut self, receipt: &Receipt, landed: bool, now_ms: u64) -> Vec<Action> {
         self.unlocks_in_flight
             .retain(|session| session != &receipt.session_id);
@@ -502,6 +514,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::panic, reason = "test asserts the queued unlock shape")]
     fn an_unlock_that_cannot_land_is_resent_unlock_only_until_the_daemon_answers() {
         let mut holds = QueuedEditHolds::new(10_000, 5);
         holds.acquire("thread-1", "q1", None, "session-1".into(), 0);

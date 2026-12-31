@@ -2228,6 +2228,10 @@ pub enum ActivitySection {
 /// blocked-active, then working, then settled. The
 /// pending-child/activity/busy signals have no local
 /// field yet, as in the row glyph.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1 model port; bool fields mirror v1"
+)]
 pub fn activity_section(th: &crate::Thread, mentioned: bool) -> ActivitySection {
     if th.snoozed && th.status != Status::Pending && !mentioned {
         ActivitySection::Snoozed
@@ -2405,6 +2409,10 @@ type EmptyAction = Option<(&'static str, fn(&mut State))>;
 /// gains its period and, while free chats still show,
 /// " in projects"; the bell alone is `__caught-up`
 /// with no button either way.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1 model port; bool fields mirror v1"
+)]
 pub fn empty_copy(ui: &Ui, free_chats_showing: bool) -> (String, bool) {
     if ui.dimensions() {
         if ui.view == View::Activity {

@@ -37,6 +37,10 @@ pub fn format_bytes(size: u64) -> String {
         return format!("{size} B");
     }
     let units = ["KB", "MB", "GB", "TB"];
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "display size; f64 mantissa dwarfs file sizes shown"
+    )]
     let mut value = size as f64 / 1024.0;
     let mut unit = units[0];
     for next in &units[1..] {
@@ -69,6 +73,10 @@ pub fn paste_meta(text: &str) -> String {
 /// First non-empty line for the notice preview
 /// (v1 `pastePreview(text, 1)`: 72 wide, ellipsis
 /// past that; JS counts UTF-16 units, chars here).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "v1 model port; surface wiring owed")
+)]
 pub fn paste_preview(text: &str) -> String {
     let Some(line) = text.split('\n').find(|line| !line.trim().is_empty()) else {
         return String::new();
@@ -105,6 +113,10 @@ pub fn editor_meta(text: &str) -> String {
 /// `budget_left` is the remaining attachment bytes
 /// after the other chips, or `None` for no cap
 /// beyond the per-file one the upload path enforces.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1 model port; bool fields mirror v1"
+)]
 pub fn validate_save(
     source_present: bool,
     source_stale: bool,
@@ -116,7 +128,7 @@ pub fn validate_save(
     if !source_present || source_stale || source_moving {
         return Err("The attachment changed. Open it again to edit.".to_owned());
     }
-    if others.iter().any(|other| *other == Some(value)) {
+    if others.contains(&Some(value)) {
         return Err("This text is already attached.".to_owned());
     }
     if let Some(left) = budget_left
@@ -130,6 +142,10 @@ pub fn validate_save(
 /// Whether Save is offered (v1 footer): a saver
 /// exists, the text changed, it is non-empty, and
 /// no save is already landing.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1 model port; bool fields mirror v1"
+)]
 pub fn can_save(has_saver: bool, dirty: bool, text: &str, busy: bool) -> bool {
     has_saver && dirty && !text.is_empty() && !busy
 }

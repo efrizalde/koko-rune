@@ -25843,6 +25843,7 @@ mod tests {
         assert_eq!(s.selected, 2, "empty stack is a no-op");
     }
 
+    #[test]
     fn rebindable_long_tail_dispatches_through_table() {
         use rune::Mods;
         let cmd_shift = |c: char| KeyEvent {
