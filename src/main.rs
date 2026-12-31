@@ -39,6 +39,7 @@
 
 mod agent_browser;
 mod agent_toasts;
+mod attached;
 mod attachment_name;
 mod attention;
 mod background;
@@ -4078,16 +4079,22 @@ struct Attachment {
 fn media_type_for(name: &str) -> &'static str {
     let ext = name.rsplit('.').next().unwrap_or_default().to_lowercase();
     match ext.as_str() {
-        "png" => "image/png",
-        // `.jfif` is JPEG whatever the platform reports (v1).
-        "jpg" | "jpeg" | "jfif" => "image/jpeg",
+        // Animated PNG claims its real format (daemon
+        // `claims_image` at 4dcaca7); it validates and
+        // stores as PNG.
+        "png" | "apng" => "image/png",
+        // `.jfif` is JPEG whatever the platform reports (v1);
+        // `.jpe` is the short JPEG name the daemon claims.
+        "jpg" | "jpeg" | "jfif" | "jpe" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
-        "avif" => "image/avif",
+        "avif" | "avifs" => "image/avif",
         "heic" => "image/heic",
-        "heif" => "image/heif",
+        "heics" => "image/heic-sequence",
+        "heif" | "hif" => "image/heif",
+        "heifs" => "image/heif-sequence",
         "svg" => "image/svg+xml",
-        "bmp" => "image/bmp",
+        "bmp" | "dib" => "image/bmp",
         "tif" | "tiff" => "image/tiff",
         // Unambiguous audio names (v1 AUDIO_MEDIA_TYPES).
         "wav" => "audio/wav",
@@ -7135,18 +7142,39 @@ impl State {
                 if settle_group_upload(self, key, &result) {
                     // The group batch took it.
                 } else if let Some(att) = self.attachments.iter_mut().find(|a| a.key == key) {
+                    // The daemon's refusal speaks verbatim
+                    // (empty, pointer stub, too large, the
+                    // name already stripped of control/bidi
+                    // marks daemon-side at 4dcaca7); the
+                    // chip alone only says "failed".
+                    let refusal = match &result {
+                        Err(reason) => Some(reason.clone()),
+                        Ok(_) => None,
+                    };
                     att.state = match result {
-                        Ok(asset) => AttachState::Ready {
-                            asset_id: asset.id,
-                            media_type: if asset.media_type.is_empty() {
+                        Ok(asset) => {
+                            let media_type = if asset.media_type.is_empty() {
                                 media_type_for(&att.name).to_owned()
                             } else {
                                 asset.media_type
-                            },
-                            size: asset.size,
-                        },
+                            };
+                            // The stored copy decides: a
+                            // resized/converted image (APNG,
+                            // BMP, oversized still) is an
+                            // image chip whatever the pick's
+                            // name claimed.
+                            att.image = media_type.starts_with("image/");
+                            AttachState::Ready {
+                                asset_id: asset.id,
+                                media_type,
+                                size: asset.size,
+                            }
+                        }
                         Err(reason) => AttachState::Failed(reason),
                     };
+                    if let Some(reason) = refusal {
+                        self.rest.notice = Some(reason);
+                    }
                 }
             }
         }
@@ -11090,12 +11118,21 @@ fn attachments_row(s: &State, t: Tokens) -> El {
                 .fill(t.wash(0.05))
                 .border(1.0, t.wash(0.07))
                 .child({
-                    let (glyph, color) = file_icons::paint_for_attachment(
-                        &att.name,
-                        Some(media_type_for(&att.name)),
-                        t,
-                    );
-                    icon(glyph, 14.0).color(color)
+                    // A removable pasted-text chip carries
+                    // the pencil (v1 AttachmentStrip at
+                    // 4dcaca7: `paste && item.remove ?
+                    // G.pencil : G.file`); it opens for
+                    // editing, a plain file does not.
+                    if att.name == "pasted-text.txt" {
+                        icon(&DRAFT_PENCIL, 14.0).color(t.dim(0.72))
+                    } else {
+                        let (glyph, color) = file_icons::paint_for_attachment(
+                            &att.name,
+                            Some(media_type_for(&att.name)),
+                            t,
+                        );
+                        icon(glyph, 14.0).color(color)
+                    }
                 })
                 .child(
                     label(
@@ -25429,6 +25466,63 @@ mod tests {
         assert_eq!(media_type_for("scan.tif"), "image/tiff");
         assert_eq!(media_type_for("scan.tiff"), "image/tiff");
         assert_eq!(media_type_for("SHOT.PNG"), "image/png");
+        // Names the daemon claims at 4dcaca7 must not
+        // land as generic files on the client either.
+        assert_eq!(media_type_for("sticker.apng"), "image/png");
+        assert_eq!(media_type_for("photo.jpe"), "image/jpeg");
+        assert_eq!(media_type_for("burst.heics"), "image/heic-sequence");
+        assert_eq!(media_type_for("live.heifs"), "image/heif-sequence");
+        assert_eq!(media_type_for("photo.hif"), "image/heif");
+        assert_eq!(media_type_for("seq.avifs"), "image/avif");
+        assert_eq!(media_type_for("scan.dib"), "image/bmp");
+    }
+
+    #[test]
+    fn upload_refusal_speaks_verbatim_and_stored_copy_decides_image() {
+        let mut s = State::default();
+        s.attachments.push(Attachment {
+            key: 1,
+            name: "sticker.apng".to_owned(),
+            image: true,
+            state: AttachState::Uploading,
+            borrowed: false,
+        });
+        s.attachments.push(Attachment {
+            key: 2,
+            name: "photo.heic".to_owned(),
+            image: true,
+            state: AttachState::Uploading,
+            borrowed: false,
+        });
+        // The daemon's specific refusal (pointer stub,
+        // too large, ...) reaches the person unchanged.
+        let refusal = "[attached image photo.heic could not be sent: it is a \
+                       large-file-storage pointer, not the image itself.]"
+            .to_owned();
+        s.apply(daemon::Event::UploadSettled {
+            key: 2,
+            result: Err(refusal.clone()),
+        });
+        assert_eq!(s.rest.notice.as_deref(), Some(refusal.as_str()));
+        assert!(matches!(
+            s.attachments[1].state,
+            AttachState::Failed(ref reason) if reason == &refusal
+        ));
+        // An APNG stores as PNG; the chip stays an image.
+        s.apply(daemon::Event::UploadSettled {
+            key: 1,
+            result: Ok(daemon::AssetRow {
+                id: "asset-apng".to_owned(),
+                name: "sticker.apng".to_owned(),
+                media_type: "image/png".to_owned(),
+                size: 10,
+            }),
+        });
+        assert!(s.attachments[0].image);
+        assert!(matches!(
+            s.attachments[0].state,
+            AttachState::Ready { ref media_type, .. } if media_type == "image/png"
+        ));
     }
 
     #[test]
