@@ -129,6 +129,7 @@ mod terminal;
 mod text;
 mod theme;
 mod thread_cue;
+mod thread_details;
 mod transcript;
 mod update_run;
 mod whats_new;
@@ -5577,6 +5578,9 @@ struct State {
     /// test-thread stacks (CI 51742504726 linux,
     /// lane_c_slash_commands_and_prompt_links).
     dock: Box<dock::Dock>,
+    /// Thread details card (v1 `environment/Panel.tsx`):
+    /// titlebar trigger toggle + per-thread restore.
+    thread_details: thread_details::Panel,
     /// R3 projects org/create/search state (src/projects.rs).
     projects_ui: Box<projects::Ui>,
     /// R4 settings/requests/schedules (src/settings.rs).
@@ -5743,6 +5747,7 @@ impl Default for State {
             skills: skill_text::Completion::default(),
             pal_mentions: pal_mentions::Composer::default(),
             dock: Box::default(),
+            thread_details: thread_details::Panel::default(),
             projects_ui: Box::default(),
             settings: Box::default(),
             rest: Box::default(),
@@ -7625,14 +7630,102 @@ fn dock_toggle(t: Tokens) -> El {
 
 /// Thread details toggle (v1 `EnvironmentTrigger`):
 /// bottom-divider glyph, left of the right-sidebar
-/// toggle in every titlebar cluster (#2329). The
-/// environment panel itself is not ported yet, so the
-/// button paints its rest state and takes no press,
-/// as the inert placeholder it replaces did.
-fn thread_details_button(t: Tokens) -> El {
-    chrome_button("tb-thread-details", &THREAD_DETAILS, t, t.panel_chrome())
-        .role("button")
-        .label("Thread details")
+/// toggle in every titlebar cluster (#2329), only
+/// while a thread is selected (v1 `PanelToggles`
+/// renders it under `threadId &&`). Press toggles the
+/// floating card (`src/thread_details.rs`); while the
+/// card shows, the button wears the active tint, as
+/// v1's `IconButton active` and the dock toggle do.
+fn thread_details_button(s: &State, t: Tokens) -> Option<El> {
+    let thread_id = current_thread_id(s);
+    if thread_id.is_empty() {
+        return None;
+    }
+    let open = s.thread_details.is_open(&thread_id);
+    let button = if open {
+        el().key("tb-thread-details")
+            .size(28.0, 28.0)
+            .radius(9.0)
+            .center()
+            .fill(hue(if t.dark { 0x0046_4B3B } else { 0x00C6_D1D5 }))
+            .hover(t.wash(0.08))
+            .child(icon(&THREAD_DETAILS, 16.0).color(hue(if t.dark {
+                0x00E7_FF9E
+            } else {
+                0x0000_5FBC
+            })))
+    } else {
+        chrome_button("tb-thread-details", &THREAD_DETAILS, t, t.panel_chrome())
+    };
+    Some(
+        button
+            .role("button")
+            .label("Thread details")
+            .on_press(move |s: &mut State| s.thread_details.toggle(&thread_id)),
+    )
+}
+
+/// Thread details card overlay (v1
+/// `EnvironmentOverlay`): floats over the thread
+/// content's trailing edge, 12 inside it, only on the
+/// home page with no settings/schedules cover (v1
+/// `visible`). Rows fold from the selected thread and
+/// the dock's git read; owed sections are named in
+/// `src/thread_details.rs`.
+fn thread_details_overlay(s: &State, t: Tokens) -> Option<El> {
+    if s.settings.open || s.settings.schedules_open || s.rest.page != rest::Page::Home {
+        return None;
+    }
+    let thread_id = current_thread_id(s);
+    if !s.thread_details.is_open(&thread_id) {
+        return None;
+    }
+    let thread = s
+        .projects
+        .iter()
+        .flat_map(|project| &project.threads)
+        .chain(&s.recents)
+        .find(|thread| thread.id == thread_id);
+    let machine = match thread.and_then(|thread| thread.machine_id.as_ref()) {
+        Some(_) => "Remote".to_owned(),
+        None if !s.hostname.is_empty() => s.hostname.clone(),
+        None => "Local".to_owned(),
+    };
+    // v1 `checkoutLabel(thread.worktree?.path)`: the
+    // worktree folder's name, else `Local checkout`.
+    let worktree_path = thread.and_then(|thread| thread.worktree_path.as_deref());
+    let checkout = thread_details::checkout_label(worktree_path);
+    let (branch, repository, pull_request, dirty) = match s.dock.env_summary(&thread_id) {
+        Some(env) => (
+            Some((env.branch, env.branch_trailing)),
+            env.repo,
+            env.pull_request,
+            env.dirty,
+        ),
+        None => (None, None, None, None),
+    };
+    let rows = thread_details::Rows {
+        machine,
+        checkout,
+        worktree: worktree_path.is_some(),
+        branch,
+        repository,
+        pull_request,
+        dirty,
+    };
+    // Content card's trailing edge sits 8 inside the
+    // window; the dock, when open, takes its width
+    // plus the divider off that edge first.
+    let dock_room = if s.dock.open { dock::WIDTH + 1.0 } else { 0.0 };
+    Some(
+        row()
+            .key("environment-overlay")
+            .w_full()
+            .justify_end()
+            .pr(20.0 + dock_room)
+            .child(thread_details::card(&rows, t))
+            .absolute(0.0, 58.0),
+    )
 }
 
 /// Notes title-bar strip (v1 `notes/EditorBar.tsx`):
@@ -7896,7 +7989,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
             if let Some(stack) = pal_consult::stack_el(s, t) {
                 cluster = cluster.child(stack);
             }
-            cluster
+            cluster = cluster
                 .child(
                     row()
                         .items_center()
@@ -7905,18 +7998,20 @@ fn titlebar(s: &State, t: Tokens) -> El {
                         .child(icon(&SWAP, 16.0).color(t.dim(if t.dark { 0.78 } else { 0.58 })))
                         .child(label("Hand off", 13.0, 400.0, t.dim(0.72))),
                 )
-                .child(thread_actions_button("tb-more", s, t))
-                // v1 `PanelToggles` order: Thread details
-                // (bottom divider) then right sidebar
-                // (vertical divider), fa16153 refs ink
-                // x1203-1216 then x1239-1252, y16-29.
-                .child(thread_details_button(t))
-                .child(
-                    chrome_button("tb-dock", &PANEL_R, t, t.panel_chrome())
-                        .role("button")
-                        .label("Toggle right sidebar")
-                        .on_press(|s: &mut State| s.dock.toggle()),
-                )
+                .child(thread_actions_button("tb-more", s, t));
+            // v1 `PanelToggles` order: Thread details
+            // (bottom divider) then right sidebar
+            // (vertical divider), fa16153 refs ink
+            // x1203-1216 then x1239-1252, y16-29.
+            if let Some(details) = thread_details_button(s, t) {
+                cluster = cluster.child(details);
+            }
+            cluster.child(
+                chrome_button("tb-dock", &PANEL_R, t, t.panel_chrome())
+                    .role("button")
+                    .label("Toggle right sidebar")
+                    .on_press(|s: &mut State| s.dock.toggle()),
+            )
         }
     };
     if s.settings.open || s.settings.schedules_open || s.rest.page != rest::Page::Home {
@@ -8026,9 +8121,12 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 t,
                 t.dim(if t.dark { 0.78 } else { 0.58 }),
             ))
-            .child(thread_actions_button("tb-term", s, t))
-            .child(thread_details_button(t))
-            .child(dock_toggle(t));
+            .child(thread_actions_button("tb-term", s, t));
+        let cluster = match thread_details_button(s, t) {
+            Some(details) => cluster.child(details),
+            None => cluster,
+        }
+        .child(dock_toggle(t));
         return row()
             .key("titlebar")
             .h(46.0)
@@ -8072,9 +8170,12 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 t,
                 t.dim(if t.dark { 0.78 } else { 0.58 }),
             ))
-            .child(thread_actions_button("tb-term", s, t))
-            .child(thread_details_button(t))
-            .child(dock_toggle(t));
+            .child(thread_actions_button("tb-term", s, t));
+        let cluster = match thread_details_button(s, t) {
+            Some(details) => cluster.child(details),
+            None => cluster,
+        }
+        .child(dock_toggle(t));
         // Notes in view: the pinned gallery + open
         // note tabs replace the thread pill (v1
         // NotesBar in the title bar).
@@ -20719,6 +20820,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s.features.plan_edit = None;
                 return true;
             }
+            // Thread details card: Escape closes it (v1
+            // Panel `escape`, after its inner menus).
+            if ev.key == Key::Escape && s.thread_details.any_open() {
+                s.thread_details.close();
+                return true;
+            }
             if ev.key == Key::Escape && s.features.report.is_some() {
                 s.features.close_report();
                 return true;
@@ -20893,6 +21000,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(label(selected_title(s), 12.5, 400.0, t.text))
                 .absolute(248.0, 41.0),
         );
+    }
+    if let Some(overlay) = thread_details_overlay(s, t) {
+        root = root.child(overlay);
     }
     if shield_card(s) == Some(false)
         && let Some(shield) = shield(s, t)
@@ -21135,6 +21245,10 @@ fn setup(s: &mut State, waker: rune::Waker) {
         .to_owned();
     s.drafts_saved = drafts::drafts_json(&stored.drafts).to_string();
     s.stored_drafts = stored.drafts;
+    // Thread details remembered-open threads
+    // (thread-details.json) load live only; seeded
+    // scenes keep the card closed.
+    s.thread_details.load();
     s.features.follow.load();
     // What's new: first-install marker before
     // connecting, launch decision armed (v1
@@ -21575,6 +21689,18 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     persist_quotes(s);
     persist_drafts(s);
+    // Thread details card follows the visible thread
+    // (v1 restoreEnvironmentPanel) and persists its
+    // per-thread open choice, live only.
+    if s.client.is_some() {
+        let visible =
+            !s.settings.open && !s.settings.schedules_open && s.rest.page == rest::Page::Home;
+        let thread_id = current_thread_id(s);
+        s.thread_details.sync(visible.then_some(thread_id.as_str()));
+        if let Some(Err(reason)) = s.thread_details.persist() {
+            s.rest.notice = Some(format!("Thread details could not be saved: {reason}"));
+        }
+    }
     if s.client.is_some()
         && let Some(reason) = s.projects_ui.persist_prefs()
     {
@@ -29274,7 +29400,13 @@ mod tests {
             system_dark: false,
             scale: 1.0,
         };
-        let mut rt = Runtime::new(State::default(), view, (1280.0, 820.0), env);
+        // v1 `PanelToggles` renders the trigger only
+        // while a thread is selected (`threadId &&`).
+        let state = State {
+            open_thread: "t1".to_owned(),
+            ..State::default()
+        };
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
         rt.frame(0.0);
         let (details_x, details_y) = rt.find("tb-thread-details").expect("thread details");
         let (dock_x, _) = rt.find("tb-dock").expect("right sidebar toggle");
@@ -29291,6 +29423,41 @@ mod tests {
         let (details_x, _) = rt.find("tb-thread-details").expect("details, dock open");
         let (dock_x, _) = rt.find("tb-dock").expect("active sidebar toggle");
         assert!(details_x < dock_x, "details left of active toggle");
+        // Trigger press toggles the floating card (v1
+        // EnvironmentTrigger/Overlay), second press
+        // closes it.
+        assert!(
+            rt.find("environment-panel").is_none(),
+            "card closed at rest"
+        );
+        let (x, y) = rt.find("tb-thread-details").expect("details trigger");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("environment-panel").is_some(), "card opens");
+        assert!(
+            rt.find("environment-running").is_some(),
+            "environment row paints"
+        );
+        // Header close (v1 `environment-close`) dismisses
+        // it; the trigger reopens.
+        let (x, y) = rt.find("environment-close").expect("card close");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("environment-panel").is_none(), "close dismisses");
+        let (x, y) = rt
+            .find("tb-thread-details")
+            .expect("details trigger, reopen");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("environment-panel").is_some(), "card reopens");
+        let (x, y) = rt.find("tb-thread-details").expect("details trigger, open");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("environment-panel").is_none(), "card closes");
     }
 
     #[test]
