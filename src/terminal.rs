@@ -2503,6 +2503,39 @@ impl Grid {
         self.restrict_cursor();
     }
 
+    /// Relative cursor move (v1 `moveCursor`): restrict,
+    /// then `setCursor` — so in origin mode the top
+    /// margin is added again, as xterm.js does (v1
+    /// vt.test 'origin mode relative moves').
+    fn move_cursor(&mut self, dx: i64, dy: i64) {
+        self.restrict_cursor();
+        let x = i64::try_from(self.x).unwrap_or(0) + dx;
+        let y = i64::try_from(self.y).unwrap_or(0) + dy;
+        self.x = usize::try_from(x.max(0)).unwrap_or(0);
+        let y = usize::try_from(y.max(0)).unwrap_or(0);
+        self.y = if self.origin { self.top() + y } else { y };
+        self.restrict_cursor();
+    }
+
+    /// Cursor up/down by `n`, clamped at the scroll
+    /// margins (v1 CSI A/B/E/F): a cursor inside the
+    /// region stops at its edge; outside it moves the
+    /// full count.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    fn move_cursor_vertical(&mut self, n: usize, up: bool) {
+        let n = i64::try_from(n).unwrap_or(i64::MAX);
+        let diff = if up {
+            i64::try_from(self.y).unwrap_or(0) - i64::try_from(self.top()).unwrap_or(0)
+        } else {
+            i64::try_from(self.bottom()).unwrap_or(0) - i64::try_from(self.y).unwrap_or(0)
+        };
+        let step = if diff >= 0 { diff.min(n) } else { n };
+        self.move_cursor(0, if up { -step } else { step });
+    }
+
     /// Push a scrolled-off row into history (v1
     /// `remember`): batch-trim to the caps only past the
     /// 128-row slack, so a fast producer drains in chunks,
@@ -2594,6 +2627,15 @@ impl Grid {
             self.y = self.y.saturating_sub(1);
             self.restrict_cursor();
         }
+    }
+
+    /// Scroll the region up one row without feeding
+    /// scrollback (v1 CSI `S` splice).
+    fn scroll_up_region(&mut self) {
+        let (top, bottom) = (self.top(), self.bottom());
+        let blank = self.blank_row(false);
+        self.buf_mut().screen.remove(top);
+        self.buf_mut().screen.insert(bottom, blank);
     }
 
     fn scroll_down_region(&mut self) {
@@ -3154,7 +3196,7 @@ impl Grid {
         self.pen = Pen::default();
         self.insert = false;
         self.origin = false;
-        self.newline = false;
+        // v1 softReset leaves newline mode (LNM) alone.
         self.reverse_wrap = false;
         self.wrap = true;
         self.synchronized = false;
@@ -3842,39 +3884,40 @@ impl Session {
             }
             ('\0', 'A') => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
-                let floor = if self.grid.origin { self.grid.top() } else { 0 };
-                self.grid.y = self.grid.y.saturating_sub(n).max(floor);
+                self.grid.move_cursor_vertical(n, true);
             }
-            ('\0', 'B') | ('\0', 'e') => {
+            ('\0', 'B') => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
-                let ceil = if self.grid.origin {
-                    self.grid.bottom()
-                } else {
-                    self.grid.rows - 1
-                };
-                self.grid.y = (self.grid.y + n).min(ceil);
+                self.grid.move_cursor_vertical(n, false);
+            }
+            // VPA-relative (v1 `e`): plain moveCursor, no
+            // margin clamp.
+            ('\0', 'e') => {
+                let n = i64::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                self.grid.move_cursor(0, n);
             }
             ('\0', 'C') | ('\0', 'a') => {
-                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
-                self.grid.x = (self.grid.x + n).min(self.grid.cols - 1);
+                let n = i64::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                self.grid.move_cursor(n, 0);
             }
             ('\0', 'D') => {
-                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
-                self.grid.x = self.grid.x.saturating_sub(n);
+                let n = i64::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                self.grid.move_cursor(-n, 0);
             }
             ('\0', 'E') => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                self.grid.move_cursor_vertical(n, false);
                 self.grid.x = 0;
-                self.grid.y = (self.grid.y + n).min(self.grid.rows - 1);
             }
             ('\0', 'F') => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                self.grid.move_cursor_vertical(n, true);
                 self.grid.x = 0;
-                self.grid.y = self.grid.y.saturating_sub(n);
             }
             ('\0', 'G') | ('\0', '`') => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
-                self.grid.x = n.saturating_sub(1).min(self.grid.cols - 1);
+                let y = self.grid.y;
+                self.grid.set_cursor(n.saturating_sub(1), y);
             }
             ('\0', 'H') | ('\0', 'f') => {
                 let row = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
@@ -3930,10 +3973,13 @@ impl Session {
                 let (x, y) = (self.grid.x.min(self.grid.cols - 1), self.grid.y);
                 self.grid.delete_cells(y, x, n);
             }
+            // SU (v1 `S`): splice inside the region;
+            // scrolled-off rows do not enter scrollback
+            // (only line-feed/index scrolling remembers).
             ('\0', 'S') => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 for _ in 0..n {
-                    self.grid.scroll_region(false);
+                    self.grid.scroll_up_region();
                 }
             }
             ('\0', 'T') => {
@@ -4011,13 +4057,17 @@ impl Session {
             },
             ('\0', 'r') => {
                 let top = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
-                let bottom = usize::try_from(param_at(
-                    &params,
-                    1,
-                    i64::try_from(self.grid.rows).unwrap_or(24),
-                ))
-                .unwrap_or(self.grid.rows);
-                if top < bottom && bottom <= self.grid.rows {
+                // v1 `r`: a missing, zero, or past-screen
+                // bottom means the last row, not no-op.
+                let raw_bottom = param_at(&params, 1, 0);
+                let bottom = if raw_bottom <= 0
+                    || raw_bottom > i64::try_from(self.grid.rows).unwrap_or(24)
+                {
+                    self.grid.rows
+                } else {
+                    usize::try_from(raw_bottom).unwrap_or(self.grid.rows)
+                };
+                if top < bottom {
                     self.grid.buf_mut().top = top - 1;
                     self.grid.buf_mut().bottom = bottom - 1;
                     self.grid.set_cursor(0, 0);
@@ -4051,15 +4101,18 @@ impl Session {
             "0" | "2" => {
                 self.title_override = Some(arg.chars().take(200).collect());
             }
+            // OSC 4 carries index;spec pairs, all of
+            // them (v1 oscCommand loop), not just one.
             "4" => {
                 let mut parts = arg.split(';');
-                if let (Some(index), Some(spec)) = (parts.next(), parts.next())
-                    && let Ok(index) = index.parse::<u8>()
-                {
+                while let (Some(index), Some(spec)) = (parts.next(), parts.next()) {
+                    let Ok(index) = index.parse::<u8>() else {
+                        continue;
+                    };
                     if spec == "?" {
                         let (r, g, b) = self.grid.resolve(TermColor::Indexed(index));
                         self.answer(&format!(
-                            "\u{1b}]4;{index};rgb:{r:02x}/{g:02x}/{b:02x}\u{7}"
+                            "\u{1b}]4;{index};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\u{1b}\\"
                         ));
                     } else if let Some(rgb) = parse_xcolor(spec) {
                         self.grid.palette_overrides.retain(|(at, _)| *at != index);
@@ -4076,32 +4129,44 @@ impl Session {
                     Some(uri.chars().take(2048).collect())
                 };
             }
+            // Successive specs walk 10 -> 11 -> 12
+            // (v1 colorSlot loop): `OSC 10;fg;bg;cur`.
             "10" | "11" | "12" => {
-                let slot = match code {
-                    "10" => &mut self.grid.fg_override,
-                    "11" => &mut self.grid.bg_override,
-                    _ => &mut self.grid.cursor_override,
-                };
-                if arg == "?" {
-                    let themed = match code {
-                        "10" => self.grid.theme_fg,
-                        "12" => self.grid.theme_cursor,
-                        _ => None,
+                let first = code.parse::<u8>().unwrap_or(10);
+                for (offset, spec) in arg.split(';').enumerate() {
+                    let slot_code = first + u8::try_from(offset).unwrap_or(0);
+                    if slot_code > 12 {
+                        break;
+                    }
+                    let (slot, themed) = match slot_code {
+                        10 => (&mut self.grid.fg_override, self.grid.theme_fg),
+                        11 => (&mut self.grid.bg_override, None),
+                        _ => (&mut self.grid.cursor_override, self.grid.theme_cursor),
                     };
-                    let (r, g, b) = slot.or(themed).unwrap_or(match code {
-                        "11" => (0, 0, 0),
-                        _ => (255, 255, 255),
-                    });
-                    self.answer(&format!("\u{1b}]{code};rgb:{r:02x}/{g:02x}/{b:02x}\u{7}"));
-                } else if let Some(rgb) = parse_xcolor(arg) {
-                    *slot = Some(rgb);
+                    if spec == "?" {
+                        let (r, g, b) = slot.or(themed).unwrap_or(if slot_code == 11 {
+                            (0, 0, 0)
+                        } else {
+                            (255, 255, 255)
+                        });
+                        self.answer(&format!(
+                            "\u{1b}]{slot_code};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\u{1b}\\"
+                        ));
+                    } else if let Some(rgb) = parse_xcolor(spec) {
+                        *slot = Some(rgb);
+                    }
                 }
             }
             "104" => {
                 if arg.is_empty() {
                     self.grid.palette_overrides.clear();
-                } else if let Ok(index) = arg.parse::<u8>() {
-                    self.grid.palette_overrides.retain(|(at, _)| *at != index);
+                } else {
+                    // Every named index resets (v1 loop).
+                    for part in arg.split(';') {
+                        if let Ok(index) = part.parse::<u8>() {
+                            self.grid.palette_overrides.retain(|(at, _)| *at != index);
+                        }
+                    }
                 }
             }
             "110" => self.grid.fg_override = None,
@@ -7287,7 +7352,7 @@ mod tests {
         );
         term.outbox.clear();
         out(&mut term, b"\x1b]4;1;rgb:ff/00/00\x07\x1b]4;1;?\x07");
-        assert_eq!(sent(&term), b"\x1b]4;1;rgb:ff/00/00\x07");
+        assert_eq!(sent(&term), b"\x1b]4;1;rgb:ffff/0000/0000\x1b\\");
     }
 
     #[test]
@@ -7958,5 +8023,58 @@ mod tests {
         }
         assert!(grid.history_cells <= MAX_HISTORY_CELLS);
         assert_eq!(grid.history[0].id, 1);
+    }
+
+    #[test]
+    fn margin_clamp_scroll_up_and_osc_colour_pairs() {
+        let mut session = Session::new(info("term-1"));
+        // Region 2..4 (rows 1..=3): cursor inside stops
+        // at the margins on CSI A/B/E/F (v1 vt.ts).
+        session.push_bytes(b"\x1b[2;4r\x1b[3;1H\x1b[99A");
+        assert_eq!(session.grid.y, 1);
+        session.push_bytes(b"\x1b[99B");
+        assert_eq!(session.grid.y, 3);
+        session.push_bytes(b"\x1b[5;5H\x1b[99F");
+        assert_eq!((session.grid.x, session.grid.y), (0, 1));
+        // Origin mode: relative move re-adds the margin
+        // (v1 vt.test: 99B lands row 3, then 99A row 2).
+        session.push_bytes(b"\x1b[?6h\x1b[1;1H\x1b[99B");
+        assert_eq!(session.grid.y, 3);
+        session.push_bytes(b"\x1b[99A");
+        assert_eq!(session.grid.y, 2);
+        session.push_bytes(b"\x1b[?6l");
+        // Past-screen region bottom means last row.
+        session.push_bytes(b"\x1b[2;999r");
+        assert_eq!(
+            (session.grid.top(), session.grid.bottom()),
+            (1, usize::from(ROWS) - 1)
+        );
+        session.push_bytes(b"\x1b[r");
+        // CSI S scrolls the screen, not into scrollback.
+        let mut session = Session::new(info("term-1"));
+        session.push_bytes(b"one\r\ntwo\r\nthree\x1b[1;1H\x1b[S");
+        assert!(session.grid.history.is_empty());
+        assert_eq!(session.lines[0], "two");
+        // Soft reset keeps newline mode (v1 softReset).
+        session.push_bytes(b"\x1b[20h\x1b[!p");
+        assert!(session.grid.newline);
+        // OSC 4 pairs and OSC 10 successive slots all
+        // land; queries answer rgb16 + ST (v1 rgb16).
+        session.push_bytes(
+            b"\x1b]4;1;rgb:ff/00/00;2;#00ff00\x07\x1b]10;rgb:01/02/03;rgb:04/05/06\x07",
+        );
+        assert_eq!(session.grid.resolve(TermColor::Indexed(1)), (255, 0, 0));
+        assert_eq!(session.grid.resolve(TermColor::Indexed(2)), (0, 255, 0));
+        assert_eq!(session.grid.fg_override, Some((1, 2, 3)));
+        assert_eq!(session.grid.bg_override, Some((4, 5, 6)));
+        session.pending_reply.clear();
+        session.push_bytes(b"\x1b]10;?;?\x07");
+        assert_eq!(
+            session.pending_reply,
+            b"\x1b]10;rgb:0101/0202/0303\x1b\\\x1b]11;rgb:0404/0505/0606\x1b\\".to_vec()
+        );
+        // OSC 104 resets every named index.
+        session.push_bytes(b"\x1b]104;1;2\x07");
+        assert!(session.grid.palette_overrides.is_empty());
     }
 }
