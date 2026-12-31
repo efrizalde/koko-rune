@@ -2364,32 +2364,30 @@ pub fn tree_segments(nested: &NestedRow, anchor: f32, height: f32) -> Vec<TreeSe
     let stem = |level: usize| 16.0 + 20.0 * level.min(3) as f32;
     let level = nested.depth.min(3);
     let mut out = Vec::new();
-    let mut vertical = |x: f32, top: f32, bottom: f32| {
-        out.push(TreeSegment {
-            left: x - HAIRLINE,
-            top,
-            width: 2.0,
-            height: (bottom - top).max(0.0),
-            border: [0.0, 0.0, 0.0, HAIRLINE],
-            elbow: false,
-        });
+    let vertical = |x: f32, top: f32, bottom: f32| TreeSegment {
+        left: x - HAIRLINE,
+        top,
+        width: 2.0,
+        height: (bottom - top).max(0.0),
+        border: [0.0, 0.0, 0.0, HAIRLINE],
+        elbow: false,
     };
     for outer in 0..level.saturating_sub(1) {
         if nested.rails & (1u32 << outer) != 0 {
-            vertical(stem(outer), 0.0, height);
+            out.push(vertical(stem(outer), 0.0, height));
         }
     }
     if nested.depth > 0 {
         let x = stem(level - 1);
         let tick_end = stem(level) - 6.0 - 3.0;
         let knee = anchor - ELBOW;
-        vertical(x, 0.0, knee);
+        out.push(vertical(x, 0.0, knee));
         if nested.child_count > 0 {
             // The chevron sits on the junction: the
             // stem breaks around it, the tick runs on
             // from its far side.
             if !nested.last {
-                vertical(x, anchor + ELBOW, height);
+                out.push(vertical(x, anchor + ELBOW, height));
             }
             out.push(TreeSegment {
                 left: x + ELBOW,
@@ -2409,7 +2407,7 @@ pub fn tree_segments(nested: &NestedRow, anchor: f32, height: f32) -> Vec<TreeSe
                 elbow: true,
             });
         } else {
-            vertical(x, knee, height);
+            out.push(vertical(x, knee, height));
             out.push(TreeSegment {
                 left: x,
                 top: anchor - HAIRLINE,
@@ -2421,7 +2419,7 @@ pub fn tree_segments(nested: &NestedRow, anchor: f32, height: f32) -> Vec<TreeSe
         }
     }
     if nested.open && nested.child_count > 0 {
-        vertical(stem(level), anchor + 6.0 + 3.0, height);
+        out.push(vertical(stem(level), anchor + 6.0 + 3.0, height));
     }
     out
 }
