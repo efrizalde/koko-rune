@@ -755,7 +755,12 @@ struct SavedCursor {
     x: usize,
     y: usize,
     pen: Pen,
-    dec_charset: bool,
+    /// Active charset at save time (v1 `saved.charset`:
+    /// the charset itself, not the G-level slot, so a
+    /// restore does not rewrite any slot). `None` is
+    /// the identity set (`B`); `Some` is the designate
+    /// final of a `charsets.ts` table.
+    charset: Option<char>,
 }
 
 /// One buffer (normal/alternate): screen + scroll region.
@@ -832,9 +837,13 @@ struct Grid {
     mouse_pixels: bool,
     synchronized: bool,
     application_keypad: bool,
-    dec_g0: bool,
-    dec_g1: bool,
-    gl1: bool,
+    /// Designated G0-G3 charsets (v1 `charsets`), the
+    /// locked G-level (v1 `glevel`), and the active
+    /// charset (v1 `charset`), which a saved-cursor
+    /// restore can set independently of the slots.
+    charsets: [Option<char>; 4],
+    glevel: usize,
+    charset: Option<char>,
     next_id: u64,
     pending_command: Option<u64>,
     title_stack: Vec<String>,
@@ -2416,9 +2425,9 @@ impl Grid {
             mouse_pixels: false,
             synchronized: false,
             application_keypad: false,
-            dec_g0: false,
-            dec_g1: false,
-            gl1: false,
+            charsets: [None; 4],
+            glevel: 0,
+            charset: None,
             next_id: 1,
             pending_command: None,
             title_stack: Vec::new(),
@@ -2667,7 +2676,7 @@ impl Grid {
                 self.base + self.y
             },
             pen: self.pen.clone(),
-            dec_charset: if self.gl1 { self.dec_g1 } else { self.dec_g0 },
+            charset: self.charset,
         };
         self.buf_mut().saved = saved;
     }
@@ -2681,24 +2690,73 @@ impl Grid {
             saved.y.saturating_sub(self.base)
         };
         self.pen = saved.pen;
-        if self.gl1 {
-            self.dec_g1 = saved.dec_charset;
-        } else {
-            self.dec_g0 = saved.dec_charset;
-        }
+        // v1 `restoreCursor` sets the active charset
+        // only; the G-level and its slots stand, so the
+        // next locking shift re-reads the slot.
+        self.charset = saved.charset;
         self.restrict_cursor();
     }
 
-    fn dec_active(&self) -> bool {
-        if self.gl1 { self.dec_g1 } else { self.dec_g0 }
+    /// Locking shift to a G-level (SI/SO, ESC `n`/`o`/
+    /// `|`/`}`/`~`; v1 sets `glevel` + `charset`).
+    fn lock_shift(&mut self, level: usize) {
+        self.glevel = level;
+        self.charset = self.charsets[level];
+    }
+
+    /// Designate a charset into a G-level slot (ESC
+    /// `()*+-./` + final; v1 `escape`). A final with
+    /// no `charsets.ts` table is ignored whole, slot
+    /// and active charset alike; `B` designates the
+    /// identity set. The active charset follows only
+    /// when the slot is the locked level.
+    fn designate(&mut self, intermediate: char, final_char: char) {
+        let index = match intermediate {
+            '(' => 0,
+            ')' | '-' => 1,
+            '*' | '.' => 2,
+            '+' | '/' => 3,
+            _ => return,
+        };
+        if !matches!(
+            final_char,
+            '0' | 'A'
+                | 'B'
+                | '4'
+                | 'C'
+                | '5'
+                | 'R'
+                | 'Q'
+                | 'K'
+                | 'Y'
+                | 'E'
+                | '6'
+                | 'Z'
+                | 'H'
+                | '7'
+                | '='
+        ) {
+            return;
+        }
+        let charset = (final_char != 'B').then_some(final_char);
+        self.charsets[index] = charset;
+        if self.glevel == index {
+            self.charset = charset;
+        }
     }
 
     fn print_char(&mut self, raw: char) {
-        let ch = if self.dec_active() {
-            dec_graphics(raw)
+        // v1 `print`: the active charset maps ASCII
+        // below DEL only, and a mapping may be two
+        // chars (`4` maps `[` to `ij`, one cell whose
+        // width is the first char's).
+        let mapped = if raw < '\u{7f}' {
+            self.charset.and_then(|set| charset_map(set, raw))
         } else {
-            raw
+            None
         };
+        let text: &str = mapped.unwrap_or("");
+        let ch = text.chars().next().unwrap_or(raw);
         let width = char_width(ch);
         if width == 0 {
             // Combining mark joins the previous cell.
@@ -2714,7 +2772,11 @@ impl Grid {
                 && !cell.text.is_empty()
                 && cell.text.len() < 64
             {
-                cell.text.push(ch);
+                if mapped.is_some() {
+                    cell.text.push_str(text);
+                } else {
+                    cell.text.push(ch);
+                }
             }
             return;
         }
@@ -2760,7 +2822,11 @@ impl Grid {
             row.cells.push(Cell::blank(Pen::default()));
         }
         row.cells[x] = Cell {
-            text: ch.to_string(),
+            text: if mapped.is_some() {
+                text.to_string()
+            } else {
+                ch.to_string()
+            },
             pen: pen.clone(),
             width: u8::try_from(width).unwrap_or(1),
         };
@@ -2982,8 +3048,8 @@ impl Grid {
             }
             '\n' | '\u{b}' | '\u{c}' => self.line_feed(),
             '\r' => self.x = 0,
-            '\u{e}' => self.gl1 = true,
-            '\u{f}' => self.gl1 = false,
+            '\u{e}' => self.lock_shift(1),
+            '\u{f}' => self.lock_shift(0),
             '\u{84}' => self.index_down(),
             '\u{85}' => {
                 self.x = 0;
@@ -3000,36 +3066,152 @@ impl Grid {
     }
 }
 
-/// DEC special graphics charset (ESC ( 0).
-fn dec_graphics(ch: char) -> char {
-    match ch {
-        '`' => '\u{25c6}',
-        'a' => '\u{2592}',
-        'f' => '\u{b0}',
-        'g' => '\u{b1}',
-        'j' => '\u{2518}',
-        'k' => '\u{2510}',
-        'l' => '\u{250c}',
-        'm' => '\u{2514}',
-        'n' => '\u{253c}',
-        'o' => '\u{23ba}',
-        'p' => '\u{23bb}',
-        'q' => '\u{2500}',
-        'r' => '\u{23bc}',
-        's' => '\u{23bd}',
-        't' => '\u{251c}',
-        'u' => '\u{2524}',
-        'v' => '\u{2534}',
-        'w' => '\u{252c}',
-        'x' => '\u{2502}',
-        'y' => '\u{2264}',
-        'z' => '\u{2265}',
-        '{' => '\u{3c0}',
-        '|' => '\u{2260}',
-        '}' => '\u{a3}',
-        '~' => '\u{b7}',
-        _ => ch,
-    }
+/// One `charsets.ts` table entry (v1): the designate
+/// final selects the table, `ch` the mapped text.
+/// Unmapped chars print as themselves.
+fn charset_map(set: char, ch: char) -> Option<&'static str> {
+    Some(match (set, ch) {
+        // DEC Special Character and Line Drawing (`0`).
+        ('0', '`') => "\u{25c6}",
+        ('0', 'a') => "\u{2592}",
+        ('0', 'b') => "\u{2409}",
+        ('0', 'c') => "\u{240c}",
+        ('0', 'd') => "\u{240d}",
+        ('0', 'e') => "\u{240a}",
+        ('0', 'f') => "\u{b0}",
+        ('0', 'g') => "\u{b1}",
+        ('0', 'h') => "\u{2424}",
+        ('0', 'i') => "\u{240b}",
+        ('0', 'j') => "\u{2518}",
+        ('0', 'k') => "\u{2510}",
+        ('0', 'l') => "\u{250c}",
+        ('0', 'm') => "\u{2514}",
+        ('0', 'n') => "\u{253c}",
+        ('0', 'o') => "\u{23ba}",
+        ('0', 'p') => "\u{23bb}",
+        ('0', 'q') => "\u{2500}",
+        ('0', 'r') => "\u{23bc}",
+        ('0', 's') => "\u{23bd}",
+        ('0', 't') => "\u{251c}",
+        ('0', 'u') => "\u{2524}",
+        ('0', 'v') => "\u{2534}",
+        ('0', 'w') => "\u{252c}",
+        ('0', 'x') => "\u{2502}",
+        ('0', 'y') => "\u{2264}",
+        ('0', 'z') => "\u{2265}",
+        ('0', '{') => "\u{3c0}",
+        ('0', '|') => "\u{2260}",
+        ('0', '}') => "\u{a3}",
+        ('0', '~') => "\u{b7}",
+        // UK (`A`).
+        ('A', '#') => "\u{a3}",
+        // Dutch (`4`).
+        ('4', '#') => "\u{a3}",
+        ('4', '@') => "\u{be}",
+        ('4', '[') => "ij",
+        ('4', '\\') => "\u{bd}",
+        ('4', ']') => "|",
+        ('4', '{') => "\u{a8}",
+        ('4', '|') => "f",
+        ('4', '}') => "\u{bc}",
+        ('4', '~') => "\u{b4}",
+        // Finnish (`C`/`5`).
+        ('C' | '5', '[') => "\u{c4}",
+        ('C' | '5', '\\') => "\u{d6}",
+        ('C' | '5', ']') => "\u{c5}",
+        ('C' | '5', '^') => "\u{dc}",
+        ('C' | '5', '`') => "\u{e9}",
+        ('C' | '5', '{') => "\u{e4}",
+        ('C' | '5', '|') => "\u{f6}",
+        ('C' | '5', '}') => "\u{e5}",
+        ('C' | '5', '~') => "\u{fc}",
+        // French (`R`).
+        ('R', '#') => "\u{a3}",
+        ('R', '@') => "\u{e0}",
+        ('R', '[') => "\u{b0}",
+        ('R', '\\') => "\u{e7}",
+        ('R', ']') => "\u{a7}",
+        ('R', '{') => "\u{e9}",
+        ('R', '|') => "\u{f9}",
+        ('R', '}') => "\u{e8}",
+        ('R', '~') => "\u{a8}",
+        // French Canadian (`Q`).
+        ('Q', '@') => "\u{e0}",
+        ('Q', '[') => "\u{e2}",
+        ('Q', '\\') => "\u{e7}",
+        ('Q', ']') => "\u{ea}",
+        ('Q', '^') => "\u{ee}",
+        ('Q', '`') => "\u{f4}",
+        ('Q', '{') => "\u{e9}",
+        ('Q', '|') => "\u{f9}",
+        ('Q', '}') => "\u{e8}",
+        ('Q', '~') => "\u{fb}",
+        // German (`K`).
+        ('K', '@') => "\u{a7}",
+        ('K', '[') => "\u{c4}",
+        ('K', '\\') => "\u{d6}",
+        ('K', ']') => "\u{dc}",
+        ('K', '{') => "\u{e4}",
+        ('K', '|') => "\u{f6}",
+        ('K', '}') => "\u{fc}",
+        ('K', '~') => "\u{df}",
+        // Italian (`Y`).
+        ('Y', '#') => "\u{a3}",
+        ('Y', '@') => "\u{a7}",
+        ('Y', '[') => "\u{b0}",
+        ('Y', '\\') => "\u{e7}",
+        ('Y', ']') => "\u{e9}",
+        ('Y', '`') => "\u{f9}",
+        ('Y', '{') => "\u{e0}",
+        ('Y', '|') => "\u{f2}",
+        ('Y', '}') => "\u{e8}",
+        ('Y', '~') => "\u{ec}",
+        // Norwegian/Danish (`E`/`6`).
+        ('E' | '6', '@') => "\u{c4}",
+        ('E' | '6', '[') => "\u{c6}",
+        ('E' | '6', '\\') => "\u{d8}",
+        ('E' | '6', ']') => "\u{c5}",
+        ('E' | '6', '^') => "\u{dc}",
+        ('E' | '6', '`') => "\u{e9}",
+        ('E' | '6', '{') => "\u{e4}",
+        ('E' | '6', '|') => "\u{e6}",
+        ('E' | '6', '}') => "\u{f8}",
+        ('E' | '6', '~') => "\u{fc}",
+        // Spanish (`Z`).
+        ('Z', '#') => "\u{a3}",
+        ('Z', '@') => "\u{a7}",
+        ('Z', '[') => "\u{a1}",
+        ('Z', '\\') => "\u{d1}",
+        ('Z', ']') => "\u{bf}",
+        ('Z', '{') => "\u{b0}",
+        ('Z', '|') => "\u{f1}",
+        ('Z', '}') => "\u{e7}",
+        // Swedish (`H`/`7`).
+        ('H' | '7', '@') => "\u{c9}",
+        ('H' | '7', '[') => "\u{c4}",
+        ('H' | '7', '\\') => "\u{d6}",
+        ('H' | '7', ']') => "\u{c5}",
+        ('H' | '7', '^') => "\u{dc}",
+        ('H' | '7', '`') => "\u{e9}",
+        ('H' | '7', '{') => "\u{e4}",
+        ('H' | '7', '|') => "\u{f6}",
+        ('H' | '7', '}') => "\u{e5}",
+        ('H' | '7', '~') => "\u{fc}",
+        // Swiss (`=`).
+        ('=', '#') => "\u{f9}",
+        ('=', '@') => "\u{e0}",
+        ('=', '[') => "\u{e9}",
+        ('=', '\\') => "\u{e7}",
+        ('=', ']') => "\u{ea}",
+        ('=', '^') => "\u{ee}",
+        ('=', '_') => "\u{e8}",
+        ('=', '`') => "\u{f4}",
+        ('=', '{') => "\u{e4}",
+        ('=', '|') => "\u{f6}",
+        ('=', '}') => "\u{fc}",
+        ('=', '~') => "\u{fb}",
+        _ => return None,
+    })
 }
 
 impl Grid {
@@ -3238,9 +3420,9 @@ impl Grid {
         self.wrap = true;
         self.synchronized = false;
         self.application_keypad = false;
-        self.dec_g0 = false;
-        self.dec_g1 = false;
-        self.gl1 = false;
+        self.charsets = [None; 4];
+        self.glevel = 0;
+        self.charset = None;
         // v1 softReset saved row is `base` in the
         // normal buffer (absolute row 0 of the screen),
         // plain 0 in the alternate.
@@ -3284,6 +3466,15 @@ impl Grid {
     )]
     fn private_mode(&mut self, mode: i64, on: bool, focused: bool) -> Option<String> {
         match mode {
+            // v1 DECANM: setting clears every G slot;
+            // either way the active charset re-reads
+            // the locked slot (dropping a restored one).
+            2 => {
+                if on {
+                    self.charsets = [None; 4];
+                }
+                self.charset = self.charsets[self.glevel];
+            }
             6 => {
                 self.origin = on;
                 self.set_cursor(0, 0);
@@ -3798,8 +3989,15 @@ impl Session {
                 let x = self.grid.x.min(self.grid.cols - 1);
                 self.grid.x = self.grid.prev_tab(x);
             }
-            Some('(') => self.grid.dec_g0 = chars.next() == Some('0'),
-            Some(')') => self.grid.dec_g1 = chars.next() == Some('0'),
+            Some('n') => self.grid.lock_shift(2),
+            Some('o' | '|') => self.grid.lock_shift(3),
+            Some('}') => self.grid.lock_shift(2),
+            Some('~') => self.grid.lock_shift(1),
+            Some(intermediate @ ('(' | ')' | '*' | '+' | '-' | '.' | '/')) => {
+                if let Some(final_char) = chars.next() {
+                    self.grid.designate(intermediate, final_char);
+                }
+            }
             Some('#') if chars.next() == Some('8') => {
                 // DECALN: fill screen with E.
                 for y in 0..self.grid.rows {
@@ -8247,5 +8445,57 @@ mod tests {
         assert_eq!((session.grid.x, session.grid.y), (0, 4));
         session.push_bytes(b"\x1b[2;4r\x1b[1;10H\x1b[L");
         assert_eq!((session.grid.x, session.grid.y), (9, 0));
+    }
+
+    #[test]
+    fn charsets_g2_g3_locking_shifts_and_saved_active() {
+        let mut session = Session::new(info("term-1"));
+        let row0 = |session: &Session| -> String {
+            session.grid.buf().screen[0]
+                .cells
+                .iter()
+                .map(|cell| cell.text.as_str())
+                .collect()
+        };
+        // G2/G3 designate + locking shifts (ESC n/o/}/~);
+        // designating a non-locked slot leaves the
+        // active charset alone (v1 `escape`).
+        session.push_bytes(b"\x1b*0\x1b+A");
+        assert_eq!(session.grid.charset, None);
+        session.push_bytes(b"\x1bnlq");
+        assert_eq!(row0(&session), "\u{250c}\u{2500}");
+        session.push_bytes(b"\x1b[2J\x1b[H\x1bo#");
+        assert_eq!(row0(&session), "\u{a3}");
+        session.push_bytes(b"\x1b[2J\x1b[H\x1b}q\x1b~q\x0fq");
+        assert_eq!(row0(&session), "\u{2500}qq");
+        // `-`/`./` designate G1/G2/G3 (v1 group - 3).
+        session.push_bytes(b"\x1b-0\x0eq");
+        assert_eq!(row0(&session), "\u{2500}qq\u{2500}");
+        session.push_bytes(b"\x1b[2J\x1b[H\x1b.A\x1bn#\x1b/=\x1bo#");
+        assert_eq!(row0(&session), "\u{a3}\u{f9}");
+        // Unknown designate final is ignored whole;
+        // `B` is the identity set; DEC b/h/i glyphs and
+        // a national table (`4`: `[` is one `ij` cell).
+        session.push_bytes(b"\x1b[2J\x1b[H\x0f\x1b(0\x1b(1bhi");
+        assert_eq!(row0(&session), "\u{2409}\u{2424}\u{240b}");
+        session.push_bytes(b"\x1b[2J\x1b[H\x1b(4[#");
+        assert_eq!(row0(&session), "ij\u{a3}");
+        assert_eq!(session.grid.x, 2);
+        // Saved charset is the active set itself (v1
+        // `saved.charset`): restore revives DEC while
+        // the G0 slot holds `B`, and SI re-reads the
+        // slot and drops it again.
+        session.push_bytes(b"\x1b[2J\x1b[H\x1b(Bq\x1b(0\x1b7\x1b(Bq\x1b8q\x0fq");
+        assert_eq!(row0(&session), "q\u{2500}q");
+        assert_eq!(session.grid.charsets[0], None);
+        // DECANM set clears every slot and re-reads the
+        // locked one; soft reset clears all charset
+        // state (v1 `privateMode` 2 / `softReset`).
+        session.push_bytes(b"\x1b[?2h");
+        assert_eq!(session.grid.charsets, [None; 4]);
+        assert_eq!(session.grid.charset, None);
+        session.push_bytes(b"\x1b*0\x1bn\x1b[!p");
+        assert_eq!(session.grid.charsets, [None; 4]);
+        assert_eq!((session.grid.glevel, session.grid.charset), (0, None));
     }
 }
