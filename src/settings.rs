@@ -1337,7 +1337,97 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
     // Consent cards name their surface in the chip, not
     // the folder (v1 model.ts `chip: { label: … }`).
     let mut chip_override: Option<String> = None;
-    let (title, well, mono, options) = if tool == "koko_computer_use" {
+    // v1 connectorApproval: Codex per-app Computer Use
+    // consent as an MCP elicitation with no form fields.
+    let connector = (tool == "mcp_elicitation"
+        && input
+            .pointer("/_meta/codex_approval_kind")
+            .and_then(serde_json::Value::as_str)
+            == Some("mcp_tool_call"))
+    .then(|| {
+        let meta = input.get("_meta").cloned().unwrap_or_default();
+        let text = |v: &serde_json::Value, k: &str| {
+            v.get(k)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let params = meta
+            .get("tool_params_display")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let app = params
+            .iter()
+            .find(|param| text(param, "name") == "app")
+            .or_else(|| params.first())
+            .map(|param| text(param, "value"))
+            .filter(|app| !app.is_empty());
+        let name = [text(&meta, "connector_name"), text(&input, "serverName")]
+            .into_iter()
+            .find(|name| !name.is_empty())
+            .unwrap_or_else(|| "This tool".to_owned());
+        let persist_session = meta
+            .get("persist")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|scopes| scopes.iter().any(|scope| scope.as_str() == Some("session")));
+        (
+            name,
+            app,
+            text(&input, "message"),
+            text(&meta, "subtitle"),
+            text(&input, "serverName"),
+            persist_session,
+        )
+    });
+    let note = |meta: String| CardNote {
+        meta,
+        warning: None,
+        caption: None,
+        lock: None,
+        placeholder: String::new(),
+        send: String::new(),
+        hint: String::new(),
+        error: None,
+    };
+    let (title, well, mono, options) = if let Some((
+        name,
+        app,
+        message,
+        subtitle,
+        server,
+        persist_session,
+    )) = connector
+    {
+        // v1 model.ts connectorCard, exact: accept replies
+        // ride `submit` (connectorApprovalResponse).
+        chip_override = Some(if server.is_empty() {
+            tool.to_owned()
+        } else {
+            server
+        });
+        let title = match &app {
+            Some(app) => format!("Allow {name} to use {app}?"),
+            None if !message.is_empty() => message,
+            None => format!("Allow {name}?"),
+        };
+        card = Some(note(if subtitle.is_empty() {
+            format!(
+                "{name} will see this app\u{2019}s window and click and type in it. Watch what it does."
+            )
+        } else {
+            subtitle
+        }));
+        let mut options = vec![("Allow once".to_owned(), "submit_connector_once".to_owned())];
+        if persist_session {
+            options.push((
+                format!("Allow `{name}` for this session"),
+                "submit_connector_session".to_owned(),
+            ));
+        }
+        options.push(decline);
+        (title, String::new(), false, options)
+    } else if tool == "koko_computer_use" {
         // v1 userInput.ts `computerConsent` + model.ts
         // computer card, exact (5172639: clipboard paste
         // asks every time, no session/always row).
@@ -1682,6 +1772,123 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
             ]
         };
         (title, String::new(), false, options)
+    } else if tool == "koko_notes_tasks"
+        && matches!(
+            input.get("action").and_then(serde_json::Value::as_str),
+            Some(
+                "create_note"
+                    | "append_note"
+                    | "update_note"
+                    | "create_task"
+                    | "update_task"
+                    | "claim_task"
+            )
+        )
+    {
+        // v1 notesTasksConsent + model.ts notes card and
+        // notesMeta, exact.
+        let action = input
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let task = action.ends_with("_task");
+        let preview = input
+            .get("preview")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let meta: Vec<String> = match action {
+            "create_task" => {
+                let mut parts = vec!["Lands in Inbox".to_owned()];
+                let priority = input
+                    .get("priority")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0);
+                if priority > 0.0
+                    && let Some(label) = input
+                        .get("priority_label")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|label| !label.is_empty())
+                {
+                    parts.push(format!("{label} priority"));
+                }
+                let count = input
+                    .get("criteria")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                if count > 0 {
+                    parts.push(format!(
+                        "{count} {}",
+                        if count == 1 { "criterion" } else { "criteria" }
+                    ));
+                }
+                parts
+            }
+            "update_note" => {
+                let mut parts = Vec::new();
+                if let Some(title) = input
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|title| !title.is_empty())
+                {
+                    parts.push(format!("New title \u{201c}{title}\u{201d}"));
+                }
+                if !preview.is_empty() {
+                    parts.push("Replaces the text".to_owned());
+                }
+                parts
+            }
+            "claim_task" => vec!["Shows as Running while this chat works on it".to_owned()],
+            _ => Vec::new(),
+        };
+        if !meta.is_empty() {
+            card = Some(note(meta.join(" \u{b7} ")));
+        }
+        let summary = get("summary");
+        (
+            if summary.is_empty() {
+                if task {
+                    "Allow this change to a task?".to_owned()
+                } else {
+                    "Allow this change to a note?".to_owned()
+                }
+            } else {
+                format!("{summary}?")
+            },
+            preview,
+            false,
+            vec![
+                ("Allow once".to_owned(), "allow_once".to_owned()),
+                (
+                    "Allow for this thread".to_owned(),
+                    "allow_always".to_owned(),
+                ),
+                decline,
+            ],
+        )
+    } else if tool == "ExitPlanMode" {
+        // v1 model.ts plan card, exact.
+        chip_override = Some("Plan mode".to_owned());
+        let plan = input
+            .get("plan")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if plan.is_empty() {
+            card = Some(note("Review the plan above before continuing.".to_owned()));
+        }
+        (
+            "Start implementing this plan?".to_owned(),
+            plan,
+            false,
+            vec![
+                ("Start implementing".to_owned(), "allow_once".to_owned()),
+                (
+                    "Keep planning and tell Claude what to change".to_owned(),
+                    "decline".to_owned(),
+                ),
+            ],
+        )
     } else if tool == "Bash" || tool == "bash" || tool == "shell" {
         let command = input
             .get("command")
@@ -1690,9 +1897,14 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
             .to_owned();
         let mut options = vec![("Run once".to_owned(), "allow_once".to_owned())];
         // Session rule suggestion names the allowed prefix.
-        if let Some(rule) = v
-            .pointer("/suggestions/0/rules/0/ruleContent")
-            .and_then(serde_json::Value::as_str)
+        // A Plan read approves once only (v1 planReadOnce).
+        if input
+            .get("koko_plan_read_once")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+            && let Some(rule) = v
+                .pointer("/suggestions/0/rules/0/ruleContent")
+                .and_then(serde_json::Value::as_str)
         {
             let prefix = rule.trim_end_matches(":*");
             options.push((
@@ -1714,19 +1926,21 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
         } else {
             "Apply this edit?"
         };
-        (
-            title.to_owned(),
-            path,
-            true,
-            vec![
-                ("Apply edit".to_owned(), "allow_once".to_owned()),
-                (
+        (title.to_owned(), path, true, {
+            let mut options = vec![("Apply edit".to_owned(), "allow_once".to_owned())];
+            if input
+                .get("koko_plan_read_once")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+            {
+                options.push((
                     "Allow edits for this session".to_owned(),
                     "allow_always".to_owned(),
-                ),
-                decline,
-            ],
-        )
+                ));
+            }
+            options.push(decline);
+            options
+        })
     } else if tool == "AskUserQuestion" {
         let q = input.pointer("/questions/0");
         let title = q
@@ -3861,6 +4075,9 @@ pub struct Settings {
     pub request_custom: TextEdit,
     /// Approval id `request_custom` belongs to.
     pub request_custom_for: String,
+    /// Front card first seen (v1 answerFloorMs stamp).
+    pub request_seen_for: String,
+    pub request_seen_at: Option<std::time::Instant>,
     /// Kept question drafts (v1 questionDrafts store).
     pub question_drafts: Vec<QuestionDraft>,
     /// Drafts were loaded from disk (live only): only then
@@ -4072,6 +4289,8 @@ impl Default for Settings {
             requests: Vec::new(),
             request_custom: TextEdit::default(),
             request_custom_for: String::new(),
+            request_seen_for: String::new(),
+            request_seen_at: None,
             question_drafts: Vec::new(),
             drafts_loaded: false,
             answered: Vec::new(),
@@ -7269,6 +7488,10 @@ impl Settings {
         let Some(front) = self.requests.first() else {
             return;
         };
+        if self.request_seen_for != front.id {
+            self.request_seen_for = front.id.clone();
+            self.request_seen_at = Some(std::time::Instant::now());
+        }
         if self.request_custom_for == front.id {
             return;
         }
@@ -7366,6 +7589,21 @@ impl Settings {
             .and_then(|front| front.options.get(i))
             .map(|(_, kind)| kind.clone())
             .unwrap_or_default();
+        // v1 answerFloorMs: computer/browser consent
+        // ignores answers for 750ms after it appears, so
+        // a click meant for something else cannot approve
+        // it (the daemon refuses an early answer too).
+        if self.requests.first().is_some_and(|front| {
+            matches!(
+                front.tool.as_str(),
+                "koko_computer_use" | "koko_browser_use"
+            )
+        }) && self
+            .request_seen_at
+            .is_some_and(|seen| seen.elapsed() < std::time::Duration::from_millis(750))
+        {
+            return None;
+        }
         if kind_probe == "submit_secret" && self.request_custom.text.is_empty() {
             // v1 Send disabled with no value.
             return None;
@@ -7381,6 +7619,17 @@ impl Settings {
             "submit_always" => (
                 "submit".to_owned(),
                 Some(serde_json::json!({ "scope": "always" })),
+            ),
+            "submit_connector_once" => (
+                "submit".to_owned(),
+                Some(serde_json::json!({"action": "accept", "content": {}})),
+            ),
+            "submit_connector_session" => (
+                "submit".to_owned(),
+                Some(serde_json::json!({
+                    "action": "accept", "content": {},
+                    "_meta": {"persist": "session"}
+                })),
             ),
             "submit_confirm" => (
                 "submit".to_owned(),
@@ -21903,7 +22152,13 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 .fill(t.wash(0.06))
                 .child(
                     icon(
-                        if front.tool == "koko_computer_use" {
+                        if front.tool == "mcp_elicitation" {
+                            &PLUG_NAV
+                        } else if front.tool == "koko_notes_tasks" {
+                            &BOOK
+                        } else if front.tool == "ExitPlanMode" {
+                            &LIST_LINES
+                        } else if front.tool == "koko_computer_use" {
                             &LAPTOP
                         } else if front.tool == "koko_browser_use" {
                             &GLOBE
@@ -22029,7 +22284,7 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 .shrink(),
         )
     };
-    if front.card.is_none() {
+    if front.card.is_none() || !front.well.is_empty() {
         body = body.child(
             col()
                 .key("request-well")
@@ -27774,6 +28029,9 @@ mod tests {
             requests: vec![site],
             ..Settings::default()
         };
+        st.sync_request_custom();
+        st.request_seen_at =
+            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1));
         st.answer(2);
         assert_eq!(
             st.outbox.last(),
@@ -27835,6 +28093,13 @@ mod tests {
             requests: vec![bg],
             ..Settings::default()
         };
+        // 750ms answer floor: an instant answer is ignored.
+        st.sync_request_custom();
+        st.answer(2);
+        assert_eq!(st.requests.len(), 1);
+        assert!(st.outbox.is_empty());
+        st.request_seen_at =
+            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1));
         st.answer(2);
         assert_eq!(
             st.outbox.last(),
@@ -27884,6 +28149,114 @@ mod tests {
             "/seed",
         );
         assert_eq!(bare.title, "Let this chat use this app?");
+    }
+
+    #[test]
+    fn connector_notes_plan_cards_match_v1() {
+        let labels = |req: &Request| {
+            req.options
+                .iter()
+                .map(|(label, _)| label.clone())
+                .collect::<Vec<_>>()
+        };
+        let conn = request_from_approval(
+            &serde_json::json!({
+                "id": "k1", "tool_name": "mcp_elicitation", "thread_id": "t1",
+                "input": {"serverName": "codex", "message": "ignored",
+                    "_meta": {"codex_approval_kind": "mcp_tool_call",
+                        "connector_name": "Computer Use", "persist": ["session", "always"],
+                        "tool_params_display": [{"name": "app", "value": "Safari"}]}}
+            }),
+            "/seed",
+        );
+        assert_eq!(conn.title, "Allow Computer Use to use Safari?");
+        assert_eq!(conn.chip, "codex");
+        assert_eq!(
+            labels(&conn),
+            [
+                "Allow once",
+                "Allow `Computer Use` for this session",
+                "Decline and tell Claude what to do instead"
+            ]
+        );
+        let mut st = Settings {
+            requests: vec![conn],
+            ..Settings::default()
+        };
+        st.answer(1);
+        assert_eq!(
+            st.outbox.last(),
+            Some(&Out::Respond {
+                id: "k1".to_owned(),
+                decision: "submit".to_owned(),
+                response: Some(serde_json::json!({
+                    "action": "accept", "content": {},
+                    "_meta": {"persist": "session"}
+                })),
+            })
+        );
+        // No session scope offered -> no session row; the
+        // harness message is the title fallback.
+        let bare = request_from_approval(
+            &serde_json::json!({
+                "id": "k2", "tool_name": "mcp_elicitation",
+                "input": {"message": "Drive this app?",
+                    "_meta": {"codex_approval_kind": "mcp_tool_call", "persist": []}}
+            }),
+            "/seed",
+        );
+        assert_eq!(bare.title, "Drive this app?");
+        assert_eq!(labels(&bare).len(), 2);
+        let notes = request_from_approval(
+            &serde_json::json!({
+                "id": "n1", "tool_name": "koko_notes_tasks", "thread_id": "t1",
+                "summary": "Create task 'Fix login' in ade",
+                "input": {"action": "create_task", "preview": "Steps",
+                    "priority": 2, "priority_label": "High", "criteria": 1}
+            }),
+            "/seed",
+        );
+        assert_eq!(notes.title, "Create task 'Fix login' in ade?");
+        assert_eq!(notes.well, "Steps");
+        assert_eq!(
+            notes.card.as_ref().map(|card| card.meta.as_str()),
+            Some("Lands in Inbox \u{b7} High priority \u{b7} 1 criterion")
+        );
+        assert_eq!(
+            labels(&notes),
+            [
+                "Allow once",
+                "Allow for this thread",
+                "Decline and tell Claude what to do instead"
+            ]
+        );
+        let plan = request_from_approval(
+            &serde_json::json!({
+                "id": "p9", "tool_name": "ExitPlanMode", "thread_id": "t1",
+                "input": {"plan": "1. Ship it"}
+            }),
+            "/seed",
+        );
+        assert_eq!(plan.title, "Start implementing this plan?");
+        assert_eq!(plan.chip, "Plan mode");
+        assert_eq!(plan.well, "1. Ship it");
+        assert_eq!(
+            labels(&plan),
+            [
+                "Start implementing",
+                "Keep planning and tell Claude what to change"
+            ]
+        );
+        // Plan read: no session row on command or edit.
+        let read = request_from_approval(
+            &serde_json::json!({
+                "id": "r9", "tool_name": "Bash", "thread_id": "t1",
+                "input": {"command": "ls", "koko_plan_read_once": true},
+                "suggestions": [{"rules": [{"ruleContent": "ls:*"}]}]
+            }),
+            "/seed",
+        );
+        assert_eq!(labels(&read).len(), 2);
     }
 
     #[test]
