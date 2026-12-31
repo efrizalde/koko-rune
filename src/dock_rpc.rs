@@ -1074,6 +1074,12 @@ pub struct PrDetail {
     pub timeline_counts: Option<TimelineCounts>,
     /// Checks, daemon order.
     pub checks: Vec<CheckRow>,
+    /// Author login (`pull_request.author`); empty when
+    /// the account is gone.
+    pub author: String,
+    /// Creation time (`pull_request.created_at`), when
+    /// reported; gates the timeline's opening row.
+    pub created_at: String,
 }
 
 /// One timeline event (`github.pr.page` kind `timeline`,
@@ -1121,6 +1127,9 @@ impl TimelineEvent {
             "force_push" => "force-pushed".to_owned(),
             "review_requested" if self.target.is_empty() => "requested a review".to_owned(),
             "review_requested" => format!("requested a review from {}", self.target),
+            "ready_for_review" if self.id.starts_with("opened:") => {
+                "opened this pull request".to_owned()
+            }
             "ready_for_review" => "marked this pull request as ready for review".to_owned(),
             "converted_to_draft" => "converted this pull request to a draft".to_owned(),
             "merged" => "merged this pull request".to_owned(),
@@ -1327,6 +1336,22 @@ pub fn cap_report_headings(source: &str) -> String {
 }
 
 impl PrDetail {
+    /// The timeline's opening row (v1 Timeline: GitHub
+    /// has no opening event, so `created_at` + author
+    /// synthesize one leading the history); absent when
+    /// the daemon sent no creation time.
+    pub fn opened_event(&self, number: u64) -> Option<TimelineEvent> {
+        if self.created_at.is_empty() {
+            return None;
+        }
+        Some(TimelineEvent {
+            id: format!("opened:{number}"),
+            kind: "ready_for_review".to_owned(),
+            author: self.author.clone(),
+            ..TimelineEvent::default()
+        })
+    }
+
     /// Checks whose conclusion failed (v1 `checkBucket`
     /// failed arm, shared wording with pull-follow).
     pub fn failing_checks(&self) -> usize {
@@ -3996,6 +4021,8 @@ pub fn parse_pr_detail(result: &Value) -> Option<PrDetail> {
             })
         }),
         checks,
+        author: str_field(pr, "author").to_owned(),
+        created_at: str_field(pr, "created_at").to_owned(),
     })
 }
 
@@ -4805,6 +4832,7 @@ mod tests {
         let detail = parse_pr_detail(&json!({
             "pull_request": {"title": "Retry", "url": "https://x/pull/7",
                 "state": "OPEN", "is_draft": true, "base": "main",
+                "author": "ana", "created_at": "2026-12-20T00:00:00Z",
                 "review_decision": "CHANGES_REQUESTED",
                 "mergeable": "CONFLICTING",
                 "labels": [{"name": "bug", "color": "ff0000"}, {"name": ""}],
@@ -4873,6 +4901,13 @@ mod tests {
         }))
         .expect("detail shape");
         assert_eq!(partial.timeline_counts, None);
+        // Opening row: synthesized from author +
+        // created_at (v1 Timeline); no created_at, no row.
+        let opened = detail.opened_event(7).expect("opening row");
+        assert_eq!(opened.id, "opened:7");
+        assert_eq!(opened.author, "ana");
+        assert_eq!(opened.headline(), "opened this pull request");
+        assert!(partial.opened_event(7).is_none());
         assert_eq!(detail.checks.len(), 3);
         assert_eq!(detail.failing_checks(), 1);
         assert!(parse_pr_detail(&json!({"checks": []})).is_none());
