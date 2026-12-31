@@ -103,6 +103,13 @@ pub fn pasted_text_name<'a>(existing: impl IntoIterator<Item = &'a str>) -> Stri
     }
 }
 
+/// Duplicate-paste feedback (v1 `alreadyAttachedText`
+/// for one name, `composer/attached.ts`): the paste
+/// points at the chip already holding its text.
+pub fn already_attached_text(name: &str) -> String {
+    format!("{name} is already attached.")
+}
+
 /// Whether a chip name is a pasted-text name above,
 /// so the numbered chips keep the pencil, meta and
 /// "Pasted text" title the first one gets.
@@ -281,8 +288,9 @@ pub fn can_save(has_saver: bool, dirty: bool, text: &str, busy: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        can_save, editable_attachment_text, editor_meta, format_bytes, is_pasted_text_name,
-        paste_inside_fenced_code, paste_meta, paste_preview, pasted_text_name, validate_save,
+        already_attached_text, can_save, editable_attachment_text, editor_meta, format_bytes,
+        is_pasted_text_name, paste_inside_fenced_code, paste_meta, paste_preview, pasted_text_name,
+        validate_save,
     };
 
     #[test]
@@ -338,6 +346,11 @@ mod tests {
         assert!(is_pasted_text_name("pasted-text-12.txt"));
         assert!(!is_pasted_text_name("pasted-text-1.txt"));
         assert!(!is_pasted_text_name("notes.txt"));
+        // v1 `attached.test.ts`, byte for byte.
+        assert_eq!(
+            already_attached_text("one.png"),
+            "one.png is already attached."
+        );
     }
 
     #[test]
