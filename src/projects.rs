@@ -29,9 +29,17 @@ pub(crate) use overlay::{FOLDER_PLUS, TAG};
 use rune::{Color, El, TextEdit, col, el, icon, row};
 
 use crate::{
-    ALERT, ARCHIVE, CHEV_D, CHEV_R, HOURGLASS, MAIL, MARK, PIN, State, Status, Tokens,
-    WORKING_RING, hue, label,
+    ALERT, ARCHIVE, CHECK, CHEV_D, CHEV_R, HOURGLASS, MAIL, MARK, PIN, State, Status, Tokens,
+    WORKING_RING, glyph, hue, label,
 };
+
+/// v1 `pinFilled`: the pinned state's filled pin
+/// (hover Unpin + resting status glyph), where the
+/// outline `PIN` is the unpinned hover action.
+static PIN_FILLED: rune::Icon = glyph(
+    "pin-filled",
+    r#"<path d=\"M14.5 3.5a2.8 2.8 0 0 1 4 4L13 13l-4-4Z\" fill=\"currentColor\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linejoin=\"round\"/><path d=\"m9.5 14.5-4.5 4.5M7 10l7 7\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\"/>"#,
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum View {
@@ -1744,8 +1752,8 @@ pub fn hover_actions(idx: usize, th: &crate::Thread, form: RowForm, t: Tokens) -
     };
     let mut cluster = row().items_center().child(hover_button(
         format!("pin-{id}"),
-        &PIN,
-        if th.pinned { "Unpin" } else { "Pin" },
+        if is_pinned(th) { &PIN_FILLED } else { &PIN },
+        if is_pinned(th) { "Unpin" } else { "Pin" },
         t,
         move |s: &mut State| crate::rest::toggle_pin_at(s, idx),
     ));
@@ -1832,7 +1840,7 @@ fn status_glyph_el(glyph: StatusGlyph, t: Tokens) -> El {
             icon(&MAIL, 13.0).color(hue(if t.dark { 0x00E0_F9AA } else { 0x0052_6D28 })),
             "Unread",
         ),
-        StatusGlyph::Pinned => (icon(&PIN, 12.0).color(t.dim(0.20)), "Pinned"),
+        StatusGlyph::Pinned => (icon(&PIN_FILLED, 12.0).color(t.dim(0.20)), "Pinned"),
     };
     el().key("status-glyph")
         .label(words)
@@ -1930,6 +1938,98 @@ pub fn activity_row_label(
         parts.push(next_turn.to_owned());
     }
     parts.join(", ")
+}
+
+/// A delegated remote child nested under its parent
+/// (main `nested_child`, r59): machine-tagged with the
+/// delegating thread named.
+pub fn is_nested_child(th: &crate::Thread) -> bool {
+    th.machine_id.is_some() && th.parent_thread_id.is_some()
+}
+
+/// The row's provider mark (v1 `ProviderMark
+/// kind={thread.provider.kind} size={12}`): the real
+/// brand mark per kind; Claude and seed rows (no kind
+/// recorded) keep the soft asterisk the refs paint.
+fn provider_mark_el(th: &crate::Thread, size: f32, t: Tokens) -> El {
+    match th.provider_kind.as_str() {
+        "" | "claude-code" | "claudeAgent" => icon(&MARK, size).color(crate::CLAUDE),
+        kind => crate::settings::provider_mark(kind, size, t),
+    }
+}
+
+/// One nested child under its Activity root (v1
+/// `ChildRow` at 4dcaca7): 28px, provider mark, title
+/// a step quieter than the parent (ink 0.82, settled
+/// ink in the Settled section), result glyph at the
+/// right while it is not working — failed octagon, else
+/// the check. No pin/settle reveal: v1's child reveal
+/// is Dismiss, which needs the dismissed-children
+/// store Rune does not keep yet.
+fn activity_child_row(
+    idx: usize,
+    th: &crate::Thread,
+    settled_section: bool,
+    s: &State,
+    t: Tokens,
+) -> El {
+    let selected = idx == s.selected && !s.new_chat;
+    let title = if th.title.is_empty() {
+        if th.subagent { "Subagent" } else { "Agent" }
+    } else {
+        &th.title
+    };
+    let ink = if settled_section && !selected {
+        t.dim(if t.dark { 0.57 } else { 0.64 })
+    } else if selected {
+        t.text
+    } else {
+        t.dim(0.82)
+    };
+    let mut row_ = row()
+        .key(format!("thread-{idx}"))
+        .opacity(if th.machine_offline { 0.5 } else { 1.0 })
+        .role("button")
+        .label(title.to_owned())
+        .a11y_selected(selected)
+        .h(28.0)
+        .w_full()
+        .items_center()
+        .gap(4.0)
+        .pl(28.0)
+        .pr(8.0)
+        .radius(8.0)
+        .fill(if selected {
+            t.wash(0.037)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(t.wash(0.037))
+        .press_fill(t.wash(0.06))
+        .on_press(move |s: &mut State| s.select_thread(idx))
+        .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
+            if hovered {
+                s.projects_ui.hover_thread = Some(idx);
+            } else if s.projects_ui.hover_thread == Some(idx) {
+                s.projects_ui.hover_thread = None;
+            }
+        })
+        .child(
+            el().size(16.0, 16.0)
+                .center()
+                .child(provider_mark_el(th, 12.0, t)),
+        )
+        .child(label(title, 14.0, 400.0, ink).grow(1.0).shrink().truncate());
+    if th.status != Status::Running {
+        row_ = row_.child(el().size(15.0, 15.0).center().child(
+            if th.status == Status::Failed || th.problem.is_some() {
+                icon(&ALERT, 12.0).color(t.red)
+            } else {
+                icon(&CHECK, 12.0).color(t.dim(0.55))
+            },
+        ));
+    }
+    row_
 }
 
 fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tokens) -> El {
@@ -2065,7 +2165,11 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
             .min_w(0.0)
     } else {
         label(
-            &th.title,
+            if th.title.is_empty() {
+                "Untitled"
+            } else {
+                &th.title
+            },
             14.0,
             400.0,
             if dim {
@@ -2199,7 +2303,7 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
         .child(
             el().size(16.0, 16.0)
                 .center()
-                .child(icon(&MARK, 13.0).color(crate::CLAUDE)),
+                .child(provider_mark_el(th, 12.0, t)),
         )
         .child(col().grow(1.0).shrink().child(top).child(bottom))
 }
@@ -2268,17 +2372,33 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
             ActivitySection::Settled => settled.push((idx, th, project)),
         }
     };
+    // Nested children attach to their root's section
+    // and paint under it (v1 `activityRows` descendants):
+    // they never count in a section header and are
+    // never promoted when their root is filtered out.
+    let mut children: Vec<(usize, &crate::Thread)> = Vec::new();
     for p in &s.projects {
         for th in &p.threads {
-            if s.project_in_space(p) && shown(th, &s.projects_ui) && s.thread_on_machine(th) {
-                push(idx, th, &p.name);
+            if s.project_in_space(p) && s.thread_on_machine(th) {
+                if is_nested_child(th) {
+                    children.push((idx, th));
+                } else if shown(th, &s.projects_ui) {
+                    // v1 `activityProjectName`: the thread's
+                    // own project name when it differs from
+                    // the listed project's.
+                    push(idx, th, th.own_project_name.as_deref().unwrap_or(&p.name));
+                }
             }
             idx += 1;
         }
     }
     for th in &s.recents {
-        if shown(th, &s.projects_ui) && s.thread_on_machine(th) {
-            push(idx, th, "Free chat");
+        if s.thread_on_machine(th) {
+            if is_nested_child(th) {
+                children.push((idx, th));
+            } else if shown(th, &s.projects_ui) {
+                push(idx, th, "Free chat");
+            }
         }
         idx += 1;
     }
@@ -2390,6 +2510,19 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
             list = list
                 .child(activity_row(at, th, project, s, t))
                 .child(el().h(2.0).key(format!("activity-gap-{at}")));
+            for (child_at, child) in &children {
+                if !th.id.is_empty() && child.parent_thread_id.as_deref() == Some(th.id.as_str()) {
+                    list = list
+                        .child(activity_child_row(
+                            *child_at,
+                            child,
+                            section == "settled",
+                            s,
+                            t,
+                        ))
+                        .child(el().h(2.0).key(format!("activity-gap-{child_at}")));
+                }
+            }
         }
     }
     if let Some(empty) = empty_message(s, t) {
@@ -2451,7 +2584,7 @@ pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
     let visible_recent = s
         .recents
         .iter()
-        .any(|th| shown(th, ui) && s.thread_on_machine(th));
+        .any(|th| !is_nested_child(th) && shown(th, ui) && s.thread_on_machine(th));
     if ui.view == View::Activity {
         // v1: no Activity rows at all paints the message
         // row, projects or not.
@@ -2460,7 +2593,7 @@ pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
                 s.project_in_space(p)
                     && p.threads
                         .iter()
-                        .any(|th| shown(th, ui) && s.thread_on_machine(th))
+                        .any(|th| !is_nested_child(th) && shown(th, ui) && s.thread_on_machine(th))
             });
         if any_thread {
             return None;
@@ -2707,6 +2840,34 @@ mod tests {
         // are the ring sparkle.
         assert_eq!(working_mark(true), WorkingMark::Wave);
         assert_eq!(working_mark(false), WorkingMark::Ring);
+    }
+
+    #[test]
+    fn nested_children_attach_to_root_not_sections() {
+        // v1 activityRows: children nest under their root
+        // in the root's section, uncounted, and are never
+        // promoted when the root is filtered out; only a
+        // machine-tagged child with a named parent nests.
+        let mut s = State::default();
+        let root = &mut s.projects[0].threads[0];
+        root.id = "root-1".to_owned();
+        let child = &mut s.projects[0].threads[1];
+        child.id = "child-1".to_owned();
+        child.parent_thread_id = Some("root-1".to_owned());
+        assert!(!is_nested_child(&s.projects[0].threads[1]));
+        s.projects[0].threads[1].machine_id = Some("vps".to_owned());
+        assert!(is_nested_child(&s.projects[0].threads[1]));
+        assert!(!is_nested_child(&s.projects[0].threads[0]));
+        // Own project name wins over the listed project's
+        // (v1 activityProjectName).
+        s.projects[0].threads[0].own_project_name = Some("Subfolder".to_owned());
+        assert_eq!(
+            s.projects[0].threads[0]
+                .own_project_name
+                .as_deref()
+                .unwrap_or(&s.projects[0].name),
+            "Subfolder"
+        );
     }
 
     #[test]
