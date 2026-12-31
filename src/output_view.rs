@@ -63,7 +63,7 @@ static WRAP: Icon = glyph(
     "output-wrap",
     r#"<path d="M4 6h13M4 11h16M4 16h10" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><path d="m17 13.5 3 2.5-3 2.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
-static COPY: Icon = glyph(
+pub(crate) static COPY_GLYPH: Icon = glyph(
     "output-copy",
     r#"<rect x="8.5" y="8.5" width="11" height="11" rx="2" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1"/><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
 );
@@ -454,7 +454,7 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
         .child(
             icon_btn(
                 "output-copy",
-                &COPY,
+                &COPY_GLYPH,
                 if viewer.copied { "Copied" } else { "Copy all" },
                 viewer.copied,
                 t,
