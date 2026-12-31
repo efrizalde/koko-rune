@@ -24,12 +24,13 @@
 //!
 //! A delegated child's approval/question is announced on
 //! its root thread under the child's name (v1 `rootOf`;
-//! the children map is fed from `threads.list` rows).
-//! Named gaps: summoned-card waiting lines (visual/pick/login/
-//! prompt/permission/secret/provision) fall back to the
-//! approval summary, and idle
-//! compactions are not distinguished (their turns are
-//! quiet in v1 terms only via `quiet`, which is honoured).
+//! the children map is fed from `threads.list` rows), and
+//! a summoned card (visual/pick/login/prompt/permission/
+//! secret/provision) says what it waits for in v1
+//! `waitingLine`'s words, under that same name. Named
+//! gap: idle compactions are not distinguished (their
+//! turns are quiet in v1 terms only via `quiet`, which
+//! is honoured).
 
 use std::collections::HashMap;
 
@@ -163,14 +164,167 @@ fn s(v: &Value, key: &str) -> String {
         .to_owned()
 }
 
-/// Approval/question body (v1 `waitingLine`/`questionLine`
-/// core): a question names itself, a real approval says
-/// "Needs approval: …". `agent` is the harness short name.
+/// A summoned card's waiting line (v1 `waitingLine` over
+/// the koko-client card decoders): the card asks for
+/// something — a choice, a pick, a sign-in, a password, a
+/// permission, a secret, a provision — and only a real
+/// approval says "Needs approval". `None` when the
+/// approval is no summoned card (wrong tool, or input
+/// the v1 decoder rejects), so it falls through.
+fn summoned_line(approval: &Value, agent: &str) -> Option<String> {
+    let input = approval.get("input").filter(|v| v.is_object())?;
+    let text = |key: &str| s(input, key);
+    let maybe = |key: &str| {
+        let value = text(key);
+        (!value.is_empty()).then_some(value)
+    };
+    Some(match s(approval, "tool_name").as_str() {
+        // `visualAnswerInput`: both ids named strings.
+        "koko_visual_answer" => {
+            input.get("visual_id")?.as_str()?;
+            let title = input.get("title")?.as_str()?;
+            format!("{agent} is waiting for your choice in “{title}”")
+        }
+        // `pickRequestInput`: a known pick kind.
+        "koko_request_pick" => {
+            let kind = text("kind");
+            if ![
+                "preview_element",
+                "visual_element",
+                "file",
+                "folder",
+                "image",
+                "window",
+            ]
+            .contains(&kind.as_str())
+            {
+                return None;
+            }
+            let prompt = text("prompt");
+            if prompt.is_empty() {
+                format!("{agent} is waiting for you to point to something")
+            } else {
+                format!("{agent} is waiting for you to point: {prompt}")
+            }
+        }
+        // `loginRequestInput`: a CLI named; service falls
+        // back to it.
+        "koko_request_login" => {
+            let cli = maybe("cli")?;
+            let service = maybe("service").unwrap_or(cli);
+            format!("{agent} is waiting for you to sign in to {service}")
+        }
+        // `promptRequestInput` + `passwordPurpose` (a
+        // confirm is always the host-key trust) +
+        // `promptWant`.
+        "koko_askpass" => {
+            let host = maybe("host");
+            let named = text("purpose");
+            let purpose = if input.get("confirm").and_then(Value::as_bool) == Some(true) {
+                "ssh_host_key"
+            } else if [
+                "sudo",
+                "ssh_passphrase",
+                "ssh_host_key",
+                "git_username",
+                "git_password",
+                "web_password",
+                "web_code",
+            ]
+            .contains(&named.as_str())
+            {
+                named.as_str()
+            } else {
+                "other"
+            };
+            let want = match purpose {
+                "sudo" => "your Mac password".to_owned(),
+                "ssh_passphrase" => "your SSH key passphrase".to_owned(),
+                "ssh_host_key" => {
+                    format!("you to trust {}", host.as_deref().unwrap_or("a server"))
+                }
+                "git_username" | "git_password" => format!(
+                    "you to sign in to {}",
+                    host.as_deref().unwrap_or("the git server")
+                ),
+                "web_password" => {
+                    format!("your password for {}", host.as_deref().unwrap_or("a page"))
+                }
+                "web_code" => {
+                    format!("your code for {}", host.as_deref().unwrap_or("a page"))
+                }
+                _ => "an answer to a command’s prompt".to_owned(),
+            };
+            format!("{agent} is waiting for {want}")
+        }
+        // `permissionRequestInput` + `permissionPane`
+        // verb (unknown panes read as words).
+        "koko_request_permission" => {
+            let pane = maybe("pane")?;
+            let app = maybe("app").unwrap_or_else(|| "This app".into());
+            let verb = match pane.as_str() {
+                "camera" => "use the camera".to_owned(),
+                "microphone" => "use the microphone".to_owned(),
+                "screen_recording" => "record the screen".to_owned(),
+                "accessibility" => "control your Mac".to_owned(),
+                "local_network" => "find devices on your network".to_owned(),
+                "full_disk_access" => "read all your files".to_owned(),
+                "notifications" => "send notifications".to_owned(),
+                "location" => "use your location".to_owned(),
+                other => format!("use {}", other.replace('_', " ")),
+            };
+            format!("{agent} is waiting for you to let {app} {verb}")
+        }
+        // `secretRequestInput`: env key named, label
+        // falls back to it. The value never rides here.
+        "koko_request_secret" => {
+            let env_key = maybe("env_key")?;
+            let label = maybe("label").unwrap_or(env_key);
+            format!("{agent} is waiting for {label}")
+        }
+        // `provisionCardInput`: a plan naming its project
+        // (and, to say the line, its target).
+        "koko_project_provision" => {
+            let plan = input.get("plan").filter(|v| v.is_object())?;
+            let project = plan.get("project_name")?.as_str()?;
+            let target = plan.pointer("/target/name")?.as_str()?;
+            format!("{agent} is waiting for you to add {project} to {target}")
+        }
+        _ => return None,
+    })
+}
+
+/// Approval/question body (v1 `waitingLine`/`questionLine`):
+/// a summoned card says what it waits for, a question
+/// names itself, a real approval says "Needs approval:
+/// …". `agent` is the harness short name — or a delegated
+/// child's own name, so its card speaks under it.
 fn blocked_body(event: &Value, agent: &str) -> String {
     let approval = event.get("approval").cloned().unwrap_or(Value::Null);
     let summary = s(&approval, "summary");
     let tool = s(&approval, "tool_name");
-    if s(event, "kind") == "user_input_requested" || tool == "AskUserQuestion" {
+    // v1: `approval_requested` reads `waitingLine`
+    // (summoned first); `user_input_requested` is always
+    // the question line.
+    if s(event, "kind") != "user_input_requested"
+        && let Some(line) = summoned_line(&approval, agent)
+    {
+        return line;
+    }
+    if s(event, "kind") == "user_input_requested"
+        || [
+            "AskUserQuestion",
+            "request_user_input",
+            "opencode_question",
+            "cursor_ask_question",
+            "mcp_elicitation",
+            "ui_select",
+            "ui_confirm",
+            "ui_input",
+            "ui_editor",
+        ]
+        .contains(&tool.as_str())
+    {
         let asked = approval
             .pointer("/questions/0/question")
             .and_then(Value::as_str)
@@ -1316,6 +1470,118 @@ mod tests {
         ));
         // Non-root reply ignored.
         assert!(parse(&json!({"kind":"assistant_message_completed","thread_id":"t1","origin":{"kind":"child"},"text":"hi"}), "Claude", "claude-code").is_none());
+    }
+
+    #[test]
+    fn summoned_cards_say_what_they_wait_for() {
+        // v1 `waitingLine.test.ts` fixtures verbatim, plus
+        // the provision arm its test omits.
+        let body = |tool: &str, input: Value, agent: &str| {
+            let event = json!({"kind":"approval_requested","thread_id":"t1","seq":1,
+                "approval":{"id":"a","tool_name":tool,"summary":"summary","input":input}});
+            match parse(&event, agent, "") {
+                Some(Raw::Notice { body, .. }) => body,
+                other => panic!("no notice: {other:?}"),
+            }
+        };
+        assert_eq!(
+            body(
+                "koko_visual_answer",
+                json!({"visual_id":"v","title":"Pick a layout"}),
+                "Claude"
+            ),
+            "Claude is waiting for your choice in “Pick a layout”"
+        );
+        assert_eq!(
+            body(
+                "koko_request_pick",
+                json!({"kind":"preview_element","prompt":"Which button should I make larger?"}),
+                "Claude"
+            ),
+            "Claude is waiting for you to point: Which button should I make larger?"
+        );
+        assert_eq!(
+            body(
+                "koko_request_pick",
+                json!({"kind":"window","prompt":""}),
+                "Claude"
+            ),
+            "Claude is waiting for you to point to something"
+        );
+        assert_eq!(
+            body(
+                "koko_request_login",
+                json!({"cli":"gh","service":"GitHub"}),
+                "Codex"
+            ),
+            "Codex is waiting for you to sign in to GitHub"
+        );
+        assert_eq!(
+            body(
+                "koko_askpass",
+                json!({"purpose":"sudo","prompt":"Password:"}),
+                "Claude"
+            ),
+            "Claude is waiting for your Mac password"
+        );
+        assert_eq!(
+            body(
+                "koko_askpass",
+                json!({"purpose":"ssh_host_key","confirm":true,"host":"example.dev","secret":false}),
+                "Claude"
+            ),
+            "Claude is waiting for you to trust example.dev"
+        );
+        assert_eq!(
+            body(
+                "koko_request_permission",
+                json!({"pane":"camera","app":"Photo Booth"}),
+                "Claude"
+            ),
+            "Claude is waiting for you to let Photo Booth use the camera"
+        );
+        assert_eq!(
+            body(
+                "koko_request_secret",
+                json!({"env_key":"STRIPE_KEY","label":"Stripe key"}),
+                "Claude"
+            ),
+            "Claude is waiting for Stripe key"
+        );
+        assert_eq!(
+            body(
+                "koko_project_provision",
+                json!({"plan":{"project_name":"koko","target":{"name":"fedora"}}}),
+                "Claude"
+            ),
+            "Claude is waiting for you to add koko to fedora"
+        );
+        // A delegated child's card speaks under the
+        // child's name (the caller passes it as `agent`).
+        assert_eq!(
+            body(
+                "koko_request_secret",
+                json!({"env_key":"STRIPE_KEY"}),
+                "Parser audit"
+            ),
+            "Parser audit is waiting for STRIPE_KEY"
+        );
+        // Input a v1 decoder rejects falls through to the
+        // approval summary, never a half-named card.
+        assert_eq!(
+            body("koko_request_login", json!({"service":"GitHub"}), "Claude"),
+            "Needs approval: summary"
+        );
+        assert_eq!(
+            body("koko_request_pick", json!({"kind":"bogus"}), "Claude"),
+            "Needs approval: summary"
+        );
+        // A question tool arriving as an approval reads
+        // the question line (v1 `isUserInput`).
+        assert_eq!(
+            body("request_user_input", json!({}), "Claude"),
+            "Claude is waiting for your answer: summary"
+        );
     }
 
     #[test]
