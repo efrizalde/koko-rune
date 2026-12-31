@@ -5612,28 +5612,24 @@ pub enum Call {
         /// `UserMessage` JSON to steer with.
         message: String,
     },
-    /// Migrate: `threads.create` in the target project
-    /// seeded with the conversation, then optionally
-    /// `threads.archive` the original (v1 migrateThread).
+    /// Migrate: `threads.get` the original (its provider,
+    /// permission, model, effort, title and transcript,
+    /// v1 migrateThread reads the thread itself, never
+    /// the selection), `threads.create` seeded in the
+    /// target project, then optionally `threads.archive`
+    /// the original.
     Migrate {
         /// Original thread id.
         thread_id: String,
         /// Target project id.
         project_id: String,
-        /// Provider kind of the original thread.
-        provider_kind: String,
-        /// Provider instance.
-        provider_instance: String,
-        /// Model selector, when picked.
-        model: Option<String>,
-        /// Effort wire value, when picked.
-        effort: Option<String>,
-        /// Permission mode wire word.
-        permission_mode: String,
-        /// Original title.
-        title: String,
-        /// Seed message (migration framing + transcript).
-        seed: String,
+        /// Source project name for the seed framing;
+        /// `None` for free chat (v1 `migrationSeed`).
+        from_name: Option<String>,
+        /// Target project name for the seed framing.
+        to_name: String,
+        /// Target project folder for the seed framing.
+        to_path: String,
         /// Archive the original after creation.
         archive: bool,
     },
@@ -6080,7 +6076,7 @@ impl Call {
             Self::QueueSteer { thread_id, id, .. } => {
                 ("queue.remove", json!({ "thread_id": thread_id, "id": id }))
             }
-            Self::Migrate { .. } => ("threads.create", self.migrate_create_params()),
+            Self::Migrate { thread_id, .. } => ("threads.get", json!({ "thread_id": thread_id })),
             Self::AccountList { .. } => ("providers.accounts.list", json!({})),
             Self::MachineInfo { .. } => ("daemon.info", json!({})),
             Self::MachineProviders { .. } => ("providers.list", json!({})),
@@ -6221,37 +6217,37 @@ impl Call {
     }
 
     /// `threads.create` params for a migrate (v1 shape:
+    /// the original thread's own provider/permission/
+    /// model/effort/title off its `threads.get` row,
     /// unset optionals omitted, never null).
-    pub fn migrate_create_params(&self) -> Value {
-        let Self::Migrate {
-            project_id,
-            provider_kind,
-            provider_instance,
-            model,
-            effort,
-            permission_mode,
-            title,
-            seed,
-            ..
-        } = self
-        else {
+    pub fn migrate_create_params(&self, thread: &Value, seed: &str) -> Value {
+        let Self::Migrate { project_id, .. } = self else {
             return Value::Null;
+        };
+        let word = |path: &str| {
+            thread
+                .pointer(path)
+                .and_then(Value::as_str)
+                .filter(|word| !word.trim().is_empty())
         };
         let mut params = json!({
             "project_id": project_id,
-            "provider": { "kind": provider_kind, "instance": provider_instance },
-            "permission_mode": permission_mode,
+            "provider": {
+                "kind": word("/provider/kind").unwrap_or("claude-code"),
+                "instance": word("/provider/instance").unwrap_or("default"),
+            },
             "message": { "parts": [{ "type": "text", "text": seed }] },
         });
         if let Some(obj) = params.as_object_mut() {
-            if let Some(model) = model {
-                obj.insert("model".into(), json!(model));
-            }
-            if let Some(effort) = effort {
-                obj.insert("effort".into(), json!(effort));
-            }
-            if !title.trim().is_empty() {
-                obj.insert("title".into(), json!(title));
+            for (key, path) in [
+                ("permission_mode", "/permission_mode"),
+                ("model", "/model"),
+                ("effort", "/effort"),
+                ("title", "/title"),
+            ] {
+                if let Some(value) = word(path) {
+                    obj.insert(key.into(), json!(value));
+                }
             }
         }
         params
@@ -6493,6 +6489,10 @@ pub struct Features {
     pub saved_settings: Option<Value>,
     /// Migrate dialog open.
     pub migrate_open: bool,
+    /// Thread the migrate dialog targets (v1
+    /// `migrate: {threadId}`); `None` = the palette
+    /// entry, which targets the open thread.
+    pub migrate_thread: Option<String>,
     /// Migrate project search.
     pub migrate_query: TextEdit,
     /// Archive-the-original checkbox (ticked by default).
@@ -6706,6 +6706,7 @@ impl Default for Features {
             forecast_views: Vec::new(),
             saved_settings: None,
             migrate_open: false,
+            migrate_thread: None,
             migrate_query: TextEdit::default(),
             migrate_archive: true,
             migrate_busy: None,
@@ -6947,6 +6948,18 @@ impl Features {
         if self.wt_merge.as_ref().is_some_and(|d| d.dismissible()) {
             self.wt_merge = None;
         }
+    }
+
+    /// Opens the migrate dialog on one thread (v1
+    /// `setNav({migrate: {threadId}})`; `None` = palette,
+    /// the open thread). Fresh query/error and the
+    /// archive tick back on, as v1 mounts it.
+    pub fn open_migrate(&mut self, thread_id: Option<String>) {
+        self.migrate_open = true;
+        self.migrate_thread = thread_id;
+        self.migrate_query = TextEdit::default();
+        self.migrate_archive = true;
+        self.migrate_error = None;
     }
 
     /// Opens the export dialog for a thread and queues

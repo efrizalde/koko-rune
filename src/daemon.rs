@@ -4905,9 +4905,40 @@ impl Client<'_> {
                 }
             }
             Call::Migrate {
-                thread_id, archive, ..
+                thread_id,
+                from_name,
+                to_name,
+                to_path,
+                archive,
+                ..
             } => {
-                let created = self.call_rpc("threads.create", call.migrate_create_params());
+                // v1 migrateThread reads the thread itself
+                // (provider/permission/model/effort/title/
+                // cwd + transcript), so a menu pick on an
+                // unselected row seeds its own conversation,
+                // never the open thread's.
+                let fetched = self.call_rpc("threads.get", json!({ "thread_id": thread_id }));
+                let created = match fetched {
+                    Ok(Ok(value)) => {
+                        let thread = value.get("thread").cloned().unwrap_or(Value::Null);
+                        let entries = value
+                            .get("transcript")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let seed = crate::features::migration_seed(
+                            from_name.as_deref(),
+                            str_field(&thread, "cwd"),
+                            to_name,
+                            to_path,
+                            &crate::features::transcript_text(&crate::transcript::fold_entries(
+                                &entries,
+                            )),
+                        );
+                        self.call_rpc("threads.create", call.migrate_create_params(&thread, &seed))
+                    }
+                    other => other,
+                };
                 match created {
                     Ok(Ok(value)) => {
                         let new_id = str_field(&value, "id").to_owned();
@@ -11079,9 +11110,34 @@ mod tests {
                                 "state": "OPEN", "is_draft": false},
                             "head_sha": "abc", "checks": [], "comment_count": 0})
                     }
+                    "threads.get" => {
+                        assert_eq!(params, &json!({"thread_id": "t1"}));
+                        json!({"thread": {"id": "t1", "title": "Fix it",
+                                "provider": {"kind": "codex", "instance": "work"},
+                                "permission_mode": "auto", "model": "gpt-x",
+                                "effort": "high", "cwd": "/old"},
+                               "transcript": [
+                                {"role": "user", "message": {"parts": [
+                                    {"type": "text", "text": "hello old"}]}},
+                                {"role": "assistant", "parts": [
+                                    {"type": "text", "text": "hi there"}]}]})
+                    }
                     "threads.create" => {
                         assert_eq!(params["project_id"], json!("p2"));
-                        assert_eq!(params["message"]["parts"][0]["text"], json!("seed text"));
+                        // The original thread's own settings,
+                        // not the composer's (v1 migrateThread).
+                        assert_eq!(
+                            params["provider"],
+                            json!({"kind": "codex", "instance": "work"})
+                        );
+                        assert_eq!(params["permission_mode"], json!("auto"));
+                        assert_eq!(params["model"], json!("gpt-x"));
+                        assert_eq!(params["effort"], json!("high"));
+                        assert_eq!(params["title"], json!("Fix it"));
+                        let seed = params["message"]["parts"][0]["text"].as_str().unwrap();
+                        assert!(seed.contains("Alpha (`/old`)"), "{seed}");
+                        assert!(seed.contains("continues in Beta (`/new`)"), "{seed}");
+                        assert!(seed.contains("hello old"), "{seed}");
                         json!({"id": "t2"})
                     }
                     "threads.archive" => {
@@ -11222,13 +11278,9 @@ mod tests {
             crate::features::Call::Migrate {
                 thread_id: "t1".into(),
                 project_id: "p2".into(),
-                provider_kind: "claude-code".into(),
-                provider_instance: "default".into(),
-                model: None,
-                effort: None,
-                permission_mode: "ask".into(),
-                title: "Fix it".into(),
-                seed: "seed text".into(),
+                from_name: Some("Alpha".into()),
+                to_name: "Beta".into(),
+                to_path: "/new".into(),
                 archive: true,
             },
         )
