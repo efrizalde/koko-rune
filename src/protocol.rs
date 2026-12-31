@@ -49,6 +49,106 @@ fn flag(v: &Value, key: &str) -> bool {
     v.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
+/// One step of a guided review (v1 `PrGuideStep` at
+/// `4dcaca7`, #426): a stop in the reading order, linked
+/// to the exact hunks it covers when it names a path and
+/// line range. The daemon stores mechanical steps after
+/// every other step; the Guide tab that paints this is
+/// not in v1 yet (storage/contract slice), so this is
+/// client recognition ahead of that surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrGuideStep {
+    /// Step heading.
+    pub title: String,
+    /// What to read here and why.
+    pub body: String,
+    /// File the step covers, when linked.
+    pub path: Option<String>,
+    /// First covered line, when linked.
+    pub start_line: Option<u64>,
+    /// Last covered line, when linked.
+    pub end_line: Option<u64>,
+    /// Risky or subtle: slow down here.
+    pub look_closely: bool,
+    /// Renames, formatting, generated output.
+    pub mechanical: bool,
+}
+
+/// An agent-written reading order for one pull request
+/// (v1 `PrReviewGuide`), tied to the head it was
+/// written for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrReviewGuide {
+    /// Head the guide was written for.
+    pub head_sha: String,
+    /// The change in one paragraph.
+    pub summary: String,
+    /// Reading order, mechanical steps last.
+    pub steps: Vec<PrGuideStep>,
+    /// When the guide was written (RFC 3339).
+    pub written_at: String,
+}
+
+/// `github.pr.guide.get` answer (v1 `PrGuideResult`):
+/// the stored guide, marked stale when it was written
+/// for a different head than the one asked about.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PrGuideResult {
+    /// The stored guide, when one exists.
+    pub guide: Option<PrReviewGuide>,
+    /// Written for another head; always false when no
+    /// current head was given.
+    pub stale: bool,
+}
+
+/// `github.pr.guide.get` params (v1 `PrGuideGetParams`):
+/// repo/current head omitted when absent, never null.
+pub fn pr_guide_get_params(
+    project_id: &str,
+    number: u64,
+    repo: Option<&str>,
+    current_head_sha: Option<&str>,
+) -> Value {
+    let mut params = json!({ "project_id": project_id, "number": number });
+    if let Some(repo) = repo {
+        params["repo"] = json!(repo);
+    }
+    if let Some(head) = current_head_sha {
+        params["current_head_sha"] = json!(head);
+    }
+    params
+}
+
+/// Parse a `github.pr.guide.get` answer; a guide shape
+/// without steps reads as no guide rather than a
+/// half-painted order.
+pub fn parse_pr_guide(result: &Value) -> PrGuideResult {
+    let guide = result.get("guide").and_then(|guide| {
+        let steps = guide.get("steps")?.as_array()?;
+        Some(PrReviewGuide {
+            head_sha: s(guide, "head_sha"),
+            summary: s(guide, "summary"),
+            steps: steps
+                .iter()
+                .map(|step| PrGuideStep {
+                    title: s(step, "title"),
+                    body: s(step, "body"),
+                    path: opt_s(step, "path").filter(|path| !path.is_empty()),
+                    start_line: step.get("start_line").and_then(Value::as_u64),
+                    end_line: step.get("end_line").and_then(Value::as_u64),
+                    look_closely: flag(step, "look_closely"),
+                    mechanical: flag(step, "mechanical"),
+                })
+                .collect(),
+            written_at: s(guide, "written_at"),
+        })
+    });
+    PrGuideResult {
+        stale: guide.is_some() && flag(result, "stale"),
+        guide,
+    }
+}
+
 /// `assets.pin` params (#1877): pin uploads a composer
 /// draft borrowed from a sent prompt, so the daemon keeps
 /// each file while the pin lease lasts even if the
@@ -729,6 +829,43 @@ mod tests {
             Some("2027-01-03T00:00:00Z".into())
         );
         assert_eq!(schedule_cleanup_at(&json!({ "cleanup_at": null })), None);
+    }
+
+    #[test]
+    fn pr_guide_params_and_parse() {
+        assert_eq!(
+            pr_guide_get_params("p1", 7, None, None),
+            json!({ "project_id": "p1", "number": 7 })
+        );
+        assert_eq!(
+            pr_guide_get_params("p1", 7, Some("member"), Some("abc123")),
+            json!({ "project_id": "p1", "number": 7, "repo": "member",
+                    "current_head_sha": "abc123" })
+        );
+        let parsed = parse_pr_guide(&json!({
+            "guide": {
+                "head_sha": "abc123", "summary": "Retry path first.",
+                "written_at": "2026-12-31T00:00:00Z",
+                "steps": [
+                    {"title": "Backoff", "body": "The new cap.",
+                     "path": "src/retry.rs", "start_line": 10,
+                     "end_line": 24, "look_closely": true},
+                    {"title": "Rename", "body": "Mechanical.",
+                     "mechanical": true}]},
+            "stale": true
+        }));
+        assert!(parsed.stale);
+        let guide = parsed.guide.expect("guide held");
+        assert_eq!(guide.steps.len(), 2);
+        assert!(guide.steps[0].look_closely && !guide.steps[0].mechanical);
+        assert_eq!(guide.steps[0].start_line, Some(10));
+        assert!(guide.steps[1].mechanical && guide.steps[1].path.is_none());
+        // No guide: stale never paints alone.
+        assert_eq!(
+            parse_pr_guide(&json!({ "guide": null, "stale": true })),
+            PrGuideResult::default()
+        );
+        assert_eq!(parse_pr_guide(&json!({})), PrGuideResult::default());
     }
 
     #[test]

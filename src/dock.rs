@@ -26,20 +26,7 @@ use rune::{
 
 use crate::diff_comments::{self, DiffComment, LineKind, Side};
 use crate::dock_rpc::{
-    ArchiveListing, ArtifactRow, ArtifactStatus, BASE_PAGE_SIZE, BlobOutcome, BlobSide, BlobWant,
-    BranchRow, ChangeRow, ChangesData, CommitRow, DiffSettings, DiffSource, DockData, DockFetch,
-    EntryRow, FIND_FILE_CAP, FileData, FileVerb, FindLineKind, FindMatch, GitAction, GitFileStatus,
-    GitRow, LINKED_SORTS, LinkedSort, LinksData, LinksKind, NoteDetail, NoteRow, PatchRow,
-    PrDetail, PrTimeline, ReasonTone, SelectionClick, TIMELINE_LIMIT, Truncated, TurnRow,
-    append_issues_page, append_timeline_page, base_matches, batch_verb_label, binary_status_label,
-    commit_date, diff_file_open, diff_range_for, discard_batch_warning, discard_warning,
-    find_count_text, find_in_visible_patches, format_byte_delta, format_bytes, format_hex_rows,
-    git_write_blocker, hide_whitespace_only, hunk_patch, hunk_stageable, issue_matches,
-    line_range_patch, next_file_selection, parse_hex, parse_patch_rows, patch_copy_verdict,
-    picked_rows, prune_file_selection, pull_matches, relative_time, repo_label, save_conflicted,
-    save_convert_encoding, selected_batch_paths, selection_blocker_line, set_all_diff_files_open,
-    sort_linked_pulls, staging_blocker, title_from_text, toggle_diff_file_open,
-    whitespace_hidden_label,
+ArchiveListing, ArtifactRow, ArtifactStatus, BASE_PAGE_SIZE, BlobOutcome, BlobSide, BlobWant, BranchRow, ChangeRow, ChangesData, CommitRow, DiffSettings, DiffSource, DockData, DockFetch, EntryRow, FIND_FILE_CAP, FileData, FileVerb, FindLineKind, FindMatch, GitAction, GitFileStatus, GitRow, LINKED_SORTS, LinkedSort, LinksData, LinksKind, NoteDetail, NoteRow, PatchRow, PrDetail, PrTimeline, ReasonTone, SelectionClick, TIMELINE_LIMIT, Truncated, TurnRow, append_issues_page, append_timeline_page, base_matches, batch_verb_label, binary_status_label, commit_date, diff_file_open, diff_range_for, discard_batch_warning, discard_warning, find_count_text, find_in_visible_patches, format_byte_delta, format_bytes, format_hex_rows, git_write_blocker, hide_whitespace_only, hunk_patch, hunk_stageable, issue_matches, line_range_patch, next_file_selection, parse_hex, parse_patch_rows, patch_copy_verdict, picked_rows, prune_file_selection, pull_matches, relative_time, repo_label, save_conflicted, save_convert_encoding, selected_batch_paths, selection_blocker_line, set_all_diff_files_open, sort_linked_pulls, staging_blocker, title_from_text, toggle_diff_file_open, whitespace_hidden_label, ReportArtifact, ReportFile, cap_report_headings, report_artifact_label, report_file_label, report_kind_word, report_size,
 };
 use crate::file_preview::{
     CellSelection, HtmlBlock, PreviewKind, SortDir, TABLE_PAGE_ROWS, parse_html_preview,
@@ -51,7 +38,7 @@ use crate::notes_tabs::NotesTabs;
 use crate::spoken::{
     NotesPane, NotesPaneGroup, notes_pane_spoken, notes_pane_spoken_key, notes_pane_spoken_sections,
 };
-use crate::{ALERT, CHECK, State, Tokens, font, glyph, hue, label};
+use crate::{ALERT, CHECK, SPINNER, State, Tokens, font, glyph, hue, label};
 
 /// Dock width at the 1280x820 parity size (v1 default 538,
 /// geometry clamp in `dockGeometry`).
@@ -1039,6 +1026,30 @@ struct LinkDetail {
     linked: Vec<u64>,
 }
 
+/// Published-reports state for the open pull request
+/// (v1 `Reports` at `4dcaca7`): the list is read once
+/// per head commit, a report only when opened, nothing
+/// polls. `artifacts: None` = list not landed yet (no
+/// section paints, loading or failed alike — v1 shows
+/// no section for a failed list, not an error card).
+#[derive(Clone, PartialEq, Eq)]
+struct PrReports {
+    /// Head commit this state belongs to.
+    head_sha: String,
+    /// Listed artifacts; `None` until the list lands.
+    artifacts: Option<Vec<ReportArtifact>>,
+    /// Expanded artifact id.
+    open_id: Option<u64>,
+    /// Read report files by artifact id.
+    files: HashMap<u64, Vec<ReportFile>>,
+    /// Expanded report file path (one at a time, v1).
+    open_path: Option<String>,
+    /// Artifact being read; other rows block meanwhile.
+    busy_id: Option<u64>,
+    /// Read failure for one artifact: (id, daemon words).
+    error: Option<(u64, String)>,
+}
+
 pub struct Dock {
     pub open: bool,
     /// Agent browser store (v1 agentBrowser/store.ts);
@@ -1239,6 +1250,10 @@ pub struct Dock {
     pr_detail: Load<PrDetail>,
     /// `github.pr.page` timeline for the open pull request.
     pr_timeline: Load<PrTimeline>,
+    /// Published check reports for the open pull
+    /// request's head (v1 `Reports`); boxed, Dock rides
+    /// inside State on the stack.
+    pr_reports: Option<Box<PrReports>>,
     artifacts: Load<Vec<ArtifactRow>>,
     artifacts_next: Option<i64>,
     artifacts_busy: bool,
@@ -1446,6 +1461,7 @@ impl Default for Dock {
             links_detail: None,
             pr_detail: Load::Idle,
             pr_timeline: Load::Idle,
+            pr_reports: None,
             artifacts: Load::Idle,
             artifacts_next: None,
             artifacts_busy: false,
@@ -3174,6 +3190,7 @@ impl Dock {
         self.links_detail = None;
         self.pr_detail = Load::Idle;
         self.pr_timeline = Load::Idle;
+        self.pr_reports = None;
         self.artifacts = Load::Idle;
         self.artifacts_next = None;
         self.artifacts_busy = false;
@@ -3705,6 +3722,7 @@ impl Dock {
         self.links_detail = Some(detail);
         self.pr_detail = Load::Idle;
         self.pr_timeline = Load::Idle;
+        self.pr_reports = None;
         if fetch {
             self.queue_pr_detail();
             self.queue_pr_timeline(1, None);
@@ -3759,10 +3777,113 @@ impl Dock {
         self.queue_pr_timeline(page, cursor);
     }
 
+    /// The detail read landed a head: read its published
+    /// reports once (v1 `Reports` effect on
+    /// project/repo/headSha). A head already listed or
+    /// listing is never re-read; a moved head resets the
+    /// section whole.
+    fn queue_pr_reports(&mut self, head_sha: &str) {
+        if head_sha.is_empty() || self.seeded || self.project_id.is_empty() {
+            return;
+        }
+        if self
+            .pr_reports
+            .as_ref()
+            .is_some_and(|reports| reports.head_sha == head_sha)
+        {
+            return;
+        }
+        let Some(detail) = &self.links_detail else {
+            return;
+        };
+        if detail.issue {
+            return;
+        }
+        let repo = detail.repo.clone();
+        self.pr_reports = Some(Box::new(PrReports {
+            head_sha: head_sha.to_owned(),
+            artifacts: None,
+            open_id: None,
+            files: HashMap::new(),
+            open_path: None,
+            busy_id: None,
+            error: None,
+        }));
+        self.queue(DockFetch::PullReports {
+            project_id: self.project_id.clone(),
+            repo,
+            head_sha: head_sha.to_owned(),
+            artifact_id: 0,
+        });
+    }
+
+    /// Read one artifact's report files (v1 `load`): one
+    /// read at a time, the error clears first.
+    fn load_pr_report(&mut self, artifact_id: u64) {
+        let Some(reports) = &mut self.pr_reports else {
+            return;
+        };
+        if reports.busy_id.is_some() {
+            return;
+        }
+        reports.error = None;
+        reports.busy_id = Some(artifact_id);
+        let head_sha = reports.head_sha.clone();
+        let repo = self
+            .links_detail
+            .as_ref()
+            .and_then(|detail| detail.repo.clone());
+        self.queue(DockFetch::PullReports {
+            project_id: self.project_id.clone(),
+            repo,
+            head_sha,
+            artifact_id,
+        });
+    }
+
+    /// Artifact row press (v1 `toggle`): collapse the
+    /// open one; an expired row or a busy read blocks;
+    /// opening reads the files unless already held.
+    fn toggle_pr_report(&mut self, artifact_id: u64) {
+        let Some(reports) = &mut self.pr_reports else {
+            return;
+        };
+        if reports.open_id == Some(artifact_id) {
+            reports.open_id = None;
+            reports.open_path = None;
+            return;
+        }
+        let expired = reports
+            .artifacts
+            .as_ref()
+            .and_then(|artifacts| artifacts.iter().find(|row| row.id == artifact_id))
+            .is_none_or(|row| row.expired);
+        if expired || reports.busy_id.is_some() {
+            return;
+        }
+        reports.open_id = Some(artifact_id);
+        reports.open_path = None;
+        if !reports.files.contains_key(&artifact_id) {
+            self.load_pr_report(artifact_id);
+        }
+    }
+
+    /// Report file row press: one file open at a time.
+    fn toggle_pr_report_file(&mut self, path: &str) {
+        if let Some(reports) = &mut self.pr_reports {
+            reports.open_path = if reports.open_path.as_deref() == Some(path) {
+                None
+            } else {
+                Some(path.to_owned())
+            };
+        }
+    }
+
     fn close_link_detail(&mut self) {
         self.links_detail = None;
         self.pr_detail = Load::Idle;
         self.pr_timeline = Load::Idle;
+        self.pr_reports = None;
     }
 
     fn queue_artifacts(&mut self, refresh: Refresh) {
@@ -4457,7 +4578,9 @@ impl Dock {
                     .as_ref()
                     .is_some_and(|open| !open.issue && open.number == *number) =>
             {
+                let head_sha = detail.head_sha.clone();
                 self.pr_detail = Load::Ready(detail);
+                self.queue_pr_reports(&head_sha);
             }
             (
                 DockFetch::PullDetail {
@@ -4510,6 +4633,55 @@ impl Dock {
                     .is_some_and(|open| !open.issue && open.number == *number) =>
             {
                 self.pr_timeline.fail(reason);
+            }
+            (
+                DockFetch::PullReports {
+                    project_id,
+                    head_sha,
+                    artifact_id,
+                    ..
+                },
+                Ok(DockData::PullReports(answer)),
+            ) if *project_id == self.project_id
+                && self
+                    .pr_reports
+                    .as_ref()
+                    .is_some_and(|reports| reports.head_sha == *head_sha) =>
+            {
+                if let Some(reports) = &mut self.pr_reports {
+                    if *artifact_id == 0 {
+                        reports.artifacts = Some(answer.artifacts);
+                    } else {
+                        reports.files.insert(*artifact_id, answer.files);
+                        reports.busy_id = None;
+                    }
+                }
+            }
+            (
+                DockFetch::PullReports {
+                    project_id,
+                    head_sha,
+                    artifact_id,
+                    ..
+                },
+                Err(reason),
+            ) if *project_id == self.project_id
+                && self
+                    .pr_reports
+                    .as_ref()
+                    .is_some_and(|reports| reports.head_sha == *head_sha) =>
+            {
+                if let Some(reports) = &mut self.pr_reports {
+                    if *artifact_id == 0 {
+                        // Reports are optional beside the
+                        // checks: a failed list shows no
+                        // section, not an error card (v1).
+                        reports.artifacts = Some(Vec::new());
+                    } else {
+                        reports.error = Some((*artifact_id, reason));
+                        reports.busy_id = None;
+                    }
+                }
             }
             (
                 DockFetch::Artifacts {
@@ -14667,6 +14839,200 @@ fn pr_markdown(key: &str, src: &str, t: Tokens) -> El {
     body
 }
 
+/// Published check reports (v1 `Reports` at `4dcaca7`):
+/// the Markdown and HTML reports this commit's checks
+/// published, under the description. No reports, no
+/// section. Markdown renders in place with headings
+/// capped; HTML opens as source text only, never
+/// rendered. While one artifact reads, other rows are
+/// marked disabled instead of taking a dead click.
+fn pr_reports_section(dock: &Dock, t: Tokens) -> Option<El> {
+    let reports = dock.pr_reports.as_ref()?;
+    let artifacts = reports.artifacts.as_ref().filter(|rows| !rows.is_empty())?;
+    let mut section = col()
+        .key("dock-pr-reports")
+        .w_full()
+        .mt(18.0)
+        .pt(16.0)
+        .gap(6.0)
+        .child(el().h(1.0).w_full().fill(t.wash(0.10)))
+        .child(label("Reports", 14.0, 600.0, t.text));
+    for artifact in artifacts {
+        let open = reports.open_id == Some(artifact.id);
+        let busy = reports.busy_id == Some(artifact.id);
+        let blocked = reports.busy_id.is_some() && !busy;
+        let mut row_el = row()
+            .key(format!("dock-pr-report-{}", artifact.id))
+            .label(report_artifact_label(artifact))
+            .items_center()
+            .gap(8.0)
+            .min_h(36.0)
+            // An expired row pads past the chevron width
+            // and gap, so every name shares one left edge.
+            .pl(if artifact.expired { 26.0 } else { 6.0 })
+            .pr(6.0)
+            .radius(7.0)
+            .opacity(if blocked { 0.55 } else { 1.0 });
+        if !artifact.expired {
+            row_el =
+                row_el.child(icon(if open { &CHEV_D } else { &CHEV_R }, 12.0).color(t.dim(0.5)));
+        }
+        row_el = row_el.child(
+            label(
+                &artifact.name,
+                13.5,
+                400.0,
+                if artifact.expired { t.dim(0.5) } else { t.text },
+            )
+            .grow(1.0)
+            .shrink()
+            .truncate(),
+        );
+        if busy {
+            row_el = row_el.child(icon(&SPINNER, 12.0).color(t.dim(0.65)));
+        }
+        let size = if artifact.expired {
+            "Expired".to_owned()
+        } else {
+            report_size(artifact.size_bytes)
+        };
+        row_el = row_el.child(label(&size, 12.0, 400.0, t.dim(0.5)));
+        if !artifact.expired && !blocked {
+            let id = artifact.id;
+            row_el = row_el
+                .role("button")
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| s.dock.toggle_pr_report(id));
+        }
+        section = section.child(row_el);
+        if !open {
+            continue;
+        }
+        let mut detail = col().pl(20.0).pb(10.0).gap(2.0);
+        if let Some((_, text)) = reports.error.as_ref().filter(|(id, _)| *id == artifact.id) {
+            let id = artifact.id;
+            detail = detail.child(
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(label(text, 13.0, 400.0, t.red).grow(1.0).shrink().wrap())
+                    .child(button(
+                        "dock-pr-report-retry",
+                        "Retry",
+                        t,
+                        ButtonKind::Ghost,
+                        move |s: &mut State| s.dock.load_pr_report(id),
+                    )),
+            );
+        }
+        match reports.files.get(&artifact.id) {
+            Some(files) if files.is_empty() && reports.error.is_none() => {
+                detail = detail.child(label(
+                    "No Markdown or HTML reports in this artifact.",
+                    13.0,
+                    400.0,
+                    t.dim(0.72),
+                ));
+            }
+            Some(files) => {
+                for file in files {
+                    detail = detail.child(pr_report_file(reports, file, t));
+                }
+            }
+            None => {}
+        }
+        section = section.child(detail);
+    }
+    Some(section)
+}
+
+/// One report file row + its opened body (v1 `Reports`
+/// file leg): too-large named, HTML source in a mono
+/// well, Markdown rendered with capped headings.
+fn pr_report_file(reports: &PrReports, file: &ReportFile, t: Tokens) -> El {
+    let open = reports.open_path.as_deref() == Some(file.path.as_str());
+    let path = file.path.clone();
+    let mut body = col().child(
+        row()
+            .key(format!("dock-pr-report-file-{}", file.path))
+            .role("button")
+            .label(report_file_label(file))
+            .items_center()
+            .gap(8.0)
+            .min_h(32.0)
+            .pl(6.0)
+            .pr(6.0)
+            .radius(7.0)
+            .hover(t.wash(0.05))
+            .on_press(move |s: &mut State| s.dock.toggle_pr_report_file(&path))
+            .child(icon(if open { &CHEV_D } else { &CHEV_R }, 12.0).color(t.dim(0.5)))
+            .child(
+                label(&file.path, 13.0, 400.0, t.text)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            )
+            .child(label(
+                if file.too_large {
+                    "Too large"
+                } else {
+                    report_kind_word(&file.kind)
+                },
+                12.0,
+                400.0,
+                t.dim(0.5),
+            )),
+    );
+    if !open {
+        return body;
+    }
+    if file.too_large {
+        body = body.child(
+            label(
+                &format!(
+                    "This report is {}, too large to open here.",
+                    report_size(file.size_bytes)
+                ),
+                13.0,
+                400.0,
+                t.dim(0.72),
+            )
+            .pl(20.0)
+            .pb(8.0)
+            .wrap(),
+        );
+    } else if file.kind == "html" {
+        let mut source = col()
+            .key("dock-pr-report-html-source")
+            .ml(20.0)
+            .mb(10.0)
+            .padding(12.0)
+            .radius(8.0)
+            .fill(t.wash(0.03))
+            .border(1.0, t.wash(0.10));
+        for line in file.content.split('\n') {
+            source = source.child(
+                label(
+                    if line.is_empty() { " " } else { line },
+                    12.0,
+                    400.0,
+                    t.dim(0.72),
+                )
+                .font(font(12.0, 400.0).mono().lh(17.0))
+                .wrap(),
+            );
+        }
+        body = body.child(source);
+    } else {
+        body = body.child(col().pl(20.0).pb(10.0).child(pr_markdown(
+            &format!("dock-pr-report-markdown-{}", file.path),
+            &cap_report_headings(&file.content),
+            t,
+        )));
+    }
+    body
+}
+
 /// PR/issue detail (row press): back to the list, the
 /// row snapshot at once, then `github.pr.detail` state /
 /// body / checks and the `github.pr.page` timeline for
@@ -14855,6 +15221,11 @@ fn link_detail_pane(
         if let Some(fetched) = fetched {
             if !fetched.body.trim().is_empty() {
                 body = body.child(pr_markdown("dock-link-detail-body", fetched.body.trim(), t));
+            }
+            // Published reports under the description
+            // (v1 Summary + Reports); no reports, no section.
+            if let Some(section) = pr_reports_section(dock, t) {
+                body = body.child(section);
             }
             if !fetched.reviewers.is_empty() {
                 let reviewers: Vec<String> = fetched
@@ -17100,6 +17471,135 @@ mod tests {
         );
         dock.queue_links_more();
         assert!(dock.take_pending().is_empty());
+    }
+
+    #[test]
+    fn pr_reports_list_once_per_head_and_toggle() {
+        use crate::dock_rpc::{ReportArtifact, ReportFile, ReportsAnswer};
+        let mut dock = live_dock();
+        dock.take_pending();
+        dock.open_link_detail(LinkDetail {
+            issue: false,
+            number: 7,
+            title: "Retry".into(),
+            url: String::new(),
+            repo: None,
+            author: String::new(),
+            head: String::new(),
+            base: String::new(),
+            reason: String::new(),
+            additions: None,
+            deletions: None,
+            labels: Vec::new(),
+            linked: Vec::new(),
+        });
+        dock.take_pending();
+        let detail_fetch = DockFetch::PullDetail {
+            project_id: "p1".into(),
+            number: 7,
+            repo: None,
+        };
+        let landed = |dock: &mut Dock, head: &str| {
+            dock.apply(
+                &detail_fetch,
+                Ok(DockData::PullDetail(PrDetail {
+                    state: "OPEN".into(),
+                    head_sha: head.into(),
+                    ..PrDetail::default()
+                })),
+            );
+        };
+        landed(&mut dock, "abc123");
+        let list = DockFetch::PullReports {
+            project_id: "p1".into(),
+            repo: None,
+            head_sha: "abc123".into(),
+            artifact_id: 0,
+        };
+        assert_eq!(dock.take_pending(), vec![list.clone()]);
+        // Same head again: never re-listed (v1 effect key).
+        landed(&mut dock, "abc123");
+        assert!(dock.take_pending().is_empty());
+        let artifact = |id: u64, expired: bool| ReportArtifact {
+            id,
+            name: format!("report-{id}"),
+            size_bytes: 812,
+            run_id: 1,
+            expired,
+        };
+        dock.apply(
+            &list,
+            Ok(DockData::PullReports(ReportsAnswer {
+                artifacts: vec![artifact(9, false), artifact(10, true)],
+                files: Vec::new(),
+            })),
+        );
+        // Expired never opens; opening reads once, busy
+        // blocks the other row, held files never re-read.
+        dock.toggle_pr_report(10);
+        assert!(dock.take_pending().is_empty());
+        dock.toggle_pr_report(9);
+        let read = DockFetch::PullReports {
+            project_id: "p1".into(),
+            repo: None,
+            head_sha: "abc123".into(),
+            artifact_id: 9,
+        };
+        assert_eq!(dock.take_pending(), vec![read.clone()]);
+        dock.toggle_pr_report(9);
+        dock.toggle_pr_report(9);
+        assert!(dock.take_pending().is_empty(), "busy blocks re-toggle read");
+        dock.apply(&read, Err("download refused".into()));
+        let reports = dock.pr_reports.as_ref().expect("reports held");
+        assert_eq!(reports.error.as_ref().map(|(id, _)| *id), Some(9));
+        assert!(reports.busy_id.is_none());
+        dock.load_pr_report(9);
+        assert_eq!(dock.take_pending(), vec![read.clone()]);
+        dock.apply(
+            &read,
+            Ok(DockData::PullReports(ReportsAnswer {
+                artifacts: Vec::new(),
+                files: vec![ReportFile {
+                    path: "coverage.md".into(),
+                    kind: "markdown".into(),
+                    size_bytes: 12,
+                    content: "# Coverage".into(),
+                    too_large: false,
+                }],
+            })),
+        );
+        dock.toggle_pr_report(9);
+        dock.toggle_pr_report(9);
+        assert!(
+            dock.take_pending().is_empty(),
+            "held files paint, no re-read"
+        );
+        dock.toggle_pr_report_file("coverage.md");
+        assert_eq!(
+            dock.pr_reports
+                .as_ref()
+                .and_then(|r| r.open_path.as_deref()),
+            Some("coverage.md")
+        );
+        // A moved head resets the section and re-lists; a
+        // failed list paints no section, not an error.
+        landed(&mut dock, "def456");
+        let relist = DockFetch::PullReports {
+            project_id: "p1".into(),
+            repo: None,
+            head_sha: "def456".into(),
+            artifact_id: 0,
+        };
+        assert_eq!(dock.take_pending(), vec![relist.clone()]);
+        dock.apply(&relist, Err("gone".into()));
+        assert_eq!(
+            dock.pr_reports
+                .as_ref()
+                .and_then(|r| r.artifacts.as_ref().map(Vec::len)),
+            Some(0)
+        );
+        dock.close_link_detail();
+        assert!(dock.pr_reports.is_none());
     }
 
     #[test]
