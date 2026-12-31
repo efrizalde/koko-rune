@@ -42,9 +42,16 @@ covers unengaged digit/Return passing through,
 arrow clamp at both ends, letter disengaging,
 engaged Return and digit answering (incl. Decline
 at once), and a `ui_input` form keeping its keys.
-Verification actually run is recorded in the lane
-return; full test/clippy left to CI under 12-lane
-CPU starvation, stated plainly.
+Verification actually run: `cargo fmt` (touched
+file; an unrelated fmt drift in `src/transcript.rs`
+reverted, not shipped) and `ohmyrust audit
+--changed` — 1 error, pre-existing on base
+(`src/settings.rs:9732` PROD_UNWRAP in
+`answer_row`, untouched by this lane), 192 warnings
+repo-wide, none in the touched lines. In-crate
+test/clippy not run locally under 12-lane CPU
+starvation (load ~19 at commit time); CI gates
+merge, stated plainly — not claimed green here.
 
 Still owed, named plainly: StatusRow / sending /
 cancelling states (incl. the send/cancel claim lock
