@@ -2341,6 +2341,9 @@ pub struct Rest {
     pub term_find_open: bool,
     /// Find bar field (v1 `search` text).
     pub term_find_query: TextEdit,
+    /// Find field focus, for the kit shell paint
+    /// (v1 `TextField` focused state).
+    pub term_find_focused: bool,
     seen_term_find_query: String,
     /// Match row a keystroke search owes the pane a
     /// scroll to (v1 `find(v, false, -1)` scrolls on
@@ -2729,6 +2732,7 @@ impl Default for Rest {
             term_ask_pending: None,
             term_find_open: false,
             term_find_query: TextEdit::default(),
+            term_find_focused: false,
             seen_term_find_query: String::new(),
             term_find_reveal: None,
             term_paint_anchor: None,
@@ -13252,8 +13256,22 @@ fn open_term_find(s: &mut State, tx: &mut rune::Tx) {
 /// Escape/Close).
 fn close_term_find(s: &mut State, tx: &mut rune::Tx) {
     s.rest.term_find_open = false;
+    s.rest.term_find_focused = false;
     s.rest.term_find_reveal = None;
     tx.focus("terminal-screen", false);
+}
+
+/// Spoken find count (v1 `terminalSearchSpoken`): an
+/// empty query says nothing, a match its line.
+fn term_find_spoken(query: &str, matched: Option<usize>) -> String {
+    if query.is_empty() {
+        String::new()
+    } else {
+        match matched {
+            Some(index) => format!("Line {}.", index + 1),
+            None => "No match.".to_owned(),
+        }
+    }
 }
 
 /// Step the find match (v1 `find(search, backwards)`) and
@@ -14355,83 +14373,119 @@ pub fn terminal_view(s: &State, t: Tokens, reduced_motion: bool) -> El {
         pane = pane.child(strip);
     }
     if s.rest.term_find_open {
-        // v1 search bar: field, No match / Line N,
-        // previous/next, Close; Enter steps forward,
-        // Escape closes back to the screen.
-        let match_label = match term.active_session().and_then(|session| session.find_match) {
+        // v1 search bar (`terminal/Terminal.tsx`): a kit
+        // TextField md growing over the row, No match /
+        // Line N, ghost sm previous/next/Close; Enter
+        // steps forward, Escape closes back to the
+        // screen. The bar is 32 high, padding-left 8
+        // only, no rule under it.
+        let matched = term.active_session().and_then(|session| session.find_match);
+        let match_label = match matched {
             Some(index) => format!("Line {}", index + 1),
             None => "No match".to_owned(),
         };
+        // Kit ghost sm (controls.ts): 24 high, padX 8,
+        // font 12, radius 8.
         let find_btn =
             |key: &str, text: &str, name: &str, on_press: fn(&mut State, &mut rune::Tx)| {
                 row()
                     .key(key.to_owned())
                     .role("button")
                     .label(name.to_owned())
-                    .h(28.0)
+                    .h(24.0)
                     .items_center()
-                    .px(10.0)
-                    .radius(7.0)
+                    .px(8.0)
+                    .radius(8.0)
                     .hover(t.wash(0.05))
                     .on_press(on_press)
-                    .child(label(text, 13.0, 400.0, t.dim(0.8)))
+                    .child(label(text, 12.0, 400.0, t.dim(0.8)))
             };
-        pane = pane
-            .child(
-                row()
-                    .key("terminal-find-bar")
-                    .h(32.0)
-                    .items_center()
-                    .gap(4.0)
-                    .pl(8.0)
-                    .pr(8.0)
-                    .child(
-                        text_input(&s.rest.term_find_query, font(13.0, 400.0))
-                            .single_line()
-                            .key("terminal-search")
-                            .label("Search terminal scrollback")
-                            .color(t.text)
-                            .placeholder("Search scrollback…", t.dim(0.4))
-                            .on_edit(|s: &mut State| &mut s.rest.term_find_query)
-                            .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
-                                if ev.key == Key::Escape {
-                                    close_term_find(s, tx);
-                                    true
-                                } else {
-                                    false
-                                }
-                            })
-                            .on_submit(|s: &mut State, tx: &mut rune::Tx| {
-                                step_term_find(s, crate::terminal::FindDir::Forward, tx);
-                            })
-                            .grow(1.0)
-                            .shrink(),
-                    )
-                    .child(label(&match_label, 10.0, 400.0, t.dim(0.62)))
-                    .child(find_btn(
-                        "terminal-find-prev",
-                        "↑",
-                        "Previous match",
-                        |s: &mut State, tx: &mut rune::Tx| {
-                            step_term_find(s, crate::terminal::FindDir::Backward, tx)
-                        },
-                    ))
-                    .child(find_btn(
-                        "terminal-find-next",
-                        "↓",
-                        "Next match",
-                        |s: &mut State, tx: &mut rune::Tx| {
-                            step_term_find(s, crate::terminal::FindDir::Forward, tx)
-                        },
-                    ))
-                    .child(find_btn(
-                        "terminal-find-close",
-                        "Close",
-                        "Close",
-                        close_term_find,
-                    )),
-            )
-            .child(el().h(1.0).fill(t.wash(0.08)));
+        // Kit field.bg at rest (ink .04 light / .06
+        // dark), shell focus/hover states over it, as
+        // the output find field paints.
+        let shell = crate::field_shell(
+            t,
+            t.wash(if t.dark { 0.06 } else { 0.04 }),
+            s.rest.term_find_focused,
+            false,
+        );
+        pane = pane.child(
+            row()
+                .key("terminal-find-bar")
+                .h(32.0)
+                .items_center()
+                .gap(4.0)
+                .pl(8.0)
+                .child(
+                    row()
+                        .grow(1.0)
+                        .shrink()
+                        .h(28.0)
+                        .items_center()
+                        .px(10.0)
+                        .radius(9.0)
+                        .fill(shell.fill)
+                        .border(shell.edge_width, shell.edge)
+                        .hover_border(shell.hover_edge)
+                        .child(
+                            text_input(&s.rest.term_find_query, font(13.0, 400.0))
+                                .single_line()
+                                .key("terminal-search")
+                                .label("Search terminal scrollback")
+                                .color(t.text)
+                                .placeholder("Search scrollback…", t.dim(0.4))
+                                .on_edit(|s: &mut State| &mut s.rest.term_find_query)
+                                .on_focus_change(|s: &mut State, focused, _: &mut rune::Tx| {
+                                    s.rest.term_find_focused = focused;
+                                })
+                                .on_key_preview(
+                                    |s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
+                                        if ev.key == Key::Escape {
+                                            close_term_find(s, tx);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    },
+                                )
+                                .on_submit(|s: &mut State, tx: &mut rune::Tx| {
+                                    step_term_find(s, crate::terminal::FindDir::Forward, tx);
+                                })
+                                .grow(1.0)
+                                .shrink(),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("terminal-search-count")
+                        .role("status")
+                        .live_region(LiveRegion::Polite)
+                        .label(term_find_spoken(&s.rest.term_find_query.text, matched))
+                        .child(label(&match_label, 10.0, 400.0, t.dim(0.62))),
+                )
+                .child(find_btn(
+                    "terminal-find-prev",
+                    "↑",
+                    "Previous match",
+                    |s: &mut State, tx: &mut rune::Tx| {
+                        step_term_find(s, crate::terminal::FindDir::Backward, tx)
+                    },
+                ))
+                .child(find_btn(
+                    "terminal-find-next",
+                    "↓",
+                    "Next match",
+                    |s: &mut State, tx: &mut rune::Tx| {
+                        step_term_find(s, crate::terminal::FindDir::Forward, tx)
+                    },
+                ))
+                .child(find_btn(
+                    "terminal-find-close",
+                    "Close",
+                    "Close",
+                    close_term_find,
+                )),
+        );
     }
     if s.rest.term_history_open {
         // v1 history palette: search field + scope/failures
@@ -24416,8 +24470,17 @@ mod tests {
         assert_eq!(s.rest.term.active_session().unwrap().find_match, Some(1));
         step_term_find(&mut s, crate::terminal::FindDir::Backward, &mut tx);
         assert_eq!(s.rest.term.active_session().unwrap().find_match, Some(0));
+        // Spoken count (v1 `terminalSearchSpoken`):
+        // silent on an empty query, punctuated else.
+        assert_eq!(term_find_spoken("", Some(0)), "");
+        assert_eq!(term_find_spoken("LINE", Some(0)), "Line 1.");
+        assert_eq!(term_find_spoken("zzz", None), "No match.");
+        // Closing drops the shell focus flag with the
+        // bar, so a reopen never paints a stale edge.
+        s.rest.term_find_focused = true;
         close_term_find(&mut s, &mut tx);
         assert!(!s.rest.term_find_open);
+        assert!(!s.rest.term_find_focused);
         // Latest chord claims and queues no shell bytes.
         s.rest.term.outbox.clear();
         assert!(terminal_key(&mut s, &ev(Key::End, shifted), &mut tx));
