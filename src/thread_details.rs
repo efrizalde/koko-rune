@@ -89,11 +89,13 @@ impl Panel {
     /// Follow the visible thread (v1
     /// `restoreEnvironmentPanel`): a remembered thread
     /// reopens its card, any other thread or a covered
-    /// thread page shows none. Remembered choices for
-    /// other threads survive. True on change.
-    pub fn sync(&mut self, thread_id: &str, visible: bool) -> bool {
-        let next = (visible && !thread_id.is_empty() && self.remembered.contains(thread_id))
-            .then(|| thread_id.to_owned());
+    /// thread page (`None`) shows none. Remembered
+    /// choices for other threads survive. True on
+    /// change.
+    pub fn sync(&mut self, visible_thread: Option<&str>) -> bool {
+        let next = visible_thread
+            .filter(|thread_id| !thread_id.is_empty() && self.remembered.contains(*thread_id))
+            .map(str::to_owned);
         if self.open_thread == next {
             return false;
         }
@@ -365,20 +367,20 @@ mod tests {
         assert!(!panel.is_open("t2"));
         // Switching threads hides t1's card; returning
         // restores it (v1 restoreEnvironmentPanel).
-        assert!(panel.sync("t2", true));
+        assert!(panel.sync(Some("t2")));
         assert!(!panel.any_open());
-        assert!(panel.sync("t1", true));
+        assert!(panel.sync(Some("t1")));
         assert!(panel.is_open("t1"));
         // A covered thread page shows no card but keeps
         // the remembered choice.
-        assert!(panel.sync("t1", false));
+        assert!(panel.sync(None));
         assert!(!panel.any_open());
-        assert!(panel.sync("t1", true));
+        assert!(panel.sync(Some("t1")));
         assert!(panel.is_open("t1"));
         // Toggle off forgets the thread.
         panel.toggle("t1");
         assert!(!panel.any_open());
-        assert!(!panel.sync("t1", true));
+        assert!(!panel.sync(Some("t1")));
         assert!(!panel.any_open());
         // Empty thread ids never open.
         panel.toggle("");
@@ -411,9 +413,9 @@ mod tests {
         save_to(&file, &panel.json()).expect("save");
         let mut loaded = Panel::default();
         loaded.load_from(&file);
-        assert!(loaded.sync("t1", true));
+        assert!(loaded.sync(Some("t1")));
         assert!(loaded.is_open("t1"));
-        assert!(loaded.sync("t2", true));
+        assert!(loaded.sync(Some("t2")));
         assert!(loaded.is_open("t2"));
         // Unreadable content blocks saves, file untouched.
         std::fs::write(&file, "not json").expect("corrupt");

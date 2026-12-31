@@ -21441,7 +21441,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.client.is_some() {
         let visible =
             !s.settings.open && !s.settings.schedules_open && s.rest.page == rest::Page::Home;
-        s.thread_details.sync(&current_thread_id(s), visible);
+        let thread_id = current_thread_id(s);
+        s.thread_details.sync(visible.then_some(thread_id.as_str()));
         if let Some(Err(reason)) = s.thread_details.persist() {
             s.rest.notice = Some(format!("Thread details could not be saved: {reason}"));
         }
