@@ -180,6 +180,10 @@ pub enum DockFetch {
         thread_id: String,
         /// Diff source picked in the strip.
         source: DiffSource,
+        /// An explicit user Refresh: the git-status leg
+        /// bypasses the negative cache (#479). Renders,
+        /// focus, reconnects and turn settles do not.
+        explicit: bool,
     },
     /// Branch base candidates (`git.branches`, v1 loads
     /// once when the Branch source first shows; a failure
@@ -265,6 +269,10 @@ pub enum DockFetch {
         project_id: String,
         /// Directory relative to the project root ("" = root).
         path: String,
+        /// An explicit user Retry: bypasses the directory
+        /// negative cache (#479); remounts and re-lists do
+        /// not.
+        explicit: bool,
     },
     /// Explorer search (`files.search`).
     Search {
@@ -272,6 +280,10 @@ pub enum DockFetch {
         project_id: String,
         /// Search text.
         query: String,
+        /// Typed search is an explicit action and always
+        /// asks; a timed refresh (`false`) is skipped while
+        /// the root folder's miss is remembered (#479).
+        explicit: bool,
     },
     /// Editor tab content (`files.read`).
     File {
@@ -527,6 +539,10 @@ pub enum BlobOutcome {
 pub struct GitRow {
     /// The workspace is a git repository.
     pub is_git: bool,
+    /// The working folder no longer exists (v1
+    /// `GitStatus.missing`): the negative cache remembers
+    /// this answer for its window (#479).
+    pub missing: bool,
     /// Checked-out branch; `None` = detached.
     pub branch: Option<String>,
     /// Changed files (Commit trailing count).
@@ -1409,6 +1425,10 @@ pub enum DockData {
     Tree(Vec<EntryRow>),
     /// Explorer search hit paths.
     Search(Vec<String>),
+    /// A timed search refresh skipped inside the root
+    /// folder's miss window (#479): the painted results
+    /// stand, nothing settles over them.
+    SearchSkipped,
     /// Editor file content.
     File(FileData),
     /// Editor save landed (`files.write` result).
@@ -2868,6 +2888,7 @@ pub fn parse_git(result: &Value) -> GitRow {
     });
     GitRow {
         is_git: bool_field(result, "is_git"),
+        missing: bool_field(result, "missing"),
         branch: opt_str(result, "branch"),
         dirty_files: u64_field(result, "dirty_files"),
         staged_files: result.get("staged_files").and_then(Value::as_u64),

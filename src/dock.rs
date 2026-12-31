@@ -105,11 +105,24 @@ enum HunkPick {
     Lines,
 }
 
-/// Fetch freshness: serve the painted answer, or re-read.
+/// Fetch freshness: serve the painted answer, re-read, or
+/// re-read as an explicit user action (Retry/Refresh), which
+/// also bypasses the negative cache (#479).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Refresh {
     Cached,
     Force,
+    Explicit,
+}
+
+impl Refresh {
+    fn force(self) -> bool {
+        self != Self::Cached
+    }
+
+    fn explicit(self) -> bool {
+        self == Self::Explicit
+    }
 }
 
 /// Daemon link state for `set_context`.
@@ -3537,7 +3550,7 @@ impl Dock {
     }
 
     fn queue_changes(&mut self, refresh: Refresh) {
-        let force = refresh == Refresh::Force;
+        let force = refresh.force();
         if force {
             // A refresh/source change reloads the diff; loaded
             // find patches describe the old one (v1 clears on
@@ -3576,6 +3589,7 @@ impl Dock {
                 self.queue(DockFetch::Changes {
                     thread_id: self.thread_id.clone(),
                     source: DiffSource::Thread,
+                    explicit: refresh.explicit(),
                 });
             }
             return;
@@ -3592,6 +3606,7 @@ impl Dock {
         self.queue(DockFetch::Changes {
             thread_id: self.thread_id.clone(),
             source,
+            explicit: refresh.explicit(),
         });
     }
 
@@ -3625,7 +3640,7 @@ impl Dock {
     }
 
     fn queue_tree(&mut self, path: &str, refresh: Refresh) {
-        let force = refresh == Refresh::Force;
+        let force = refresh.force();
         if self.project_id.is_empty() {
             return;
         }
@@ -3638,6 +3653,7 @@ impl Dock {
         self.queue(DockFetch::Tree {
             project_id: self.project_id.clone(),
             path: path.to_owned(),
+            explicit: refresh.explicit(),
         });
     }
 
@@ -3653,6 +3669,7 @@ impl Dock {
         self.queue(DockFetch::Search {
             project_id: self.project_id.clone(),
             query: query.to_owned(),
+            explicit: true,
         });
     }
 
@@ -4127,9 +4144,12 @@ impl Dock {
             return;
         }
         match (fetch, result) {
-            (DockFetch::Changes { thread_id, source }, Ok(DockData::Changes(data)))
-                if self.changes_key.as_ref() == Some(&(thread_id.clone(), source.clone())) =>
-            {
+            (
+                DockFetch::Changes {
+                    thread_id, source, ..
+                },
+                Ok(DockData::Changes(data)),
+            ) if self.changes_key.as_ref() == Some(&(thread_id.clone(), source.clone())) => {
                 self.turns = data.turns.clone();
                 self.changes = Load::Ready(*data);
                 // Selection drops paths a refresh removed
@@ -4156,9 +4176,12 @@ impl Dock {
                 self.comment_rechecked.clear();
                 self.queue_comment_rechecks();
             }
-            (DockFetch::Changes { thread_id, source }, Err(reason))
-                if self.changes_key.as_ref() == Some(&(thread_id.clone(), source.clone())) =>
-            {
+            (
+                DockFetch::Changes {
+                    thread_id, source, ..
+                },
+                Err(reason),
+            ) if self.changes_key.as_ref() == Some(&(thread_id.clone(), source.clone())) => {
                 self.changes.fail(reason);
             }
             (DockFetch::Branches { project_id }, Ok(DockData::Branches(bases)))
@@ -4399,25 +4422,42 @@ impl Dock {
             {
                 self.history.fail(reason);
             }
-            (DockFetch::Tree { project_id, path }, Ok(DockData::Tree(entries)))
-                if *project_id == self.project_id =>
-            {
+            (
+                DockFetch::Tree {
+                    project_id, path, ..
+                },
+                Ok(DockData::Tree(entries)),
+            ) if *project_id == self.project_id => {
                 self.listings.insert(path.clone(), Load::Ready(entries));
             }
-            (DockFetch::Tree { project_id, path }, Err(reason))
-                if *project_id == self.project_id =>
-            {
+            (
+                DockFetch::Tree {
+                    project_id, path, ..
+                },
+                Err(reason),
+            ) if *project_id == self.project_id => {
                 self.listings.entry(path.clone()).or_default().fail(reason);
             }
-            (DockFetch::Search { project_id, query }, Ok(DockData::Search(paths)))
-                if *project_id == self.project_id
-                    && self.search_key.as_deref() == Some(query.as_str()) =>
+            (
+                DockFetch::Search {
+                    project_id, query, ..
+                },
+                Ok(DockData::Search(paths)),
+            ) if *project_id == self.project_id
+                && self.search_key.as_deref() == Some(query.as_str()) =>
             {
                 self.search = Load::Ready(paths);
             }
-            (DockFetch::Search { project_id, query }, Err(reason))
-                if *project_id == self.project_id
-                    && self.search_key.as_deref() == Some(query.as_str()) =>
+            // A timed refresh skipped inside the root miss
+            // window (#479): painted results stand.
+            (DockFetch::Search { .. }, Ok(DockData::SearchSkipped)) => {}
+            (
+                DockFetch::Search {
+                    project_id, query, ..
+                },
+                Err(reason),
+            ) if *project_id == self.project_id
+                && self.search_key.as_deref() == Some(query.as_str()) =>
             {
                 self.search.fail(reason);
             }
@@ -6227,12 +6267,12 @@ impl Dock {
 
     fn retry(&mut self, retry: Retry) {
         match retry {
-            Retry::Changes => self.queue_changes(Refresh::Force),
+            Retry::Changes => self.queue_changes(Refresh::Explicit),
             Retry::History => self.queue_history(0, Refresh::Force),
             Retry::Tree => {
-                self.queue_tree("", Refresh::Force);
+                self.queue_tree("", Refresh::Explicit);
                 for dir in self.expanded.clone() {
-                    self.queue_tree(&dir, Refresh::Force);
+                    self.queue_tree(&dir, Refresh::Explicit);
                 }
             }
             Retry::Search => {
@@ -17126,6 +17166,7 @@ mod tests {
         let fetch = DockFetch::Changes {
             thread_id: "t1".into(),
             source: DiffSource::Thread,
+            explicit: false,
         };
         let row = |path: &str, generated: bool| ChangeRow {
             path: path.into(),
@@ -17243,6 +17284,7 @@ mod tests {
             &DockFetch::Changes {
                 thread_id: "t1".into(),
                 source: DiffSource::Thread,
+                explicit: false,
             },
             Ok(DockData::Changes(Box::new(ChangesData {
                 git: Ok(GitRow::default()),
@@ -17974,6 +18016,7 @@ mod tests {
                 DockFetch::Changes {
                     thread_id: "t1".into(),
                     source: DiffSource::Branch { base: None },
+                    explicit: false,
                 },
                 DockFetch::Branches {
                     project_id: "p1".into()
@@ -18023,6 +18066,7 @@ mod tests {
                 source: DiffSource::Branch {
                     base: Some("release/1".into())
                 },
+                explicit: false,
             }]
         );
         assert!(Source::Branch.label(&dock).contains("release/1"));
@@ -18035,6 +18079,7 @@ mod tests {
             vec![DockFetch::Changes {
                 thread_id: "t1".into(),
                 source: DiffSource::Branch { base: None },
+                explicit: false,
             }]
         );
         // Another project's candidates never land here.
@@ -18139,6 +18184,7 @@ mod tests {
         let fetch = DockFetch::Changes {
             thread_id: "t1".into(),
             source: DiffSource::Uncommitted,
+            explicit: false,
         };
         let file = |path: &str| ChangeRow {
             path: path.into(),
@@ -18351,6 +18397,7 @@ mod tests {
             &DockFetch::Changes {
                 thread_id: "t1".into(),
                 source: DiffSource::Thread,
+                explicit: false,
             },
             Ok(DockData::Changes(Box::new(ChangesData {
                 git: Ok(GitRow::default()),
@@ -18438,10 +18485,12 @@ mod tests {
                 DockFetch::Changes {
                     thread_id: "t1".into(),
                     source: DiffSource::Thread,
+                    explicit: false,
                 },
                 DockFetch::Tree {
                     project_id: "p1".into(),
                     path: String::new(),
+                    explicit: false,
                 },
             ],
             "one fetch per pane, deduped on re-choose"
@@ -18450,6 +18499,7 @@ mod tests {
         let stale = DockFetch::Changes {
             thread_id: "other".into(),
             source: DiffSource::Thread,
+            explicit: false,
         };
         dock.apply(
             &stale,
@@ -18466,6 +18516,7 @@ mod tests {
         let fetch = DockFetch::Changes {
             thread_id: "t1".into(),
             source: DiffSource::Thread,
+            explicit: false,
         };
         dock.apply(
             &fetch,
@@ -18547,6 +18598,7 @@ mod tests {
                 source: DiffSource::Commit {
                     commit: "a41f9c2e".into(),
                 },
+                explicit: false,
             }],
             "newest commit diffed once history lands"
         );
@@ -18575,6 +18627,7 @@ mod tests {
             vec![DockFetch::Tree {
                 project_id: "p1".into(),
                 path: "src".into(),
+                explicit: false,
             }],
             "expanding a folder lists it"
         );

@@ -5876,9 +5876,7 @@ impl Call {
                 }),
             ),
             Self::Limits {
-                refresh,
-                untracked,
-                ..
+                refresh, untracked, ..
             } => {
                 let mut params = json!({
                     "cached": true,
@@ -7710,8 +7708,7 @@ impl Features {
         }
         let target = sheet.target_machine();
         let update_step = sheet.update_step;
-        let waiting =
-            remote && machine.as_ref().is_some_and(|m| m.state == "reading");
+        let waiting = remote && machine.as_ref().is_some_and(|m| m.state == "reading");
         if !update_step {
             sheet.waiting_machine_info = waiting;
         }
