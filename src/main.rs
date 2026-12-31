@@ -11967,6 +11967,92 @@ fn composer_fill(underlay: ComposerUnderlay, t: Tokens) -> Color {
     }
 }
 
+/// Single-row started-chat composer (v1 fa16153 #2322,
+/// `composer/singleRow.ts` at 44e1640): while the draft
+/// fits on one visual line, the footer row (model,
+/// permission, interaction, stash controls) stands down
+/// and the editor card is the whole composer. This is
+/// the pure half — a snapshot of everything that keeps
+/// the footer on screen; [`composer`] builds it. Rune
+/// deltas, named: no launch morph (`launch` is covered
+/// by `started` = not new-chat), no paste-notice or
+/// feedback line state (`notices` always false,
+/// `message` is the send error), no IME-composition
+/// hold (v1 holds the row state while composing), and
+/// visual lines are estimated from draft width (the
+/// editor never remounts either way, so caret and
+/// selection survive the footer coming and going).
+#[derive(Clone, Copy)]
+struct SingleRowState {
+    started: bool,
+    chat_only: bool,
+    legacy: bool,
+    lines: usize,
+    has_newline: bool,
+    attachments: bool,
+    quotes: bool,
+    message: bool,
+    editing_queued: bool,
+    stash_open: bool,
+    secret_caught: bool,
+    elevated_mode: bool,
+    footer_pinned: bool,
+}
+
+fn composer_single_row(state: &SingleRowState) -> bool {
+    state.started
+        && !state.chat_only
+        && !state.legacy
+        && state.lines <= 1
+        && !state.has_newline
+        && !state.attachments
+        && !state.quotes
+        && !state.message
+        && !state.editing_queued
+        && !state.stash_open
+        && !state.secret_caught
+        && !state.elevated_mode
+        && !state.footer_pinned
+}
+
+/// Estimated visual lines for the draft at 14px in the
+/// editor column (736 wide, 312 narrow with the dock
+/// open; editor inner ~650/~216 after padding and the
+/// add/send buttons). v1 measures the laid-out editor
+/// height; Rune's view is pure, so width is summed per
+/// character class instead. The editor width is the
+/// same in both row states, so a wrapped draft cannot
+/// oscillate.
+fn draft_visual_lines(text: &str, capacity: f32) -> usize {
+    let mut lines = 1_usize;
+    let mut width = 0.0_f32;
+    for ch in text.chars() {
+        if ch == '\n' {
+            lines += 1;
+            width = 0.0;
+            continue;
+        }
+        let char_w = if ch == ' ' {
+            3.5
+        } else if matches!(
+            ch,
+            'i' | 'l' | 'j' | '|' | '.' | ',' | ':' | ';' | '\'' | '!'
+        ) {
+            3.0
+        } else if (ch as u32) >= 0x1100 {
+            14.0
+        } else {
+            7.0
+        };
+        width += char_w;
+        if width > capacity {
+            lines += 1;
+            width = char_w;
+        }
+    }
+    lines
+}
+
 pub(crate) fn composer(s: &State, t: Tokens) -> El {
     // Damaged thread (v1 9f61367 ThreadPage): the problem
     // row stands where the composer was; no composer, so
@@ -12016,6 +12102,33 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     // `usePaneCompact` ? COMPOSER_RADIUS : LEGACY_RADIUS).
     let narrow = s.dock.open || s.rest.terminal_open || s.rest.panes.len() == 2;
     let legacy_radius = if narrow { 14.0 } else { 19.2 };
+    // Single-row started chat (v1 #2322): the footer
+    // stands down while the draft fits one line and
+    // nothing is held above or under the editor. A
+    // footer menu opened from outside (keyboard model
+    // picker) pins the footer back on screen; closing
+    // it settles the composer back to one row. Queue
+    // and request notices above the composer stay
+    // visible either way (v1 FooterActivity rides in
+    // the row; Rune's queued tray already sits above).
+    let single_row = composer_single_row(&SingleRowState {
+        started: !s.new_chat,
+        chat_only: pal.is_some(),
+        legacy,
+        lines: draft_visual_lines(&s.draft.text, if narrow { 216.0 } else { 650.0 }),
+        has_newline: s.draft.text.contains('\n'),
+        attachments: !s.attachments.is_empty(),
+        quotes: !current_quotes(s).is_empty(),
+        message: s.send_error.is_some(),
+        editing_queued: s.features.queued_editing.is_some(),
+        stash_open: s.stash_open && (!s.stashes.is_empty() || s.stash_deleted.is_some()),
+        secret_caught: !s.secret_queue.is_empty(),
+        // Elevated: auto/full-access permission (wire
+        // indices 2/3) or a non-default interaction mode
+        // stays visible (v1 `elevatedMode`).
+        elevated_mode: s.permission >= 2 || s.interaction != 0,
+        footer_pinned: s.picker_open || s.perm_open || s.interaction_open,
+    });
     let material = s.settings.window_material[usize::from(!t.dark)];
     let variant = if t.dark {
         theme::Variant::Dark
@@ -12218,7 +12331,10 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             [legacy_radius; 4]
         } else if legacy {
             [legacy_radius, legacy_radius, 0.0, 0.0]
-        } else if pal.is_some() || flat {
+        } else if pal.is_some() || flat || single_row {
+            // Single row: no hanging tab, so the
+            // attached square bottom-right rounds too
+            // (v1 borderBottomRightRadius singleRow).
             [14.0, 14.0, 14.0, 14.0]
         } else {
             [14.0, 14.0, 0.0, 14.0]
@@ -12635,8 +12751,11 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     composer_col = composer_col.child(secret_catch_tray(s, t));
     composer_col = composer_col.child(stash_tray(s, t));
     composer_col = composer_col.child(queued_tray(s, t));
-    if pal.is_some() {
-        // Chat-only: no footer strip/tab under the pill.
+    if pal.is_some() || single_row {
+        // Chat-only and single-row started chat: no
+        // footer strip/tab under the pill (v1 renders
+        // ComposerFooter only when !chatOnly &&
+        // !singleRow).
         return composer_col.child(pill);
     }
     // Legacy strip is the card bottom (v1 footer inside
@@ -25489,6 +25608,129 @@ mod tests {
                 assert!(perm_y > editor_y + 20.0, "style {style} permission in tab");
             }
         }
+    }
+
+    #[test]
+    fn composer_single_row_matches_v1_gate() {
+        // v1 singleRow.test.ts, ported: a started chat
+        // with a one-line draft is single-row; every
+        // held thing keeps the footer.
+        let resting = SingleRowState {
+            started: true,
+            chat_only: false,
+            legacy: false,
+            lines: 1,
+            has_newline: false,
+            attachments: false,
+            quotes: false,
+            message: false,
+            editing_queued: false,
+            stash_open: false,
+            secret_caught: false,
+            elevated_mode: false,
+            footer_pinned: false,
+        };
+        assert!(composer_single_row(&resting));
+        for held in [
+            SingleRowState {
+                started: false,
+                ..resting
+            },
+            SingleRowState {
+                chat_only: true,
+                ..resting
+            },
+            SingleRowState {
+                legacy: true,
+                ..resting
+            },
+            SingleRowState {
+                lines: 2,
+                ..resting
+            },
+            SingleRowState {
+                has_newline: true,
+                ..resting
+            },
+            SingleRowState {
+                attachments: true,
+                ..resting
+            },
+            SingleRowState {
+                quotes: true,
+                ..resting
+            },
+            SingleRowState {
+                message: true,
+                ..resting
+            },
+            SingleRowState {
+                editing_queued: true,
+                ..resting
+            },
+            SingleRowState {
+                stash_open: true,
+                ..resting
+            },
+            SingleRowState {
+                secret_caught: true,
+                ..resting
+            },
+            SingleRowState {
+                elevated_mode: true,
+                ..resting
+            },
+            SingleRowState {
+                footer_pinned: true,
+                ..resting
+            },
+        ] {
+            assert!(!composer_single_row(&held));
+        }
+        assert_eq!(draft_visual_lines("", 650.0), 1);
+        assert_eq!(draft_visual_lines("short draft", 650.0), 1);
+        assert!(draft_visual_lines(&"word ".repeat(40), 650.0) > 1);
+        assert!(draft_visual_lines(&"word ".repeat(10), 216.0) > 1);
+    }
+
+    #[test]
+    fn composer_single_row_stands_footer_down() {
+        // Started chat, one-line draft, nothing held:
+        // editor row only, no permission/model tab.
+        // Growing the draft, a new chat, or an elevated
+        // permission brings the footer back.
+        let footer_visible = |mutate: &dyn Fn(&mut State)| {
+            let mut state = State::default();
+            seed_composer(&mut state, Mode::Light);
+            state.attachments.clear();
+            state.draft = TextEdit::new("one line");
+            mutate(&mut state);
+            let env = Env {
+                system_dark: false,
+                scale: 1.0,
+            };
+            let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+            rt.frame(0.0);
+            assert!(rt.find("send").is_some(), "send always paints");
+            rt.find("permission-chip").is_some()
+        };
+        assert!(!footer_visible(&|_| {}), "single row hides footer");
+        assert!(
+            footer_visible(&|s| s.draft = TextEdit::new("two\nlines")),
+            "newline expands"
+        );
+        assert!(
+            footer_visible(&|s| s.new_chat = true),
+            "new chat keeps footer"
+        );
+        assert!(
+            footer_visible(&|s| s.permission = 3),
+            "full access stays visible"
+        );
+        assert!(
+            footer_visible(&|s| s.picker_open = true),
+            "open picker pins footer"
+        );
     }
 
     #[test]
