@@ -252,6 +252,7 @@ pub(crate) struct Viewer {
     wrap: bool,
     find_open: bool,
     find_query: TextEdit,
+    find_focused: bool,
     selected: usize,
     scroll_top: f32,
     copied: bool,
@@ -269,6 +270,7 @@ impl Viewer {
             wrap: true,
             find_open: false,
             find_query: TextEdit::default(),
+            find_focused: false,
             selected: 0,
             scroll_top: 0.0,
             copied: false,
@@ -282,6 +284,7 @@ impl Viewer {
         if !self.find_open {
             self.find_open = true;
             self.find_query = TextEdit::default();
+            self.find_focused = false;
             self.selected = 0;
         }
     }
@@ -292,6 +295,7 @@ impl Viewer {
 
     pub(crate) fn close_find(&mut self) {
         self.find_open = false;
+        self.find_focused = false;
     }
 
     fn hits(&self) -> Vec<Hit> {
@@ -457,7 +461,7 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
             .on_press(|s: &mut State, tx: &mut rune::Tx| {
                 if let Some(viewer) = &mut s.output_view {
                     if viewer.find_open {
-                        viewer.find_open = false;
+                        viewer.close_find();
                     } else {
                         viewer.claim_find();
                         tx.focus("output-query", false);
@@ -563,18 +567,26 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
         } else {
             "No matches".to_owned()
         };
+        // v1 TextField md: 28 high, radius 9, kit
+        // field fill (light .04 / dark .06) at rest,
+        // shell focus/hover states over it.
+        let shell = crate::field_shell(
+            t,
+            t.wash(if t.dark { 0.06 } else { 0.04 }),
+            viewer.find_focused,
+            false,
+        );
         let field = row()
             .grow(1.0)
             .shrink()
             .min_w(64.0)
-            // v1 TextField md: 28 high, radius 9, ink
-            // field fill (light .04 / dark .06), no
-            // resting edge.
             .h(28.0)
             .items_center()
             .px(10.0)
             .radius(9.0)
-            .fill(t.wash(if t.dark { 0.06 } else { 0.04 }))
+            .fill(shell.fill)
+            .border(shell.edge_width, shell.edge)
+            .hover_border(shell.hover_edge)
             .child(
                 text_input(edit, font(13.0, 400.0).lh(16.0))
                     .single_line()
@@ -589,6 +601,11 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
                         viewer.selected = 0;
                         &mut viewer.find_query
                     })
+                    .on_focus_change(|s: &mut State, focused, _: &mut rune::Tx| {
+                        if let Some(viewer) = &mut s.output_view {
+                            viewer.find_focused = focused;
+                        }
+                    })
                     .on_submit(|s: &mut State, tx: &mut rune::Tx| {
                         if let Some(viewer) = &mut s.output_view
                             && let Some(line) = viewer.step(1)
@@ -599,7 +616,7 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
                     .on_key_preview(|s: &mut State, ev: &KeyEvent, _tx: &mut rune::Tx| {
                         if ev.key == Key::Escape {
                             if let Some(viewer) = &mut s.output_view {
-                                viewer.find_open = false;
+                                viewer.close_find();
                             }
                             true
                         } else {
@@ -835,6 +852,14 @@ mod tests {
         assert_eq!(viewer.active_line(), Some(3));
         viewer.find_query = TextEdit::new("absent");
         assert_eq!(viewer.active_line(), None);
+        // Closing drops the shell focus paint with the
+        // bar; reopening starts unfocused until the
+        // field takes focus again.
+        viewer.find_focused = true;
+        viewer.close_find();
+        assert!(!viewer.find_open && !viewer.find_focused);
+        viewer.claim_find();
+        assert!(viewer.find_open && !viewer.find_focused);
     }
 
     #[test]

@@ -12491,46 +12491,6 @@ fn find_icon_btn(
         .child(icon(glyph, 16.0).color(color))
 }
 
-/// Kit `FieldShell` paint for the editor find fields
-/// (v1 `kit/Field.tsx`, `kit/controls.ts` `field`):
-/// focus is a 1.5px accent edge over the accent wash
-/// `acc(0.07)`; invalid a 1px `field.invalid` edge
-/// winning over the focus edge while the wash stays;
-/// hover a 1px `field.hover` ink(0.10) edge at rest
-/// only (focused/invalid hover keeps its own edge).
-/// The invalid 3px halo is an outline, which Rune
-/// has no primitive for yet (docs/find-r70.md).
-struct FindFieldShell {
-    fill: Color,
-    edge_width: f32,
-    edge: Color,
-    hover_edge: Color,
-}
-
-fn find_field_shell(t: Tokens, focused: bool, invalid: bool) -> FindFieldShell {
-    let edge = if invalid {
-        hue(0x00E0_2E2A)
-    } else if focused {
-        accent(t)
-    } else {
-        Color::TRANSPARENT
-    };
-    FindFieldShell {
-        fill: if focused {
-            accent(t).alpha(0.07)
-        } else {
-            field_fill(t)
-        },
-        edge_width: if focused && !invalid { 1.5 } else { 1.0 },
-        edge,
-        hover_edge: if focused || invalid {
-            edge
-        } else {
-            t.wash(0.10)
-        },
-    }
-}
-
 /// Find/replace bar over the editable buffer (v1
 /// FileEditor `file-find-bar`: 40px rows, field 240,
 /// count, prev/next/close; replace row indented 38).
@@ -12553,7 +12513,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
     } else {
         "No results".to_owned()
     };
-    let shell = find_field_shell(t, find.query_focused, find.error.is_some());
+    let shell = crate::field_shell(t, field_fill(t), find.query_focused, find.error.is_some());
     let mut field = row()
         .key("file-find-shell")
         .w(240.0)
@@ -12754,7 +12714,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                 )),
         );
     if dock.file_replace_open {
-        let shell = find_field_shell(t, find.replacement_focused, false);
+        let shell = crate::field_shell(t, field_fill(t), find.replacement_focused, false);
         bar = bar.child(
             row()
                 .key("file-replace-row")
@@ -12855,7 +12815,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
 /// Go to line bar (v1 `file-goto-bar`: field 160, hint
 /// `Line {current} of {total}` or the range error).
 fn file_goto_bar(goto: &FileGoto, t: Tokens) -> El {
-    let shell = find_field_shell(t, goto.focused, goto.error.is_some());
+    let shell = crate::field_shell(t, field_fill(t), goto.focused, goto.error.is_some());
     row()
         .key("file-goto-bar")
         .h(40.0)
@@ -20388,7 +20348,7 @@ mod tests {
     }
 
     #[test]
-    fn editor_find_field_shell_matches_kit_states() {
+    fn field_shell_matches_kit_states() {
         // v1 kit FieldShell + controls `field`: rest,
         // focus (1.5 accent edge, acc(0.07) wash),
         // invalid (1px #e02e2a winning over focus, wash
@@ -20397,22 +20357,29 @@ mod tests {
             Tokens::of(crate::Mode::Dark),
             Tokens::of(crate::Mode::Light),
         ] {
-            let rest = find_field_shell(t, false, false);
+            let rest = crate::field_shell(t, field_fill(t), false, false);
             assert_eq!(rest.fill, field_fill(t));
             assert_eq!((rest.edge_width, rest.edge), (1.0, Color::TRANSPARENT));
             assert_eq!(rest.hover_edge, t.wash(0.10));
-            let focused = find_field_shell(t, true, false);
+            let focused = crate::field_shell(t, field_fill(t), true, false);
             assert_eq!(focused.fill, accent(t).alpha(0.07));
             assert_eq!((focused.edge_width, focused.edge), (1.5, accent(t)));
             assert_eq!(focused.hover_edge, focused.edge);
-            let invalid = find_field_shell(t, true, true);
+            let invalid = crate::field_shell(t, field_fill(t), true, true);
             assert_eq!(invalid.fill, accent(t).alpha(0.07));
             assert_eq!((invalid.edge_width, invalid.edge), (1.0, hue(0x00E0_2E2A)));
             assert_eq!(invalid.hover_edge, invalid.edge);
-            let invalid_rest = find_field_shell(t, false, true);
+            let invalid_rest = crate::field_shell(t, field_fill(t), false, true);
             assert_eq!(invalid_rest.fill, field_fill(t));
             assert_eq!(invalid_rest.edge, hue(0x00E0_2E2A));
             assert_eq!(invalid_rest.hover_edge, invalid_rest.edge);
+            // A caller's own rest tone (thread bar over
+            // its popover) stands at rest and under an
+            // invalid edge; focus wash replaces it.
+            let popover = crate::field_shell(t, t.popover_field, false, true);
+            assert_eq!(popover.fill, t.popover_field);
+            let popover_focused = crate::field_shell(t, t.popover_field, true, false);
+            assert_eq!(popover_focused.fill, accent(t).alpha(0.07));
         }
     }
 
