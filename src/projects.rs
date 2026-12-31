@@ -1773,6 +1773,16 @@ pub enum RowForm {
 }
 
 pub fn hover_second(th: &crate::Thread, form: RowForm) -> HoverSecond {
+    hover_second_busy(th, form, false)
+}
+
+/// [`hover_second`] with v1 `activityRows` `canSettle`:
+/// a root whose delegated child is still working
+/// offers no Settle in Activity (the pin stays).
+pub fn hover_second_busy(th: &crate::Thread, form: RowForm, busy: bool) -> HoverSecond {
+    if busy && form == RowForm::Activity && !th.snoozed && !th.settled {
+        return HoverSecond::None;
+    }
     if th.snoozed {
         HoverSecond::Wake
     } else if th.settled {
@@ -1824,6 +1834,10 @@ fn hover_button(
 /// a 24px button with a 15px glyph. Presses ride the
 /// same rest actions as the context menu.
 pub fn hover_actions(idx: usize, th: &crate::Thread, form: RowForm, t: Tokens) -> El {
+    hover_actions_busy(idx, th, form, false, t)
+}
+
+fn hover_actions_busy(idx: usize, th: &crate::Thread, form: RowForm, busy: bool, t: Tokens) -> El {
     let id = if th.id.is_empty() {
         idx.to_string()
     } else {
@@ -1836,7 +1850,7 @@ pub fn hover_actions(idx: usize, th: &crate::Thread, form: RowForm, t: Tokens) -
         t,
         move |s: &mut State| crate::rest::toggle_pin_at(s, idx),
     ));
-    cluster = match hover_second(th, form) {
+    cluster = match hover_second_busy(th, form, busy) {
         HoverSecond::Wake => cluster.child(hover_button(
             format!("wake-{id}"),
             &crate::rest::ALARM,
@@ -2026,6 +2040,37 @@ pub fn is_nested_child(th: &crate::Thread) -> bool {
     th.machine_id.is_some() && th.parent_thread_id.is_some()
 }
 
+/// A child still working or waiting on its root
+/// (v1 `isChildWorking`: phases working/waiting,
+/// which Rune's row status spells Running/Pending).
+pub fn child_working(th: &crate::Thread) -> bool {
+    matches!(th.status, Status::Running | Status::Pending)
+}
+
+/// The root a nested child attaches under (v1
+/// `activityRows` descendants): walk `parent_thread_id`
+/// through other children, at most 16 hops; a chain
+/// that never leaves the child set (cycle, or deeper
+/// than the cap) attaches nowhere and is never
+/// promoted to a section row of its own.
+pub fn child_root_id(
+    child: &crate::Thread,
+    children: &[(usize, &crate::Thread)],
+) -> Option<String> {
+    let mut root = child.parent_thread_id.clone()?;
+    for _ in 0..16 {
+        let Some((_, parent)) = children.iter().find(|(_, th)| th.id == root) else {
+            return Some(root);
+        };
+        root = parent.parent_thread_id.clone()?;
+    }
+    if children.iter().any(|(_, th)| th.id == root) {
+        None
+    } else {
+        Some(root)
+    }
+}
+
 /// The row's provider mark (v1 `ProviderMark
 /// kind={thread.provider.kind} size={12}`): the real
 /// brand mark per kind; Claude and seed rows (no kind
@@ -2111,7 +2156,14 @@ fn activity_child_row(
     row_
 }
 
-fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tokens) -> El {
+fn activity_row(
+    idx: usize,
+    th: &crate::Thread,
+    project: &str,
+    busy: bool,
+    s: &State,
+    t: Tokens,
+) -> El {
     let selected = idx == s.selected && !s.new_chat;
     // v1 settled dim: title + secondary ink drop to
     // `settledInk` (0.64 light / 0.57 dark) at rest;
@@ -2272,10 +2324,10 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
     // row's own pr(8) is part of the reserve.
     let reserve = activity_trailing_reserve(
         status_glyph(th).is_some() || is_pinned(th),
-        hover_second(th, RowForm::Activity) != HoverSecond::None,
+        hover_second_busy(th, RowForm::Activity, busy) != HoverSecond::None,
     ) - 8.0;
     let trailing = if hovered && !renaming {
-        hover_actions(idx, th, RowForm::Activity, t)
+        hover_actions_busy(idx, th, RowForm::Activity, busy, t)
     } else {
         let mut resting = row().items_center().gap(5.0);
         if !when.is_empty() {
@@ -2408,21 +2460,24 @@ pub enum ActivitySection {
 /// Snoozed unless blocked on approval or holding an
 /// unseen personal mention — a mention wakes it the
 /// same way, no fold may bury it — then pinned, then
-/// blocked-active, then working, then settled. The
-/// pending-child/activity/busy signals have no local
-/// field yet, as in the row glyph.
+/// blocked-active, then working, then settled.
+/// `busy` is v1's working-descendant signal: a failed
+/// root with a working child is blocked-active, any
+/// other root with one is Working (even settled);
+/// snoozed and pinned still win, as in v1. The
+/// pending/activity signals have no local field yet.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "v1 model port; bool fields mirror v1"
 )]
-pub fn activity_section(th: &crate::Thread, mentioned: bool) -> ActivitySection {
+pub fn activity_section(th: &crate::Thread, mentioned: bool, busy: bool) -> ActivitySection {
     if th.snoozed && th.status != Status::Pending && !mentioned {
         ActivitySection::Snoozed
     } else if is_pinned(th) {
         ActivitySection::Pinned
-    } else if th.status == Status::Pending {
+    } else if th.status == Status::Pending || (th.status == Status::Failed && busy) {
         ActivitySection::Active
-    } else if th.status == Status::Running {
+    } else if th.status == Status::Running || busy {
         ActivitySection::Working
     } else if th.settled {
         ActivitySection::Settled
@@ -2441,9 +2496,37 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
     let mut working: Vec<(usize, &crate::Thread, &str)> = Vec::new();
     let mut snoozed: Vec<(usize, &crate::Thread, &str)> = Vec::new();
     let mut settled: Vec<(usize, &crate::Thread, &str)> = Vec::new();
+    // Nested children attach to their root's section
+    // and paint under it (v1 `activityRows` descendants):
+    // they never count in a section header and are
+    // never promoted when their root is filtered out.
+    // Collected first: a working descendant also moves
+    // its root's section (`busy`), so roots classify
+    // only once every child is known.
+    let mut children: Vec<(usize, &crate::Thread)> = Vec::new();
+    for p in &s.projects {
+        for th in &p.threads {
+            if s.project_in_space(p) && s.thread_on_machine(th) && is_nested_child(th) {
+                children.push((idx, th));
+            }
+            idx += 1;
+        }
+    }
+    for th in &s.recents {
+        if s.thread_on_machine(th) && is_nested_child(th) {
+            children.push((idx, th));
+        }
+        idx += 1;
+    }
+    let busy_roots: Vec<String> = children
+        .iter()
+        .filter(|(_, th)| child_working(th))
+        .filter_map(|(_, th)| child_root_id(th, &children))
+        .collect();
     let mut push = |idx: usize, th: &'a crate::Thread, project: &'a str| {
         let mentioned = newest_mention(&s.projects_ui, &th.id).is_some();
-        match activity_section(th, mentioned) {
+        let busy = !th.id.is_empty() && busy_roots.iter().any(|root| root == &th.id);
+        match activity_section(th, mentioned, busy) {
             ActivitySection::Pinned => pinned.push((idx, th, project)),
             ActivitySection::Active => active.push((idx, th, project)),
             ActivitySection::Working => working.push((idx, th, project)),
@@ -2451,33 +2534,25 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
             ActivitySection::Settled => settled.push((idx, th, project)),
         }
     };
-    // Nested children attach to their root's section
-    // and paint under it (v1 `activityRows` descendants):
-    // they never count in a section header and are
-    // never promoted when their root is filtered out.
-    let mut children: Vec<(usize, &crate::Thread)> = Vec::new();
+    idx = 0;
     for p in &s.projects {
         for th in &p.threads {
-            if s.project_in_space(p) && s.thread_on_machine(th) {
-                if is_nested_child(th) {
-                    children.push((idx, th));
-                } else if shown(th, &s.projects_ui) {
-                    // v1 `activityProjectName`: the thread's
-                    // own project name when it differs from
-                    // the listed project's.
-                    push(idx, th, th.own_project_name.as_deref().unwrap_or(&p.name));
-                }
+            if s.project_in_space(p)
+                && s.thread_on_machine(th)
+                && !is_nested_child(th)
+                && shown(th, &s.projects_ui)
+            {
+                // v1 `activityProjectName`: the thread's
+                // own project name when it differs from
+                // the listed project's.
+                push(idx, th, th.own_project_name.as_deref().unwrap_or(&p.name));
             }
             idx += 1;
         }
     }
     for th in &s.recents {
-        if s.thread_on_machine(th) {
-            if is_nested_child(th) {
-                children.push((idx, th));
-            } else if shown(th, &s.projects_ui) {
-                push(idx, th, "Free chat");
-            }
+        if s.thread_on_machine(th) && !is_nested_child(th) && shown(th, &s.projects_ui) {
+            push(idx, th, "Free chat");
         }
         idx += 1;
     }
@@ -2586,11 +2661,14 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
             continue;
         }
         for (at, th, project) in rows {
+            let busy = !th.id.is_empty() && busy_roots.iter().any(|root| root == &th.id);
             list = list
-                .child(activity_row(at, th, project, s, t))
+                .child(activity_row(at, th, project, busy, s, t))
                 .child(el().h(2.0).key(format!("activity-gap-{at}")));
             for (child_at, child) in &children {
-                if !th.id.is_empty() && child.parent_thread_id.as_deref() == Some(th.id.as_str()) {
+                if !th.id.is_empty()
+                    && child_root_id(child, &children).as_deref() == Some(th.id.as_str())
+                {
                     list = list
                         .child(activity_child_row(
                             *child_at,
@@ -2947,6 +3025,84 @@ mod tests {
                 .unwrap_or(&s.projects[0].name),
             "Subfolder"
         );
+    }
+
+    #[test]
+    fn working_descendant_moves_root_and_grandchild_attaches() {
+        // v1 activityRows descendants/busy at 4dcaca7:
+        // a grandchild attaches to the root through its
+        // parent child, a working descendant puts an
+        // idle/settled root in Working and a failed root
+        // in blocked Active, snoozed/pinned still win,
+        // and a busy root offers no Settle.
+        let mut s = State::default();
+        let root = &mut s.projects[0].threads[0];
+        root.id = "root-1".to_owned();
+        root.status = Status::Idle;
+        root.pinned = false;
+        root.snoozed = false;
+        root.settled = false;
+        let child = &mut s.projects[0].threads[1];
+        child.id = "child-1".to_owned();
+        child.parent_thread_id = Some("root-1".to_owned());
+        child.machine_id = Some("vps".to_owned());
+        child.status = Status::Idle;
+        let grandchild = &mut s.projects[0].threads[2];
+        grandchild.id = "grand-1".to_owned();
+        grandchild.parent_thread_id = Some("child-1".to_owned());
+        grandchild.machine_id = Some("vps".to_owned());
+        grandchild.status = Status::Running;
+        let children: Vec<(usize, &crate::Thread)> = s.projects[0]
+            .threads
+            .iter()
+            .enumerate()
+            .filter(|(_, th)| is_nested_child(th))
+            .collect();
+        assert_eq!(
+            child_root_id(&s.projects[0].threads[2], &children).as_deref(),
+            Some("root-1")
+        );
+        assert!(child_working(&s.projects[0].threads[2]));
+        assert!(!child_working(&s.projects[0].threads[1]));
+        let root = &s.projects[0].threads[0];
+        assert_eq!(
+            activity_section(root, false, true),
+            ActivitySection::Working
+        );
+        assert_eq!(
+            hover_second_busy(root, RowForm::Activity, true),
+            HoverSecond::None
+        );
+        assert_eq!(
+            hover_second_busy(root, RowForm::Projects, true),
+            HoverSecond::Settle
+        );
+        let root = &mut s.projects[0].threads[0];
+        root.status = Status::Failed;
+        assert_eq!(
+            activity_section(&s.projects[0].threads[0], false, true),
+            ActivitySection::Active
+        );
+        s.projects[0].threads[0].settled = true;
+        s.projects[0].threads[0].status = Status::Idle;
+        assert_eq!(
+            activity_section(&s.projects[0].threads[0], false, true),
+            ActivitySection::Working
+        );
+        s.projects[0].threads[0].snoozed = true;
+        assert_eq!(
+            activity_section(&s.projects[0].threads[0], false, true),
+            ActivitySection::Snoozed
+        );
+        // A parent cycle attaches nowhere, never promoted.
+        s.projects[0].threads[1].parent_thread_id = Some("grand-1".to_owned());
+        let children: Vec<(usize, &crate::Thread)> = s.projects[0]
+            .threads
+            .iter()
+            .enumerate()
+            .filter(|(_, th)| is_nested_child(th))
+            .collect();
+        assert_eq!(child_root_id(&s.projects[0].threads[2], &children), None);
     }
 
     #[test]
@@ -3393,24 +3549,24 @@ mod tests {
         th.pinned = false;
         th.snoozed = true;
         assert_eq!(
-            activity_section(&s.projects[0].threads[0], false),
+            activity_section(&s.projects[0].threads[0], false, false),
             ActivitySection::Snoozed
         );
         assert_eq!(
-            activity_section(&s.projects[0].threads[0], true),
+            activity_section(&s.projects[0].threads[0], true, false),
             ActivitySection::Active
         );
         // Blocked still wins over the mention wake order:
         // pinned next, then pending-active, then working.
         s.projects[0].threads[0].pinned = true;
         assert_eq!(
-            activity_section(&s.projects[0].threads[0], true),
+            activity_section(&s.projects[0].threads[0], true, false),
             ActivitySection::Pinned
         );
         s.projects[0].threads[0].pinned = false;
         s.projects[0].threads[0].status = Status::Pending;
         assert_eq!(
-            activity_section(&s.projects[0].threads[0], false),
+            activity_section(&s.projects[0].threads[0], false, false),
             ActivitySection::Active
         );
         s.projects[0].threads[0].status = Status::Idle;
