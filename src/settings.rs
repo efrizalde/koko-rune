@@ -1515,6 +1515,184 @@ fn search_entries(query: &str) -> Vec<&'static SearchEntry> {
     hits.into_iter().map(|(_, _, entry)| entry).collect()
 }
 
+/// One ranked settings search row (v1
+/// `SettingsSearchResult`): a tab, a section, or a
+/// control inside its section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchKind {
+    Tab,
+    Section,
+    Control,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SearchResult {
+    kind: SearchKind,
+    tab: usize,
+    title: &'static str,
+    /// Holding section's title (controls only).
+    section_title: Option<&'static str>,
+    /// Landing entry id (sections/controls only).
+    entry_id: Option<&'static str>,
+}
+
+/// How many results the sidebar lists (v1
+/// `SETTINGS_RESULT_LIMIT`); the first row is the
+/// Enter target and paints highlighted.
+const SETTINGS_RESULT_LIMIT: usize = 16;
+
+/// Ranked settings search rows for `query` (v1
+/// `searchSettings` at 4dcaca7): exact tab (0), exact
+/// heading (1), heading prefix (2), heading match (3),
+/// keyword/alias match (4), tab description (5). A
+/// heading match puts its tab first, a keyword match
+/// puts the section/control first; controls sort ahead
+/// of sections at the same score. Matching is the v1
+/// phrase-or-all-words rule (`matchSearchText`):
+/// surrounding quotes are syntax, terms are deduped
+/// and capped at eight, a lone `snake_case` term also
+/// matches its spaced parts. Accent folding is not
+/// ported (index copy is ASCII; a typed accent simply
+/// misses, as it did before).
+fn search_results(query: &str) -> Vec<SearchResult> {
+    let raw = query.trim();
+    let unquoted = if raw.len() > 2
+        && raw.starts_with('"')
+        && raw.ends_with('"')
+        && !raw[1..raw.len() - 1].trim().is_empty()
+    {
+        raw[1..raw.len() - 1].trim()
+    } else {
+        raw
+    };
+    let phrase = unquoted
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if phrase.is_empty() {
+        return Vec::new();
+    }
+    let mut terms: Vec<&str> = Vec::new();
+    for word in phrase.split_whitespace() {
+        let term = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+        if !term.is_empty() && !terms.contains(&term) {
+            terms.push(term);
+        }
+        if terms.len() == 8 {
+            break;
+        }
+    }
+    let parts: Vec<&str> = if terms.len() == 1 && terms[0].contains('_') {
+        let mut parts: Vec<&str> = Vec::new();
+        for part in terms[0].split('_').filter(|part| !part.is_empty()) {
+            if !parts.contains(&part) {
+                parts.push(part);
+            }
+        }
+        if parts.len() > 1 {
+            parts.truncate(8);
+            parts
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let matches = |text: &str| {
+        let text = text.to_lowercase();
+        if text.contains(&phrase) {
+            return true;
+        }
+        let words: &[&str] = if terms.len() > 1 { &terms } else { &parts };
+        !words.is_empty() && words.iter().all(|word| text.contains(word))
+    };
+    let tier = |heading: &str, keywords: &str, description: &str| -> Option<u8> {
+        let folded = heading.to_lowercase();
+        if folded == phrase {
+            Some(1)
+        } else if folded.starts_with(&phrase) {
+            Some(2)
+        } else if matches(heading) {
+            Some(3)
+        } else if matches(keywords) {
+            Some(4)
+        } else if !description.is_empty() && matches(description) {
+            Some(5)
+        } else {
+            None
+        }
+    };
+    let controls = SEARCH_ENTRIES
+        .iter()
+        .filter(|entry| entry.id != entry.section)
+        .count();
+    let mut scored: Vec<(u8, u8, i64, SearchResult)> = Vec::new();
+    for (order, entry) in SEARCH_ENTRIES.iter().enumerate() {
+        let Some(score) = tier(entry.title, entry.keywords, "") else {
+            continue;
+        };
+        let order = i64::try_from(order).unwrap_or(i64::MAX);
+        if entry.id == entry.section {
+            scored.push((
+                score,
+                u8::from(score <= 3),
+                order,
+                SearchResult {
+                    kind: SearchKind::Section,
+                    tab: entry.tab,
+                    title: entry.title,
+                    section_title: None,
+                    entry_id: Some(entry.id),
+                },
+            ));
+        } else {
+            let section_title = SEARCH_ENTRIES
+                .iter()
+                .find(|held| held.id == entry.section)
+                .map(|held| held.title);
+            scored.push((
+                score,
+                0,
+                order - i64::try_from(controls).unwrap_or(0),
+                SearchResult {
+                    kind: SearchKind::Control,
+                    tab: entry.tab,
+                    title: entry.title,
+                    section_title,
+                    entry_id: Some(entry.id),
+                },
+            ));
+        }
+    }
+    for (order, tab) in TABS.iter().enumerate() {
+        let Some(mut score) = tier(tab.label, tab.keywords, tab.desc) else {
+            continue;
+        };
+        if tab.label.to_lowercase() == phrase {
+            score = 0;
+        }
+        scored.push((
+            score,
+            u8::from(score > 3),
+            i64::try_from(order).unwrap_or(i64::MAX),
+            SearchResult {
+                kind: SearchKind::Tab,
+                tab: order,
+                title: tab.label,
+                section_title: None,
+                entry_id: None,
+            },
+        ));
+    }
+    scored.sort_by_key(|(score, group, order, _)| (*score, *group, *order));
+    scored
+        .into_iter()
+        .take(SETTINGS_RESULT_LIMIT)
+        .map(|(_, _, _, result)| result)
+        .collect()
+}
+
 /// Index of the Machines tab in `TABS` (v1 order); the
 /// machines surface is this settings pane, not a page.
 pub const MACHINES_TAB: usize = 14;
@@ -8727,8 +8905,8 @@ impl Settings {
 
     /// Tab indices matching the search query (label +
     /// keywords + description, plus the v1 section/
-    /// control search entries; the ranked result list
-    /// itself (v1 searchSettings rows) is still owed).
+    /// control search entries). Browsing only: a live
+    /// query paints the ranked `search_results` rows.
     pub fn visible_tabs(&self) -> Vec<usize> {
         let q = self.query.text.trim().to_lowercase();
         let hits = search_entries(&q);
@@ -10518,6 +10696,103 @@ fn tab_hue(_id: &str, t: Tokens) -> Color {
 }
 
 /// Settings nav column (256, panel fill).
+/// Enter a settings tab (v1 `select`/`selectResult`):
+/// land on the deep-link entry when one is picked,
+/// clear the query, then run the tab's mount reads
+/// (accounts offers, machines, storage, browser,
+/// computer) exactly as a tab press always has.
+fn enter_settings_tab(s: &mut State, i: usize, deep_id: Option<&'static str>) {
+    s.settings.tab = i;
+    s.settings.select_menu = None;
+    s.settings.memory.scope_menu_open = false;
+    if let Some(id) = deep_id {
+        s.settings.open_section(id);
+    }
+    s.settings.query = TextEdit::default();
+    if i == ACCOUNTS_TAB {
+        // Setup offers read each machine's
+        // accounts on entry (live only in
+        // effect: one machine reads nothing).
+        s.features.read_account_offers();
+    }
+    if i == MACHINES_TAB {
+        // v1 machines-tab fetch on entry
+        // (status + outbox list).
+        s.rest
+            .queue_machine(crate::machines_rpc::MachineAction::Refresh);
+        s.rest
+            .queue_machine(crate::machines_rpc::MachineAction::OutboxList);
+    }
+    if i == STORAGE_TAB {
+        // v1 Storage mounts CommandHistory:
+        // fresh confirm state + the kept-count
+        // ask (unscoped; the panel re-asks its
+        // own scope when it opens).
+        s.settings.history_confirming = false;
+        s.settings.history_clearing = false;
+        let asked = s
+            .rest
+            .term
+            .outbox
+            .iter()
+            .any(|out| matches!(out, crate::terminal::Out::History { .. }));
+        if s.client.is_some() && !asked {
+            s.rest.term.outbox.push(crate::terminal::Out::History {
+                thread_id: None,
+                query: None,
+                failures_only: false,
+            });
+        }
+        // v1 Storage mounts useStorageStats:
+        // fresh sizes on every entry (the
+        // reclaim row follows the answer).
+        let stats_asked = s
+            .settings
+            .outbox
+            .iter()
+            .any(|out| matches!(out, Out::Call(Call::StorageStats)));
+        if s.client.is_some() && !stats_asked {
+            s.settings.queue_call(Call::StorageStats);
+        }
+        // v1 StorageWorktrees mounts beside
+        // the sizes when the daemon lists
+        // the feature: fresh list on entry.
+        let wt_asked = s
+            .settings
+            .outbox
+            .iter()
+            .any(|out| matches!(out, Out::Call(Call::StorageWorktrees)));
+        if s.client.is_some() && s.settings.worktrees_supported && !wt_asked {
+            s.settings.queue_call(Call::StorageWorktrees);
+        }
+    }
+    if i == BROWSER_TAB {
+        // v1 Browser.tsx mounts: refresh
+        // settings + browser.status.
+        let asked = s
+            .settings
+            .outbox
+            .iter()
+            .any(|out| matches!(out, Out::Call(Call::BrowserStatus)));
+        if s.client.is_some() && !asked {
+            s.settings.queue_call(Call::BrowserStatus);
+        }
+    }
+    if i == COMPUTER_TAB {
+        // v1 Computer.tsx polls computer.status
+        // on mount; fresh read on every entry
+        // (no idle poll once ready here).
+        let asked = s
+            .settings
+            .outbox
+            .iter()
+            .any(|out| matches!(out, Out::Call(Call::ComputerStatus)));
+        if s.client.is_some() && !asked {
+            s.settings.queue_call(Call::ComputerStatus);
+        }
+    }
+}
+
 fn nav(s: &State, t: Tokens) -> El {
     let st = &s.settings;
     // 257 wide (62b5248 ref): no divider column, the
@@ -10576,19 +10851,90 @@ fn nav(s: &State, t: Tokens) -> El {
                         .shrink(),
                 ),
         );
-    let visible = st.visible_tabs();
+    let searching = !st.query.text.trim().is_empty();
+    // Ranked result rows while searching (v1
+    // `searchSettings`, limit 16, first row highlighted
+    // as the Enter target); browsing keeps the grouped
+    // tab list and its selected pill.
+    let results = if searching {
+        search_results(&st.query.text)
+    } else {
+        Vec::new()
+    };
+    let visible = if searching {
+        Vec::new()
+    } else {
+        st.visible_tabs()
+    };
     // Screen-reader line for the search (v1
-    // `settingsSpoken.ts`): a query speaks its count or
-    // the empty line word for word; browsing is silent.
+    // `settingsSpoken.ts`): a query speaks its result
+    // count or the empty line word for word (the query
+    // as typed, v1 `emptyText`); browsing is silent.
     let spoken = crate::spoken::settings_spoken(crate::spoken::SettingsSearch {
         query: &st.query.text,
-        results: visible.len(),
-        empty_text: &format!(
-            "No settings match \u{201c}{}\u{201d}.",
-            st.query.text.trim()
-        ),
+        results: results.len(),
+        empty_text: &format!("No settings match \u{201c}{}\u{201d}.", st.query.text),
     });
     let mut list = col().key("settings-tabs").shrink().min_h(0.0);
+    for (index, result) in results.iter().enumerate() {
+        let tab = &TABS[result.tab];
+        let secondary = match result.kind {
+            SearchKind::Tab => None,
+            SearchKind::Section => Some(tab.label.to_owned()),
+            SearchKind::Control => Some(match result.section_title {
+                Some(section) => format!("{section} \u{b7} {}", tab.label),
+                None => tab.label.to_owned(),
+            }),
+        };
+        let aria = match (&result.section_title, result.kind) {
+            (Some(section), SearchKind::Control) => {
+                format!("{}, {section}, {}", result.title, tab.label)
+            }
+            (_, SearchKind::Section) => format!("{}, {}", result.title, tab.label),
+            _ => result.title.to_owned(),
+        };
+        let key = match result.entry_id {
+            Some(id) => format!("settings-result-{id}"),
+            None => format!("settings-tab-{}", tab.id),
+        };
+        let (tab_index, entry_id) = (result.tab, result.entry_id);
+        let mut result_row = row()
+            .key(key)
+            .role("button")
+            .label(aria)
+            .h(28.0)
+            .mb(2.0)
+            .items_center()
+            .gap(8.0)
+            .px(8.0)
+            .radius(6.0)
+            .fill(if index == 0 {
+                t.wash(0.037)
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(t.wash(0.037))
+            .on_press(move |s: &mut State| enter_settings_tab(s, tab_index, entry_id))
+            .child(
+                el().size(16.0, 16.0)
+                    .center()
+                    .child(icon(tab.glyph, 16.0).color(tab_hue(tab.id, t))),
+            )
+            .child(
+                label(result.title, 14.0, 400.0, t.text)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink(),
+            );
+        if let Some(secondary) = secondary {
+            result_row = result_row.child(
+                label(&secondary, 12.0, 400.0, t.dim(0.57))
+                    .truncate()
+                    .shrink(),
+            );
+        }
+        list = list.child(result_row);
+    }
     let mut last_group = "";
     for i in visible {
         let tab = &TABS[i];
@@ -10633,97 +10979,7 @@ fn nav(s: &State, t: Tokens) -> El {
                     Color::TRANSPARENT
                 })
                 .hover(t.wash(0.037))
-                .on_press(move |s: &mut State| {
-                    s.settings.tab = i;
-                    s.settings.select_menu = None;
-                    s.settings.memory.scope_menu_open = false;
-                    if let Some(id) = deep_id {
-                        s.settings.open_section(id);
-                    }
-                    s.settings.query = TextEdit::default();
-                    if i == ACCOUNTS_TAB {
-                        // Setup offers read each machine's
-                        // accounts on entry (live only in
-                        // effect: one machine reads nothing).
-                        s.features.read_account_offers();
-                    }
-                    if i == MACHINES_TAB {
-                        // v1 machines-tab fetch on entry
-                        // (status + outbox list).
-                        s.rest
-                            .queue_machine(crate::machines_rpc::MachineAction::Refresh);
-                        s.rest
-                            .queue_machine(crate::machines_rpc::MachineAction::OutboxList);
-                    }
-                    if i == STORAGE_TAB {
-                        // v1 Storage mounts CommandHistory:
-                        // fresh confirm state + the kept-count
-                        // ask (unscoped; the panel re-asks its
-                        // own scope when it opens).
-                        s.settings.history_confirming = false;
-                        s.settings.history_clearing = false;
-                        let asked = s
-                            .rest
-                            .term
-                            .outbox
-                            .iter()
-                            .any(|out| matches!(out, crate::terminal::Out::History { .. }));
-                        if s.client.is_some() && !asked {
-                            s.rest.term.outbox.push(crate::terminal::Out::History {
-                                thread_id: None,
-                                query: None,
-                                failures_only: false,
-                            });
-                        }
-                        // v1 Storage mounts useStorageStats:
-                        // fresh sizes on every entry (the
-                        // reclaim row follows the answer).
-                        let stats_asked = s
-                            .settings
-                            .outbox
-                            .iter()
-                            .any(|out| matches!(out, Out::Call(Call::StorageStats)));
-                        if s.client.is_some() && !stats_asked {
-                            s.settings.queue_call(Call::StorageStats);
-                        }
-                        // v1 StorageWorktrees mounts beside
-                        // the sizes when the daemon lists
-                        // the feature: fresh list on entry.
-                        let wt_asked = s
-                            .settings
-                            .outbox
-                            .iter()
-                            .any(|out| matches!(out, Out::Call(Call::StorageWorktrees)));
-                        if s.client.is_some() && s.settings.worktrees_supported && !wt_asked {
-                            s.settings.queue_call(Call::StorageWorktrees);
-                        }
-                    }
-                    if i == BROWSER_TAB {
-                        // v1 Browser.tsx mounts: refresh
-                        // settings + browser.status.
-                        let asked = s
-                            .settings
-                            .outbox
-                            .iter()
-                            .any(|out| matches!(out, Out::Call(Call::BrowserStatus)));
-                        if s.client.is_some() && !asked {
-                            s.settings.queue_call(Call::BrowserStatus);
-                        }
-                    }
-                    if i == COMPUTER_TAB {
-                        // v1 Computer.tsx polls computer.status
-                        // on mount; fresh read on every entry
-                        // (no idle poll once ready here).
-                        let asked = s
-                            .settings
-                            .outbox
-                            .iter()
-                            .any(|out| matches!(out, Out::Call(Call::ComputerStatus)));
-                        if s.client.is_some() && !asked {
-                            s.settings.queue_call(Call::ComputerStatus);
-                        }
-                    }
-                })
+                .on_press(move |s: &mut State| enter_settings_tab(s, i, deep_id))
                 .child(
                     el().size(16.0, 16.0)
                         .center()
@@ -10732,17 +10988,30 @@ fn nav(s: &State, t: Tokens) -> El {
                 .child(label(tab.label, 14.0, 400.0, t.text).truncate()),
         );
     }
-    if st.visible_tabs().is_empty() {
+    if searching && results.is_empty() {
+        // v1 empty state: the line, then a ghost
+        // Clear search button under it.
         list = list.child(
-            label(
-                &format!("No settings match “{}”.", st.query.text.trim()),
-                14.0,
-                400.0,
-                t.dim(0.62),
-            )
-            .pl(8.0)
-            .pt(8.0)
-            .wrap(),
+            col()
+                .gap(4.0)
+                .p(8.0)
+                .child(
+                    label(
+                        &format!("No settings match “{}”.", st.query.text),
+                        14.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .wrap(),
+                )
+                .child(ghost_button(
+                    "settings-clear-search",
+                    "Clear search",
+                    t,
+                    |s: &mut State| {
+                        s.settings.query = TextEdit::default();
+                    },
+                )),
         );
     }
     col_
@@ -30296,6 +30565,43 @@ mod tests {
         assert_eq!(st.agent_page, 3);
         assert!(st.open_section("installed-agents"));
         assert_eq!(st.agent_page, 0);
+    }
+
+    #[test]
+    fn ranked_search_results_match_v1_tiers() {
+        // Exact tab name wins over every section/control
+        // (v1 score 0), so typing it opens the tab.
+        let hits = search_results("machines");
+        assert_eq!(hits[0].kind, SearchKind::Tab);
+        assert_eq!(hits[0].title, "Machines");
+        // Exact control heading lands on the control row,
+        // carrying its section for the secondary label.
+        let hits = search_results("quiet hours");
+        assert_eq!(hits[0].kind, SearchKind::Control);
+        assert_eq!(hits[0].entry_id, Some("pull-quiet-hours"));
+        assert_eq!(hits[0].section_title, Some("Pull requests"));
+        // Keyword-only match puts the section first.
+        let hits = search_results("vacuum");
+        assert_eq!(hits[0].kind, SearchKind::Section);
+        assert_eq!(hits[0].entry_id, Some("storage"));
+        // Heading prefix: the tab precedes same-score
+        // sections (v1 group rule).
+        let hits = search_results("agent");
+        assert_eq!(hits[0].kind, SearchKind::Tab);
+        assert_eq!(hits[0].title, "Agent providers");
+        // All-words matching, quotes as syntax, the
+        // 16-row cap, and no query, no rows.
+        assert_eq!(
+            search_results("hours quiet")[0].entry_id,
+            Some("pull-quiet-hours")
+        );
+        assert_eq!(
+            search_results("\"quiet hours\"")[0].entry_id,
+            Some("pull-quiet-hours")
+        );
+        assert_eq!(search_results("a").len(), SETTINGS_RESULT_LIMIT);
+        assert!(search_results("  ").is_empty());
+        assert!(search_results("zzzqqq").is_empty());
     }
 
     #[test]
