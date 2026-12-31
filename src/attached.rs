@@ -9,7 +9,10 @@
 /// size is unknown and unchecked), NUL bytes mean it
 /// is not text, and the bytes must be valid UTF-8
 /// with a leading BOM kept as U+FEFF.
-#[allow(dead_code)] // wired by the text-preview edit surface
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "ported guard; text-preview edit surface wires it")
+)]
 pub fn editable_attachment_text(bytes: &[u8], expected_size: u64) -> Result<String, String> {
     if expected_size != 0 && bytes.len() as u64 != expected_size {
         return Err("The full file could not be loaded. Try again.".to_owned());
@@ -32,7 +35,10 @@ pub fn editable_attachment_text(bytes: &[u8], expected_size: u64) -> Result<Stri
 /// a data-URI text attachment whose label does not
 /// start with `pasted` is a file, not a paste.
 #[must_use]
-#[allow(dead_code)] // wired by the @ list surface
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "ported title rule; @ list surface wires it")
+)]
 pub fn attachment_view_title(label: &str, name: &str, media_type: &str, path: &str) -> String {
     let pasted = path.starts_with("data:");
     let kind = if media_type.starts_with("image/") {
