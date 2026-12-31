@@ -11418,6 +11418,18 @@ fn enter_settings_tab(s: &mut State, i: usize, deep_id: Option<&'static str>) {
     }
 }
 
+/// Search-field submit (v1 `SearchField` `onSubmit`):
+/// Enter picks the first ranked row, the highlighted
+/// one; no rows (blank or no match) is a no-op, as
+/// v1's `if (results[0])` guard. The pick itself is
+/// the pointer path (`enter_settings_tab`), so the
+/// query clears and mount reads run identically.
+fn submit_settings_search(s: &mut State) {
+    if let Some(first) = search_results(&s.settings.query.text).first().copied() {
+        enter_settings_tab(s, first.tab, first.entry_id);
+    }
+}
+
 fn nav(s: &State, t: Tokens) -> El {
     let st = &s.settings;
     // 257 wide (62b5248 ref): no divider column, the
@@ -11472,6 +11484,9 @@ fn nav(s: &State, t: Tokens) -> El {
                         .color(t.text)
                         .placeholder("Search settings…".to_owned(), t.dim(0.5))
                         .on_edit(|s: &mut State| &mut s.settings.query)
+                        .on_submit(|s: &mut State, _tx: &mut rune::Tx| {
+                            submit_settings_search(s);
+                        })
                         .grow(1.0)
                         .shrink(),
                 ),
@@ -31308,6 +31323,30 @@ mod tests {
         assert_eq!(search_results("a").len(), SETTINGS_RESULT_LIMIT);
         assert!(search_results("  ").is_empty());
         assert!(search_results("zzzqqq").is_empty());
+    }
+
+    #[test]
+    fn search_submit_picks_first_result() {
+        // Enter lands on the highlighted first row and
+        // clears the query (v1 onSubmit + selectResult).
+        let mut s = State::default();
+        s.settings.query = TextEdit::new("machines");
+        submit_settings_search(&mut s);
+        assert_eq!(s.settings.tab, MACHINES_TAB);
+        assert!(s.settings.query.text.is_empty());
+        // No match and blank queries pick nothing and
+        // leave the typed query alone (v1 results[0]
+        // guard).
+        let mut s = State::default();
+        let tab = s.settings.tab;
+        s.settings.query = TextEdit::new("zzzqqq");
+        submit_settings_search(&mut s);
+        assert_eq!(s.settings.tab, tab);
+        assert_eq!(s.settings.query.text, "zzzqqq");
+        s.settings.query = TextEdit::new("  ");
+        submit_settings_search(&mut s);
+        assert_eq!(s.settings.tab, tab);
+        assert_eq!(s.settings.query.text, "  ");
     }
 
     #[test]
