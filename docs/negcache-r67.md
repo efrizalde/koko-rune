@@ -51,19 +51,17 @@ chat-history find already landed (`2a7742d`); not redone.
   Retry is explicit, typed search is explicit (always
   asks), context switch / reconnect / turn-settle re-reads
   are not. `Refresh::Explicit` names the distinction.
-- Find keys (`src/rest.rs`): output-dialog Find ownership
-  (v1 `registerOutputFind`): while registered, ⌘F routes to
-  the output dialog (`output_find_requested`) and thread
-  find stays closed; unregistering hands the chord back.
-  Test mirrors v1 `find.test.ts`.
+- Find keys: verified, not re-ported. The output-viewer
+  lane landed on main during this lane (`aa0c4ad`) with the
+  same v1 semantics (`registerOutputFind`): while the
+  viewer is open, Find claims its find bar and thread find
+  stays closed; closing hands the chord back
+  (`src/rest.rs` `find-in-thread`, `Viewer::claim_find`).
+  A registry seam drafted here was deleted on merge rather
+  than kept as a second source.
 
 ## Remaining / owed elsewhere
 
-- No output viewer in Rune yet (v1 `OutputView.tsx` is new
-  in this delta, transcript lane): it must call
-  `register_output_find`/`unregister_output_find` and
-  consume `output_find_requested`. Until then the seam is
-  test-only (`expect(dead_code)` with that reason).
 - No timed Explorer disk poll in Rune (v1 `DISK_POLL_MS`
   re-list + slower search tick): the search-skip wiring is
   in place for it, but nothing issues a non-explicit search
