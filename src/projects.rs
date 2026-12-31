@@ -400,8 +400,19 @@ pub struct Ui {
     /// Waved-off attention claims by thread id: the
     /// `last_seq` at dismissal (v1 `attentionDismissals`);
     /// newer events bring a blocked/failed claim back.
-    /// Session-only, like the unread signal beside it.
+    /// Session-only for now.
     pub dismissals: std::collections::HashMap<String, i64>,
+    /// Finished-unseen marks by thread id (v1 nav
+    /// `automaticUnread`, persisted as prefs `unread`):
+    /// the relaunch record rows seed from in
+    /// `apply_lists`; poll syncs present local rows
+    /// back into it, so every set/clear site records
+    /// without its own save, and a thread missing
+    /// from a list keeps its mark. The manual mark
+    /// rides this record too until the daemon's
+    /// `threads.unread.set` lands (v1's fallback for
+    /// a daemon without the method).
+    pub automatic_unread: std::collections::BTreeSet<String>,
     /// Unsettled `@you` reminders (v1 `mentionReminders`),
     /// oldest first; the bell menu reads them newest
     /// first. Session-only for now.
@@ -697,6 +708,9 @@ pub fn prefs_json(ui: &Ui) -> serde_json::Value {
         ),
         "older-open": true_map(ui.older_open.iter().map(String::as_str)),
         "snoozed-open": true_map(ui.snoozed_open.iter().map(String::as_str)),
+        // v1 prefs `unread`: this device's
+        // finished-unseen marks (`automaticUnread`).
+        "unread": true_map(ui.automatic_unread.iter().map(String::as_str)),
     })
 }
 
@@ -820,6 +834,9 @@ pub fn prefs_parse(ui: &mut Ui, value: &serde_json::Value) {
     if let Some(open) = true_keys(value, "snoozed-open") {
         ui.snoozed_open = open;
     }
+    if let Some(unread) = true_keys(value, "unread") {
+        ui.automatic_unread = unread;
+    }
 }
 
 impl Ui {
@@ -840,6 +857,19 @@ impl Ui {
             } else {
                 set.remove(id);
             }
+        }
+    }
+
+    /// Record one present row's unread flag into
+    /// the persisted set (see `automatic_unread`).
+    pub fn record_unread(&mut self, id: &str, unread: bool) {
+        if id.is_empty() {
+            return;
+        }
+        if unread {
+            self.automatic_unread.insert(id.to_owned());
+        } else {
+            self.automatic_unread.remove(id);
         }
     }
 
@@ -3924,6 +3954,39 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["p3"]
         );
+    }
+
+    #[test]
+    fn unread_prefs_survive_relaunch() {
+        // v1 prefs `unread` (`automaticUnread`): a
+        // finished-unseen mark survives a relaunch; a
+        // present row read clears it, an absent
+        // thread keeps it, junk drops.
+        let mut ui = Ui::default();
+        ui.record_unread("t1", true);
+        ui.record_unread("gone", true);
+        ui.record_unread("", true);
+        ui.record_unread("t1", false);
+        ui.record_unread("t2", true);
+        let doc = prefs_json(&ui);
+        assert_eq!(doc["unread"]["t2"], true);
+        assert_eq!(doc["unread"]["gone"], true);
+        assert!(doc["unread"].get("t1").is_none());
+        let mut back = Ui::default();
+        prefs_parse(&mut back, &doc);
+        assert_eq!(
+            back.automatic_unread
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["gone", "t2"]
+        );
+        let mut bad = Ui::default();
+        prefs_parse(
+            &mut bad,
+            &serde_json::json!({ "unread": { "t1": false, "": true, "t2": "yes" } }),
+        );
+        assert!(bad.automatic_unread.is_empty());
     }
 
     #[test]
