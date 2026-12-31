@@ -15278,29 +15278,110 @@ fn link_detail_pane(
             ));
         }
         if let Some(fetched) = fetched {
-            if !fetched.body.trim().is_empty() {
-                body = body.child(pr_markdown("dock-link-detail-body", fetched.body.trim(), t));
-            }
+            // v1 Summary: an empty description still paints
+            // its placeholder, reports under it either way.
+            let description = fetched.body.trim();
+            body = body.child(pr_markdown(
+                "dock-link-detail-body",
+                if description.is_empty() {
+                    "No description provided."
+                } else {
+                    description
+                },
+                t,
+            ));
             // Published reports under the description
             // (v1 Summary + Reports); no reports, no section.
             if let Some(section) = pr_reports_section(dock, t) {
                 body = body.child(section);
             }
-            if !fetched.reviewers.is_empty() {
-                let reviewers: Vec<String> = fetched
-                    .reviewers
+            // Inspector rows in v1 Sidebar `Details` order:
+            // reviewers, assignees, labels, queue,
+            // auto-merge, head, comments.
+            let reviewers = if fetched.reviewer_rows.is_empty() {
+                "None yet".to_owned()
+            } else {
+                fetched
+                    .reviewer_rows
+                    .iter()
+                    .map(|row| format!("@{} \u{b7} {}", row.login, row.word()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            body = body
+                .child(label(&format!("Reviewers: {reviewers}"), 12.0, 400.0, t.dim(0.62)).wrap());
+            if !fetched.assignees.is_empty() {
+                let assignees: Vec<String> = fetched
+                    .assignees
                     .iter()
                     .map(|login| format!("@{login}"))
                     .collect();
                 body = body.child(
                     label(
-                        &format!("Reviewers: {}", reviewers.join(", ")),
+                        &format!("Assignees: {}", assignees.join(", ")),
                         12.0,
                         400.0,
                         t.dim(0.62),
                     )
                     .wrap(),
                 );
+            }
+            if detail.labels.is_empty() && !fetched.labels.is_empty() {
+                body = body.child(
+                    label(
+                        &format!("Labels: {}", fetched.labels.join(" \u{b7} ")),
+                        12.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .wrap(),
+                );
+            }
+            if let Some(queue) = &fetched.merge_queue {
+                let mut text = format!("Queue: #{}", queue.position);
+                if let Some(by) = &queue.enqueued_by {
+                    text.push_str(&format!(" \u{b7} {by}"));
+                }
+                body = body.child(label(&text, 12.0, 400.0, t.dim(0.62)).wrap());
+            } else if fetched.merge_queue_required && !fetched.base.is_empty() {
+                body = body.child(label(
+                    &format!("Queue: Required for {}", fetched.base),
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                ));
+            }
+            let auto = match &fetched.auto_merge {
+                Some(auto) => {
+                    let mut text = format!("On \u{b7} {}", auto.method_word());
+                    if let Some(by) = &auto.enabled_by {
+                        text.push_str(&format!(" \u{b7} {by}"));
+                    }
+                    text
+                }
+                None => "Off".to_owned(),
+            };
+            body = body.child(label(
+                &format!("Auto-merge: {auto}"),
+                12.0,
+                400.0,
+                t.dim(0.62),
+            ));
+            if !fetched.head_sha.is_empty() {
+                let short: String = fetched.head_sha.chars().take(7).collect();
+                body = body.child(label(&format!("Head {short}"), 12.0, 400.0, t.dim(0.62)));
+            }
+            if let Some(comments) = fetched.comment_count {
+                body = body.child(label(
+                    &match comments {
+                        0 => "Comments: None yet".to_owned(),
+                        1 => "Comments: 1 comment".to_owned(),
+                        n => format!("Comments: {n} comments"),
+                    },
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                ));
             }
             if let Some(files) = fetched.changed_files {
                 body = body.child(label(
@@ -15313,22 +15394,6 @@ fn link_detail_pane(
                     400.0,
                     t.dim(0.62),
                 ));
-            }
-            if let Some(comments) = fetched.comment_count {
-                body = body.child(label(
-                    &if comments == 1 {
-                        "1 comment".to_owned()
-                    } else {
-                        format!("{comments} comments")
-                    },
-                    12.0,
-                    400.0,
-                    t.dim(0.62),
-                ));
-            }
-            if !fetched.head_sha.is_empty() {
-                let short: String = fetched.head_sha.chars().take(7).collect();
-                body = body.child(label(&format!("Head {short}"), 12.0, 400.0, t.dim(0.62)));
             }
             if !fetched.checks.is_empty() {
                 let failing = fetched.failing_checks();

@@ -956,6 +956,60 @@ pub struct CheckRow {
     pub conclusion: String,
 }
 
+/// One reviewer row (v1 `ReviewerRow` in
+/// `pulls/detail/model.ts`): login plus normalized
+/// state (`changes_requested|requested|approved|
+/// commented|dismissed`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewerRow {
+    /// Reviewer login.
+    pub login: String,
+    /// Normalized state key.
+    pub state: String,
+}
+
+impl ReviewerRow {
+    /// v1 `REVIEWER_WORDS` for the state.
+    pub fn word(&self) -> &'static str {
+        match self.state.as_str() {
+            "changes_requested" => "Changes requested",
+            "approved" => "Approved",
+            "commented" => "Commented",
+            "dismissed" => "Dismissed",
+            _ => "Requested",
+        }
+    }
+}
+
+/// Armed auto-merge (v1 `PrAutoMerge`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoMerge {
+    /// `squash|merge|rebase` as reported.
+    pub merge_method: String,
+    /// Who armed it, when reported.
+    pub enabled_by: Option<String>,
+}
+
+impl AutoMerge {
+    /// v1 `AUTO_METHOD` words; unknown reads Squash.
+    pub fn method_word(&self) -> &'static str {
+        match self.merge_method.as_str() {
+            "merge" => "Merge commit",
+            "rebase" => "Rebase",
+            _ => "Squash",
+        }
+    }
+}
+
+/// Merge-queue entry (v1 `PrMergeQueue`, detail reads).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeQueue {
+    /// 1-based queue position.
+    pub position: u64,
+    /// Who queued it, when reported.
+    pub enqueued_by: Option<String>,
+}
+
 /// `github.pr.detail` answer, detail-pane subset: the
 /// `pull_request` record plus checks / comment count /
 /// head. Fields the daemon omits stay empty/`None` and
@@ -982,8 +1036,24 @@ pub struct PrDetail {
     pub comment_count: Option<u64>,
     /// Description body (v1 `PrDetailResult.body`).
     pub body: String,
-    /// Requested reviewers (`reviewers[]` logins).
-    pub reviewers: Vec<String>,
+    /// Base branch (v1 `pull_request.base`), for the
+    /// merge-queue-required row.
+    pub base: String,
+    /// Reviewer rows (v1 `reviewerRows`): `reviews[]`
+    /// states merged with `reviewers[]` as requested,
+    /// most pressing first.
+    pub reviewer_rows: Vec<ReviewerRow>,
+    /// Assignee logins (v1 `assignees[]`), when any.
+    pub assignees: Vec<String>,
+    /// Label names (v1 `pull_request.labels[]`).
+    pub labels: Vec<String>,
+    /// Armed auto-merge (v1 `pull_request.auto_merge`).
+    pub auto_merge: Option<AutoMerge>,
+    /// Merge-queue entry (v1 `pull_request.merge_queue`).
+    pub merge_queue: Option<MergeQueue>,
+    /// Base merges through a queue (v1
+    /// `merge_queue_required`).
+    pub merge_queue_required: bool,
     /// Files changed, when reported.
     pub changed_files: Option<u64>,
     /// Checks, daemon order.
@@ -3770,6 +3840,61 @@ pub fn parse_issues(result: &Value) -> LinksData {
     }
 }
 
+/// v1 `reviewerRows` (`pulls/detail/model.ts`): one
+/// row per person from `reviews[]`, names only in
+/// `reviewers[]` count as requested, most pressing
+/// state first (changes requested, requested,
+/// approved, commented, dismissed); written order
+/// holds inside a state.
+fn reviewer_rows(result: &Value) -> Vec<ReviewerRow> {
+    fn rank(state: &str) -> usize {
+        match state {
+            "changes_requested" => 0,
+            "requested" => 1,
+            "approved" => 2,
+            "commented" => 3,
+            _ => 4,
+        }
+    }
+    let mut rows: Vec<ReviewerRow> = Vec::new();
+    if let Some(reviews) = result.get("reviews").and_then(Value::as_array) {
+        for review in reviews {
+            let login = str_field(review, "login");
+            if login.is_empty() {
+                continue;
+            }
+            let state = match str_field(review, "state").to_ascii_uppercase().as_str() {
+                "APPROVED" => "approved",
+                "CHANGES_REQUESTED" => "changes_requested",
+                "DISMISSED" => "dismissed",
+                "REQUESTED" => "requested",
+                _ => "commented",
+            };
+            // One row per person: a later review replaces
+            // in place (v1 Map order).
+            match rows.iter_mut().find(|row| row.login == login) {
+                Some(row) => row.state = state.to_owned(),
+                None => rows.push(ReviewerRow {
+                    login: login.to_owned(),
+                    state: state.to_owned(),
+                }),
+            }
+        }
+    }
+    if let Some(reviewers) = result.get("reviewers").and_then(Value::as_array) {
+        for login in reviewers.iter().filter_map(Value::as_str) {
+            if !login.is_empty() && !rows.iter().any(|row| row.login == login) {
+                rows.push(ReviewerRow {
+                    login: login.to_owned(),
+                    state: "requested".to_owned(),
+                });
+            }
+        }
+    }
+    rows.sort_by_key(|row| rank(&row.state));
+    rows
+}
+
 /// Parses `github.pr.detail`; `None` when the answer
 /// carries no `pull_request` record (not a detail shape).
 pub fn parse_pr_detail(result: &Value) -> Option<PrDetail> {
@@ -3804,17 +3929,45 @@ pub fn parse_pr_detail(result: &Value) -> Option<PrDetail> {
         head_sha: str_field(result, "head_sha").to_owned(),
         comment_count: result.get("comment_count").and_then(Value::as_u64),
         body: str_field(result, "body").to_owned(),
-        reviewers: result
-            .get("reviewers")
+        base: str_field(pr, "base").to_owned(),
+        reviewer_rows: reviewer_rows(result),
+        assignees: result
+            .get("assignees")
             .and_then(Value::as_array)
             .map(|rows| {
                 rows.iter()
-                    .filter_map(Value::as_str)
+                    .map(|row| str_field(row, "login").to_owned())
                     .filter(|login| !login.is_empty())
-                    .map(str::to_owned)
                     .collect()
             })
             .unwrap_or_default(),
+        labels: pr
+            .get("labels")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| str_field(row, "name").to_owned())
+                    .filter(|name| !name.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        auto_merge: pr
+            .get("auto_merge")
+            .filter(|auto| auto.is_object())
+            .map(|auto| AutoMerge {
+                merge_method: str_field(auto, "merge_method").to_owned(),
+                enabled_by: opt_str(auto, "enabled_by").filter(|by| !by.is_empty()),
+            }),
+        merge_queue: pr
+            .get("merge_queue")
+            .filter(|queue| queue.is_object())
+            .and_then(|queue| {
+                Some(MergeQueue {
+                    position: queue.get("position").and_then(Value::as_u64)?,
+                    enqueued_by: opt_str(queue, "enqueued_by").filter(|by| !by.is_empty()),
+                })
+            }),
+        merge_queue_required: bool_field(result, "merge_queue_required"),
         changed_files: result.get("changed_files").and_then(Value::as_u64),
         checks,
     })
@@ -4625,12 +4778,21 @@ mod tests {
     fn pr_detail_parse_and_issues_paging() {
         let detail = parse_pr_detail(&json!({
             "pull_request": {"title": "Retry", "url": "https://x/pull/7",
-                "state": "OPEN", "is_draft": true,
+                "state": "OPEN", "is_draft": true, "base": "main",
                 "review_decision": "CHANGES_REQUESTED",
-                "mergeable": "CONFLICTING"},
+                "mergeable": "CONFLICTING",
+                "labels": [{"name": "bug", "color": "ff0000"}, {"name": ""}],
+                "auto_merge": {"merge_method": "merge", "enabled_by": "bo"},
+                "merge_queue": {"position": 2, "state": "QUEUED",
+                    "enqueued_by": "cy"}},
             "merge_state_status": "DIRTY", "head_sha": "abc1234def",
             "comment_count": 3, "body": "Why.\n\nHow.",
             "reviewers": ["bo", "", "cy"], "changed_files": 4,
+            "reviews": [{"login": "cy", "state": "APPROVED"},
+                {"login": "di", "state": "CHANGES_REQUESTED"},
+                {"login": "cy", "state": "COMMENTED"}],
+            "assignees": [{"login": "ed"}, {"login": ""}],
+            "merge_queue_required": true,
             "checks": [
                 {"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE"},
                 {"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
@@ -4641,7 +4803,33 @@ mod tests {
         assert!(detail.draft && detail.merge_state == "DIRTY");
         assert_eq!(detail.comment_count, Some(3));
         assert_eq!(detail.body, "Why.\n\nHow.");
-        assert_eq!(detail.reviewers, ["bo", "cy"]);
+        // v1 reviewerRows: most pressing first, a later
+        // review replaces, reviewers-only names requested.
+        let rows: Vec<(&str, &str)> = detail
+            .reviewer_rows
+            .iter()
+            .map(|row| (row.login.as_str(), row.word()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("di", "Changes requested"),
+                ("bo", "Requested"),
+                ("cy", "Commented")
+            ]
+        );
+        assert_eq!(detail.base, "main");
+        assert_eq!(detail.assignees, ["ed"]);
+        assert_eq!(detail.labels, ["bug"]);
+        let auto = detail.auto_merge.expect("auto-merge armed");
+        assert_eq!(auto.method_word(), "Merge commit");
+        assert_eq!(auto.enabled_by.as_deref(), Some("bo"));
+        let queue = detail.merge_queue.expect("queued");
+        assert_eq!(
+            (queue.position, queue.enqueued_by.as_deref()),
+            (2, Some("cy"))
+        );
+        assert!(detail.merge_queue_required);
         assert_eq!(detail.changed_files, Some(4));
         assert_eq!(detail.checks.len(), 3);
         assert_eq!(detail.failing_checks(), 1);

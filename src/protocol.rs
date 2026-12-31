@@ -125,21 +125,38 @@ pub fn pr_guide_get_params(
 pub fn parse_pr_guide(result: &Value) -> PrGuideResult {
     let guide = result.get("guide").and_then(|guide| {
         let steps = guide.get("steps")?.as_array()?;
-        Some(PrReviewGuide {
-            head_sha: s(guide, "head_sha"),
-            summary: s(guide, "summary"),
-            steps: steps
-                .iter()
-                .map(|step| PrGuideStep {
+        let mut steps: Vec<PrGuideStep> = steps
+            .iter()
+            .map(|step| {
+                let mechanical = flag(step, "mechanical");
+                PrGuideStep {
                     title: s(step, "title"),
                     body: s(step, "body"),
                     path: opt_s(step, "path").filter(|path| !path.is_empty()),
                     start_line: step.get("start_line").and_then(Value::as_u64),
                     end_line: step.get("end_line").and_then(Value::as_u64),
-                    look_closely: flag(step, "look_closely"),
-                    mechanical: flag(step, "mechanical"),
-                })
-                .collect(),
+                    // The daemon refuses a mechanical step
+                    // marked look-closely; never paint both.
+                    look_closely: flag(step, "look_closely") && !mechanical,
+                    mechanical,
+                }
+            })
+            .collect();
+        // A guide needs a non-mechanical step (daemon
+        // `review_guide.rs`); empty or mechanical-only
+        // reads as no guide, not a half-painted order.
+        if steps.iter().all(|step| step.mechanical) {
+            return None;
+        }
+        // Reading order first, mechanical last, written
+        // order kept inside each group — the stored
+        // contract, enforced here so an interleaved
+        // answer still paints in guide order.
+        steps.sort_by_key(|step| step.mechanical);
+        Some(PrReviewGuide {
+            head_sha: s(guide, "head_sha"),
+            summary: s(guide, "summary"),
+            steps,
             written_at: s(guide, "written_at"),
         })
     });
@@ -866,6 +883,40 @@ mod tests {
             PrGuideResult::default()
         );
         assert_eq!(parse_pr_guide(&json!({})), PrGuideResult::default());
+        // Interleaved mechanical steps move last in
+        // written order; mechanical never look-closely.
+        let mixed = parse_pr_guide(&json!({ "guide": {
+            "head_sha": "abc", "summary": "s", "written_at": "t",
+            "steps": [
+                {"title": "Rename", "body": "b", "mechanical": true,
+                 "look_closely": true},
+                {"title": "Core", "body": "b"},
+                {"title": "Format", "body": "b", "mechanical": true},
+                {"title": "Edge", "body": "b", "look_closely": true}]},
+            "stale": false }));
+        let titles: Vec<&str> = mixed
+            .guide
+            .as_ref()
+            .expect("guide held")
+            .steps
+            .iter()
+            .map(|step| step.title.as_str())
+            .collect();
+        assert_eq!(titles, ["Core", "Edge", "Rename", "Format"]);
+        assert!(!mixed.guide.expect("guide").steps[2].look_closely);
+        // Mechanical-only / empty: no guide, stale silent.
+        for steps in [
+            json!([{"title": "Rename", "body": "b", "mechanical": true}]),
+            json!([]),
+        ] {
+            assert_eq!(
+                parse_pr_guide(&json!({ "guide": {
+                    "head_sha": "abc", "summary": "s",
+                    "written_at": "t", "steps": steps },
+                    "stale": true })),
+                PrGuideResult::default()
+            );
+        }
     }
 
     #[test]
