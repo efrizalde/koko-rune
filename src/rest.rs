@@ -6773,6 +6773,88 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             PaletteAction::CloneProject if !crate::projects::clone_supported(s) => continue,
             action => action,
         };
+        // v1 `spaceCommands` ride Suggested at this
+        // slot (after copy-surface, before project
+        // rows): a switch row per other space, rename
+        // for the current one, then New space below.
+        // No spaces known = no rows, so the seeded
+        // palette snap is unchanged.
+        if matches!(action, PaletteAction::NewSpace) && !archived_tab {
+            // Off-mac space chords are Alt+digit (v1
+            // `space-N`, keybindings `default_off_mac`);
+            // the digit is the space's index in the full
+            // list, capped as v1: 1-8, and 9 for the
+            // last when there are more than eight.
+            const SPACE_CAPS: [&[&str]; 9] = [
+                &["Alt", "1"],
+                &["Alt", "2"],
+                &["Alt", "3"],
+                &["Alt", "4"],
+                &["Alt", "5"],
+                &["Alt", "6"],
+                &["Alt", "7"],
+                &["Alt", "8"],
+                &["Alt", "9"],
+            ];
+            let count = s.rest.spaces.len();
+            for (index, space) in s.rest.spaces.iter().enumerate() {
+                if s.rest.active_space.as_deref() == Some(space.id.as_str()) {
+                    continue;
+                }
+                let label = format!("Switch to {}", space.name);
+                let keys: &'static [&'static str] =
+                    if count >= 2 && (index < 8 || index + 1 == count) {
+                        let digit = if count > 8 && index + 1 == count {
+                            9
+                        } else {
+                            index + 1
+                        };
+                        SPACE_CAPS[digit - 1]
+                    } else {
+                        &[]
+                    };
+                let item = PaletteItem {
+                    group: "Suggested",
+                    keywords: format!("switch space {}", space.name),
+                    highlights: query.label_ranges(&label),
+                    label,
+                    meta: String::new(),
+                    updated_at: String::new(),
+                    keys,
+                    glyph: &PLUS,
+                    color: space_swatch(&space.color).0,
+                    thread_id: String::new(),
+                    snippet: String::new(),
+                    action: PaletteAction::SwitchSpace(space.id.clone()),
+                };
+                if let Some((_, item)) = palette_ranked(&query, item) {
+                    items.push(item);
+                }
+            }
+            if s.rest
+                .active_space
+                .as_ref()
+                .is_some_and(|id| s.rest.spaces.iter().any(|sp| &sp.id == id))
+            {
+                let item = PaletteItem {
+                    group: "Suggested",
+                    label: "Rename space\u{2026}".to_owned(),
+                    keywords: "rename edit space name color icon".to_owned(),
+                    highlights: query.label_ranges("Rename space\u{2026}"),
+                    meta: String::new(),
+                    updated_at: String::new(),
+                    keys: &[],
+                    glyph: &PENCIL,
+                    color: 0x0070_B8F3,
+                    thread_id: String::new(),
+                    snippet: String::new(),
+                    action: PaletteAction::RenameSpace,
+                };
+                if let Some((_, item)) = palette_ranked(&query, item) {
+                    items.push(item);
+                }
+            }
+        }
         let item = PaletteItem {
             group: "Suggested",
             label: name.to_owned(),
@@ -7184,59 +7266,6 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 thread_id: String::new(),
                 snippet: String::new(),
                 action: PaletteAction::Project(i),
-            };
-            if let Some((_, item)) = palette_ranked(&query, item) {
-                items.push(item);
-            }
-        }
-        // Spaces (v1 palette switch rows + Rename space…):
-        // one Switch row per other space, rename for the
-        // active one. No spaces known = no rows, so seeded
-        // palette scenes stay byte-identical.
-        if s.rest.spaces.len() >= 2 {
-            for space in &s.rest.spaces {
-                if s.rest.active_space.as_deref() == Some(space.id.as_str()) {
-                    continue;
-                }
-                let label = format!("Switch to {}", space.name);
-                let item = PaletteItem {
-                    group: "Spaces",
-                    keywords: format!("space switch {}", space.name),
-                    highlights: query.label_ranges(&label),
-                    label,
-                    meta: String::new(),
-                    updated_at: String::new(),
-                    keys: &[],
-                    glyph: &PLUS,
-                    color: space_swatch(&space.color).0,
-                    thread_id: String::new(),
-                    snippet: String::new(),
-                    action: PaletteAction::SwitchSpace(space.id.clone()),
-                };
-                if let Some((_, item)) = palette_ranked(&query, item) {
-                    items.push(item);
-                }
-            }
-        }
-        if let Some(active) = s
-            .rest
-            .active_space
-            .as_ref()
-            .and_then(|id| s.rest.spaces.iter().find(|sp| &sp.id == id))
-        {
-            let item = PaletteItem {
-                group: "Spaces",
-                label: "Rename space…".to_owned(),
-                keywords: format!("space rename edit colour color {}", active.name),
-                highlights: query.label_ranges("Rename space…"),
-                meta: active.name.clone(),
-                updated_at: String::new(),
-                keys: &[],
-                glyph: &PENCIL,
-                color: space_swatch(&active.color).0,
-                thread_id: String::new(),
-                snippet: String::new(),
-                action: PaletteAction::RenameSpace,
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
                 items.push(item);
@@ -27640,10 +27669,62 @@ mod tests {
             space("sp-work", "Work", "green"),
         ];
         s.rest.active_space = Some("sp-home".to_owned());
-        let labels: Vec<String> = palette_items(&s).iter().map(|i| i.label.clone()).collect();
+        let items = palette_items(&s);
+        let labels: Vec<String> = items.iter().map(|i| i.label.clone()).collect();
         assert!(labels.iter().any(|l| l == "Switch to Work"));
         assert!(!labels.iter().any(|l| l == "Switch to Personal"));
         assert!(labels.iter().any(|l| l == "Rename space…"));
+        // v1 `spaceCommands` (Palette.tsx 4dcaca7) ride
+        // Suggested after copy-surface, before the
+        // project rows — no separate Spaces group.
+        assert!(items.iter().all(|i| i.group != "Spaces"));
+        let at = |label: &str| {
+            items
+                .iter()
+                .position(|i| i.label == label)
+                .unwrap_or_else(|| panic!("{label} paints"))
+        };
+        assert!(at("Copy link or path of this surface") < at("Switch to Work"));
+        assert_eq!(at("Switch to Work") + 1, at("Rename space…"));
+        assert_eq!(at("Rename space…") + 1, at("New space…"));
+        assert_eq!(at("New space…") + 1, at("Rename project…"));
+        for label in ["Switch to Work", "Rename space…", "New space…"] {
+            assert_eq!(items[at(label)].group, "Suggested", "{label} group");
+        }
+        // v1 keywords verbatim; switch caps name the
+        // space's index in the full list (Work is #2,
+        // Alt+2 off-mac); rename carries no meta.
+        assert_eq!(items[at("Switch to Work")].keywords, "switch space Work");
+        assert_eq!(items[at("Switch to Work")].keys, ["Alt", "2"]);
+        assert_eq!(
+            items[at("Rename space…")].keywords,
+            "rename edit space name color icon"
+        );
+        assert!(items[at("Rename space…")].meta.is_empty());
+        // More than eight spaces: 1-8 keep their digit,
+        // the ninth (index 8, not last) gets no caps,
+        // the last gets Alt+9 (v1 cap rule).
+        s.rest.spaces = (0..10)
+            .map(|i| space(&format!("sp-{i}"), &format!("Space{i}"), "blue"))
+            .collect();
+        s.rest.active_space = Some("sp-0".to_owned());
+        let items = palette_items(&s);
+        let keys_of = |label: &str| {
+            items
+                .iter()
+                .find(|i| i.label == label)
+                .unwrap_or_else(|| panic!("{label} paints"))
+                .keys
+        };
+        assert_eq!(keys_of("Switch to Space7"), ["Alt", "8"]);
+        assert!(keys_of("Switch to Space8").is_empty());
+        assert_eq!(keys_of("Switch to Space9"), ["Alt", "9"]);
+        // Back to two spaces for the run checks below.
+        s.rest.spaces = vec![
+            default_space("sp-home", "Personal", "blue"),
+            space("sp-work", "Work", "green"),
+        ];
+        s.rest.active_space = Some("sp-home".to_owned());
         run_palette(&mut s, PaletteAction::SwitchSpace("sp-work".to_owned()));
         assert_eq!(s.rest.active_space.as_deref(), Some("sp-work"));
         run_palette(&mut s, PaletteAction::RenameSpace);
