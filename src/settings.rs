@@ -22001,9 +22001,9 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             col()
                 .key("request-restore-notice")
                 .w(width)
-                .radius(13.0)
+                .radius(12.0)
                 .fill(t.popover)
-                .border(1.0, t.wash(0.076))
+                .border(1.0, t.border_light())
                 .px(16.0)
                 .py(12.0)
                 .gap(4.0)
@@ -22055,31 +22055,37 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             format!("{} · hidden while you read", front.title)
         };
         return column.child(
-            row()
-                .key("request-collapsed-bar")
-                .role("button")
-                .label(format!("{}. Show the request", front.title))
-                .w(width - 12.0)
-                .h(32.0)
-                .mt(4.0)
-                .mb(2.0)
-                .items_center()
-                .gap(8.0)
-                .pl(10.0)
-                .pr(8.0)
-                .radius(10.0)
-                .hover(t.wash(0.045))
-                .on_press(|s: &mut State| {
-                    s.settings.requests_open = true;
-                })
-                .child(icon(&CLOCK, 14.0).color(t.dim(0.45)))
+            col()
+                .key("thread-request")
+                .w(width)
+                .radius(12.0)
+                .fill(t.popover)
+                .border(1.0, t.border_light())
                 .child(
-                    label(&line, 12.5, 500.0, t.dim(0.68))
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
-                )
-                .child(label("Show", 12.5, 500.0, t.dim(0.45))),
+                    row()
+                        .key("request-collapsed-bar")
+                        .role("button")
+                        .label(format!("{}. Show the request", front.title))
+                        .h(32.0)
+                        .mx(4.0)
+                        .my(4.0)
+                        .items_center()
+                        .gap(8.0)
+                        .px(10.0)
+                        .radius(8.0)
+                        .hover(t.wash(0.045))
+                        .on_press(|s: &mut State| {
+                            s.settings.requests_open = true;
+                        })
+                        .child(icon(&CLOCK, 14.0).color(t.dim(0.45)))
+                        .child(
+                            label(&line, 13.0, 500.0, t.text)
+                                .grow(1.0)
+                                .shrink()
+                                .truncate(),
+                        )
+                        .child(label("Show", 12.0, 500.0, accent_fg(t))),
+                ),
         );
     }
     // Sheets peeking above the card while more wait (max 2).
@@ -22093,7 +22099,7 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             .fill(t.popover.alpha(alpha))
             // Border fades with the sheet (refs: sliver
             // top rows 232/230 light, 38/50 dark).
-            .border(1.0, t.wash(0.076 * alpha))
+            .border(1.0, t.border_light())
     };
     if st.requests.len() > 2 {
         column = column.child(sliver(width * 0.84, 0.45));
@@ -22104,77 +22110,48 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
     let mut card = col()
         .key("request-card")
         .w(width)
-        .radius(13.0)
+        .radius(12.0)
         .fill(t.popover)
-        .border(1.0, t.wash(0.076))
-        .child(
-            // Card top moved down 2 with the slivers;
-            // hide row gives it back so body pitch
-            // (well/options) stays on the ref rows.
-            row().mt(5.0).mb(-2.0).mx(6.0).child(el().grow(1.0)).child(
-                row()
-                    .key("request-hide")
-                    .role("button")
-                    .label("Hide this request while reading")
-                    .h(22.0)
-                    .items_center()
-                    .px(8.0)
-                    .radius(7.0)
-                    .hover(t.wash(0.045))
-                    .on_press(|s: &mut State| {
-                        s.settings.requests_open = false;
-                    })
-                    .child(label("Hide while I read", 12.0, 500.0, t.dim(0.45))),
-            ),
-        );
-    // Card geometry off the 6b5042c refs: front card
-    // x422-1157 (736 wide, composer width), y451-714,
-    // hide ink y463, header tile y490-513, well
-    // y524-559, highlighted fill y570-601, option
-    // badges y577/611/647, hint kbd y682-699. Header
-    // and hint rows sit 1px high in the ref than a
-    // plain centred stack paints them; the well and
-    // option pitches below give the pixel back so
-    // every later row stays on its ref row.
-    // px17: ref content x439-1140 inside the 422-1157
-    // card (border counts toward the 16 inset in v1).
-    let mut body = col().px(17.0).pt(15.0).pb(13.0);
+        .border(1.0, t.border_light());
+    // Card geometry at 4dcaca7 (v0.5.8): StackedPanel
+    // radius 12 + borderLight, CardShell pad 12/10,
+    // bare 16 glyph in the 24 tile, plain chip, hide
+    // chevron in the title row, well radius 8 on
+    // codeSurface, option radius 8, hints under a
+    // borderLight hairline. px17: the border counts
+    // toward v1's 16 inset.
+    let mut body = col().px(17.0).pt(12.0).pb(10.0);
     // Header: glyph tile, title, queue badge, folder chip.
     let mut header = row()
-        .mt(-1.0)
         .items_center()
         .gap(10.0)
         .min_h(24.0)
         .child(
-            el().size(24.0, 24.0)
-                .radius(7.0)
-                .center()
-                .fill(t.wash(0.06))
-                .child(
-                    icon(
-                        if front.tool == "mcp_elicitation" {
-                            &PLUG_NAV
-                        } else if front.tool == "koko_notes_tasks" {
-                            &BOOK
-                        } else if front.tool == "ExitPlanMode" {
-                            &LIST_LINES
-                        } else if front.tool == "koko_computer_use" {
-                            &LAPTOP
-                        } else if front.tool == "koko_browser_use" {
-                            &GLOBE
-                        } else if front.tool == "koko_askpass" {
-                            &LOCK
-                        } else if front.title.contains("edit") {
-                            &PENCIL
-                        } else if front.mono_well {
-                            &TERM
-                        } else {
-                            &EYE
-                        },
-                        14.0,
-                    )
-                    .color(t.dim(0.62)),
-                ),
+            el().size(24.0, 24.0).center().child(
+                icon(
+                    if front.tool == "mcp_elicitation" {
+                        &PLUG_NAV
+                    } else if front.tool == "koko_notes_tasks" {
+                        &BOOK
+                    } else if front.tool == "ExitPlanMode" {
+                        &LIST_LINES
+                    } else if front.tool == "koko_computer_use" {
+                        &LAPTOP
+                    } else if front.tool == "koko_browser_use" {
+                        &GLOBE
+                    } else if front.tool == "koko_askpass" {
+                        &LOCK
+                    } else if front.title.contains("edit") {
+                        &PENCIL
+                    } else if front.mono_well {
+                        &TERM
+                    } else {
+                        &EYE
+                    },
+                    16.0,
+                )
+                .color(t.dim(0.68)),
+            ),
         )
         .child(
             label(&front.title, 14.0, 600.0, t.text)
@@ -22187,8 +22164,8 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             row()
                 .h(20.0)
                 .items_center()
-                .px(7.0)
-                .radius(10.0)
+                .px(6.0)
+                .radius(6.0)
                 .fill(accent(t).alpha(if t.dark { 0.16 } else { 0.10 }))
                 .child(label(
                     &format!("1 of {}", st.requests.len()),
@@ -22200,23 +22177,36 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
     }
     header = header.child(
         row()
-            .h(22.0)
+            .h(20.0)
             .items_center()
             .gap(5.0)
-            .pl(7.0)
-            .pr(9.0)
-            .radius(11.0)
-            .fill(t.wash(0.06))
-            .child(icon(&FOLDER, 13.0).color(t.pack(0x00FE_C844)))
+            .child(icon(&FOLDER, 12.0).color(t.pack(0x00FE_C844)))
             .child(label(&front.chip, 12.0, 500.0, t.dim(0.68)).truncate()),
+    );
+    // Hide folds to the collapsed bar from the title row
+    // (v1 ApprovalHide + HideRequestControl, 4dcaca7):
+    // a quiet chevron, never an answer.
+    header = header.child(
+        row()
+            .key("request-hide")
+            .role("button")
+            .label("Hide while I read")
+            .size(24.0, 24.0)
+            .center()
+            .radius(6.0)
+            .hover(t.wash(0.045))
+            .on_press(|s: &mut State| {
+                s.settings.requests_open = false;
+            })
+            .child(icon(&CHEV_D, 16.0).color(t.dim(0.68))),
     );
     body = body.child(header);
     if let Some(card) = &front.card {
         body = body.child(
-            label(&card.meta, 12.5, 400.0, t.dim(0.62))
-                .font(font(12.5, 400.0).lh(17.0))
+            label(&card.meta, 12.0, 400.0, t.dim(0.62))
+                .font(font(12.0, 400.0).lh(17.0))
                 .wrap()
-                .mt(6.0)
+                .mt(4.0)
                 .ml(34.0),
         );
         if let Some(warning) = &card.warning {
@@ -22291,15 +22281,10 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 .mt(10.0)
                 .pl(10.0)
                 .pr(12.0)
-                .pt(11.0)
-                .pb(10.0)
-                .radius(9.0)
-                .fill(if t.dark {
-                    hue(0x0023_2323)
-                } else {
-                    hue(0x00EA_E9E4)
-                })
-                .border(1.0, t.wash(0.06))
+                .py(8.0)
+                .radius(8.0)
+                .fill(t.code_bg)
+                .border(1.0, t.border_light())
                 .child(well_text),
         );
     }
@@ -22461,7 +22446,7 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 .gap(10.0)
                 .px(8.0)
                 .py(7.0)
-                .radius(10.0)
+                .radius(8.0)
                 .fill(if highlighted {
                     accent(t).alpha(if t.dark { 0.16 } else { 0.09 })
                 } else {
@@ -22519,7 +22504,9 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
     if !is_prompt {
         body = body.child(
             row()
-                .mt(6.0)
+                .mt(8.0)
+                .pt(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_light())
                 .min_h(22.0)
                 .items_center()
                 .gap(5.0)
@@ -22571,9 +22558,9 @@ fn option_label(name: &str, fg: Color, weight: f32, t: Tokens) -> El {
         if i % 2 == 1 {
             row_el = row_el.child(
                 row()
-                    .h(20.0)
+                    .h(18.0)
                     .items_center()
-                    .px(5.0)
+                    .px(6.0)
                     .radius(5.0)
                     .fill(if weight > 500.0 {
                         accent(t).alpha(0.2)
