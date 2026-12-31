@@ -5875,7 +5875,11 @@ impl Call {
                     "utc_offset_minutes": offset_minutes,
                 }),
             ),
-            Self::Limits { refresh, untracked } => {
+            Self::Limits {
+                refresh,
+                untracked,
+                ..
+            } => {
                 let mut params = json!({
                     "cached": true,
                     "all_accounts": true,
@@ -7705,16 +7709,18 @@ impl Features {
             }
         }
         let target = sheet.target_machine();
+        let update_step = sheet.update_step;
+        let waiting =
+            remote && machine.as_ref().is_some_and(|m| m.state == "reading");
+        if !update_step {
+            sheet.waiting_machine_info = waiting;
+        }
+        let borrow = item.method == "borrow";
         self.queue_account_list(target);
-        if sheet.update_step {
+        if update_step || waiting {
             return;
         }
-        if remote && machine.as_ref().is_some_and(|m| m.state == "reading") {
-            sheet.waiting_machine_info = true;
-            return;
-        }
-        sheet.waiting_machine_info = false;
-        if item.method == "borrow" {
+        if borrow {
             self.start_borrow();
         } else {
             self.start_sheet_login(None);
