@@ -243,7 +243,6 @@ pub(crate) fn line_window(
 }
 
 /// The open output viewer (v1 `OutputView` state).
-#[derive(Debug)]
 pub(crate) struct Viewer {
     title: String,
     text: String,
@@ -396,27 +395,25 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
                 .shrink()
                 .truncate(),
         );
-    {
-        // v1 hides the meta under a 460px panel; the
-        // resting panel is 860 wide, the full one wider,
-        // so it paints in both — the narrow-window case
-        // truncates with the title instead.
-        header = header.child(label(
-            &format!(
-                "  {} {} · {}",
-                viewer.starts.len(),
-                if viewer.starts.len() == 1 {
-                    "line"
-                } else {
-                    "lines"
-                },
-                format_bytes(viewer.text.len())
-            ),
-            12.0,
-            400.0,
-            t.dim(0.68),
-        ));
-    }
+    // v1 hides the meta under a 460px panel; the
+    // resting panel is 860 wide, the full one wider,
+    // so it paints in both — the narrow-window case
+    // truncates with the title instead.
+    header = header.child(label(
+        &format!(
+            "  {} {} · {}",
+            viewer.starts.len(),
+            if viewer.starts.len() == 1 {
+                "line"
+            } else {
+                "lines"
+            },
+            format_bytes(viewer.text.len())
+        ),
+        12.0,
+        400.0,
+        t.dim(0.68),
+    ));
     header = header
         .child(el().grow(1.0))
         .child(
@@ -511,7 +508,7 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
         let edit = &viewer.find_query;
         let count = if query.is_empty() {
             String::new()
-        } else if let Some(_) = active {
+        } else if active.is_some() {
             format!(
                 "{} of {}{}",
                 index + 1,
@@ -605,7 +602,7 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
     // most WINDOW_LINES rows exist. Wrapped lines can
     // outgrow the estimate; the spacer math is v1's
     // estimatedItemHeight, named in the lane doc.
-    let mut lines = col().key("output-lines-inner").w_full().py(10.0);
+    let mut lines = col().key("output-lines").w_full().py(10.0);
     if !viewer.wrap {
         // No-wrap width (v1): gutter + padding + the
         // widest line at the mono advance (0.6em), so
@@ -694,7 +691,6 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
     }
     let mut body = lines
         .scroll(ScrollSpec::default())
-        .key("output-lines")
         .fill(t.code_bg)
         .on_scroll_offset_state(|s: &mut State, pos: rune::ScrollPos, _tx: &mut rune::Tx| {
             if let Some(viewer) = &mut s.output_view {
