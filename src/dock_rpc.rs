@@ -1010,6 +1010,18 @@ pub struct MergeQueue {
     pub enqueued_by: Option<String>,
 }
 
+/// v1 `PrTimelineCounts`: totals for the timeline
+/// filter chips, including unloaded events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TimelineCounts {
+    /// Comment events in the whole timeline.
+    pub comments: u64,
+    /// Review events in the whole timeline.
+    pub reviews: u64,
+    /// Commit events in the whole timeline.
+    pub commits: u64,
+}
+
 /// `github.pr.detail` answer, detail-pane subset: the
 /// `pull_request` record plus checks / comment count /
 /// head. Fields the daemon omits stay empty/`None` and
@@ -1056,6 +1068,10 @@ pub struct PrDetail {
     pub merge_queue_required: bool,
     /// Files changed, when reported.
     pub changed_files: Option<u64>,
+    /// Full timeline totals (v1 `timeline_counts`),
+    /// covering events not loaded yet; `None` when the
+    /// daemon omitted it or sent a partial shape.
+    pub timeline_counts: Option<TimelineCounts>,
     /// Checks, daemon order.
     pub checks: Vec<CheckRow>,
 }
@@ -3969,6 +3985,16 @@ pub fn parse_pr_detail(result: &Value) -> Option<PrDetail> {
             }),
         merge_queue_required: bool_field(result, "merge_queue_required"),
         changed_files: result.get("changed_files").and_then(Value::as_u64),
+        // v1 `PrTimelineCounts` requires all three; a
+        // partial shape reads as absent so chips fall
+        // back to held counts, never a half total.
+        timeline_counts: result.get("timeline_counts").and_then(|counts| {
+            Some(TimelineCounts {
+                comments: counts.get("comments").and_then(Value::as_u64)?,
+                reviews: counts.get("reviews").and_then(Value::as_u64)?,
+                commits: counts.get("commits").and_then(Value::as_u64)?,
+            })
+        }),
         checks,
     })
 }
@@ -4793,6 +4819,7 @@ mod tests {
                 {"login": "cy", "state": "COMMENTED"}],
             "assignees": [{"login": "ed"}, {"login": ""}],
             "merge_queue_required": true,
+            "timeline_counts": {"comments": 9, "reviews": 2, "commits": 14},
             "checks": [
                 {"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE"},
                 {"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
@@ -4831,6 +4858,21 @@ mod tests {
         );
         assert!(detail.merge_queue_required);
         assert_eq!(detail.changed_files, Some(4));
+        assert_eq!(
+            detail.timeline_counts,
+            Some(TimelineCounts {
+                comments: 9,
+                reviews: 2,
+                commits: 14
+            })
+        );
+        // A partial counts shape reads as absent.
+        let partial = parse_pr_detail(&json!({
+            "pull_request": {},
+            "timeline_counts": {"comments": 1}
+        }))
+        .expect("detail shape");
+        assert_eq!(partial.timeline_counts, None);
         assert_eq!(detail.checks.len(), 3);
         assert_eq!(detail.failing_checks(), 1);
         assert!(parse_pr_detail(&json!({"checks": []})).is_none());
