@@ -1430,6 +1430,10 @@ pub struct Dock {
     /// Timeline filter chip (v1 `TimelineFilter`); a new
     /// detail starts on All.
     pr_timeline_filter: TimelineFilter,
+    /// Inline comments shown under reviews (v1
+    /// Timeline `inline`, default on; per-PR
+    /// persistence is the owed viewState leg).
+    pr_timeline_inline: bool,
     /// Published check reports for the open pull
     /// request's head (v1 `Reports`); boxed, Dock rides
     /// inside State on the stack.
@@ -1643,6 +1647,7 @@ impl Default for Dock {
             pr_detail: Load::Idle,
             pr_timeline: Load::Idle,
             pr_timeline_filter: TimelineFilter::All,
+            pr_timeline_inline: true,
             pr_reports: None,
             artifacts: Load::Idle,
             artifacts_next: None,
@@ -3400,6 +3405,7 @@ impl Dock {
         self.pr_detail = Load::Idle;
         self.pr_timeline = Load::Idle;
         self.pr_timeline_filter = TimelineFilter::All;
+        self.pr_timeline_inline = true;
         self.pr_reports = None;
         self.artifacts = Load::Idle;
         self.artifacts_next = None;
@@ -3937,6 +3943,7 @@ impl Dock {
         self.pr_detail = Load::Idle;
         self.pr_timeline = Load::Idle;
         self.pr_timeline_filter = TimelineFilter::All;
+        self.pr_timeline_inline = true;
         self.pr_reports = None;
         if fetch {
             self.queue_pr_detail();
@@ -4099,6 +4106,7 @@ impl Dock {
         self.pr_detail = Load::Idle;
         self.pr_timeline = Load::Idle;
         self.pr_timeline_filter = TimelineFilter::All;
+        self.pr_timeline_inline = true;
         self.pr_reports = None;
     }
 
@@ -15720,6 +15728,18 @@ fn timeline_chip_texts(events: &[TimelineEvent], totals: Option<TimelineCounts>)
     })
 }
 
+/// Overflow line under a review's shown inline
+/// comments (v1 TimelineRow): the daemon sends the
+/// first 20, so a larger `inline_count` names the rest
+/// as on GitHub; shown covering the count says nothing.
+fn inline_more_text(count: Option<u64>, shown: usize) -> Option<String> {
+    let more = count?.checked_sub(shown as u64).filter(|more| *more > 0)?;
+    Some(format!(
+        "and {more} more inline {} on GitHub",
+        if more == 1 { "comment" } else { "comments" }
+    ))
+}
+
 /// PR/issue detail (row press): back to the list, the
 /// row snapshot at once, then `github.pr.detail` state /
 /// body / checks and the `github.pr.page` timeline for
@@ -16081,6 +16101,22 @@ fn link_detail_pane(
                     move |s: &mut State| s.dock.pr_timeline_filter = filter,
                 ));
             }
+            // Inline-comments toggle beside the chips
+            // (v1 PickerChip, selected = shown).
+            let inline = dock.pr_timeline_inline;
+            chips = chips.child(button(
+                "dock-link-timeline-inline",
+                "Inline comments",
+                t,
+                if inline {
+                    ButtonKind::Secondary
+                } else {
+                    ButtonKind::Ghost
+                },
+                move |s: &mut State| {
+                    s.dock.pr_timeline_inline = !s.dock.pr_timeline_inline;
+                },
+            ));
             body = body.child(chips);
         }
         if let Some(reason) = dock.pr_timeline.error() {
@@ -16192,17 +16228,41 @@ fn link_detail_pane(
                                     t,
                                 ));
                             }
-                            if let Some(inline) = event.inline_count.filter(|count| *count > 0) {
-                                body = body.child(label(
-                                    &if inline == 1 {
-                                        "1 inline comment".to_owned()
-                                    } else {
-                                        format!("{inline} inline comments")
-                                    },
-                                    12.0,
-                                    400.0,
-                                    t.dim(0.62),
-                                ));
+                            // Inline comments under a review
+                            // (v1 InlineComment): file + line
+                            // (or outdated), then the body;
+                            // the toggle hides bodies and
+                            // the overflow line together.
+                            if event.kind == "review" && dock.pr_timeline_inline {
+                                for (at, inline) in event.inline_comments.iter().enumerate() {
+                                    let anchor = match inline.line {
+                                        Some(line) => format!("line {line}"),
+                                        None => "outdated".to_owned(),
+                                    };
+                                    body = body.child(
+                                        label(
+                                            &format!("{} \u{b7} {anchor}", inline.path),
+                                            12.0,
+                                            400.0,
+                                            t.dim(0.62),
+                                        )
+                                        .font(font(12.0, 400.0).mono().lh(16.0))
+                                        .wrap(),
+                                    );
+                                    if !inline.body.trim().is_empty() {
+                                        body = body.child(pr_markdown(
+                                            &format!("dock-link-timeline-inline-{}-{at}", event.id),
+                                            inline.body.trim(),
+                                            t,
+                                        ));
+                                    }
+                                }
+                                if let Some(more) = inline_more_text(
+                                    event.inline_count,
+                                    event.inline_comments.len(),
+                                ) {
+                                    body = body.child(label(&more, 12.0, 400.0, t.dim(0.62)));
+                                }
                             }
                         }
                     }
@@ -18589,6 +18649,18 @@ mod tests {
         assert_eq!(
             timeline_chip_texts(&events, None),
             ["All 5", "Comments 1", "Reviews 1", "Commits 3"]
+        );
+        // Inline overflow (v1 TimelineRow): only the
+        // unshown remainder is named, singular at one.
+        assert_eq!(inline_more_text(None, 0), None);
+        assert_eq!(inline_more_text(Some(2), 2), None);
+        assert_eq!(
+            inline_more_text(Some(3), 2).as_deref(),
+            Some("and 1 more inline comment on GitHub")
+        );
+        assert_eq!(
+            inline_more_text(Some(25), 20).as_deref(),
+            Some("and 5 more inline comments on GitHub")
         );
     }
 
