@@ -5266,6 +5266,27 @@ impl Client<'_> {
                     DockData::PullTimeline(crate::dock_rpc::parse_pr_timeline(&result))
                 })
             }
+            DockFetch::PullReports {
+                project_id,
+                repo,
+                head_sha,
+                artifact_id,
+            } => {
+                // v1 `Reports`: repo/artifact_id omitted when
+                // absent (0 lists), never null.
+                let mut params = json!({
+                    "project_id": project_id,
+                    "head_sha": head_sha,
+                });
+                if let Some(repo) = repo {
+                    params["repo"] = json!(repo);
+                }
+                if *artifact_id > 0 {
+                    params["artifact_id"] = json!(artifact_id);
+                }
+                self.call_rpc("github.actions.artifacts", params)?
+                    .map(|result| DockData::PullReports(crate::dock_rpc::parse_reports(&result)))
+            }
             DockFetch::Artifacts {
                 thread_id,
                 before_seq,

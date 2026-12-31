@@ -340,6 +340,22 @@ pub enum DockFetch {
         /// Previous page's `next_cursor`; `None` = first.
         cursor: Option<String>,
     },
+    /// Published check reports for the open pull
+    /// request's head (`github.actions.artifacts
+    /// {project_id, repo?, head_sha, artifact_id?}`, v1
+    /// `Reports` at `4dcaca7`): `artifact_id` 0 lists the
+    /// commit's report artifacts, otherwise that
+    /// artifact's Markdown/HTML report files are read.
+    PullReports {
+        /// Owning project.
+        project_id: String,
+        /// Group member path, when the row named one.
+        repo: Option<String>,
+        /// Head commit whose reports are listed/read.
+        head_sha: String,
+        /// 0 = list; otherwise the artifact to read.
+        artifact_id: u64,
+    },
     /// Artifacts list page (`threads.artifacts.list`).
     Artifacts {
         /// Thread whose artifact receipts are read.
@@ -1020,6 +1036,164 @@ pub fn append_timeline_page(mut held: PrTimeline, page: PrTimeline) -> PrTimelin
     held
 }
 
+/// One published report artifact (`github.actions.
+/// artifacts` `artifacts[]`, v1 `ReportArtifact` at
+/// `4dcaca7`): a check run's uploaded bundle holding
+/// Markdown/HTML reports for the head commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportArtifact {
+    /// Artifact id (row key + read key).
+    pub id: u64,
+    /// Artifact name as uploaded.
+    pub name: String,
+    /// Bundle size in bytes.
+    pub size_bytes: u64,
+    /// Run that published it.
+    pub run_id: u64,
+    /// Past GitHub's retention: named, never opened.
+    pub expired: bool,
+}
+
+/// One report file inside an artifact (v1 `ReportFile`):
+/// Markdown renders in place, HTML opens as source text
+/// only, never rendered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportFile {
+    /// Path inside the artifact bundle.
+    pub path: String,
+    /// `markdown` or `html`.
+    pub kind: String,
+    /// File size in bytes.
+    pub size_bytes: u64,
+    /// The file as text, capped; empty when `too_large`.
+    pub content: String,
+    /// Past the daemon's read cap: named, never opened.
+    pub too_large: bool,
+}
+
+/// `github.actions.artifacts` answer: the commit's
+/// artifacts, plus the read artifact's files on a read
+/// call (empty on a list call).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReportsAnswer {
+    /// Report artifacts, daemon order.
+    pub artifacts: Vec<ReportArtifact>,
+    /// The read artifact's report files.
+    pub files: Vec<ReportFile>,
+}
+
+/// A report size for a quiet row (v1 `reportSize`):
+/// `812 B`, `46 KB`, `1.2 MB`.
+pub fn report_size(bytes: u64) -> String {
+    fn trim(value: f64) -> String {
+        if value >= 100.0 {
+            format!("{:.0}", value.round())
+        } else {
+            let text = format!("{value:.1}");
+            text.strip_suffix(".0").unwrap_or(&text).to_owned()
+        }
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "report sizes are display-rounded; f64 precision is ample"
+    )]
+    let size = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", trim(size / 1024.0))
+    } else {
+        format!("{} MB", trim(size / 1024.0 / 1024.0))
+    }
+}
+
+/// What opening a report file shows (v1 `reportKindWord`):
+/// Markdown rendered, HTML as source.
+pub fn report_kind_word(kind: &str) -> &'static str {
+    if kind == "html" {
+        "HTML source"
+    } else {
+        "Markdown"
+    }
+}
+
+/// Screen reader name for an artifact row (v1
+/// `reportArtifactLabel`): name, size, or expired.
+pub fn report_artifact_label(artifact: &ReportArtifact) -> String {
+    if artifact.expired {
+        format!("{} report, Expired", artifact.name)
+    } else {
+        format!(
+            "{} report, {}",
+            artifact.name,
+            report_size(artifact.size_bytes)
+        )
+    }
+}
+
+/// Screen reader name for a report file row (v1
+/// `reportFileLabel`): path, kind, or too large.
+pub fn report_file_label(file: &ReportFile) -> String {
+    format!(
+        "{}, {}",
+        file.path,
+        if file.too_large {
+            "Too large"
+        } else {
+            report_kind_word(&file.kind)
+        }
+    )
+}
+
+/// Report Markdown with its headings capped (v1
+/// `Reports` heading sizes 14/13.5/13 semibold under the
+/// 14px Reports heading): Rune's Markdown painter has
+/// one heading size, so ATX headings outside fenced code
+/// demote to bold lines at body size — a report's own
+/// title never outranks the section heading. Setext
+/// underlines drop with their heading line bolded.
+pub fn cap_report_headings(source: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut fenced = false;
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            out.push(line.to_owned());
+            continue;
+        }
+        if fenced {
+            out.push(line.to_owned());
+            continue;
+        }
+        let hashes = trimmed.bytes().take_while(|byte| *byte == b'#').count();
+        if (1..=6).contains(&hashes)
+            && trimmed[hashes..].starts_with([' ', '\t'])
+            && !trimmed[hashes..].trim().is_empty()
+        {
+            let text = trimmed[hashes..].trim().trim_end_matches('#').trim_end();
+            out.push(format!("**{text}**"));
+            continue;
+        }
+        // Setext underline under a just-bolded heading, or
+        // a rule the painter already handles: only the
+        // `===` form is a heading underline, never a rule.
+        if !trimmed.is_empty()
+            && trimmed.bytes().all(|byte| byte == b'=')
+            && out.last().is_some_and(|last| !last.trim().is_empty())
+        {
+            if let Some(last) = out.last_mut() {
+                if !last.starts_with("**") {
+                    *last = format!("**{}**", last.trim());
+                }
+            }
+            continue;
+        }
+        out.push(line.to_owned());
+    }
+    out.join("\n")
+}
+
 impl PrDetail {
     /// Checks whose conclusion failed (v1 `checkBucket`
     /// failed arm, shared wording with pull-follow).
@@ -1221,6 +1395,9 @@ pub enum DockData {
     PullDetail(PrDetail),
     /// One timeline page (`github.pr.page` timeline).
     PullTimeline(PrTimeline),
+    /// Report artifacts / one artifact's report files
+    /// (`github.actions.artifacts`).
+    PullReports(ReportsAnswer),
     /// Artifacts page + next cursor.
     Artifacts {
         /// Cards, newest first.
@@ -3600,6 +3777,62 @@ pub fn parse_pr_timeline(result: &Value) -> PrTimeline {
     }
 }
 
+/// Parses `github.actions.artifacts` (v1
+/// `ActionsArtifactsResult`): id-less artifacts and
+/// path-less files drop (no row key); absent `files`
+/// reads as the list call's empty.
+pub fn parse_reports(result: &Value) -> ReportsAnswer {
+    let artifacts = result
+        .get("artifacts")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let id = row.get("id").and_then(Value::as_u64).filter(|id| *id > 0)?;
+                    Some(ReportArtifact {
+                        id,
+                        name: str_field(row, "name").to_owned(),
+                        size_bytes: row
+                            .get("size_bytes")
+                            .and_then(Value::as_u64)
+                            .unwrap_or_default(),
+                        run_id: row
+                            .get("run_id")
+                            .and_then(Value::as_u64)
+                            .unwrap_or_default(),
+                        expired: bool_field(row, "expired"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let files = result
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let path = str_field(row, "path");
+                    if path.is_empty() {
+                        return None;
+                    }
+                    Some(ReportFile {
+                        path: path.to_owned(),
+                        kind: str_field(row, "kind").to_owned(),
+                        size_bytes: row
+                            .get("size_bytes")
+                            .and_then(Value::as_u64)
+                            .unwrap_or_default(),
+                        content: str_field(row, "content").to_owned(),
+                        too_large: bool_field(row, "too_large"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ReportsAnswer { artifacts, files }
+}
+
 /// A claude.ai artifact URL, exactly as v1 `claudeArtifactUrl`
 /// accepts one: https, host claude.ai, no port/credentials,
 /// `/artifacts/<id>` in the path.
@@ -4353,6 +4586,57 @@ mod tests {
         );
         assert!(!loaded.has_more);
         assert_eq!(loaded.issues[0].url, "https://x/issues/1");
+    }
+
+    #[test]
+    fn report_words_parse_and_heading_cap() {
+        // v1 reportsModel.test.ts, exact words.
+        assert_eq!(report_size(812), "812 B");
+        assert_eq!(report_size(46 * 1024), "46 KB");
+        assert_eq!(report_size(5 * 1024 * 1024 / 4), "1.3 MB");
+        assert_eq!(report_size(1023), "1023 B");
+        assert_eq!(report_size(100 * 1024), "100 KB");
+        assert_eq!(report_kind_word("html"), "HTML source");
+        assert_eq!(report_kind_word("markdown"), "Markdown");
+        let answer = parse_reports(&json!({
+            "artifacts": [
+                {"id": 9, "name": "coverage", "size_bytes": 46 * 1024,
+                 "run_id": 3},
+                {"id": 0, "name": "ghost", "size_bytes": 1, "run_id": 3},
+                {"id": 10, "name": "old", "size_bytes": 7, "run_id": 2,
+                 "expired": true}],
+            "files": [
+                {"path": "out/index.html", "kind": "html",
+                 "size_bytes": 812, "content": "<p>hi</p>"},
+                {"path": "out/big.md", "kind": "markdown",
+                 "size_bytes": 999999, "too_large": true},
+                {"path": "", "kind": "markdown", "size_bytes": 1}]
+        }));
+        assert_eq!(answer.artifacts.len(), 2, "id-less artifact dropped");
+        assert_eq!(answer.files.len(), 2, "path-less file dropped");
+        assert_eq!(
+            report_artifact_label(&answer.artifacts[0]),
+            "coverage report, 46 KB"
+        );
+        assert_eq!(
+            report_artifact_label(&answer.artifacts[1]),
+            "old report, Expired"
+        );
+        assert_eq!(
+            report_file_label(&answer.files[0]),
+            "out/index.html, HTML source"
+        );
+        assert_eq!(report_file_label(&answer.files[1]), "out/big.md, Too large");
+        assert!(answer.files[1].content.is_empty());
+        // List call: no files key reads empty, never error.
+        assert!(parse_reports(&json!({"artifacts": []})).files.is_empty());
+        // Headings cap to bold; fenced code keeps its text.
+        assert_eq!(
+            cap_report_headings(
+                "# Title\n\n## Sub ##\n\n```\n# not a heading\n```\n\nSetext\n===\n\n#tag"
+            ),
+            "**Title**\n\n**Sub**\n\n```\n# not a heading\n```\n\n**Setext**\n\n#tag"
+        );
     }
 
     #[test]
