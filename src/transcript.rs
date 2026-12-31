@@ -2048,6 +2048,13 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
         );
     }
     if !turn.user.is_empty() {
+        // Your message color (#2328): a picked tint
+        // paints solid, converged so the ink reads on
+        // it; no pick keeps the theme bubble fill.
+        let bubble_fill = match s.settings.own_bubble_effective() {
+            Some(hex) => hue(crate::theme::converge_own_bubble_fill(hex, t.ink_rgb)),
+            None => t.bubble,
+        };
         let hovered = s.hover_turn == Some(idx);
         let mut bubble_row = row()
             .key(format!("user-{idx}"))
@@ -2063,7 +2070,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
                     .px(13.0)
                     .py(8.0)
                     .radius(14.0)
-                    .fill(t.bubble)
+                    .fill(bubble_fill)
                     .child(paint_find(
                         text(turn.user.clone())
                             .font(font(14.0, 400.0).lh(21.0))

@@ -157,6 +157,9 @@ pub(crate) struct Tokens {
     pub(crate) content: Color,
     composer: Color,
     pub(crate) text: Color,
+    /// Theme ink as `0xRRGGBB` (v1 `inkRgb`): the
+    /// own-message tint converges against it (#2328).
+    pub(crate) ink_rgb: u32,
     /// Ink base for alpha washes: light rgb(13,13,13), dark rgb(252,252,252).
     ink: Color,
     card_edge: Color,
@@ -206,6 +209,7 @@ impl Tokens {
                 content: Color::srgb(0x00F1_F0EA),
                 composer: Color::WHITE,
                 text: Color::srgb(0x0015_1515),
+                ink_rgb: 0x15_1515,
                 ink: Color::srgb(0x000D_0D0D),
                 card_edge: Color::BLACK.alpha(26.0 / 255.0),
                 red: Color::srgb(0x00BA_2623),
@@ -233,6 +237,7 @@ impl Tokens {
                 content: Color::srgb(0x0015_1515),
                 composer: Color::srgb(0x002A_2A2A),
                 text: Color::srgb(0x00F1_F0EA),
+                ink_rgb: 0xF1_F0EA,
                 ink: Color::srgb(0x00FC_FCFC),
                 card_edge: Color::WHITE.alpha(20.0 / 255.0),
                 red: Color::srgb(0x00FA_423E),
@@ -278,6 +283,7 @@ impl Tokens {
             content: hue(surface),
             composer: hue(mix(surface, 0xFF_FFFF, 0.09 + c * 0.04)),
             text: hue(def.ink),
+            ink_rgb: def.ink,
             ink: hue(def.ink),
             card_edge: hue(def.ink).alpha(if dark { 20.0 / 255.0 } else { 26.0 / 255.0 }),
             red: hue(def.diff_removed),
@@ -7680,7 +7686,10 @@ fn thread_details_button(s: &State, t: Tokens) -> Option<El> {
 /// home page with no settings/schedules cover (v1
 /// `visible`). Rows fold from the selected thread and
 /// the dock's git read; owed sections are named in
-/// `src/thread_details.rs`.
+/// `src/thread_details.rs`. Overlay fill owed: v1
+/// #2440 lightened glass `frostStacked` (dark
+/// rgb(46,46,46) alpha 0.48, light white alpha 0.60),
+/// not `frostMenu`; see docs/tint-r66.md.
 fn thread_details_overlay(s: &State, t: Tokens) -> Option<El> {
     if s.settings.open || s.settings.schedules_open || s.rest.page != rest::Page::Home {
         return None;
