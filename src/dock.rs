@@ -679,7 +679,9 @@ fn file_size_label(size: u64) -> String {
     let mut divisor = 1024u128;
     let mut unit = units[0];
     for next in &units[1..] {
-        if u128::from(size) / divisor < 1024 {
+        // Promote at 1023.5 of a unit (v1), so just under
+        // 1 MB reads 1 MB, never 1024 KB.
+        if u128::from(size) * 2 < divisor * 2047 {
             break;
         }
         divisor *= 1024;
@@ -694,6 +696,72 @@ fn file_size_label(size: u64) -> String {
         format!("{} {unit}", tenths / 10)
     } else {
         format!("{}.{} {unit}", tenths / 10, tenths % 10)
+    }
+}
+
+/// Changes repository filter options (v1
+/// `diffRepoOptions`, 4dcaca7): repositories with
+/// changes, plus the chosen one when it goes clean, so
+/// the control stays with a way back to All. Hidden
+/// with no filter chosen and one changed repository.
+fn diff_repo_options<'a>(
+    changed: impl Iterator<Item = &'a str>,
+    selected: Option<&str>,
+) -> Option<Vec<String>> {
+    let mut options: Vec<String> = Vec::new();
+    for repo in changed {
+        if !repo.is_empty() && !options.iter().any(|held| held == repo) {
+            options.push(repo.to_owned());
+        }
+    }
+    if let Some(selected) = selected
+        && !options.iter().any(|held| held == selected)
+    {
+        options.push(selected.to_owned());
+    }
+    if options.len() > 1 || selected.is_some() {
+        Some(options)
+    } else {
+        None
+    }
+}
+
+/// Empty-list words when the chosen repository has no
+/// changes but others do (v1 `diffRepoEmptyLabel`).
+fn diff_repo_empty_label(selected: Option<&str>, total: usize) -> Option<String> {
+    let selected = selected.filter(|_| total > 0)?;
+    let name = selected.rsplit('/').next().unwrap_or(selected);
+    Some(format!(
+        "No changes in {name}. Other repositories have changes."
+    ))
+}
+
+/// What a screen reader hears from Explorer file name
+/// search (v1 `fileSearchSpoken`, 4dcaca7): the settled
+/// query names which search the rows belong to, so the
+/// debounce and round trip speak one searching line
+/// instead of the previous count under the new query.
+fn file_search_spoken(
+    query: &str,
+    settled_query: &str,
+    count: Option<usize>,
+    failed: bool,
+) -> String {
+    let query = query.trim();
+    if query.is_empty() || failed {
+        return String::new();
+    }
+    let Some(count) = count.filter(|_| settled_query == query) else {
+        return "Searching files.".to_owned();
+    };
+    if count == 0 {
+        format!("No files match \u{201c}{query}\u{201d}.")
+    } else if count >= 80 {
+        format!("Showing {count} files matching \u{201c}{query}\u{201d}. More may be available.")
+    } else if count == 1 {
+        format!("1 file matches \u{201c}{query}\u{201d}.")
+    } else {
+        format!("{count} files match \u{201c}{query}\u{201d}.")
     }
 }
 
@@ -1124,6 +1192,10 @@ pub struct Dock {
     /// narrows the visible list only, never stage/discard/
     /// commit/copy-patch (those act on the full tree).
     changes_filter: TextEdit,
+    /// Changes repository filter (v1 `repoFilter`):
+    /// narrows the visible list to one member repo of a
+    /// group thread; `None` is All.
+    repo_filter: Option<String>,
     /// Queued diff line comments by thread (v1 #105 queue,
     /// client-local, persisted in `diff-comments.json`).
     comment_queue: diff_comments::Queue,
@@ -1417,6 +1489,7 @@ impl Default for Dock {
             tree_selected: String::new(),
             file_search: TextEdit::default(),
             changes_filter: TextEdit::default(),
+            repo_filter: None,
             comment_queue: diff_comments::Queue::default(),
             comments_loaded: false,
             comments_path: None,
@@ -3182,6 +3255,7 @@ impl Dock {
         self.diff_display_open = false;
         self.diff_layout_choice = None;
         self.diff_copying = false;
+        self.repo_filter = None;
         *self.diff_view = DiffView::default();
         self.close(Tab::Diff);
         self.commit_hash = None;
@@ -5017,17 +5091,44 @@ impl Dock {
     /// Visible changed files in paint order (path filter
     /// applied, as v1 `files`): find counts and loads read
     /// these only, never the full tree.
-    fn visible_files(&self) -> Vec<&ChangeRow> {
+    /// Changed files before the path filter, narrowed to
+    /// the chosen repository (v1 `sourceFiles`): the
+    /// denominator the filter title counts against.
+    fn source_files(&self) -> Vec<&ChangeRow> {
         match self
             .changes
             .data()
             .and_then(|data| data.files.as_ref().ok())
         {
-            Some(all) => filter_files(all, &self.changes_filter.text, |f| {
-                (f.path.as_str(), f.old_path.as_deref())
-            }),
+            Some(all) => all
+                .iter()
+                .filter(|file| {
+                    self.repo_filter
+                        .as_deref()
+                        .is_none_or(|repo| file.repo.as_deref().unwrap_or("") == repo)
+                })
+                .collect(),
             None => Vec::new(),
         }
+    }
+
+    fn visible_files(&self) -> Vec<&ChangeRow> {
+        filter_files(&self.source_files(), &self.changes_filter.text, |f| {
+            (f.path.as_str(), f.old_path.as_deref())
+        })
+        .into_iter()
+        .copied()
+        .collect()
+    }
+
+    /// Repository filter options for the loaded changes
+    /// (v1 `diffRepoOptions` over `allFiles`).
+    fn repo_options(&self) -> Option<Vec<String>> {
+        let all = self.changes.data()?.files.as_ref().ok()?;
+        diff_repo_options(
+            all.iter().map(|file| file.repo.as_deref().unwrap_or("")),
+            self.repo_filter.as_deref(),
+        )
     }
 
     /// Next patch to load (v1 find effect): the first of the
@@ -9581,6 +9682,50 @@ fn base_menu(dock: &Dock, t: Tokens) -> El {
     row().justify_end().px(8.0).py(4.0).child(menu)
 }
 
+/// Repository filter row (v1 DiffPane header, group
+/// threads): "Repository" + All/member segmented. Rune
+/// has no group-thread flag in the dock, so the row
+/// keys off the member repos the daemon reported —
+/// `diff_repo_options` already hides it for a single
+/// repository with no filter chosen. Live only; the
+/// seeded scenes carry no member repos.
+fn repo_filter_row(dock: &Dock, t: Tokens) -> Option<El> {
+    if dock.seeded {
+        return None;
+    }
+    let options = dock.repo_options()?;
+    let labels: Vec<String> = std::iter::once("All".to_owned())
+        .chain(
+            options
+                .iter()
+                .map(|repo| repo.rsplit('/').next().unwrap_or(repo).to_owned()),
+        )
+        .collect();
+    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let selected = dock
+        .repo_filter
+        .as_ref()
+        .and_then(|repo| options.iter().position(|held| held == repo))
+        .map_or(0, |index| index + 1);
+    Some(
+        row()
+            .items_center()
+            .gap(4.0)
+            .child(label("Repository", 11.0, 400.0, t.dim(0.45)))
+            .child(segmented(
+                "diff-repo-filter",
+                &label_refs,
+                selected,
+                7.3,
+                Tone::Accent,
+                t,
+                move |s: &mut State, i: usize| {
+                    s.dock.repo_filter = i.checked_sub(1).map(|index| options[index].clone());
+                },
+            )),
+    )
+}
+
 fn changes_pane(dock: &Dock, t: Tokens) -> El {
     let sources = [
         Source::Thread,
@@ -9811,8 +9956,11 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
         .pt(1.0)
         .gap(7.0)
         .child(source_row)
-        .child(caption)
-        .child(filter_row);
+        .child(caption);
+    if let Some(repo_row) = repo_filter_row(dock, t) {
+        header = header.child(repo_row);
+    }
+    header = header.child(filter_row);
     if !dock.seeded {
         let mut find_row = row().items_center().gap(6.0).child(search(
             "diff-find",
@@ -9940,21 +10088,24 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
         .and_then(|data| data.files.as_ref().ok())
     {
         Some(all) if !all.is_empty() => {
-            let files = filter_files(all, &dock.changes_filter.text, |f| {
-                (f.path.as_str(), f.old_path.as_deref())
-            });
-            if filtering && files.is_empty() {
+            let source = dock.source_files();
+            let files = dock.visible_files();
+            if files.is_empty() {
+                // v1: path filter over a non-empty repo
+                // scope, else the chosen repo went clean.
+                let text = if filtering && !source.is_empty() {
+                    "No files match this filter.".to_owned()
+                } else {
+                    diff_repo_empty_label(dock.repo_filter.as_deref(), all.len())
+                        .unwrap_or_else(|| "No files match this filter.".to_owned())
+                };
                 return pane.child(
                     col()
                         .key("dock-diff-empty")
                         .grow(1.0)
                         .center()
                         .px(20.0)
-                        .child(
-                            label("No files match this filter.", 12.0, 400.0, t.dim(0.62))
-                                .wrap()
-                                .center(),
-                        ),
+                        .child(label(&text, 12.0, 400.0, t.dim(0.62)).wrap().center()),
                 );
             }
             let adds: u64 = files.iter().map(|f| f.additions).sum();
@@ -9975,7 +10126,7 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                 .collect();
             let multi_selected = staging && selected_files.len() > 1;
             let title = if filtering {
-                format!("{} of {} files", files.len(), all.len())
+                format!("{} of {} files", files.len(), source.len())
             } else {
                 format!(
                     "{} {} changed",
@@ -10199,15 +10350,18 @@ fn diff_pane(dock: &Dock, t: Tokens) -> El {
                     .pt(2.0)
                     .shrink()
                     .truncate(),
-            )
-            .child(row().items_center().gap(6.0).child(search(
-                "diff-files-filter",
-                &dock.changes_filter,
-                "Filter files",
-                24.0,
-                t,
-                |s: &mut State| &mut s.dock.changes_filter,
-            )));
+            );
+        if let Some(repo_row) = repo_filter_row(dock, t) {
+            header = header.child(repo_row);
+        }
+        header = header.child(row().items_center().gap(6.0).child(search(
+            "diff-files-filter",
+            &dock.changes_filter,
+            "Filter files",
+            24.0,
+            t,
+            |s: &mut State| &mut s.dock.changes_filter,
+        )));
         let mut find_row = row().items_center().gap(6.0).child(search(
             "diff-find",
             &dock.find_query,
@@ -10244,10 +10398,17 @@ fn diff_pane(dock: &Dock, t: Tokens) -> El {
             return pane.child(loading_lines("dock-diff-tab-loading", t).grow(1.0));
         }
         let filtering = !dock.changes_filter.text.trim().is_empty();
+        let all_len = dock
+            .changes
+            .data()
+            .and_then(|data| data.files.as_ref().ok())
+            .map_or(0, |all| all.len());
         let text = if focused {
             "That file has no diff in this thread anymore.".to_owned()
-        } else if filtering {
+        } else if filtering && !dock.source_files().is_empty() {
             "No files match this filter.".to_owned()
+        } else if let Some(label) = diff_repo_empty_label(dock.repo_filter.as_deref(), all_len) {
+            label
         } else if dock.source == Source::Thread {
             "No changes yet. Files the agent edits in this thread show up here with their diff."
                 .to_owned()
@@ -10266,11 +10427,9 @@ fn diff_pane(dock: &Dock, t: Tokens) -> El {
     let adds: u64 = files.iter().map(|f| f.additions).sum();
     let dels: u64 = files.iter().map(|f| f.deletions).sum();
     let filtering = !dock.changes_filter.text.trim().is_empty();
-    let total_files = dock
-        .changes
-        .data()
-        .and_then(|data| data.files.as_ref().ok())
-        .map_or(files.len(), |all| all.len());
+    // Denominator is the repo scope (v1 `sourceFiles`),
+    // not every changed file in the group.
+    let total_files = dock.source_files().len().max(files.len());
     let title = if filtering && !focused {
         format!("{} of {} files", files.len(), total_files)
     } else {
@@ -11710,11 +11869,36 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
             tree = tree.child(row_);
         }
     }
+    // File-search announcer (v1 role status, aria-live
+    // polite, zero-size): settled query + count, never
+    // the previous count under a new query. Live only;
+    // seeded scenes paint no announcer.
+    let spoken = if dock.seeded {
+        String::new()
+    } else {
+        file_search_spoken(
+            &dock.file_search.text,
+            dock.search_key.as_deref().unwrap_or(""),
+            if dock.search.loading() {
+                None
+            } else {
+                dock.search.data().map(Vec::len)
+            },
+            dock.search.error().is_some(),
+        )
+    };
     col()
         .key("dock-explorer")
         .grow(1.0)
         .w_full()
         .min_h(0.0)
+        .child(
+            el().key("dock-file-search-announcer")
+                .role("status")
+                .live_region(LiveRegion::Polite)
+                .label(spoken)
+                .size(0.0, 0.0),
+        )
         .child({
             let mut head = row()
                 .h(44.0)
@@ -17083,6 +17267,55 @@ mod tests {
         assert_eq!(single_name.chars().count(), 72);
         assert!(single_name.ends_with("tooltip-check.txt"), "{single_name}");
         assert_eq!(middle_truncate_name("short.txt", 72), "short.txt");
+        // 1023.5 promotion (v1 fileSizeLabel): just under
+        // 1 MB reads 1 MB, never 1024 KB.
+        assert_eq!(file_size_label(1_048_064), "1 MB");
+        assert_eq!(file_size_label(1_048_063), "1023 KB");
+        assert_eq!(file_size_label(1023), "1023 B");
+    }
+
+    #[test]
+    fn repo_filter_and_file_search_spoken_match_v1() {
+        // v1 diffRepoFilter.ts: hidden for one repo with
+        // no filter; chosen repo stays when it goes clean.
+        assert_eq!(diff_repo_options(["a/api"].into_iter(), None), None);
+        assert_eq!(
+            diff_repo_options(["a/api", "a/web", "a/api", ""].into_iter(), None),
+            Some(vec!["a/api".to_owned(), "a/web".to_owned()])
+        );
+        assert_eq!(
+            diff_repo_options(["a/web"].into_iter(), Some("a/api")),
+            Some(vec!["a/web".to_owned(), "a/api".to_owned()])
+        );
+        assert_eq!(
+            diff_repo_empty_label(Some("a/api"), 3).as_deref(),
+            Some("No changes in api. Other repositories have changes.")
+        );
+        assert_eq!(diff_repo_empty_label(Some("a/api"), 0), None);
+        assert_eq!(diff_repo_empty_label(None, 3), None);
+        // v1 fileSearchStatus.ts.
+        assert_eq!(file_search_spoken("  ", "", None, false), "");
+        assert_eq!(
+            file_search_spoken("rs", "r", Some(3), false),
+            "Searching files."
+        );
+        assert_eq!(
+            file_search_spoken("rs", "rs", None, false),
+            "Searching files."
+        );
+        assert_eq!(
+            file_search_spoken("rs", "rs", Some(0), false),
+            "No files match \u{201c}rs\u{201d}."
+        );
+        assert_eq!(
+            file_search_spoken("rs", "rs", Some(1), false),
+            "1 file matches \u{201c}rs\u{201d}."
+        );
+        assert_eq!(
+            file_search_spoken("rs", "rs", Some(80), false),
+            "Showing 80 files matching \u{201c}rs\u{201d}. More may be available."
+        );
+        assert_eq!(file_search_spoken("rs", "rs", Some(3), true), "");
     }
 
     #[test]
