@@ -366,6 +366,13 @@ pub struct ThreadRow {
     /// once the consuming send lands, so the label
     /// clears with the next list refresh.
     pub next_turn_label: Option<String>,
+    /// Coordinator thread for this project (wire
+    /// `coordinator_project_id`); v1 lists it first in
+    /// its project and exempts it from the Snoozed and
+    /// Older groups and the settle affordance
+    /// (sidebar/model.ts `buildRows`). Absent on plain
+    /// threads and older daemons.
+    pub coordinator_project_id: Option<String>,
 }
 
 /// Manually chosen next-turn target (wire
@@ -2426,6 +2433,10 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         .is_some_and(|members| !members.is_empty()),
                     recap: crate::protocol::TurnRecap::parse_thread(row),
                     next_turn_label: next_turn_label_of(row),
+                    coordinator_project_id: {
+                        let coord = str_field(row, "coordinator_project_id").trim();
+                        (!coord.is_empty()).then(|| coord.to_owned())
+                    },
                     tags: normalize_tags(
                         row.get("tags")
                             .and_then(Value::as_array)
@@ -7292,7 +7303,8 @@ mod tests {
                     {"id": "t1", "project_id": "p1", "title": "Pin me", "pinned": true,
                      "worktree": {"path": "/wt/t1", "branch": "koko/t1"},
                      "updated_at": "2026-11-02T09:00:00Z"},
-                    {"id": "t2", "project_id": "p1", "title": "Broke", "status": "failed"},
+                    {"id": "t2", "project_id": "p1", "title": "Broke", "status": "failed",
+                     "coordinator_project_id": "p1"},
                     {"id": "t3", "project_id": FREE_CHAT_PROJECT_ID, "title": "Free"},
                     {"id": "t4", "project_id": "p1", "title": "Kid", "subagent": {"x": 1},
                      "parent_thread_id": "pal-thread", "delegation": {"x": 1}},
@@ -7317,6 +7329,13 @@ mod tests {
         assert_eq!(lists.threads[0].updated_at, "2026-11-02T09:00:00Z");
         assert_eq!(lists.threads[1].worktree_branch, None);
         assert!(lists.threads[1].failed);
+        // Coordinator identity rides the row; plain rows
+        // carry none (v1 `coordinator_project_id`).
+        assert_eq!(
+            lists.threads[1].coordinator_project_id.as_deref(),
+            Some("p1")
+        );
+        assert_eq!(lists.threads[0].coordinator_project_id, None);
         assert!(lists.threads[3].child);
         assert_eq!(
             lists.threads[3].parent_thread_id.as_deref(),

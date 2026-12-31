@@ -1089,14 +1089,18 @@ pub fn capped_rows(top_level: &[bool], show_all: bool) -> (Vec<usize>, usize) {
 /// project's Snoozed disclosure (v1 `buildRows`):
 /// snoozed and not awaiting approval, and only on
 /// the plain list — a filter or the bell lists
-/// every match flat. The coordinator exemption has
-/// no local field yet.
+/// every match flat. The coordinator never groups.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "v1-shaped flag parameter; an enum would only rename it"
 )]
-pub fn snoozed_grouped(snoozed: bool, awaiting_approval: bool, filtering: bool) -> bool {
-    snoozed && !awaiting_approval && !filtering
+pub fn snoozed_grouped(
+    snoozed: bool,
+    awaiting_approval: bool,
+    filtering: bool,
+    coordinator: bool,
+) -> bool {
+    snoozed && !awaiting_approval && !filtering && !coordinator
 }
 
 /// Snoozed order (v1 `compareSnoozed`): soonest
@@ -3646,10 +3650,12 @@ mod tests {
         assert_eq!(capped_rows(&[true, false], false), (vec![0, 1], 0));
         // Snoozed leaves only the plain list, never
         // while awaiting approval (v1 buildRows).
-        assert!(snoozed_grouped(true, false, false));
-        assert!(!snoozed_grouped(true, true, false));
-        assert!(!snoozed_grouped(true, false, true));
-        assert!(!snoozed_grouped(false, false, false));
+        assert!(snoozed_grouped(true, false, false, false));
+        assert!(!snoozed_grouped(true, true, false, false));
+        assert!(!snoozed_grouped(true, false, true, false));
+        assert!(!snoozed_grouped(false, false, false, false));
+        // The coordinator never groups, snoozed or not.
+        assert!(!snoozed_grouped(true, false, false, true));
         // Soonest wake first, indefinite last, then
         // most recent (v1 compareSnoozed).
         let order = snoozed_order(&[
