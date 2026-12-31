@@ -16634,6 +16634,7 @@ fn project_accordion(
                 .unwrap_or(0);
             let pid = project.id.clone();
             let trigger = format!("project-space-{key}");
+            let trigger_cb = trigger.clone();
             segments.push(setting_row(
                 "Space",
                 "Organizes this project in the sidebar.",
@@ -16647,7 +16648,7 @@ fn project_accordion(
                         -820.0,
                         190.0,
                         0.0,
-                        &trigger,
+                        &trigger_cb,
                     );
                 })
                 .w(190.0),

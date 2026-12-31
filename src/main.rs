@@ -26081,6 +26081,7 @@ mod tests {
             image: true,
             state: AttachState::Uploading,
             borrowed: false,
+            text: None,
         });
         s.attachments.push(Attachment {
             key: 2,
@@ -26088,6 +26089,7 @@ mod tests {
             image: true,
             state: AttachState::Uploading,
             borrowed: false,
+            text: None,
         });
         // The daemon's specific refusal (pointer stub,
         // too large, ...) reaches the person unchanged.
