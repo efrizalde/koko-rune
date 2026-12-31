@@ -5837,6 +5837,9 @@ struct State {
     /// Reader toggles for transcript `<details>`
     /// blocks (v1 row state); absent = `open` default.
     details_open: transcript::DetailsOpen,
+    /// Reader wrap toggles for transcript code
+    /// fences (v1 row state); absent = unwrapped.
+    code_wrap: transcript::CodeWrap,
     /// Silence-notice Stop sent, awaiting its settle
     /// (v1 "Stopping…"); cleared on settle/error.
     stopping: bool,
@@ -6178,6 +6181,7 @@ impl Default for State {
             hover_turn: None,
             checklist_open: false,
             details_open: transcript::DetailsOpen::new(),
+            code_wrap: transcript::CodeWrap::new(),
             stopping: false,
             image_viewer: None,
             output_view: None,
