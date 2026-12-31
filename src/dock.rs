@@ -1338,6 +1338,25 @@ impl Dock {
         &self.file_path
     }
 
+    /// Git summary the thread-details card paints
+    /// (branch, ahead/behind hint, repository, pull
+    /// request, dirty count): the same seeded/live fold
+    /// as the Changes environment section, only while
+    /// the dock holds that thread's read — never another
+    /// thread's, never invented.
+    pub fn env_summary(&self, thread_id: &str) -> Option<EnvView> {
+        if self.seeded {
+            Some(seeded_env())
+        } else if self.thread_id == thread_id {
+            self.changes
+                .data()
+                .and_then(|data| data.git.as_ref().ok())
+                .and_then(live_env)
+        } else {
+            None
+        }
+    }
+
     /// Titlebar toggle (v1 `toggleDock`): opening with no tabs
     /// lands on the NoPanels empty state.
     pub fn toggle(&mut self) {
@@ -6761,16 +6780,16 @@ fn section_label(text: &str, size: f32, t: Tokens) -> El {
 
 /// Environment section rows below the project row, folded
 /// from `git.status` (live) or the reference seed.
-struct EnvView {
-    branch: String,
-    branch_trailing: String,
-    dirty: Option<u64>,
+pub struct EnvView {
+    pub branch: String,
+    pub branch_trailing: String,
+    pub dirty: Option<u64>,
     /// v1 Commit subline when only part of the tree is
     /// staged: "1 staged only, unstaged stays".
     commit_sub: Option<String>,
     push_trailing: Option<String>,
-    repo: Option<String>,
-    pull_request: Option<String>,
+    pub repo: Option<String>,
+    pub pull_request: Option<String>,
 }
 
 /// v1 Environment Commit subline: shown only when a commit
