@@ -40,8 +40,11 @@ upload and the flag consumed, the next plain
 paste of the same text converting, a shift
 re-paste of attached text staying inline with
 no duplicate feedback, and an image under
-Shift still attaching. Local gate in the
-commit; CI runs the full gates. Parity vs
+Shift still attaching. `cargo fmt` clean;
+local `cargo clippy --tests -D warnings` did
+not finish in 30 minutes on the shared CPU
+(12 lanes compiling), so compile/clippy/test
+are CI's gate, not claimed locally. Parity vs
 `4dcaca7` refs not measured in this lane; no
 parity number claimed.
 
