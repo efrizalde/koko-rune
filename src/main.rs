@@ -1252,9 +1252,7 @@ fn account_tip_tick(s: &mut State) {
         return;
     }
     s.features.composer_accounts_requested = true;
-    s.features
-        .outbox
-        .push(features::Call::AccountList { machine: None });
+    s.features.queue_account_list(None);
 }
 
 /// One picker model row: selector, display name, description.
@@ -6256,6 +6254,10 @@ impl State {
             }
             daemon::Event::SettingsDoc(doc) => {
                 self.features.untracked = untracked_of(&doc);
+                // Saved defaults project onto cached
+                // accounts at once, no CLI re-probe
+                // (v1 adoptSettings, #2442).
+                self.features.apply_local_defaults(&doc);
                 self.settings.apply_doc(doc);
             }
             daemon::Event::Schedules { rows, time_zone } => {
@@ -6905,6 +6907,7 @@ impl State {
                 // (v1 setSettings): adopt it whole.
                 if let Some(doc) = self.features.saved_settings.take() {
                     self.features.untracked = untracked_of(&doc);
+                    self.features.apply_local_defaults(&doc);
                     self.settings.apply_doc(doc);
                 }
             }

@@ -10908,6 +10908,7 @@ mod tests {
             crate::features::Call::Limits {
                 refresh: false,
                 untracked: vec!["pi".into()],
+                at_defaults: 0,
             },
         )
         .unwrap();
@@ -11458,6 +11459,7 @@ mod tests {
             .send(Command::Feature(Box::new(
                 crate::features::Call::AccountList {
                     machine: Some("m-remote".into()),
+                    at_defaults: 0,
                 },
             )))
             .unwrap();
@@ -11527,6 +11529,7 @@ mod tests {
             .send(Command::Feature(Box::new(
                 crate::features::Call::AccountList {
                     machine: Some("m-gone".into()),
+                    at_defaults: 0,
                 },
             )))
             .unwrap();
@@ -11544,7 +11547,10 @@ mod tests {
         handle
             .commands
             .send(Command::Feature(Box::new(
-                crate::features::Call::AccountList { machine: None },
+                crate::features::Call::AccountList {
+                    machine: None,
+                    at_defaults: 0,
+                },
             )))
             .unwrap();
         loop {

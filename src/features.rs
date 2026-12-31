@@ -1619,6 +1619,31 @@ pub fn parse_limit_account(row: &Value) -> Option<LimitAccount> {
     })
 }
 
+/// Project saved `default_account` values onto cached
+/// accounts (v1 `withDefaultAccounts`, #2442): the chosen
+/// instance per kind is `providers[kind].default_account`,
+/// absent/null/empty reading as the `default` instance, so
+/// a keyless account (Antigravity) switches with no CLI
+/// re-probe. Returns whether any row changed (v1 keeps the
+/// original reference then; here the flag is that signal).
+pub fn with_default_accounts(accounts: &mut [LimitAccount], providers: &Value) -> bool {
+    let mut changed = false;
+    for account in accounts {
+        let chosen = providers
+            .get(&account.kind)
+            .and_then(|p| p.get("default_account"))
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("default");
+        let is_default = account.instance.as_deref().unwrap_or("default") == chosen;
+        if account.is_default != is_default {
+            account.is_default = is_default;
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// One machine's part in a pooled answer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MachineUsage {
@@ -5402,6 +5427,10 @@ pub enum Call {
         refresh: bool,
         /// Untracked providers the daemon folds out.
         untracked: Vec<String>,
+        /// Defaults epoch when queued (#2442): a read
+        /// started before a saved default landed must
+        /// not revert it in the card summaries.
+        at_defaults: u64,
     },
     /// `settings.get {}` for the pricing dialog (v1 reads
     /// the document fresh on open).
@@ -5530,6 +5559,9 @@ pub enum Call {
     AccountList {
         /// Target machine; `None` = local daemon.
         machine: Option<String>,
+        /// Defaults epoch when queued (#2442), as on
+        /// `Limits`.
+        at_defaults: u64,
     },
     /// `providers.accounts.login.start` (account sheet).
     LoginStart {
@@ -5732,7 +5764,7 @@ impl Call {
     /// this computer's daemon catches the redirect.
     pub fn machine(&self) -> Option<&str> {
         match self {
-            Self::AccountList { machine }
+            Self::AccountList { machine, .. }
             | Self::LoginStart { machine, .. }
             | Self::LoginGet { machine, .. }
             | Self::LoginInput { machine, .. }
@@ -6385,6 +6417,16 @@ pub struct Features {
     pub composer_accounts: Vec<LimitAccount>,
     /// That read is out / landed.
     pub composer_accounts_requested: bool,
+    /// Saved-defaults generation (v1 `defaultsEpoch`,
+    /// #2442): bumped each time a settings document's
+    /// `default_account` values are applied locally, so
+    /// an account/limits read queued before the save
+    /// cannot revert the new default when it lands.
+    pub defaults_epoch: u64,
+    /// Last applied `providers` document (v1
+    /// `knownProviders`), projected onto such stale
+    /// reads instead of re-probing CLIs.
+    pub known_providers: Option<Value>,
     /// Last queue action failure, named above the tray.
     pub queue_error: Option<String>,
     /// Reader's tray open choice; `None` = v1 default
@@ -6552,6 +6594,8 @@ impl Default for Features {
             queueing: Vec::new(),
             composer_accounts: Vec::new(),
             composer_accounts_requested: false,
+            defaults_epoch: 0,
+            known_providers: None,
             queue_error: None,
             tray_open: None,
             queue_hover: None,
@@ -6983,6 +7027,49 @@ impl Features {
         Call::Limits {
             refresh,
             untracked: self.untracked.clone(),
+            at_defaults: self.defaults_epoch,
+        }
+    }
+
+    /// Queue an accounts read stamped with the current
+    /// defaults epoch (#2442 stale-read guard).
+    pub fn queue_account_list(&mut self, machine: Option<String>) {
+        self.outbox.push(Call::AccountList {
+            machine,
+            at_defaults: self.defaults_epoch,
+        });
+    }
+
+    /// Apply a settings document's saved `default_account`
+    /// values to every cached local account list at once
+    /// (v1 `applyLocalDefaults` via `adoptSettings` /
+    /// `settings.changed`, #2442) — no `providers.accounts
+    /// .list` re-probe is queued. Remote machines keep
+    /// their own defaults; only local rows project.
+    pub fn apply_local_defaults(&mut self, doc: &Value) {
+        let Some(providers) = doc.get("providers").filter(|p| p.is_object()) else {
+            return;
+        };
+        self.defaults_epoch += 1;
+        self.known_providers = Some(providers.clone());
+        with_default_accounts(&mut self.composer_accounts, providers);
+        if let Some(limits) = &mut self.limits {
+            with_default_accounts(&mut limits.summaries, providers);
+        }
+        for row in &mut self.account_machines {
+            if row.local {
+                with_default_accounts(&mut row.accounts, providers);
+            }
+        }
+        if let Some(sheet) = &mut self.account_sheet {
+            for row in &mut sheet.machines {
+                if row.local {
+                    with_default_accounts(&mut row.accounts, providers);
+                }
+            }
+            if sheet.target_machine().is_none() {
+                with_default_accounts(&mut sheet.accounts, providers);
+            }
         }
     }
 
@@ -7300,9 +7387,7 @@ impl Features {
             self.outbox.push(Call::MachineProviders {
                 machine: machine.clone(),
             });
-            self.outbox.push(Call::AccountList {
-                machine: Some(machine),
-            });
+            self.queue_account_list(Some(machine));
         }
         self.outbox.push(Call::SharedDefaults);
     }
@@ -7367,7 +7452,7 @@ impl Features {
         if direct {
             self.start_item();
         } else {
-            self.outbox.push(Call::AccountList { machine: None });
+            self.queue_account_list(None);
         }
     }
 
@@ -7386,7 +7471,7 @@ impl Features {
             .map(|m| if m.local { None } else { Some(m.id.clone()) })
             .collect();
         for machine in targets {
-            self.outbox.push(Call::AccountList { machine });
+            self.queue_account_list(machine);
         }
         if self
             .local_features
@@ -7620,7 +7705,7 @@ impl Features {
             }
         }
         let target = sheet.target_machine();
-        self.outbox.push(Call::AccountList { machine: target });
+        self.queue_account_list(target);
         if sheet.update_step {
             return;
         }
@@ -8470,7 +8555,7 @@ impl Features {
             return;
         }
         let target = sheet.target_machine();
-        self.outbox.push(Call::AccountList { machine: target });
+        self.queue_account_list(target);
     }
 
     /// Fresh account list landed during a borrow:
@@ -8893,10 +8978,18 @@ impl Features {
                 self.usage_hours_failed = true;
                 None
             }
-            (Call::Limits { .. }, Ok(value)) => {
+            (Call::Limits { at_defaults, .. }, Ok(value)) => {
                 self.limits_loading = false;
                 match parse_limits(&value) {
-                    Some(limits) => {
+                    Some(mut limits) => {
+                        // Card summaries from a read queued
+                        // before a default was saved keep
+                        // the saved default (#2442).
+                        if *at_defaults != self.defaults_epoch
+                            && let Some(providers) = &self.known_providers
+                        {
+                            with_default_accounts(&mut limits.summaries, providers);
+                        }
                         self.limits = Some(limits);
                         self.limits_error = None;
                     }
@@ -9193,7 +9286,13 @@ impl Features {
                 self.migrate_error = Some(format!("Couldn't migrate the thread. {reason}"));
                 None
             }
-            (Call::AccountList { machine }, Ok(value)) => {
+            (
+                Call::AccountList {
+                    machine,
+                    at_defaults,
+                },
+                Ok(value),
+            ) => {
                 // Finish values read the machine's accounts;
                 // a failure leaves them unknown, never faked.
                 let rows = value
@@ -9201,8 +9300,16 @@ impl Features {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                let accounts: Vec<LimitAccount> =
+                let mut accounts: Vec<LimitAccount> =
                     rows.iter().filter_map(parse_limit_account).collect();
+                // A local read queued before a default was
+                // saved keeps the saved default (#2442).
+                if machine.is_none()
+                    && *at_defaults != self.defaults_epoch
+                    && let Some(providers) = &self.known_providers
+                {
+                    with_default_accounts(&mut accounts, providers);
+                }
                 if machine.is_none() {
                     self.composer_accounts.clone_from(&accounts);
                 }
@@ -9242,7 +9349,7 @@ impl Features {
                 }
                 None
             }
-            (Call::AccountList { machine }, Err(reason)) => {
+            (Call::AccountList { machine, .. }, Err(reason)) => {
                 // A borrow that cannot read its machine
                 // fails named; finish values stay unknown.
                 let failed = self
@@ -11159,6 +11266,7 @@ mod tests {
         let (method, params) = Call::Limits {
             refresh: true,
             untracked: vec!["pi".into()],
+            at_defaults: 0,
         }
         .rpc();
         assert_eq!(method, "usage.limits");
@@ -11171,6 +11279,7 @@ mod tests {
         let (_, params) = Call::Limits {
             refresh: false,
             untracked: Vec::new(),
+            at_defaults: 0,
         }
         .rpc();
         assert!(params.get("refresh").is_none(), "cached entry read");
@@ -11573,10 +11682,103 @@ mod tests {
             f.outbox,
             [Call::Limits {
                 refresh: true,
-                untracked: Vec::new()
+                untracked: Vec::new(),
+                at_defaults: 0,
             }]
         );
     }
+    #[test]
+    fn saved_defaults_project_without_reprobe() {
+        // v1 defaultSwitch.test.ts (#2442): keyless
+        // Antigravity switches by saved default_account.
+        let row = |kind: &str, instance: &str, is_default: bool| {
+            parse_limit_account(&json!({
+                "provider": { "kind": kind, "instance": instance },
+                "name": instance, "is_default": is_default,
+            }))
+            .expect("row")
+        };
+        let flags = |rows: &[LimitAccount]| {
+            rows.iter()
+                .map(|a| (a.instance.clone().unwrap_or_default(), a.is_default))
+                .collect::<Vec<_>>()
+        };
+        let mut rows = vec![
+            row("antigravity", "default", true),
+            row("antigravity", "sbj", false),
+        ];
+        assert!(with_default_accounts(
+            &mut rows,
+            &json!({ "antigravity": { "env": {}, "default_account": "sbj" } }),
+        ));
+        assert_eq!(
+            flags(&rows),
+            [("default".into(), false), ("sbj".into(), true)]
+        );
+        // Null and omitted both read back as `default`.
+        for providers in [
+            json!({ "antigravity": { "env": {}, "default_account": null } }),
+            json!({ "antigravity": { "env": {} } }),
+        ] {
+            assert!(with_default_accounts(&mut rows, &providers));
+            assert_eq!(
+                flags(&rows),
+                [("default".into(), true), ("sbj".into(), false)]
+            );
+            // Unchanged projection reports no change.
+            assert!(!with_default_accounts(&mut rows, &providers));
+        }
+        // Missing provider defaults its `default` row;
+        // ACP instances never become default this way.
+        let mut mixed = vec![
+            row("antigravity", "sbj", true),
+            row("acp", "custom-agent", true),
+            row("codex", "work", false),
+        ];
+        assert!(with_default_accounts(
+            &mut mixed,
+            &json!({ "codex": { "env": {}, "default_account": "work" } }),
+        ));
+        assert_eq!(
+            mixed.iter().map(|a| a.is_default).collect::<Vec<_>>(),
+            [false, false, true]
+        );
+
+        // apply_local_defaults projects onto cached lists
+        // and queues no accounts re-probe; a read queued
+        // before the save cannot revert it when it lands.
+        let mut f = Features::default();
+        f.composer_accounts = vec![
+            row("antigravity", "default", true),
+            row("antigravity", "sbj", false),
+        ];
+        f.queue_account_list(None);
+        let stale = f.outbox.pop().expect("queued read");
+        f.apply_local_defaults(&json!({
+            "providers": { "antigravity": { "env": {}, "default_account": "sbj" } },
+        }));
+        assert!(f.outbox.is_empty(), "no re-probe queued");
+        assert_eq!(
+            flags(&f.composer_accounts),
+            [("default".into(), false), ("sbj".into(), true)]
+        );
+        f.apply(
+            &stale,
+            Ok(json!({ "accounts": [
+                { "provider": { "kind": "antigravity", "instance": "default" },
+                  "name": "CLI account", "is_default": true },
+                { "provider": { "kind": "antigravity", "instance": "sbj" },
+                  "name": "SBJ", "is_default": false },
+            ] })),
+            &NotifyPrefs::default(),
+        );
+        assert_eq!(
+            flags(&f.composer_accounts),
+            [("default".into(), false), ("sbj".into(), true)],
+            "stale read keeps the saved default"
+        );
+    }
+
     #[test]
     fn pricing_quota_forecast_and_tracked() {
         // Pricing: load seeds prices/mappings, add replaces,
@@ -12296,7 +12498,7 @@ mod tests {
         )));
         assert!(f.outbox.iter().any(|c| matches!(
             c,
-            Call::AccountList { machine: Some(machine) } if machine == "m-there"
+            Call::AccountList { machine: Some(machine), .. } if machine == "m-there"
         )));
         if let Some(sheet) = &mut f.account_sheet {
             sheet.kind = Some("codex".into());
@@ -12482,7 +12684,7 @@ mod tests {
         let list = f
             .outbox
             .iter()
-            .find(|c| matches!(c, Call::AccountList { machine: Some(m) } if m == "m-there"))
+            .find(|c| matches!(c, Call::AccountList { machine: Some(m), .. } if m == "m-there"))
             .cloned()
             .expect("remote account list");
         f.outbox.clear();
