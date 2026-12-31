@@ -28956,7 +28956,13 @@ mod tests {
             system_dark: false,
             scale: 1.0,
         };
-        let mut rt = Runtime::new(State::default(), view, (1280.0, 820.0), env);
+        // v1 `PanelToggles` renders the trigger only
+        // while a thread is selected (`threadId &&`).
+        let state = State {
+            open_thread: "t1".to_owned(),
+            ..State::default()
+        };
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
         rt.frame(0.0);
         let (details_x, details_y) = rt.find("tb-thread-details").expect("thread details");
         let (dock_x, _) = rt.find("tb-dock").expect("right sidebar toggle");
