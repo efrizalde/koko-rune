@@ -777,6 +777,16 @@ pub struct Toasts {
 }
 
 impl Toasts {
+    /// This turn is a remembered idle compaction (v1
+    /// `IdleCompactionTurns`): its end is not news, so
+    /// the caller leaves no unread mark for it either
+    /// (v1 `nav/live.ts` runs the same check before its
+    /// unread fold). Asked before `apply`, which
+    /// forgets the turn as it silences the notice.
+    pub fn idle_turn(&self, turn_id: &str) -> bool {
+        !turn_id.is_empty() && self.idle_turns.iter().any(|t| t == turn_id)
+    }
+
     /// Fold one raw event. `known` = top-level thread this
     /// window knows; `allowed` = prefs gate for its kind.
     /// Returns deliveries to paint/post now (done may wait).

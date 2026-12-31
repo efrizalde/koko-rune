@@ -865,7 +865,8 @@ struct Thread {
     id: String,
     title: String,
     status: Status,
-    /// Marked unread locally (v1 read-state signal; selecting
+    /// Marked unread locally (v1 read-state signal; a
+    /// finished turn nobody watched sets it, selecting
     /// the thread clears it, palette Mark unread sets it).
     unread: bool,
     /// Pinned (wire `pinned`, v1 togglePin): the truth
@@ -7637,6 +7638,42 @@ impl State {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
+                // A finished turn the reader did not watch
+                // marks its thread unread (v1 `nav/live.ts`
+                // `automaticUnread`): completed and not
+                // quiet, a known local top-level thread,
+                // not the open one, and never an idle
+                // compaction, whose notice row says it
+                // (checked before the toast fold forgets
+                // the turn). A failed turn marks nothing;
+                // its status glyph already asks.
+                if event.get("kind").and_then(serde_json::Value::as_str) == Some("turn_completed")
+                    && event.get("stop_reason").and_then(serde_json::Value::as_str)
+                        == Some("completed")
+                    && event.get("quiet").and_then(serde_json::Value::as_bool) != Some(true)
+                    && !self.toasts.idle_turn(
+                        event
+                            .get("turn_id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default(),
+                    )
+                    && current_thread_id(self) != thread_id
+                {
+                    for th in self
+                        .projects
+                        .iter_mut()
+                        .flat_map(|p| p.threads.iter_mut())
+                        .chain(self.recents.iter_mut())
+                    {
+                        if th.id == thread_id
+                            && th.machine_id.is_none()
+                            && th.parent_thread_id.is_none()
+                            && !th.archived
+                        {
+                            th.unread = true;
+                        }
+                    }
+                }
                 // Personal mention reminder (v1
                 // `noteMentionEvent`): a group thread's
                 // `@you` the reader is not looking at.
@@ -30701,6 +30738,111 @@ mod tests {
         // Selecting the root row again leaves the child.
         s.select_thread(1);
         assert_eq!(current_thread_id(&s), "t-other");
+    }
+
+    #[test]
+    fn finished_turn_marks_unread_except_idle_compaction() {
+        let mut s = State::default();
+        s.toasts.started_unix = 1_000;
+        for (i, id) in ["t-viewed", "t-other"].iter().enumerate() {
+            let th = s.thread_at_mut(i).unwrap();
+            th.id = (*id).to_owned();
+            th.provider_kind = "claude-code".into();
+        }
+        s.selected = 0;
+        s.new_chat = false;
+        let event = |kind: &str, thread: &str, seq: i64, turn: &str, stop: &str, quiet: bool| {
+            daemon::Event::Agent(Box::new(serde_json::json!({
+                "kind": kind, "thread_id": thread, "seq": seq,
+                "at": "1970-01-01T01:00:00Z", "error": "boom",
+                "stop_reason": stop, "quiet": quiet, "turn_id": turn,
+            })))
+        };
+        let unread = |s: &State, idx: usize| s.thread_at(idx).is_some_and(|th| th.unread);
+        // A completed turn nobody watched marks unread
+        // (v1 live.test.ts); the open thread's does not.
+        s.apply(event(
+            "turn_completed",
+            "t-other",
+            1,
+            "turn1",
+            "completed",
+            false,
+        ));
+        assert!(unread(&s, 1), "unwatched finish marks unread");
+        s.apply(event(
+            "turn_completed",
+            "t-viewed",
+            2,
+            "turn2",
+            "completed",
+            false,
+        ));
+        assert!(!unread(&s, 0), "open thread stays read");
+        // Quiet, interrupted and failed ends mark nothing.
+        s.thread_at_mut(1).unwrap().unread = false;
+        s.apply(event(
+            "turn_completed",
+            "t-other",
+            3,
+            "turn3",
+            "completed",
+            true,
+        ));
+        s.apply(event(
+            "turn_completed",
+            "t-other",
+            4,
+            "turn4",
+            "failed",
+            false,
+        ));
+        s.apply(event("turn_failed", "t-other", 5, "turn5", "failed", false));
+        assert!(!unread(&s, 1), "quiet/failed ends stay read");
+        // An idle compaction's end is not news: no unread
+        // mark, and the turn is forgotten after ending.
+        s.apply(event(
+            "idle_compaction_started",
+            "t-other",
+            6,
+            "turn6",
+            "completed",
+            false,
+        ));
+        s.apply(event(
+            "turn_completed",
+            "t-other",
+            7,
+            "turn6",
+            "completed",
+            false,
+        ));
+        assert!(!unread(&s, 1), "idle compaction stays read");
+        assert!(!s.toasts.idle_turn("turn6"), "idle turn forgotten");
+        // Children and archived rows never mark (v1
+        // parent check; a late end after archiving).
+        s.thread_at_mut(1).unwrap().parent_thread_id = Some("t-viewed".into());
+        s.apply(event(
+            "turn_completed",
+            "t-other",
+            8,
+            "turn8",
+            "completed",
+            false,
+        ));
+        assert!(!unread(&s, 1), "child finish stays read");
+        let th = s.thread_at_mut(1).unwrap();
+        th.parent_thread_id = None;
+        th.archived = true;
+        s.apply(event(
+            "turn_completed",
+            "t-other",
+            9,
+            "turn9",
+            "completed",
+            false,
+        ));
+        assert!(!unread(&s, 1), "archived finish stays read");
     }
 
     #[test]
