@@ -47,9 +47,14 @@ line, not v1 `PrLoading` skeleton rows.
 
 ## Verification
 
-See the lane report for the clippy / check outcome on
-this branch; parity vs `4dcaca7` refs not measured in
-this lane.
+`cargo fmt` applied (only touched files changed);
+`ohmyrust audit --changed`: PASS, 0 errors.
+`CARGO_BUILD_JOBS=2 cargo clippy --tests` timed out
+at 540s still checking dependencies on the shared box
+(first attempt in a cold target dir also cut short) —
+no local clippy/test pass claimed; branch CI run
+53048491322 queued at push gates clippy/test. Parity
+vs `4dcaca7` refs not measured in this lane.
 
 ## Owed still
 
