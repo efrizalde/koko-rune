@@ -5623,6 +5623,14 @@ pub struct Settings {
     pub coordinator_autonomy: String,
     pub coordinator_workspace: String,
     pub coordinator_push: bool,
+    /// Behavior > Delegation rows beside
+    /// `max_active_children` (v1 `orchestration`
+    /// `lead_max_children` 1..16 / `max_depth` 1..4 /
+    /// `rotation_budget_tokens`, 0 = off): built-ins
+    /// 6 / 2 / 200k when the document sets none.
+    pub lead_max_children: usize,
+    pub max_depth: usize,
+    pub rotation_budget_tokens: u64,
     // Background
     pub save_power_on_battery: bool,
     pub keep_awake_while_working: bool,
@@ -6059,6 +6067,9 @@ impl Default for Settings {
             coordinator_autonomy: "propose_large".to_owned(),
             coordinator_workspace: "shared".to_owned(),
             coordinator_push: false,
+            lead_max_children: 6,
+            max_depth: 2,
+            rotation_budget_tokens: 200_000,
             save_power_on_battery: false,
             keep_awake_while_working: true,
             extra: (0..24).map(|i| i != 9).collect(), // 9: daemon auto-update off
@@ -6276,6 +6287,15 @@ pub enum SelectMenu {
     /// thread (v1 NumberField 1..16; popover here
     /// instead of the old cycle press).
     MaxAgents,
+    /// Behavior > Delegation > Active agents per
+    /// Coordinator (v1 NumberField 1..16).
+    LeadMaxAgents,
+    /// Behavior > Delegation > Refresh Coordinator
+    /// context at (v1 rotation budget select).
+    RotationBudget,
+    /// Behavior > Delegation > Delegation depth
+    /// (v1 NumberField 1..4).
+    MaxDepth,
     /// Coordinator > Before starting work (dynamic).
     CoordinatorAutonomy,
     /// Coordinator > Agents work in (dynamic).
@@ -6338,6 +6358,9 @@ impl SelectMenu {
                 | Self::CoordinatorAutonomy
                 | Self::CoordinatorWorkspace
                 | Self::MaxAgents
+                | Self::LeadMaxAgents
+                | Self::RotationBudget
+                | Self::MaxDepth
         )
     }
 
@@ -6711,12 +6734,36 @@ impl Settings {
                 // null leg).
                 self.account_set_idle(&kind, (!value.is_empty()).then_some(value.as_str()));
             }
-            SelectMenu::MaxAgents if index != self.select_selected => {
+            SelectMenu::MaxAgents | SelectMenu::LeadMaxAgents | SelectMenu::MaxDepth
+                if index != self.select_selected =>
+            {
+                let max = if menu == SelectMenu::MaxDepth { 4 } else { 16 };
                 if let Ok(next) = self.select_options[index].0.parse::<usize>()
-                    && (1..=16).contains(&next)
+                    && (1..=max).contains(&next)
                 {
-                    self.max_active_children = next;
-                    self.patch("max_active_children", &next.to_string());
+                    let key = match menu {
+                        SelectMenu::MaxAgents => {
+                            self.max_active_children = next;
+                            "max_active_children"
+                        }
+                        SelectMenu::LeadMaxAgents => {
+                            self.lead_max_children = next;
+                            "lead_max_children"
+                        }
+                        _ => {
+                            self.max_depth = next;
+                            "max_depth"
+                        }
+                    };
+                    self.patch(key, &next.to_string());
+                }
+            }
+            SelectMenu::RotationBudget if index != self.select_selected => {
+                if let Ok(next) = self.select_options[index].0.parse::<u64>()
+                    && (next == 0 || next >= 50_000)
+                {
+                    self.rotation_budget_tokens = next;
+                    self.patch("rotation_budget_tokens", &next.to_string());
                 }
             }
             SelectMenu::CoordinatorAutonomy if index != self.select_selected => {
@@ -7604,6 +7651,28 @@ impl Settings {
             .and_then(serde_json::Value::as_u64)
         {
             self.max_active_children = usize::try_from(n).unwrap_or(4).clamp(1, 16);
+        }
+        // Delegation rows beside it (v1
+        // OrchestrationSettings defaults 6 / 2 / 200k;
+        // ranges as the daemon validates them).
+        if let Some(n) = doc
+            .pointer("/orchestration/lead_max_children")
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.lead_max_children = usize::try_from(n).unwrap_or(6).clamp(1, 16);
+        }
+        if let Some(n) = doc
+            .pointer("/orchestration/max_depth")
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.max_depth = usize::try_from(n).unwrap_or(2).clamp(1, 4);
+        }
+        if let Some(n) = doc
+            .pointer("/orchestration/rotation_budget_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|n| *n == 0 || *n >= 50_000)
+        {
+            self.rotation_budget_tokens = n;
         }
         // Coordinator defaults (v1
         // `effectiveCoordinatorSettings`): a set field
@@ -10387,6 +10456,54 @@ const COORDINATOR_AUTONOMY: [(&str, &str, &str); 3] = [
 const COORDINATOR_WORKSPACE: [(&str, &str); 2] =
     [("shared", "This checkout"), ("worktree", "Own worktree")];
 
+/// v1 `ROTATION_BUDGET_OPTIONS` (koko-client
+/// rotation.ts): budget tokens + label.
+const ROTATION_BUDGET: [(u64, &str); 4] = [
+    (100_000, "100k"),
+    (200_000, "200k"),
+    (400_000, "400k"),
+    (0, "Off"),
+];
+
+/// v1 `formatTokens`: "200k", "1.5M", "950"; a count
+/// rounding up to the next unit takes that unit.
+fn format_tokens(tokens: u64) -> String {
+    if tokens == 0 {
+        return "0".to_owned();
+    }
+    if tokens >= 999_500 {
+        let millions = tokens as f64 / 1_000_000.0;
+        if millions.fract() == 0.0 {
+            return format!("{}M", millions as u64);
+        }
+        let text = format!("{millions:.1}");
+        return format!("{}M", text.strip_suffix(".0").unwrap_or(&text));
+    }
+    if tokens >= 1_000 {
+        return format!("{}k", (tokens as f64 / 1_000.0).round() as u64);
+    }
+    tokens.to_string()
+}
+
+/// v1 `rotationBudgetChoices`: the pick list, with a
+/// budget set elsewhere kept before Off so the control
+/// never reads blank; plus its selected index.
+fn rotation_budget_choices(current: u64) -> (Vec<(String, String)>, usize) {
+    let mut options: Vec<(String, String)> = ROTATION_BUDGET
+        .iter()
+        .map(|(v, l)| (v.to_string(), (*l).to_owned()))
+        .collect();
+    if !ROTATION_BUDGET.iter().any(|(v, _)| *v == current) {
+        let at = options.len() - 1;
+        options.insert(at, (current.to_string(), format_tokens(current)));
+    }
+    let selected = options
+        .iter()
+        .position(|(v, _)| v.parse::<u64>() == Ok(current))
+        .unwrap_or(1);
+    (options, selected)
+}
+
 /// v1 `SETTLE_CHOICES` (settings/Projects.tsx): when a
 /// project's thread settles on idle, wire + label.
 const SETTLE_AFTER_CHOICES: [(&str, &str); 4] = [
@@ -10893,8 +11010,17 @@ fn apply_patch_to_doc(doc: &mut serde_json::Value, key: &str, value: &str) {
                 network.insert("keep_network_data".to_owned(), boolean(value));
             }
         }
-        "max_active_children" => {
+        // Delegation numbers (v1 daemon ranges:
+        // children 1..16, depth 1..4, rotation budget
+        // 0 = off or at least 50_000).
+        "max_active_children" | "lead_max_children" | "max_depth" | "rotation_budget_tokens" => {
+            let valid = |n: u64| match key {
+                "max_depth" => (1..=4).contains(&n),
+                "rotation_budget_tokens" => n == 0 || n >= 50_000,
+                _ => (1..=16).contains(&n),
+            };
             if let Ok(n) = value.parse::<u64>()
+                && valid(n)
                 && let Some(orch) = obj
                     .get_mut("orchestration")
                     .and_then(serde_json::Value::as_object_mut)
@@ -16597,6 +16723,46 @@ fn omp_pane(s: &State, t: Tokens) -> Vec<El> {
     sections
 }
 
+/// One Behavior > Delegation select row: 96-wide
+/// trigger, dynamic popover anchored after the
+/// Delegation section (centre = 30 section pad + rows
+/// below the trigger + half its row; 101.8 two-line
+/// desc, 79.4 one-line, as the Coordinator page).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one row's copy plus its popover snapshot; a struct would only rename it"
+)]
+fn delegation_row(
+    title: &str,
+    desc: &str,
+    key: &'static str,
+    value: String,
+    menu: SelectMenu,
+    options: Vec<(String, String)>,
+    selected: usize,
+    center: f32,
+    t: Tokens,
+) -> El {
+    setting_row(
+        title,
+        desc,
+        select(key, &value, t, move |s: &mut State| {
+            s.settings.toggle_dynamic_select_menu_sized(
+                menu,
+                options.clone(),
+                selected,
+                String::new(),
+                center,
+                96.0,
+                0.0,
+                key,
+            );
+        })
+        .w(96.0),
+        t,
+    )
+}
+
 fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
     let st = &s.settings;
     match st.agent_page {
@@ -16607,43 +16773,69 @@ fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
             let mut sections = vec![
                 section(
                     "Delegation",
-                    vec![setting_row(
-                        "Active agents per thread",
-                        "At this limit, the thread waits for an agent to finish before delegating again.",
-                        select(
+                    vec![
+                        // v1 NumberFields (1..16 / 1..16 /
+                        // 1..4) list their range in the
+                        // popover instead of cycling one
+                        // press at a time, as MaxAgents
+                        // already did; rotation is v1's
+                        // compact select.
+                        delegation_row(
+                            "Active agents per thread",
+                            "At this limit, the thread waits for an agent to finish before delegating again.",
                             "settings-max-agents",
-                            &format!("{} agents", st.max_active_children),
+                            format!("{} agents", st.max_active_children),
+                            SelectMenu::MaxAgents,
+                            (1..=16_u32)
+                                .map(|n| (n.to_string(), format!("{n} agents")))
+                                .collect(),
+                            st.max_active_children.clamp(1, 16) - 1,
+                            -(30.0 + 79.4 + 101.8 + 101.8 + 50.9),
                             t,
-                            move |s: &mut State| {
-                                // v1 NumberField min 1 max
-                                // 16; the popover lists the
-                                // range instead of cycling
-                                // 1..16 one press at a time.
-                                // Anchor after Delegation
-                                // (index 1): centre is half
-                                // the two-line-desc row plus
-                                // the 30 section pad above
-                                // the anchor, as compaction
-                                // start computes it.
-                                let options = (1..=16_u32)
-                                    .map(|n| (n.to_string(), format!("{n} agents")))
-                                    .collect();
-                                let selected = s.settings.max_active_children.clamp(1, 16) - 1;
-                                s.settings.toggle_dynamic_select_menu_sized(
-                                    SelectMenu::MaxAgents,
-                                    options,
-                                    selected,
-                                    String::new(),
-                                    -(30.0 + 50.9),
-                                    96.0,
-                                    0.0,
-                                    "settings-max-agents",
-                                );
-                            },
-                        )
-                        .w(96.0),
-                        t,
-                    )],
+                        ),
+                        delegation_row(
+                            "Active agents per Coordinator",
+                            "Maximum number of agents a project\u{2019}s Coordinator can run at once.",
+                            "settings-lead-max-agents",
+                            format!("{} agents", st.lead_max_children),
+                            SelectMenu::LeadMaxAgents,
+                            (1..=16_u32)
+                                .map(|n| (n.to_string(), format!("{n} agents")))
+                                .collect(),
+                            st.lead_max_children.clamp(1, 16) - 1,
+                            -(30.0 + 101.8 + 101.8 + 39.7),
+                            t,
+                        ),
+                        {
+                            let (options, selected) =
+                                rotation_budget_choices(st.rotation_budget_tokens);
+                            let value = options[selected].1.clone();
+                            delegation_row(
+                                "Refresh Coordinator context at",
+                                "Starts a fresh session with a handoff when the Coordinator's context passes this size.",
+                                "settings-rotation-budget",
+                                value,
+                                SelectMenu::RotationBudget,
+                                options,
+                                selected,
+                                -(30.0 + 101.8 + 50.9),
+                                t,
+                            )
+                        },
+                        delegation_row(
+                            "Delegation depth",
+                            "At level 1, only the main thread can delegate. Each extra level lets its agents delegate again.",
+                            "settings-max-depth",
+                            format!("{} levels", st.max_depth),
+                            SelectMenu::MaxDepth,
+                            (1..=4_u32)
+                                .map(|n| (n.to_string(), format!("{n} levels")))
+                                .collect(),
+                            st.max_depth.clamp(1, 4) - 1,
+                            -(30.0 + 50.9),
+                            t,
+                        ),
+                    ],
                     t,
                 ),
                 compaction_section(s, t),
@@ -31998,6 +32190,111 @@ mod tests {
         assert_eq!(doc["orchestration"]["lead_workspace"], "worktree");
         assert_eq!(doc["orchestration"]["lead_push_without_asking"], true);
         assert_eq!(doc["orchestration"]["lead_autonomy"], "yolo");
+    }
+
+    #[test]
+    fn delegation_rows_read_pick_and_patch() {
+        let mut st = Settings::default();
+        // Built-ins (v1 OrchestrationSettings::default).
+        assert_eq!(
+            (
+                st.lead_max_children,
+                st.max_depth,
+                st.rotation_budget_tokens
+            ),
+            (6, 2, 200_000)
+        );
+        st.apply_doc(serde_json::json!({
+            "orchestration": {
+                "max_active_children": 8,
+                "lead_max_children": 99,
+                "max_depth": 3,
+                "rotation_budget_tokens": 150_000,
+            },
+        }));
+        // Out-of-range clamps; a custom budget is kept.
+        assert_eq!(
+            (
+                st.lead_max_children,
+                st.max_depth,
+                st.rotation_budget_tokens
+            ),
+            (16, 3, 150_000)
+        );
+        let (options, selected) = rotation_budget_choices(st.rotation_budget_tokens);
+        assert_eq!(options[selected], ("150000".to_owned(), "150k".to_owned()));
+        assert_eq!(options.last().unwrap().1, "Off");
+        assert_eq!(format_tokens(999_500), "1M");
+        assert_eq!(format_tokens(1_500_000), "1.5M");
+        assert_eq!(format_tokens(950), "950");
+        // Picks patch nested, siblings kept; same-value
+        // pick patches nothing.
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::RotationBudget,
+            options,
+            selected,
+            String::new(),
+            -182.7,
+            96.0,
+            0.0,
+            "settings-rotation-budget",
+        );
+        st.pick_select(selected);
+        assert!(st.patches.is_empty());
+        let (options, selected) = rotation_budget_choices(st.rotation_budget_tokens);
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::RotationBudget,
+            options,
+            selected,
+            String::new(),
+            -182.7,
+            96.0,
+            0.0,
+            "settings-rotation-budget",
+        );
+        st.pick_select(4);
+        assert_eq!(st.rotation_budget_tokens, 0);
+        let lead: Vec<(String, String)> = (1..=16_u32)
+            .map(|n| (n.to_string(), format!("{n} agents")))
+            .collect();
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::LeadMaxAgents,
+            lead,
+            15,
+            String::new(),
+            -273.3,
+            96.0,
+            0.0,
+            "settings-lead-max-agents",
+        );
+        st.pick_select(5);
+        let depth: Vec<(String, String)> = (1..=4_u32)
+            .map(|n| (n.to_string(), format!("{n} levels")))
+            .collect();
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::MaxDepth,
+            depth,
+            2,
+            String::new(),
+            -80.9,
+            96.0,
+            0.0,
+            "settings-max-depth",
+        );
+        st.pick_select(0);
+        assert_eq!(
+            st.patches,
+            [
+                "rotation_budget_tokens=0",
+                "lead_max_children=6",
+                "max_depth=1"
+            ]
+        );
+        let doc = st.doc.as_ref().unwrap();
+        assert_eq!(doc["orchestration"]["rotation_budget_tokens"], 0);
+        assert_eq!(doc["orchestration"]["lead_max_children"], 6);
+        assert_eq!(doc["orchestration"]["max_depth"], 1);
+        assert_eq!(doc["orchestration"]["max_active_children"], 8);
     }
 
     #[test]
