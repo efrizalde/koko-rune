@@ -12394,11 +12394,29 @@ fn open_dock_file(s: &mut State, relative: &str) {
     }
 }
 
+/// Show a file selected in the file manager (v1
+/// `actOnThreadFile` reveal arm, local project root):
+/// failure lands in the notice pill, success is silent
+/// like v1 (no toast on reveal).
+fn reveal_dock_file(s: &mut State, relative: &str) {
+    let result = match crate::copy_file::absolute_file(&s.dock.project_path, relative) {
+        Some(absolute) => crate::copy_file::reveal_file(&absolute),
+        None => Err("Open the conversation again, then retry.".to_owned()),
+    };
+    if let Err(reason) = result {
+        s.rest.notice = Some(reason);
+    }
+}
+
 /// Editor file-actions menu (v1 FileViewer menu subset:
-/// Copy file, Copy relative path, Copy absolute path;
-/// Open/Reveal/Send-to/contents menus are not ported yet,
-/// docs/delta-141-b.md). Paints in flow under the header
-/// while open; seeded scenes keep it closed.
+/// Open, Reveal, Copy file, Copy relative path, Copy
+/// absolute path, in v1's order; Send-to/contents and
+/// the editor/encoding/save rows are not ported yet,
+/// docs/delta-141-b.md). Open/Reveal disable with no
+/// thread open (v1 `disabled={!threadId}`); the reveal
+/// label is the host file manager's (v1 `osLabels`).
+/// Paints in flow under the header while open; seeded
+/// scenes keep it closed.
 fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
     let relative = dock.file_path.clone();
     let absolute = crate::copy_file::absolute_file(&dock.project_path, &relative);
@@ -12426,6 +12444,9 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
         row_
     };
     let copy_relative = relative.clone();
+    let open_relative = relative.clone();
+    let reveal_relative = relative.clone();
+    let thread_open = !dock.thread_id.is_empty();
     let menu = col()
         .key("dock-file-menu")
         .w(220.0)
@@ -12435,6 +12456,18 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
         .fill(t.popover)
         .border(1.0, t.wash(0.10))
         .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+        .child(item(
+            "file-action-open",
+            "Open",
+            thread_open,
+            Box::new(move |s: &mut State| open_dock_file(s, &open_relative)),
+        ))
+        .child(item(
+            "file-action-reveal",
+            crate::copy_file::reveal_label(crate::copy_file::Platform::current()),
+            thread_open,
+            Box::new(move |s: &mut State| reveal_dock_file(s, &reveal_relative)),
+        ))
         .child(item(
             "file-action-copy-file",
             "Copy file",

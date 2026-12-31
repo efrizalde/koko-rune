@@ -628,6 +628,72 @@ pub fn open_commands(
     }
 }
 
+/// Menu label for revealing a file (v1 `osLabels().reveal`,
+/// 4dcaca7).
+pub fn reveal_label(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Macos => "Reveal in Finder",
+        Platform::Windows => "Show in Explorer",
+        Platform::Linux => "Show in Files",
+    }
+}
+
+/// What selects a file in the file manager, in the order
+/// to try (v1 `revealCommands`, 4dcaca7). Explorer exits
+/// 1 even when it worked, so the runner ignores its exit
+/// on Windows. A link is refused on Windows: showing a
+/// file needs a path on this computer.
+pub fn reveal_commands(
+    platform: Platform,
+    file: &str,
+    pathext: Option<&str>,
+) -> Result<Vec<Cmd>, String> {
+    match platform {
+        Platform::Macos => Ok(vec![cmd("open", &["-R", file])]),
+        Platform::Windows => match windows_target(file, pathext)? {
+            WindowsTarget::Link(_) => {
+                Err("Showing a file needs a path on this computer.".to_owned())
+            }
+            WindowsTarget::Open(file) | WindowsTarget::Reveal(file) => Ok(vec![Cmd {
+                command: "explorer.exe".to_owned(),
+                // `/select,` ends at the first comma unless
+                // the path is quoted; a Windows path never
+                // holds a quote of its own (v1 verbatim).
+                args: vec![format!("/select,\"{file}\"")],
+                verbatim: true,
+            }]),
+        },
+        Platform::Linux => {
+            // FileManager1 selects the item in Nautilus,
+            // Dolphin, Nemo, Thunar and others; a desktop
+            // without it just opens the folder (v1).
+            let dir = file.rsplit_once('/').map_or(
+                ".",
+                |(dir, _)| {
+                    if dir.is_empty() { "/" } else { dir }
+                },
+            );
+            Ok(vec![
+                cmd(
+                    "dbus-send",
+                    &[
+                        "--session",
+                        "--print-reply",
+                        "--dest=org.freedesktop.FileManager1",
+                        "--type=method_call",
+                        "/org/freedesktop/FileManager1",
+                        "org.freedesktop.FileManager1.ShowItems",
+                        &format!("array:string:{}", file_uri(file)),
+                        "string:",
+                    ],
+                ),
+                cmd("xdg-open", &[dir]),
+                cmd("gio", &["open", dir]),
+            ])
+        }
+    }
+}
+
 fn spawn_open(command: &Cmd) -> std::io::Result<std::process::Child> {
     let mut builder = Command::new(&command.command);
     #[cfg(windows)]
@@ -653,10 +719,7 @@ fn spawn_open(command: &Cmd) -> std::io::Result<std::process::Child> {
 /// Open `file` in its default app (v1 `actOnThreadFile`
 /// open arm over `openTarget`, local path): the
 /// deliberate step behind "Open outside Koko" for held
-/// archives/office documents. Explorer exits 1 even when
-/// it opened the file, so on Windows only "did not
-/// start" is a failure (v1 `ignoreExit`); elsewhere the
-/// opener's exit decides, with v1's 10s timeout.
+/// archives/office documents and the file menu's Open.
 pub fn open_file(file: &str) -> Result<(), String> {
     let platform = Platform::current();
     let commands = open_commands(platform, file, Env::current().pathext.as_deref())?;
@@ -665,8 +728,45 @@ pub fn open_file(file: &str) -> Result<(), String> {
     } else {
         "Unable to open this. Check your default apps, then try again."
     };
+    run_open_commands(platform, &commands, missing)
+}
+
+/// Show `file` selected in the file manager (v1
+/// `actOnThreadFile` reveal arm over `revealPath`, local
+/// path): a file deleted since it was listed opens its
+/// folder instead (v1 ENOENT arm); other failures keep
+/// their reason.
+pub fn reveal_file(file: &str) -> Result<(), String> {
+    match std::fs::metadata(file) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = Path::new(file)
+                .parent()
+                .map(|dir| dir.to_string_lossy().into_owned())
+                .filter(|dir| !dir.is_empty())
+                .unwrap_or_else(|| ".".to_owned());
+            return open_file(&parent);
+        }
+        Err(error) => return Err(error.to_string()),
+    }
+    let platform = Platform::current();
+    let commands = reveal_commands(platform, file, Env::current().pathext.as_deref())?;
+    let missing = if platform == Platform::Linux {
+        "Showing a file needs a file manager that supports FileManager1 or xdg-open. Install xdg-utils, then try again."
+    } else {
+        "Unable to show the file."
+    };
+    run_open_commands(platform, &commands, missing)
+}
+
+/// Run opener/reveal commands in order (v1 `runCommands`):
+/// Explorer exits 1 even when it opened or selected the
+/// file, so on Windows only "did not start" is a failure
+/// (v1 `ignoreExit`); elsewhere the exit decides, with
+/// v1's 10s timeout.
+fn run_open_commands(platform: Platform, commands: &[Cmd], missing: &str) -> Result<(), String> {
     let mut last_error = missing.to_owned();
-    for command in &commands {
+    for command in commands {
         let mut child = match spawn_open(command) {
             Ok(child) => child,
             Err(error) => {
@@ -937,5 +1037,37 @@ mod tests {
         let linux = open_commands(Platform::Linux, "/home/ada/report.docx", None).unwrap();
         assert_eq!(linux[0].command, "xdg-open");
         assert_eq!(linux[1].command, "gio");
+    }
+
+    #[test]
+    fn reveal_commands_select_the_file_per_platform() {
+        // v1 os.ts revealCommands/osLabels (4dcaca7).
+        assert_eq!(reveal_label(Platform::Macos), "Reveal in Finder");
+        assert_eq!(reveal_label(Platform::Windows), "Show in Explorer");
+        assert_eq!(reveal_label(Platform::Linux), "Show in Files");
+        assert_eq!(
+            reveal_commands(Platform::Macos, "/Users/ada/report.docx", None).unwrap()[0].args,
+            vec!["-R", "/Users/ada/report.docx"]
+        );
+        // A plain document is selected, not opened; a link
+        // is refused with v1's sentence.
+        let win = reveal_commands(Platform::Windows, "C:\\Users\\ada\\report.docx", None).unwrap();
+        assert_eq!(win[0].command, "explorer.exe");
+        assert_eq!(win[0].args, vec!["/select,\"C:\\Users\\ada\\report.docx\""]);
+        assert!(win[0].verbatim);
+        assert_eq!(
+            reveal_commands(Platform::Windows, "https://example.com/report.docx", None),
+            Err("Showing a file needs a path on this computer.".to_owned())
+        );
+        let linux = reveal_commands(Platform::Linux, "/home/ada/my report.docx", None).unwrap();
+        assert_eq!(linux[0].command, "dbus-send");
+        assert!(
+            linux[0]
+                .args
+                .iter()
+                .any(|arg| arg == "array:string:file:///home/ada/my%20report.docx")
+        );
+        assert_eq!(linux[1].args, vec!["/home/ada"]);
+        assert_eq!(linux[2].args, vec!["open", "/home/ada"]);
     }
 }
