@@ -110,6 +110,197 @@ pub fn already_attached_text(name: &str) -> String {
     format!("{name} is already attached.")
 }
 
+/// One spoken large-paste result (v1
+/// `composer/pasteNoticeSpoken.ts`
+/// `PasteNoticeEvent`): the notice row mounts
+/// beside the editor while focus stays there, so
+/// a screen reader hears nothing when a paste
+/// becomes a file or its undo lands. Rune chips
+/// carry no `@pastedN` token, so the line names
+/// the chip file, as the duplicate feedback does;
+/// the pasted text itself never enters a line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasteSpoken {
+    Attached { name: String, bytes: u64 },
+    Inline { name: String },
+    Kept { name: String },
+    Removed { name: String },
+    Restored,
+}
+
+/// The exact line a screen reader hears for one
+/// result (v1 `pasteNoticeSpoken`).
+pub fn paste_spoken_line(event: &PasteSpoken) -> String {
+    match event {
+        PasteSpoken::Attached { name, bytes } => format!(
+            "Large paste attached as {name}, {}. Paste inline, keep the file, or remove it.",
+            format_bytes(*bytes)
+        ),
+        PasteSpoken::Inline { name } => {
+            format!("Pasted text is back inline. {name} removed.")
+        }
+        PasteSpoken::Kept { name } => format!("Kept {name} as a file."),
+        PasteSpoken::Removed { name } => format!("Removed {name}."),
+        PasteSpoken::Restored => "Pasted text is back inline.".to_owned(),
+    }
+}
+
+/// Keep file pressed (v1 `pasteKeepSpoken`): while
+/// the upload still runs the kept result is held,
+/// so a failure can restore the text inline with
+/// no kept line to take back.
+pub fn paste_keep_spoken(pending: bool, name: &str) -> Option<PasteSpoken> {
+    if pending {
+        None
+    } else {
+        Some(PasteSpoken::Kept {
+            name: name.to_owned(),
+        })
+    }
+}
+
+/// The upload settled (v1
+/// `pasteUploadSettledSpoken`): the first moment
+/// attached or kept is true. A cancelled paste
+/// (inlined or removed mid-upload) already spoke
+/// its own result, and a failure restores the
+/// text inline instead of naming the chip.
+#[derive(Debug, Clone, Copy)]
+pub struct PasteUploadSettled<'a> {
+    pub ok: bool,
+    pub cancelled: bool,
+    pub kept: bool,
+    pub name: &'a str,
+    pub bytes: u64,
+}
+
+pub fn paste_upload_settled_spoken(input: PasteUploadSettled<'_>) -> Option<PasteSpoken> {
+    if input.cancelled {
+        return None;
+    }
+    if !input.ok {
+        return Some(PasteSpoken::Restored);
+    }
+    if input.kept {
+        Some(PasteSpoken::Kept {
+            name: input.name.to_owned(),
+        })
+    } else {
+        Some(PasteSpoken::Attached {
+            name: input.name.to_owned(),
+            bytes: input.bytes,
+        })
+    }
+}
+
+/// One queued line, waiting for its own composer
+/// (v1 `PasteSpokenEntry`, minus the pane/machine
+/// claim machinery Rune's single composer has no
+/// use for: the identity is the draft key, so a
+/// line offered just before switching threads is
+/// still spoken on return, in that draft only).
+#[derive(Debug, Clone)]
+struct PasteSpokenEntry {
+    identity: String,
+    line: String,
+    /// Frame-clock seconds the announcer claimed
+    /// the head; `None` while it only waits.
+    claimed_at: Option<f64>,
+    /// The line reached the live region; leaving
+    /// after this never repeats it.
+    delivered: bool,
+}
+
+/// The spoken queue behind the paste announcer
+/// (v1 `PasteNoticeAnnouncer`): each queued line
+/// clears first, lands 50ms later, and finishes
+/// 150ms after its claim, so a repeat of the same
+/// line speaks again through its own entry.
+#[derive(Debug, Default, Clone)]
+pub struct PasteSpokenQueue {
+    entries: std::collections::VecDeque<PasteSpokenEntry>,
+    shown: String,
+    shown_identity: String,
+}
+
+impl PasteSpokenQueue {
+    /// Offer one result to its composer's queue.
+    pub fn offer(&mut self, identity: &str, event: &PasteSpoken) {
+        self.entries.push_back(PasteSpokenEntry {
+            identity: identity.to_owned(),
+            line: paste_spoken_line(event),
+            claimed_at: None,
+            delivered: false,
+        });
+    }
+
+    /// Lines still waiting or landing, so the poll
+    /// keeps ticking until the queue drains.
+    pub fn pending(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
+    /// The line the announcer shows for this
+    /// composer; another draft's line never paints
+    /// here.
+    pub fn shown(&self, identity: &str) -> &str {
+        if self.shown_identity == identity {
+            &self.shown
+        } else {
+            ""
+        }
+    }
+
+    /// Advance the head line for the composer now
+    /// showing (v1 claim/deliver/finish timers).
+    /// Leaving before a line lands hands it back
+    /// unclaimed; leaving after it lands drops it.
+    /// Returns whether the announcer changed.
+    pub fn tick(&mut self, now: f64, identity: &str) -> bool {
+        let mut changed = false;
+        if self.shown_identity != identity && !self.shown.is_empty() {
+            self.shown.clear();
+            changed = true;
+        }
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| entry.identity == identity || !entry.delivered);
+        changed |= self.entries.len() != before;
+        for entry in &mut self.entries {
+            if entry.identity != identity && entry.claimed_at.is_some() {
+                entry.claimed_at = None;
+            }
+        }
+        let Some(head) = self
+            .entries
+            .iter()
+            .position(|entry| entry.identity == identity)
+        else {
+            return changed;
+        };
+        let entry = &mut self.entries[head];
+        match entry.claimed_at {
+            None => {
+                entry.claimed_at = Some(now);
+                self.shown.clear();
+                self.shown_identity = identity.to_owned();
+                true
+            }
+            Some(claimed_at) if !entry.delivered && now - claimed_at >= 0.05 => {
+                entry.delivered = true;
+                self.shown = entry.line.clone();
+                self.shown_identity = identity.to_owned();
+                true
+            }
+            Some(claimed_at) if entry.delivered && now - claimed_at >= 0.15 => {
+                drop(self.entries.remove(head));
+                true
+            }
+            Some(_) => changed,
+        }
+    }
+}
+
 /// Whether a chip name is a pasted-text name above,
 /// so the numbered chips keep the pencil, meta and
 /// "Pasted text" title the first one gets.
@@ -288,9 +479,10 @@ pub fn can_save(has_saver: bool, dirty: bool, text: &str, busy: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        already_attached_text, can_save, editable_attachment_text, editor_meta, format_bytes,
-        is_pasted_text_name, paste_inside_fenced_code, paste_meta, paste_preview, pasted_text_name,
-        validate_save,
+        PasteSpoken, PasteSpokenQueue, PasteUploadSettled, already_attached_text, can_save,
+        editable_attachment_text, editor_meta, format_bytes, is_pasted_text_name,
+        paste_inside_fenced_code, paste_keep_spoken, paste_meta, paste_preview, paste_spoken_line,
+        paste_upload_settled_spoken, pasted_text_name, validate_save,
     };
 
     #[test]
@@ -401,5 +593,114 @@ mod tests {
         assert!(!can_save(true, true, "", false));
         assert!(!can_save(true, true, "x", true));
         assert!(!can_save(false, true, "x", false));
+    }
+
+    #[test]
+    fn paste_spoken_lines_name_the_chip_never_the_text() {
+        // v1 `pasteNoticeSpoken.test.ts`, with the
+        // chip file where v1 names its token.
+        assert_eq!(
+            paste_spoken_line(&PasteSpoken::Attached {
+                name: "pasted-text.txt".to_owned(),
+                bytes: 48 * 1024,
+            }),
+            "Large paste attached as pasted-text.txt, 48 KB. Paste inline, keep the file, or remove it."
+        );
+        assert_eq!(
+            paste_spoken_line(&PasteSpoken::Inline {
+                name: "pasted-text.txt".to_owned(),
+            }),
+            "Pasted text is back inline. pasted-text.txt removed."
+        );
+        assert_eq!(
+            paste_spoken_line(&PasteSpoken::Kept {
+                name: "pasted-text.txt".to_owned(),
+            }),
+            "Kept pasted-text.txt as a file."
+        );
+        assert_eq!(
+            paste_spoken_line(&PasteSpoken::Removed {
+                name: "pasted-text.txt".to_owned(),
+            }),
+            "Removed pasted-text.txt."
+        );
+        assert_eq!(
+            paste_spoken_line(&PasteSpoken::Restored),
+            "Pasted text is back inline."
+        );
+        // Keep during upload is held; the settle
+        // speaks kept, attached, or restored, and a
+        // cancelled paste speaks nothing more.
+        assert_eq!(paste_keep_spoken(true, "pasted-text.txt"), None);
+        assert_eq!(
+            paste_keep_spoken(false, "pasted-text.txt"),
+            Some(PasteSpoken::Kept {
+                name: "pasted-text.txt".to_owned(),
+            })
+        );
+        let settled = |ok, cancelled, kept| {
+            paste_upload_settled_spoken(PasteUploadSettled {
+                ok,
+                cancelled,
+                kept,
+                name: "pasted-text.txt",
+                bytes: 4096,
+            })
+        };
+        assert_eq!(
+            settled(true, false, false),
+            Some(PasteSpoken::Attached {
+                name: "pasted-text.txt".to_owned(),
+                bytes: 4096,
+            })
+        );
+        assert_eq!(
+            settled(true, false, true),
+            Some(PasteSpoken::Kept {
+                name: "pasted-text.txt".to_owned(),
+            })
+        );
+        assert_eq!(settled(false, false, true), Some(PasteSpoken::Restored));
+        assert_eq!(settled(true, true, false), None);
+        assert_eq!(settled(false, true, false), None);
+    }
+
+    #[test]
+    fn paste_spoken_queue_waits_for_its_own_composer() {
+        let kept = PasteSpoken::Kept {
+            name: "pasted-text.txt".to_owned(),
+        };
+        let mut queue = PasteSpokenQueue::default();
+        queue.offer("thread:a", &kept);
+        queue.offer("thread:a", &kept);
+        // Another draft neither shows nor claims it.
+        assert!(!queue.tick(0.0, "thread:b"));
+        assert_eq!(queue.shown("thread:b"), "");
+        // Claim clears first, the line lands 50ms
+        // later and finishes at 150ms; the repeat is
+        // its own entry and speaks again.
+        assert!(queue.tick(0.0, "thread:a"));
+        assert_eq!(queue.shown("thread:a"), "");
+        assert!(!queue.tick(0.04, "thread:a"));
+        assert!(queue.tick(0.05, "thread:a"));
+        assert_eq!(queue.shown("thread:a"), "Kept pasted-text.txt as a file.");
+        assert!(queue.tick(0.15, "thread:a"));
+        assert!(queue.tick(0.16, "thread:a"));
+        assert_eq!(queue.shown("thread:a"), "");
+        assert!(queue.tick(0.21, "thread:a"));
+        assert_eq!(queue.shown("thread:a"), "Kept pasted-text.txt as a file.");
+        // Leaving after delivery drops the entry and
+        // clears the line; returning never repeats.
+        assert!(queue.tick(0.22, "thread:b"));
+        assert_eq!(queue.shown("thread:a"), "");
+        assert!(!queue.pending());
+        // Leaving before delivery hands the line to
+        // the returning composer.
+        queue.offer("thread:a", &PasteSpoken::Restored);
+        assert!(queue.tick(1.0, "thread:a"));
+        queue.tick(1.01, "thread:b");
+        assert!(queue.tick(2.0, "thread:a"));
+        assert!(queue.tick(2.05, "thread:a"));
+        assert_eq!(queue.shown("thread:a"), "Pasted text is back inline.");
     }
 }
