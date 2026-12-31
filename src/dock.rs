@@ -12240,7 +12240,7 @@ fn archive_listing_view(dock: &Dock, listing: &ArchiveListing, size: u64, t: Tok
     } else {
         480.0
     };
-    let name_budget = (((pane_width - 24.0 - 72.0) / 6.4).floor() as usize).max(24);
+    let name_budget = (((pane_width - 24.0 - 72.0) / 6.4).floor().max(24.0)) as usize;
     let mut rows = col().key("dock-archive-entries").w_full().pt(4.0).pb(8.0);
     for (index, entry) in listing.entries.iter().enumerate() {
         let shown_name = if entry.name.is_empty() {
