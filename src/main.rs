@@ -519,6 +519,55 @@ impl Tokens {
     }
 }
 
+/// Kit `FieldShell` paint (v1 `kit/Field.tsx`,
+/// `kit/controls.ts` `field`): focus is a 1.5px accent
+/// edge over the accent wash `acc(0.07)`; invalid a
+/// 1px `field.invalid` edge winning over the focus
+/// edge while the wash stays; hover a 1px
+/// `field.hover` ink(0.10) edge at rest only
+/// (focused/invalid hover keeps its own edge). The
+/// resting fill is the caller's: kit `field.bg` is
+/// ink 0.04 light / 0.06 dark, but surfaces over a
+/// popover or measured off refs paint their own rest
+/// tone, and focus replaces it either way. The
+/// invalid 3px halo is an outline, which Rune has no
+/// primitive for yet (docs/find-r70.md).
+pub(crate) struct FieldShell {
+    pub(crate) fill: Color,
+    pub(crate) edge_width: f32,
+    pub(crate) edge: Color,
+    pub(crate) hover_edge: Color,
+}
+
+pub(crate) fn field_shell(
+    t: Tokens,
+    resting_fill: Color,
+    focused: bool,
+    invalid: bool,
+) -> FieldShell {
+    let edge = if invalid {
+        hue(0x00E0_2E2A)
+    } else if focused {
+        t.accent()
+    } else {
+        Color::TRANSPARENT
+    };
+    FieldShell {
+        fill: if focused {
+            t.accent().alpha(0.07)
+        } else {
+            resting_fill
+        },
+        edge_width: if focused && !invalid { 1.5 } else { 1.0 },
+        edge,
+        hover_edge: if focused || invalid {
+            edge
+        } else {
+            t.wash(0.10)
+        },
+    }
+}
+
 /// Backdrop layer (v1 `WindowBackground`): the 64x36
 /// gradient/live frame painted as a cell grid at the
 /// config opacity, behind the whole window. Draft scope

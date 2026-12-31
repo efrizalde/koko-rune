@@ -2055,6 +2055,12 @@ pub struct Rest {
     pub find_query: TextEdit,
     pub find_from: TextEdit,
     pub find_to: TextEdit,
+    /// Kit FieldShell focus paint per field (v1
+    /// SearchField/TextField `focused`): query, From,
+    /// To. Cleared with the session on close.
+    pub find_query_focused: bool,
+    pub find_from_focused: bool,
+    pub find_to_focused: bool,
     pub find_index: usize,
     /// Whole-history hits from `threads.find` (live only).
     find: Load<FindPage>,
@@ -2615,6 +2621,9 @@ impl Default for Rest {
             find_query: TextEdit::default(),
             find_from: TextEdit::default(),
             find_to: TextEdit::default(),
+            find_query_focused: false,
+            find_from_focused: false,
+            find_to_focused: false,
             find_index: 0,
             find: Load::Idle,
             find_key: None,
@@ -3099,6 +3108,9 @@ impl Rest {
         self.find_query = TextEdit::default();
         self.find_from = TextEdit::default();
         self.find_to = TextEdit::default();
+        self.find_query_focused = false;
+        self.find_from_focused = false;
+        self.find_to_focused = false;
         self.find_from_day.clear();
         self.find_to_day.clear();
         self.find_index = 0;
@@ -11520,47 +11532,53 @@ fn find_bar(s: &State, t: Tokens) -> El {
     // cores ~8 darker light / ~4 brighter dark than
     // dim 0.34/0.29 painted; 0.38/0.31 matches.
     let faint = t.dim(if t.dark { 0.31 } else { 0.38 });
-    let date_field =
-        |key: &str, name: &str, edit: &TextEdit, pick: fn(&mut State) -> &mut TextEdit| {
-            let invalid = !edit.text.is_empty() && find_day(&edit.text).is_none();
-            row()
-                .key(key.to_owned())
-                .w(104.0)
-                .h(24.0)
-                .items_center()
-                .px(8.0)
-                .radius(8.0)
-                .fill(field)
-                // v1 field.invalid is #e02e2a in both
-                // variants, not the theme red.
-                .border(
-                    1.0,
-                    if invalid {
-                        hue(0x00E0_2E2A)
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                )
-                .child(
-                    text_input(edit, font(12.0, 400.0).mono())
-                        .single_line()
-                        .key(format!("{key}-input"))
-                        .label(name.to_owned())
-                        .color(t.text)
-                        .placeholder("YYYY-MM-DD", t.dim(0.42))
-                        .on_edit(pick)
-                        .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
-                            if ev.key == Key::Escape {
-                                s.rest.close_find(tx);
-                                true
-                            } else {
-                                false
-                            }
-                        })
-                        .grow(1.0)
-                        .shrink(),
-                )
-        };
+    let date_field = |key: &str,
+                      name: &str,
+                      edit: &TextEdit,
+                      focused: bool,
+                      pick: fn(&mut State) -> &mut TextEdit,
+                      set_focused: fn(&mut State, bool)| {
+        let invalid = !edit.text.is_empty() && find_day(&edit.text).is_none();
+        // v1 DateField is a kit TextField sm: shell
+        // states over the popover rest fill, invalid
+        // edge #e02e2a winning over focus.
+        let shell = crate::field_shell(t, field, focused, invalid);
+        row()
+            .key(key.to_owned())
+            .w(104.0)
+            .h(24.0)
+            .items_center()
+            .px(8.0)
+            .radius(8.0)
+            .fill(shell.fill)
+            .border(shell.edge_width, shell.edge)
+            .hover_border(shell.hover_edge)
+            .child(
+                text_input(edit, font(12.0, 400.0).mono())
+                    .single_line()
+                    .key(format!("{key}-input"))
+                    .label(name.to_owned())
+                    .color(t.text)
+                    .placeholder("YYYY-MM-DD", t.dim(0.42))
+                    .on_edit(pick)
+                    .on_focus_change(move |s: &mut State, focused, _: &mut rune::Tx| {
+                        set_focused(s, focused);
+                    })
+                    .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
+                        if ev.key == Key::Escape {
+                            s.rest.close_find(tx);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .grow(1.0)
+                    .shrink(),
+            )
+    };
+    // v1 query is a kit SearchField md: same shell
+    // states over the popover rest fill.
+    let query_shell = crate::field_shell(t, field, s.rest.find_query_focused, false);
     let mut panel = col()
         .key("thread-find-bar")
         .w(440.0)
@@ -11592,7 +11610,9 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         .gap(6.0)
                         .px(10.0)
                         .radius(9.0)
-                        .fill(field)
+                        .fill(query_shell.fill)
+                        .border(query_shell.edge_width, query_shell.edge)
+                        .hover_border(query_shell.hover_edge)
                         .child(icon(&FIND_SEARCH, 14.0).color(t.dim(0.34)))
                         .child(
                             text_input(&s.rest.find_query, font(13.0, 400.0).lh(16.0))
@@ -11602,6 +11622,9 @@ fn find_bar(s: &State, t: Tokens) -> El {
                                 .color(t.text)
                                 .placeholder("Find", t.dim(0.4))
                                 .on_edit(|s: &mut State| &mut s.rest.find_query)
+                                .on_focus_change(|s: &mut State, focused, _: &mut rune::Tx| {
+                                    s.rest.find_query_focused = focused;
+                                })
                                 .on_submit(|s: &mut State, tx: &mut rune::Tx| {
                                     let local = find_hits(s).len();
                                     if s.rest.step_find(Step::Next, local) {
@@ -11727,7 +11750,9 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     "thread-find-from",
                     "Find from date",
                     &s.rest.find_from,
+                    s.rest.find_from_focused,
                     |s: &mut State| &mut s.rest.find_from,
+                    |s: &mut State, focused| s.rest.find_from_focused = focused,
                 ))
                 .child(label("To", 11.0, 400.0, faint).mt(2.0))
                 // Ref second field x985, ours x984 (the
@@ -11737,7 +11762,9 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         "thread-find-to",
                         "Find to date",
                         &s.rest.find_to,
+                        s.rest.find_to_focused,
                         |s: &mut State| &mut s.rest.find_to,
+                        |s: &mut State, focused| s.rest.find_to_focused = focused,
                     )
                     .ml(1.0),
                 )
