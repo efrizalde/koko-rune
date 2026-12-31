@@ -751,6 +751,14 @@ enum Block {
         /// same length as every row.
         aligns: Vec<TableAlign>,
     },
+    /// Closed top-level `<details>` disclosure (v1
+    /// `specialFences.ts` details block): summary words,
+    /// inner markdown body, `open` attribute default.
+    Details {
+        summary: String,
+        body: String,
+        open: bool,
+    },
     Rule,
 }
 
@@ -783,13 +791,18 @@ fn parse_blocks(md: &str) -> Vec<Block> {
             para.clear();
         }
     };
-    let mut lines = md.lines().peekable();
-    while let Some(line) = lines.next() {
+    let lines: Vec<&str> = md.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
         let trimmed = line.trim();
+        i += 1;
         if let Some(lang) = trimmed.strip_prefix("```") {
             flush(&mut para, &mut blocks);
             let mut body = Vec::new();
-            for next in lines.by_ref() {
+            while i < lines.len() {
+                let next = lines[i];
+                i += 1;
                 if next.trim_start().starts_with("```") {
                     break;
                 }
@@ -799,6 +812,33 @@ fn parse_blocks(md: &str) -> Vec<Block> {
                 lang: lang.trim().to_owned(),
                 body: body.join("\n"),
             });
+        } else if let Some((attrs, tag_end)) = details_open_tag(line)
+            && let Some((close_line, tag_start, inline_end)) = details_close(&lines, i - 1)
+        {
+            // Closed top-level `<details>` (v1
+            // `splitSpecialBlocks`): lift the disclosure;
+            // an unclosed one stays prose below so
+            // streaming text renders until it closes.
+            flush(&mut para, &mut blocks);
+            let raw_inner = if close_line == i - 1 {
+                line[tag_end..tag_start].to_owned()
+            } else {
+                let mut parts = vec![line[tag_end..].to_owned()];
+                parts.extend(lines[i..close_line].iter().map(|l| (*l).to_owned()));
+                parts.push(lines[close_line][..tag_start].to_owned());
+                parts.join("\n")
+            };
+            let (summary, body) = parse_details_inner(&raw_inner);
+            blocks.push(Block::Details {
+                summary,
+                body,
+                open: details_is_open(attrs),
+            });
+            let tail = lines[close_line][inline_end..].trim();
+            if !tail.is_empty() {
+                blocks.extend(parse_blocks(tail));
+            }
+            i = close_line + 1;
         } else if trimmed.is_empty() {
             flush(&mut para, &mut blocks);
         } else if let Some(head) = trimmed.strip_prefix("## ").or(trimmed.strip_prefix("# ")) {
@@ -810,12 +850,12 @@ fn parse_blocks(md: &str) -> Vec<Block> {
         } else if let Some(quote) = trimmed.strip_prefix("> ") {
             flush(&mut para, &mut blocks);
             let mut text = quote.to_owned();
-            while let Some(next) = lines.peek() {
-                match next.trim().strip_prefix("> ") {
+            while i < lines.len() {
+                match lines[i].trim().strip_prefix("> ") {
                     Some(more) => {
                         text.push(' ');
                         text.push_str(more);
-                        lines.next();
+                        i += 1;
                     }
                     None => break,
                 }
@@ -829,14 +869,14 @@ fn parse_blocks(md: &str) -> Vec<Block> {
         {
             flush(&mut para, &mut blocks);
             let mut items = vec![first.to_owned()];
-            while let Some(next) = lines.peek() {
-                match list_item(next.trim()) {
+            while i < lines.len() {
+                match list_item(lines[i].trim()) {
                     // Same kind continues the list; a bullet
                     // after numbers (or vice versa) is a new
                     // block, parsed on the next pass.
                     Some((next_start, item)) if next_start.is_some() == start.is_some() => {
                         items.push(item.to_owned());
-                        lines.next();
+                        i += 1;
                     }
                     _ => break,
                 }
@@ -845,11 +885,11 @@ fn parse_blocks(md: &str) -> Vec<Block> {
         } else if trimmed.starts_with('|') {
             flush(&mut para, &mut blocks);
             let mut raw = vec![split_table_row(trimmed)];
-            while let Some(next) = lines.peek() {
-                let next = next.trim();
+            while i < lines.len() {
+                let next = lines[i].trim();
                 if next.starts_with('|') {
                     raw.push(split_table_row(next));
-                    lines.next();
+                    i += 1;
                 } else {
                     break;
                 }
@@ -861,6 +901,232 @@ fn parse_blocks(md: &str) -> Vec<Block> {
     }
     flush(&mut para, &mut blocks);
     blocks
+}
+
+/// A line-start `<details …>` open tag (v1
+/// `DETAILS_OPEN_RE`: up to 3 leading spaces,
+/// case-insensitive): its attribute text and the byte
+/// index just past `>`.
+fn details_open_tag(line: &str) -> Option<(&str, usize)> {
+    let indent = line.bytes().take_while(|b| *b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let lower = rest.as_bytes().to_ascii_lowercase();
+    if !lower.starts_with(b"<details") {
+        return None;
+    }
+    let after = &rest["<details".len()..];
+    // v1 requires whitespace before attributes or the
+    // bare `>`; `<detailsx>` is another tag.
+    if !(after.starts_with('>') || after.starts_with(char::is_whitespace)) {
+        return None;
+    }
+    let end = after.find('>')?;
+    Some((&after[..end], indent + "<details".len() + end + 1))
+}
+
+/// The `open` attribute (v1's `\bopen(?:\s*=\s*…)?\b`
+/// over the attribute text): a word-boundary `open`,
+/// valued or bare.
+fn details_is_open(attrs: &str) -> bool {
+    let lower = attrs.as_bytes().to_ascii_lowercase();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    lower.windows(4).enumerate().any(|(at, w)| {
+        w == b"open"
+            && (at == 0 || !word(lower[at - 1]))
+            && lower.get(at + 4).is_none_or(|b| !word(*b))
+    })
+}
+
+/// Find the `</details>` closing the block opened at
+/// `start` (v1 `findDetailsClose`/`detailsLine`):
+/// nested details deepen, literal tags inside fenced
+/// examples are ignored. Returns the close line, the
+/// tag's byte start in it, and the index past `>`.
+fn details_close(lines: &[&str], start: usize) -> Option<(usize, usize, usize)> {
+    let mut depth = 0usize;
+    let mut fence: Option<(u8, usize)> = None;
+    for (i, line) in lines.iter().enumerate().skip(start) {
+        if let Some((marker, len, rest)) = fence_marker(line) {
+            match fence {
+                Some((open_marker, open_len)) => {
+                    if marker == open_marker && len >= open_len && rest.trim().is_empty() {
+                        fence = None;
+                    }
+                    continue;
+                }
+                None => {
+                    if !(marker == b'`' && rest.contains('`')) {
+                        fence = Some((marker, len));
+                        continue;
+                    }
+                }
+            }
+        } else if fence.is_some() {
+            continue;
+        }
+        let lower = line.as_bytes().to_ascii_lowercase();
+        let mut at = 0;
+        while at < lower.len() {
+            let Some(rel) = lower[at..].iter().position(|b| *b == b'<') else {
+                break;
+            };
+            let tag = at + rel;
+            let closing = lower[tag..].starts_with(b"</details");
+            let opening = lower[tag..].starts_with(b"<details");
+            if !closing && !opening {
+                at = tag + 1;
+                continue;
+            }
+            let name_end = tag + if closing { 9 } else { 8 };
+            // `\b` after the tag name, then up to `>`.
+            if lower
+                .get(name_end)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
+                at = tag + 1;
+                continue;
+            }
+            let Some(gt) = lower[name_end..].iter().position(|b| *b == b'>') else {
+                break;
+            };
+            let inline_end = name_end + gt + 1;
+            if closing {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some((i, tag, inline_end));
+                }
+            } else {
+                depth += 1;
+            }
+            at = inline_end;
+        }
+    }
+    None
+}
+
+/// A fence marker line (v1 `FENCE_RE`): up to 3 leading
+/// spaces, then 3+ backticks or tildes; marker byte,
+/// run length, and the info text after it.
+fn fence_marker(line: &str) -> Option<(u8, usize, &str)> {
+    let indent = line.bytes().take_while(|b| *b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let marker = *rest.as_bytes().first()?;
+    if marker != b'`' && marker != b'~' {
+        return None;
+    }
+    let len = rest.bytes().take_while(|b| *b == marker).count();
+    (len >= 3).then_some((marker, len, &rest[len..]))
+}
+
+/// Summary + body of a details block (v1
+/// `parseDetailsInner`): the first `<summary>` names
+/// it (tags stripped, entities decoded one pass,
+/// whitespace collapsed, empty reads "Details"), the
+/// rest is the body with blank edge lines trimmed.
+fn parse_details_inner(raw: &str) -> (String, String) {
+    let lower = raw.as_bytes().to_ascii_lowercase();
+    let summary_tag = find_tag(&lower, b"<summary", 0).and_then(|start| {
+        let gt = lower[start..].iter().position(|b| *b == b'>')? + start;
+        let close = find_tag(&lower, b"</summary", gt + 1)?;
+        let close_gt = lower[close..].iter().position(|b| *b == b'>')? + close;
+        Some((start, gt + 1, close, close_gt + 1))
+    });
+    let Some((start, inner_start, inner_end, end)) = summary_tag else {
+        return ("Details".to_owned(), trim_blank_edges(raw));
+    };
+    let summary = clean_summary(&raw[inner_start..inner_end]);
+    let body = trim_blank_edges(&format!("{}\n{}", &raw[..start], &raw[end..]));
+    (summary, body)
+}
+
+/// Byte index of an HTML tag open in ASCII-lowered
+/// bytes, with a word boundary after the tag name.
+fn find_tag(lower: &[u8], tag: &[u8], from: usize) -> Option<usize> {
+    let mut at = from;
+    while at + tag.len() <= lower.len() {
+        let rel = lower[at..].windows(tag.len()).position(|w| w == tag)?;
+        let start = at + rel;
+        let after = lower.get(start + tag.len());
+        if after.is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_')) {
+            return Some(start);
+        }
+        at = start + 1;
+    }
+    None
+}
+
+/// v1 `cleanSummary`: tags become spaces, the five
+/// named entities decode in one pass (an escaped
+/// entity stays text), whitespace collapses.
+fn clean_summary(raw: &str) -> String {
+    let mut plain = String::new();
+    let mut rest = raw;
+    while let Some(open) = rest.find('<') {
+        plain.push_str(&rest[..open]);
+        match rest[open..].find('>') {
+            Some(close) => {
+                plain.push(' ');
+                rest = &rest[open + close + 1..];
+            }
+            None => {
+                rest = &rest[open..];
+                break;
+            }
+        }
+    }
+    plain.push_str(rest);
+    let mut decoded = String::new();
+    let mut rest = plain.as_str();
+    while let Some(amp) = rest.find('&') {
+        decoded.push_str(&rest[..amp]);
+        let tail = &rest[amp..];
+        let entity = ["&amp;", "&quot;", "&#39;", "&lt;", "&gt;"]
+            .iter()
+            .find(|e| tail.len() >= e.len() && tail[..e.len()].eq_ignore_ascii_case(e));
+        match entity {
+            Some(e) => {
+                decoded.push(match *e {
+                    "&amp;" => '&',
+                    "&quot;" => '"',
+                    "&#39;" => '\'',
+                    "&lt;" => '<',
+                    _ => '>',
+                });
+                rest = &tail[e.len()..];
+            }
+            None => {
+                decoded.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    decoded.push_str(rest);
+    let collapsed = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        "Details".to_owned()
+    } else {
+        collapsed
+    }
+}
+
+/// v1 `trimBlankEdgeLines`.
+fn trim_blank_edges(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.iter().position(|l| !l.trim().is_empty());
+    let Some(start) = start else {
+        return String::new();
+    };
+    let end = lines
+        .iter()
+        .rposition(|l| !l.trim().is_empty())
+        .unwrap_or(start);
+    lines[start..=end].join("\n")
 }
 
 /// Split a table row on unescaped pipes (v1
@@ -1658,12 +1924,25 @@ pub(crate) fn markdown_el(key: &str, src: &str, t: Tokens) -> El {
     let mut body = col().key(key.to_owned()).gap(10.0).w_full();
     let mut find = None;
     for block in parse_blocks(src) {
-        body = body.child(block_el(&block, t, &mut find));
+        // No row state in the preview surfaces: a
+        // details block paints its `open` default and
+        // its toggle carries no press there.
+        body = body.child(block_el(&block, t, &mut find, None));
     }
     body
 }
 
-fn block_el(block: &Block, t: Tokens, find: &mut Option<FindPaint>) -> El {
+/// Reader toggles for `<details>` blocks, keyed by
+/// content (v1 `useRowState` `${key}:open`): absent
+/// means the block's `open` attribute default.
+pub(crate) type DetailsOpen = std::collections::HashMap<String, bool>;
+
+fn block_el(
+    block: &Block,
+    t: Tokens,
+    find: &mut Option<FindPaint>,
+    details: Option<&DetailsOpen>,
+) -> El {
     match block {
         Block::Para(src) => prose(src, t, 14.0, t.text, find),
         Block::Heading(src) => {
@@ -1722,8 +2001,96 @@ fn block_el(block: &Block, t: Tokens, find: &mut Option<FindPaint>) -> El {
             }
         }
         Block::Table { rows, aligns } => table(rows, aligns, t, find),
+        Block::Details {
+            summary,
+            body,
+            open,
+        } => details_block(summary, body, *open, t, find, details),
         Block::Rule => el().h(1.0).w_full().fill(t.border_light()),
     }
+}
+
+/// Row-state key for a details block (v1 `DetailsBlock`
+/// key: summary/body lengths + content hash).
+fn details_key(summary: &str, body: &str) -> String {
+    let mut hash = 0x811c_9dc5u32;
+    for byte in summary.bytes().chain([0]).chain(body.bytes()) {
+        hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+    }
+    format!("details:{}:{}:{hash:x}", summary.len(), body.len())
+}
+
+/// A `<details>` disclosure (v1 `DetailsBlock`,
+/// markdown.tsx at 4dcaca7): CODE-radius shell,
+/// borderLight rim, ink 0.025 well; toggle row pl10
+/// pr12 py7 gap6, 14px muted chevron, summary 14/500
+/// full ink; open body pl/pr12 pt2 pb10 re-parsed as
+/// markdown at the 10.4 block margin. Pressing the
+/// toggle flips the reader state when the surface
+/// carries one (the transcript; previews paint the
+/// default only).
+fn details_block(
+    summary: &str,
+    body: &str,
+    open: bool,
+    t: Tokens,
+    find: &mut Option<FindPaint>,
+    details: Option<&DetailsOpen>,
+) -> El {
+    let key = details_key(summary, body);
+    let expanded = details
+        .and_then(|state| state.get(&key))
+        .copied()
+        .unwrap_or(open);
+    let chevron: &'static Icon = if expanded {
+        &crate::CHEV_D
+    } else {
+        &crate::CHEV_R
+    };
+    let mut toggle = row()
+        .key("details-toggle")
+        .role("button")
+        .label(summary.to_owned())
+        .items_center()
+        .gap(6.0)
+        .pl(10.0)
+        .pr(12.0)
+        .pt(7.0)
+        .pb(7.0)
+        .child(icon(chevron, 14.0).color(t.muted(1.0)))
+        .child(
+            label(summary, 14.0, 500.0, t.text)
+                .font(font(14.0, 500.0).lh(23.0))
+                .wrap()
+                .grow(1.0)
+                .shrink(),
+        );
+    if details.is_some() {
+        toggle = toggle.on_press(move |s: &mut State| {
+            s.details_open.insert(key, !expanded);
+        });
+    }
+    let mut shell = col()
+        .key("details-block")
+        .w_full()
+        .radius(crate::output_view::CARD_RADIUS)
+        .border(1.0, t.border_light())
+        .fill(t.wash(0.025))
+        .child(toggle);
+    if expanded && !body.is_empty() {
+        let mut inner = col()
+            .key("details-body")
+            .gap(10.4)
+            .pl(12.0)
+            .pr(12.0)
+            .pt(2.0)
+            .pb(10.0);
+        for block in parse_blocks(body) {
+            inner = inner.child(block_el(&block, t, find, details));
+        }
+        shell = shell.child(inner);
+    }
+    shell
 }
 
 // ------------------------------------------------------------ turns
@@ -2777,7 +3144,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
     };
     let mut body = col().key(format!("assistant-{idx}")).gap(14.0).pt(body_pt);
     for block in &blocks {
-        body = body.child(block_el(block, t, find));
+        body = body.child(block_el(block, t, find, Some(&s.details_open)));
     }
     col_el = col_el.child(body);
     // Pal consultations under the answer (v1 Turn:
@@ -8386,6 +8753,59 @@ mod tests {
             [Block::Code { ref lang, ref body }]
                 if lang == "suggestion:3-5" && body == "new line"
         ));
+    }
+
+    #[test]
+    fn details_blocks_parse_summary_body_and_open() {
+        // Closed by default; summary tags strip and
+        // entities decode one pass, body re-parses.
+        let blocks = parse_blocks(
+            "before\n\n<details>\n<summary>Why <b>this</b> &amp;quot;works&quot;</summary>\n\nBody *text*.\n\n</details>\n\nafter",
+        );
+        assert!(matches!(
+            blocks[..],
+            [
+                Block::Para(_),
+                Block::Details {
+                    ref summary,
+                    ref body,
+                    open: false
+                },
+                Block::Para(_)
+            ] if summary == "Why this &quot;works\"" && body == "Body *text*."
+        ));
+        // `open` attribute, no summary reads "Details",
+        // same-line close, tail stays prose.
+        let blocks = parse_blocks("<details open><summary></summary>inner</details> tail");
+        assert!(matches!(
+            blocks[..],
+            [
+                Block::Details {
+                    ref summary,
+                    ref body,
+                    open: true
+                },
+                Block::Para(ref tail)
+            ] if summary == "Details" && body == "inner" && tail == "tail"
+        ));
+        // Nested details deepen; a literal close inside
+        // a fence does not end the block.
+        let blocks = parse_blocks(
+            "<details>\n<summary>Outer</summary>\n<details><summary>Inner</summary>x</details>\n```\n</details>\n```\n</details>",
+        );
+        assert!(matches!(
+            blocks[..],
+            [Block::Details { ref body, .. }]
+                if body.contains("<summary>Inner</summary>") && body.contains("```")
+        ));
+        // Unclosed stays prose (streaming), and a
+        // lookalike tag is not a disclosure.
+        let blocks = parse_blocks("<details>\n<summary>Later</summary>\nstill typing");
+        assert!(blocks.iter().all(|b| matches!(b, Block::Para(_))));
+        assert!(details_open_tag("<detailsx>").is_none());
+        assert!(details_open_tag("    <details>").is_none());
+        assert!(!details_is_open(" data-opened=\"1\""));
+        assert!(details_is_open(" open=\"\""));
     }
 
     #[test]

@@ -5743,6 +5743,9 @@ struct State {
     hover_turn: Option<usize>,
     /// Running-turn checklist expanded (#1590).
     checklist_open: bool,
+    /// Reader toggles for transcript `<details>`
+    /// blocks (v1 row state); absent = `open` default.
+    details_open: transcript::DetailsOpen,
     /// Silence-notice Stop sent, awaiting its settle
     /// (v1 "Stopping…"); cleared on settle/error.
     stopping: bool,
@@ -6075,6 +6078,7 @@ impl Default for State {
             slice: transcript::Slice::Live,
             hover_turn: None,
             checklist_open: false,
+            details_open: transcript::DetailsOpen::new(),
             stopping: false,
             image_viewer: None,
             output_view: None,
