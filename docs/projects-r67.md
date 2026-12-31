@@ -45,6 +45,12 @@ tree, not redone.
   Agent/Tag are plain MenuItems and close on pick;
   only the hide-empty/group-by-worktree checkboxes
   keep the menu open. Ours kept it open for all.
+- Activity row spoken label (`rows.tsx` `ThreadRow`
+  aria-label): recap, snoozed wake, and mention
+  count now spoken in v1 order after compare,
+  before the next-turn pick; empty title reads
+  Untitled. Project stays unspoken without a
+  machine, as v1.
 - Section header trailing order (`rows.tsx`
   `SectionLabel`): mark-all, filter, add project,
   Activity New thread last (ours put New thread
@@ -68,5 +74,6 @@ tree, not redone.
 ## Gate
 
 Units: `mention_wakes_snoozed_and_shows_under_bell`,
-`empty_copy_matches_v1_message_rows`. fmt run;
+`empty_copy_matches_v1_message_rows`,
+`activity_row_label_matches_v1_aria`. fmt run;
 compile/test/clippy on CI (memory-tight lane).

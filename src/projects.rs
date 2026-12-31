@@ -1884,6 +1884,51 @@ pub fn working_mark_el(mark: WorkingMark, t: Tokens) -> El {
     }
 }
 
+/// Activity row spoken label (v1 `ThreadRow`
+/// aria-label at 4dcaca7): title (project + remote
+/// machine only when a machine names itself), then
+/// compare, recap, snoozed wake, mention count, and
+/// the pending next-turn pick, comma-joined.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "v1 aria-label parts; a struct would only rename them"
+)]
+pub fn activity_row_label(
+    title: &str,
+    project: &str,
+    machine: Option<&str>,
+    compare: Option<&str>,
+    recap: Option<&str>,
+    snoozed_wake: Option<&str>,
+    mentions: usize,
+    next_turn: Option<&str>,
+) -> String {
+    let title = if title.is_empty() { "Untitled" } else { title };
+    let mut parts = vec![match machine {
+        Some(name) => format!("{title}, {project}, remote machine: {name}"),
+        None => title.to_owned(),
+    }];
+    if let Some(compare) = compare {
+        parts.push(compare.to_owned());
+    }
+    if let Some(recap) = recap {
+        parts.push(recap.to_owned());
+    }
+    if let Some(wake) = snoozed_wake {
+        parts.push(format!("Snoozed {wake}"));
+    }
+    if mentions > 0 {
+        parts.push(format!(
+            "{mentions} mention{} of you",
+            if mentions == 1 { "" } else { "s" }
+        ));
+    }
+    if let Some(next_turn) = next_turn {
+        parts.push(next_turn.to_owned());
+    }
+    parts.join(", ")
+}
+
 fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tokens) -> El {
     let selected = idx == s.selected && !s.new_chat;
     // v1 settled dim: title + secondary ink drop to
@@ -2074,27 +2119,20 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
         // (v1 rows.tsx `remote.offline` opacity 0.5).
         .opacity(if th.machine_offline { 0.5 } else { 1.0 })
         .role("button")
-        .label({
-            // v1 activity aria-label: title, project,
-            // remote machine, compare label, then the
-            // pending next-turn pick (#2323; painted
-            // only on the project line, spoken here).
-            let mut words = match (&machine_name, &th.compare_label) {
-                (Some(name), Some(compare)) => {
-                    format!("{}, {project}, remote machine: {name}, {compare}", th.title)
-                }
-                (Some(name), None) => {
-                    format!("{}, {project}, remote machine: {name}", th.title)
-                }
-                (None, Some(compare)) => format!("{}, {compare}", th.title),
-                (None, None) => th.title.clone(),
-            };
-            if let Some(next_turn) = &th.next_turn_label {
-                words.push_str(", ");
-                words.push_str(next_turn);
-            }
-            words
-        })
+        .label(activity_row_label(
+            &th.title,
+            project,
+            machine_name.as_deref(),
+            th.compare_label.as_deref(),
+            cue.as_ref()
+                .filter(|cue| cue.kind == crate::thread_cue::CueKind::Recap)
+                .map(|cue| cue.full.as_str()),
+            th.snoozed
+                .then(|| crate::rest::wake_label(crate::rest::WakeUntil::of(th), now_secs()))
+                .as_deref(),
+            mentions,
+            th.next_turn_label.as_deref(),
+        ))
         .a11y_selected(selected)
         .h(46.0)
         .w_full()
@@ -3149,6 +3187,36 @@ mod tests {
         ui.filter = Filter::All;
         ui.attention = true;
         assert!(!empty_copy(&ui, false).1);
+    }
+
+    #[test]
+    fn activity_row_label_matches_v1_aria() {
+        // v1 ThreadRow aria-label order at 4dcaca7.
+        assert_eq!(
+            activity_row_label(
+                "Fix it",
+                "koko",
+                Some("vps"),
+                Some("Compare 1 of 3"),
+                Some("Done: shipped"),
+                Some("until tomorrow 9:00 AM"),
+                2,
+                Some("Next: Codex"),
+            ),
+            "Fix it, koko, remote machine: vps, Compare 1 of 3, \
+             Done: shipped, Snoozed until tomorrow 9:00 AM, \
+             2 mentions of you, Next: Codex"
+        );
+        // No machine: project stays unspoken; empty
+        // title is Untitled; one mention singular.
+        assert_eq!(
+            activity_row_label("", "koko", None, None, None, None, 1, None),
+            "Untitled, 1 mention of you"
+        );
+        assert_eq!(
+            activity_row_label("Fix it", "koko", None, None, None, None, 0, None),
+            "Fix it"
+        );
     }
 
     #[test]
