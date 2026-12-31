@@ -2631,9 +2631,9 @@ fn split_shell(command: &str) -> Vec<ShellSegment> {
         }
         if c == ';' {
             // `;;`, `;&`, `;;&` end a `case` branch.
-            if matches!(next, Some(';' | '&')) {
+            if let Some(n @ (';' | '&')) = next {
                 cur.push(c);
-                cur.push(next.unwrap());
+                cur.push(n);
                 i += 2;
                 if s.get(i) == Some(&'&') {
                     cur.push('&');
@@ -2653,8 +2653,9 @@ fn split_shell(command: &str) -> Vec<ShellSegment> {
     // `;` means nothing, a dangling `&&`/`||`/`|` is not
     // a whole command.
     let mut trailing = "";
-    if op == Some("&") && !out.is_empty() {
-        let last = out.last_mut().unwrap();
+    if op == Some("&")
+        && let Some(last) = out.last_mut()
+    {
         last.text.push_str(" &");
     } else if op == Some(";") {
         trailing = ";";
