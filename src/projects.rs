@@ -446,8 +446,13 @@ pub struct Ui {
     /// Sidebar prefs loaded live; seeded/test
     /// state neither reads nor writes the file.
     pub prefs_loaded: bool,
-    /// Last prefs JSON written (poll dedupe).
+    /// Last prefs JSON written (poll dedupe);
+    /// moves only on a successful write.
     pub prefs_saved: String,
+    /// Prefs JSON whose last write failed, so the
+    /// failure is named once while later polls
+    /// keep retrying it.
+    pub prefs_save_failed: String,
     pub menu: Menu,
     pub search_open: bool,
     pub query: TextEdit,
@@ -735,24 +740,49 @@ impl Ui {
 
     /// Persist order/filter when they changed
     /// since the last write; a failed write is
-    /// named once per change, never faked stuck.
+    /// named once per change, never faked stuck,
+    /// and retried on later polls — the saved
+    /// marker moves only on success.
     pub fn persist_prefs(&mut self) -> Option<String> {
         if !self.prefs_loaded {
             return None;
         }
+        let path = prefs_path()?;
+        self.persist_prefs_to(&path)
+    }
+
+    fn persist_prefs_to(&mut self, path: &std::path::Path) -> Option<String> {
         let json = prefs_json(self).to_string();
         if json == self.prefs_saved {
             return None;
         }
-        self.prefs_saved = json.clone();
-        let path = prefs_path()?;
-        let saved = match path.parent() {
-            Some(root) => std::fs::create_dir_all(root).and_then(|()| std::fs::write(&path, json)),
-            None => std::fs::write(&path, json),
+        // Temp file + rename, like drafts/quotes:
+        // a crash mid-write keeps the old prefs
+        // instead of a torn document that loads as
+        // defaults and loses the order/filter.
+        let write = || -> std::io::Result<()> {
+            if let Some(root) = path.parent() {
+                std::fs::create_dir_all(root)?;
+            }
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, &json)?;
+            std::fs::rename(&tmp, path)
         };
-        saved
-            .err()
-            .map(|reason| format!("Sidebar order not saved: {reason}"))
+        match write() {
+            Ok(()) => {
+                self.prefs_saved = json;
+                self.prefs_save_failed.clear();
+                None
+            }
+            Err(reason) => {
+                if self.prefs_save_failed == json {
+                    None
+                } else {
+                    self.prefs_save_failed = json;
+                    Some(format!("Sidebar order not saved: {reason}"))
+                }
+            }
+        }
     }
 }
 
@@ -2656,6 +2686,48 @@ mod tests {
         assert!(legacy.tag.is_none());
         ui.filter = Filter::All;
         assert_eq!(prefs_json(&ui)["filter"]["threads"], "all");
+    }
+
+    #[test]
+    fn prefs_write_retries_after_failure_and_lands_atomically() {
+        // A failed prefs write is named once, does
+        // not move the saved marker, and retries on
+        // the next poll; the landing write is
+        // temp+rename, leaving no torn document or
+        // stray temp behind.
+        let dir =
+            std::env::temp_dir().join(format!("koko-rune-sidebar-prefs-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        // Parent path is a file: create_dir_all and
+        // the write both fail until it moves.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "x").expect("blocker");
+        let path = blocker.join("sidebar-prefs.json");
+        let mut ui = Ui {
+            prefs_loaded: true,
+            project_order: vec!["b".into(), "a".into()],
+            ..Ui::default()
+        };
+        let notice = ui.persist_prefs_to(&path);
+        assert!(notice.is_some(), "first failure named");
+        assert!(ui.prefs_saved.is_empty(), "marker unmoved on failure");
+        assert!(ui.persist_prefs_to(&path).is_none(), "retry stays quiet");
+        std::fs::remove_file(&blocker).expect("unblock");
+        assert!(ui.persist_prefs_to(&path).is_none(), "retry lands");
+        assert_eq!(ui.prefs_saved, prefs_json(&ui).to_string());
+        let text = std::fs::read_to_string(&path).expect("prefs on disk");
+        let mut back = Ui::default();
+        prefs_parse(
+            &mut back,
+            &serde_json::from_str::<serde_json::Value>(&text).expect("whole document"),
+        );
+        assert_eq!(back.project_order, ["b", "a"]);
+        assert!(
+            !path.with_extension("json.tmp").exists(),
+            "no temp left behind"
+        );
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]

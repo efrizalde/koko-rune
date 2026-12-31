@@ -5416,6 +5416,10 @@ struct State {
     /// Serialized chips as last persisted (or
     /// loaded), so a frame saves only on change.
     quotes_saved: String,
+    /// Serialized chips whose last write failed, so
+    /// the failure is named once while the write
+    /// itself retries on later polls.
+    quotes_save_failed: String,
     /// Unreadable quotes file left untouched:
     /// chips stay session-only (v1 persist).
     quotes_blocked: bool,
@@ -5439,6 +5443,9 @@ struct State {
     /// Serialized drafts as last persisted (or
     /// loaded), so a frame saves only on change.
     drafts_saved: String,
+    /// Serialized drafts whose last write failed
+    /// (see `quotes_save_failed`).
+    drafts_save_failed: String,
     /// Unreadable drafts file left untouched:
     /// drafts stay session-only (v1 persist).
     drafts_blocked: bool,
@@ -5693,11 +5700,13 @@ impl Default for State {
             quotes: Vec::new(),
             next_quote_key: 1,
             quotes_saved: "[]".to_owned(),
+            quotes_save_failed: String::new(),
             quotes_blocked: false,
             free_draft: String::new(),
             stored_drafts: Vec::new(),
             draft_attachments: Vec::new(),
             drafts_saved: "[]".to_owned(),
+            drafts_save_failed: String::new(),
             drafts_blocked: false,
             draft_pals_seen: Vec::new(),
             secret_queue: Vec::new(),
@@ -21597,7 +21606,10 @@ fn sync_stored_drafts(s: &mut State) {
 /// since the last write: live only, blocked
 /// files stay untouched, a held secret never
 /// reaches disk, and a failed write is named
-/// once per change.
+/// once per change but retried on later polls:
+/// the saved marker only moves on success, so a
+/// transient failure (full disk, locked file)
+/// never silently drops the draft for good.
 fn persist_drafts(s: &mut State) {
     if s.client.is_none() || s.drafts_blocked {
         return;
@@ -21607,12 +21619,44 @@ fn persist_drafts(s: &mut State) {
         return;
     }
     let json = drafts::drafts_json(&s.stored_drafts).to_string();
-    if json == s.drafts_saved {
-        return;
-    }
-    s.drafts_saved = json;
-    if let Err(reason) = drafts::save_persisted(&s.stored_drafts) {
+    let stored = &s.stored_drafts;
+    if let Some(reason) =
+        save_with_retry(&mut s.drafts_saved, &mut s.drafts_save_failed, json, || {
+            drafts::save_persisted(stored)
+        })
+    {
         s.rest.notice = Some(format!("Drafts could not be saved: {reason}"));
+    }
+}
+
+/// Write `json` unless it is already saved; mark
+/// it saved only on success. A failure returns
+/// its reason the first time that exact document
+/// fails (notice once), then keeps retrying
+/// quietly until it lands or the document moves.
+fn save_with_retry(
+    saved: &mut String,
+    failed: &mut String,
+    json: String,
+    write: impl FnOnce() -> Result<(), String>,
+) -> Option<String> {
+    if json == *saved {
+        return None;
+    }
+    match write() {
+        Ok(()) => {
+            *saved = json;
+            failed.clear();
+            None
+        }
+        Err(reason) => {
+            if *failed == json {
+                None
+            } else {
+                *failed = json;
+                Some(reason)
+            }
+        }
     }
 }
 
@@ -21620,17 +21664,19 @@ fn persist_drafts(s: &mut State) {
 /// the last write (stage/remove/comment/send/
 /// stash all land here, v1 draft `keep`): live
 /// only, blocked files stay untouched, and a
-/// failed write is named once per change.
+/// failed write is named once per change but
+/// retried on later polls (see `persist_drafts`).
 fn persist_quotes(s: &mut State) {
     if s.client.is_none() || s.quotes_blocked {
         return;
     }
     let json = quote::quotes_json(&s.quotes).to_string();
-    if json == s.quotes_saved {
-        return;
-    }
-    s.quotes_saved = json;
-    if let Err(reason) = quote::save_persisted(&s.quotes) {
+    let quotes = &s.quotes;
+    if let Some(reason) =
+        save_with_retry(&mut s.quotes_saved, &mut s.quotes_save_failed, json, || {
+            quote::save_persisted(quotes)
+        })
+    {
         s.rest.notice = Some(format!("Quote chips could not be saved: {reason}"));
     }
 }
@@ -21686,6 +21732,22 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.conn == daemon::Conn::Connected && s.startup_failure.is_some() {
         s.startup_failure = None;
         startup_recovery::set_failure(None);
+    }
+    // Thread switch: drop the leaving thread's
+    // transcript scroll state and re-pin the shared
+    // viewport to the arriving thread's tail (v1
+    // opens at the tail). Early in the poll, so a
+    // find/pin jump queued for the new thread still
+    // reveals after this and wins.
+    let mut scroll_changed = false;
+    if s.slice == transcript::Slice::Live {
+        let open = s.open_thread.clone();
+        if s.rest.note_open_thread(&open) {
+            if !open.is_empty() {
+                tx.scroll_to_bottom_instant("transcript-scroll");
+            }
+            scroll_changed = true;
+        }
     }
     persist_quotes(s);
     persist_drafts(s);
@@ -21870,7 +21932,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     } else {
         dock::Link::Offline
     };
-    let mut changed = clicks_changed || peek_changed;
+    let mut changed = clicks_changed || peek_changed || scroll_changed;
     changed |= s.dock.set_context(
         &thread_id,
         &project_id,
@@ -28640,6 +28702,47 @@ mod tests {
         assert!(rt.find("draft-marker").is_some(), "draft pencil paints");
         assert!(rt.find("worktree-marker").is_some(), "worktree fork paints");
         assert!(rt.find("activity-list").is_some());
+    }
+
+    #[test]
+    fn failed_draft_save_retries_until_it_lands() {
+        // Poll persistence (drafts/quotes): a failed
+        // write names its reason once, leaves the
+        // saved marker unmoved, and retries quietly
+        // until it lands — never dropped for good
+        // because one poll hit a transient failure.
+        let mut saved = "[]".to_owned();
+        let mut failed = String::new();
+        let mut attempts = 0;
+        let write = |attempts: &mut i32| {
+            *attempts += 1;
+            if *attempts < 3 {
+                Err("disk full".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        let notice = save_with_retry(&mut saved, &mut failed, "[1]".into(), || {
+            write(&mut attempts)
+        });
+        assert_eq!(notice.as_deref(), Some("disk full"));
+        assert_eq!(saved, "[]", "marker unmoved on failure");
+        let notice = save_with_retry(&mut saved, &mut failed, "[1]".into(), || {
+            write(&mut attempts)
+        });
+        assert!(notice.is_none(), "same failure named once");
+        let notice = save_with_retry(&mut saved, &mut failed, "[1]".into(), || {
+            write(&mut attempts)
+        });
+        assert!(notice.is_none(), "third poll lands");
+        assert_eq!(saved, "[1]");
+        assert!(failed.is_empty());
+        // Already-saved documents never rewrite.
+        let notice = save_with_retry(&mut saved, &mut failed, "[1]".into(), || {
+            write(&mut attempts)
+        });
+        assert!(notice.is_none());
+        assert_eq!(attempts, 3);
     }
 
     #[test]
