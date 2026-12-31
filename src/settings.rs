@@ -296,10 +296,10 @@ const TABS: &[Tab] = &[
     Tab {
         id: "projects",
         label: "Projects",
-        desc: "What happens when a project’s threads settle, and the space its worktrees take.",
+        desc: "Manage projects, repositories, extra folders, worktrees, and global defaults.",
         group: "Coding",
         glyph: &FOLDER,
-        keywords: "settle worktree disk",
+        keywords: "repositories folders group worktrees defaults",
     },
     Tab {
         id: "computer",
@@ -579,6 +579,87 @@ const SEARCH_ENTRIES: &[SearchEntry] = &[
         title: "Muse Code",
         keywords: "muse meta api key billing",
         tab: AGENTS_TAB,
+    },
+    // Projects (v1 sections.ts at 4dcaca7): the four
+    // sections verbatim, then the controls this pane
+    // paints, landing on the Projects tab (the sub-page
+    // follows `project_page_for`).
+    SearchEntry {
+        id: "project-list",
+        section: "project-list",
+        title: "Projects",
+        keywords: "repositories multiple repo group folders extra folders roots task prefix space worktrees settle auto-settle inactive idle archive stop dev server port process clean build output target node_modules coordinator overrides",
+        tab: PROJECTS_TAB,
+    },
+    SearchEntry {
+        id: "project-defaults-worktrees",
+        section: "project-defaults-worktrees",
+        title: "Worktrees",
+        keywords: "global project defaults worktree new threads fetch base branch cleanup archived",
+        tab: PROJECTS_TAB,
+    },
+    SearchEntry {
+        id: "project-defaults-threads",
+        section: "project-defaults-threads",
+        title: "Settling and archiving",
+        keywords: "global project defaults auto-settle inactive threads archive settled",
+        tab: PROJECTS_TAB,
+    },
+    SearchEntry {
+        id: "project-defaults-source",
+        section: "project-defaults-source",
+        title: "Source control and memory",
+        keywords: "global project defaults commit message pull request writing style project memory remember",
+        tab: PROJECTS_TAB,
+    },
+    SearchEntry {
+        id: "project-folders",
+        section: "project-list",
+        title: "Extra folders and projects",
+        keywords: "multiple repo multi-repo additional folders roots attach read only read write",
+        tab: PROJECTS_TAB,
+    },
+    SearchEntry {
+        id: "project-worktree-default",
+        section: "project-list",
+        title: "Use a worktree for new threads",
+        keywords: "project worktree default override always never global",
+        tab: PROJECTS_TAB,
+    },
+    SearchEntry {
+        id: "project-worktree-seed",
+        section: "project-list",
+        title: "Seed worktree dependencies",
+        keywords: "worktree seed lockfile dependencies node_modules",
+        tab: PROJECTS_TAB,
+    },
+    SearchEntry {
+        id: "project-brief-all-threads",
+        section: "project-list",
+        title: "Include brief and notes in all threads",
+        keywords: "project brief notes index session start",
+        tab: PROJECTS_TAB,
+    },
+    SearchEntry {
+        id: "project-auto-settle",
+        section: "project-list",
+        title: "Auto-settle inactive threads",
+        keywords: "project settle inactive idle older general setting override",
+        tab: PROJECTS_TAB,
+    },
+    SearchEntry {
+        id: "project-global-worktree-default",
+        section: "project-defaults-worktrees",
+        title: "Use a worktree for new threads",
+        keywords: "global project default worktree branch folder",
+        tab: PROJECTS_TAB,
+    },
+    SearchEntry {
+        id: "clean-on-settle",
+        section: "project-list",
+        title: "Clean build output when it settles",
+        keywords: "clean build output settle settled target node_modules folders disk space",
+        tab: PROJECTS_TAB,
     },
 ];
 
@@ -3661,6 +3742,27 @@ pub struct Settings {
     /// Selection key `cleanup_folders` was seeded for;
     /// a mismatch re-seeds from the cleanup map.
     pub cleanup_folders_for: String,
+    /// Projects sub-page (v1 `PROJECT_PAGES`): 0
+    /// Projects, 1 Global defaults.
+    pub projects_page: usize,
+    /// Expanded project accordions by selection key
+    /// (daemon id, name for seed rows); `None` = v1
+    /// initial state, first real project open.
+    pub projects_expanded: Option<Vec<String>>,
+    /// Projects list filter (v1 `filter`, shown past
+    /// four projects).
+    pub projects_filter: TextEdit,
+    /// Project awaiting remove confirmation (selection
+    /// key); empty = no dialog.
+    pub projects_remove_confirm: String,
+    /// Daemon `source_control.writing_style` (v1 Global
+    /// defaults > Source control): repository /
+    /// conventional / custom, absent reads repository.
+    pub writing_style: String,
+    /// Custom writing-style instructions draft (v1
+    /// `custom_writing_style`, saved on blur/submit;
+    /// v1 debounces 600ms, no timer seam here yet).
+    pub custom_writing_style: TextEdit,
     pub tell_agents_about_koko: bool,
     pub ask_before_close: bool,
     pub wrap_lines: bool,
@@ -4119,6 +4221,12 @@ impl Default for Settings {
             cleanup_project: String::new(),
             cleanup_folders: TextEdit::default(),
             cleanup_folders_for: String::new(),
+            projects_page: 0,
+            projects_expanded: None,
+            projects_filter: TextEdit::default(),
+            projects_remove_confirm: String::new(),
+            writing_style: "repository".to_owned(),
+            custom_writing_style: TextEdit::default(),
             tell_agents_about_koko: true,
             ask_before_close: true,
             wrap_lines: true,
@@ -5563,6 +5671,20 @@ impl Settings {
             .filter(|v| v.is_object())
             .cloned()
             .unwrap_or_else(|| serde_json::json!({}));
+        // Source control (v1 Global defaults): absent
+        // section/style reads repository conventions;
+        // the custom draft re-seeds from the document.
+        self.writing_style = doc
+            .pointer("/source_control/writing_style")
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| WRITING_STYLE_OPTIONS.iter().any(|(value, _)| value == v))
+            .unwrap_or("repository")
+            .to_owned();
+        self.custom_writing_style = TextEdit::new(
+            doc.pointer("/source_control/custom_writing_style")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+        );
         if let Some(v) = get_bool("tell_agents_about_koko") {
             self.tell_agents_about_koko = v;
         }
@@ -7765,6 +7887,8 @@ impl Settings {
             self.appearance_page = appearance_page_for(Some(entry.section));
         } else if entry.tab == AGENTS_TAB {
             self.agent_page = 0;
+        } else if entry.tab == PROJECTS_TAB {
+            self.projects_page = project_page_for(Some(entry.section));
         }
         self.query = TextEdit::default();
         true
@@ -8396,6 +8520,234 @@ fn folder_text(cleanup: &serde_json::Value) -> String {
     }
 }
 
+/// v1 `PROJECT_PAGES` (settings/projectPages.ts):
+/// Projects / Global defaults segmented order.
+pub const PROJECT_PAGES: [&str; 2] = ["Projects", "Global defaults"];
+
+/// Projects sub-page for a section id (v1
+/// `projectPageFor`): the three defaults sections open
+/// Global defaults (1), everything else Projects (0).
+pub fn project_page_for(section: Option<&str>) -> usize {
+    match section {
+        Some(
+            "project-defaults-worktrees"
+            | "project-defaults-threads"
+            | "project-defaults-source",
+        ) => 1,
+        _ => 0,
+    }
+}
+
+/// v1 `WRITING_STYLE_OPTIONS` (settings/Projects.tsx).
+const WRITING_STYLE_OPTIONS: [(&str, &str); 3] = [
+    ("repository", "Repository conventions"),
+    ("conventional", "Conventional Commits"),
+    ("custom", "Custom"),
+];
+
+/// v1 `WRITING_STYLE_HINT` per style value.
+fn writing_style_hint(style: &str) -> &'static str {
+    match style {
+        "conventional" => {
+            "Generated commit messages and pull request titles use Conventional Commits, like feat(scope): description."
+        }
+        "custom" => {
+            "Generated commit messages and pull request text follow your instructions below."
+        }
+        _ => {
+            "Generated commit messages and pull request text match each project's recent commit subjects and pull request titles."
+        }
+    }
+}
+
+/// v1 `CUSTOM_WRITING_STYLE_MAX`.
+const CUSTOM_WRITING_STYLE_MAX: usize = 2000;
+
+/// v1 `worktreeDefaultChoice`: per-project override
+/// `true`/`false`/absent as the select value.
+fn worktree_default_choice(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "inherit",
+    }
+}
+
+/// v1 `worktreeDefaultValue`: select value back to the
+/// wire override (`inherit` clears it with null).
+fn worktree_default_value(choice: &str) -> Option<bool> {
+    match choice {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// v1 `validateTaskPrefix`: 2 to 5 ASCII letters A-Z,
+/// uppercased; the error copy is v1's.
+fn validate_task_prefix(input: &str) -> Result<String, &'static str> {
+    let normalized = input.trim().to_uppercase();
+    if (2..=5).contains(&normalized.len())
+        && normalized.bytes().all(|b| b.is_ascii_uppercase())
+    {
+        Ok(normalized)
+    } else {
+        Err("Use 2 to 5 letters A to Z.")
+    }
+}
+
+/// v1 `folderName`: last path component, for a
+/// worktree with no thread.
+fn folder_name(path: &str) -> &str {
+    path.split(['\\', '/'])
+        .rfind(|part| !part.is_empty())
+        .unwrap_or(path)
+}
+
+/// v1 `visibleProjects` filter half: the query matches
+/// name, path, task prefix, member name/path, or root
+/// alias/path, case-insensitively. Free-chat exclusion
+/// is the caller's (it owns the id).
+fn project_matches_filter(
+    name: &str,
+    path: &str,
+    task_prefix: Option<&str>,
+    members: &[(String, String)],
+    roots: &[(String, String)],
+    query: &str,
+) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let hit = |text: &str| text.to_lowercase().contains(&needle);
+    hit(name)
+        || hit(path)
+        || task_prefix.is_some_and(hit)
+        || members.iter().any(|(n, p)| hit(n) || hit(p))
+        || roots.iter().any(|(a, p)| hit(a) || hit(p))
+}
+
+/// One accordion-header badge (v1
+/// `ProjectSummaryBadge`): key, label, variant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectBadge {
+    pub key: &'static str,
+    pub label: String,
+    pub variant: &'static str,
+}
+
+/// v1 `projectSummaryBadges` over the fields Rune's
+/// project rows carry: group repo count, extra-folder
+/// count, space name (only past one space), and the
+/// missing-folder warning.
+fn project_summary_badges(
+    group: bool,
+    member_count: usize,
+    root_count: usize,
+    space_name: Option<&str>,
+    space_count: usize,
+    has_missing: bool,
+) -> Vec<ProjectBadge> {
+    let mut badges = Vec::new();
+    if group {
+        badges.push(ProjectBadge {
+            key: "repos",
+            label: format!(
+                "{member_count} {}",
+                if member_count == 1 { "repo" } else { "repos" }
+            ),
+            variant: "info",
+        });
+    }
+    if root_count > 0 {
+        badges.push(ProjectBadge {
+            key: "folders",
+            label: format!(
+                "+{root_count} {}",
+                if root_count == 1 { "folder" } else { "folders" }
+            ),
+            variant: "info",
+        });
+    }
+    if space_count > 1
+        && let Some(space) = space_name
+    {
+        badges.push(ProjectBadge {
+            key: "space",
+            label: space.to_owned(),
+            variant: "outline",
+        });
+    }
+    if has_missing {
+        badges.push(ProjectBadge {
+            key: "missing",
+            label: "Missing folder".to_owned(),
+            variant: "warning",
+        });
+    }
+    badges
+}
+
+/// One extra folder as `projects.roots.apply` carries
+/// it (v1 `ProjectRoot` subset the payload needs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRootRow {
+    pub id: String,
+    pub path: String,
+    pub alias: String,
+    pub access: Option<String>,
+}
+
+/// v1 `rootAccessApplyParams` / `rootRemoveApplyParams`:
+/// the whole roots list rides every apply, access
+/// defaulting read-only; `change` rewrites one root's
+/// access, `remove` drops one root.
+fn roots_apply_params(
+    project_id: &str,
+    expected_revision: u64,
+    roots: &[ProjectRootRow],
+    change: Option<(&str, &str)>,
+    remove: Option<&str>,
+) -> serde_json::Value {
+    let rows: Vec<serde_json::Value> = roots
+        .iter()
+        .filter(|root| remove != Some(root.id.as_str()))
+        .map(|root| {
+            let access = match change {
+                Some((id, access)) if id == root.id => access,
+                _ => root.access.as_deref().unwrap_or("read_only"),
+            };
+            serde_json::json!({
+                "id": root.id,
+                "path": root.path,
+                "alias": root.alias,
+                "access": access,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "project_id": project_id,
+        "expected_revision": expected_revision,
+        "roots": rows,
+    })
+}
+
+/// v1 `skipWhy` (Projects.tsx WorktreeRow): why a
+/// build-output folder stayed, after "Kept <folder>: ".
+fn skip_why(reason: &str, detail: Option<&str>) -> String {
+    match reason {
+        "in_use" => format!(
+            "in use by {}",
+            detail.unwrap_or("a running process")
+        ),
+        "tracked" => "git tracks files in it".to_owned(),
+        "not_ignored" => "git doesn’t ignore it".to_owned(),
+        "unchecked" => "Koko couldn’t check which files are open".to_owned(),
+        _ => "removing it failed".to_owned(),
+    }
+}
+
 /// v1 `ARCHIVE_SETTLED_AFTER_CHOICES` (older.ts).
 const ARCHIVE_SETTLED_AFTER_CHOICES: [(&str, &str); 4] = [
     ("never", "Never"),
@@ -8498,6 +8850,34 @@ fn apply_patch_to_doc(doc: &mut serde_json::Value, key: &str, value: &str) {
                 obj.insert(
                     key.to_owned(),
                     serde_json::Value::String(PERMISSION_WIRE[i].to_owned()),
+                );
+            }
+        }
+        // Source control (v1 saveSourceControl): nested
+        // under `source_control`, siblings kept; absent
+        // section starts from repository conventions.
+        "source_control.writing_style"
+            if WRITING_STYLE_OPTIONS.iter().any(|(v, _)| *v == value) =>
+        {
+            let section = obj
+                .entry("source_control".to_owned())
+                .or_insert_with(|| serde_json::json!({"writing_style": "repository"}));
+            if let Some(section) = section.as_object_mut() {
+                section.insert(
+                    "writing_style".to_owned(),
+                    serde_json::Value::String(value.to_owned()),
+                );
+            }
+        }
+        "source_control.custom_writing_style" => {
+            let bounded: String = value.chars().take(CUSTOM_WRITING_STYLE_MAX).collect();
+            let section = obj
+                .entry("source_control".to_owned())
+                .or_insert_with(|| serde_json::json!({"writing_style": "repository"}));
+            if let Some(section) = section.as_object_mut() {
+                section.insert(
+                    "custom_writing_style".to_owned(),
+                    serde_json::Value::String(bounded),
                 );
             }
         }
@@ -27991,6 +28371,126 @@ mod tests {
         assert!(read.enabled);
         assert_eq!(read.allowed_sites, ["docs.rs"]);
         assert_eq!(read.blocked_sites, ["ads.example"]);
+    }
+
+#[test]
+    fn projects_model_matches_v1() {
+        // projectPages.ts: defaults sections open the
+        // Global defaults sub-page, the rest Projects.
+        assert_eq!(project_page_for(Some("project-defaults-worktrees")), 1);
+        assert_eq!(project_page_for(Some("project-defaults-threads")), 1);
+        assert_eq!(project_page_for(Some("project-defaults-source")), 1);
+        assert_eq!(project_page_for(Some("project-list")), 0);
+        assert_eq!(project_page_for(None), 0);
+        // worktreeDefaultChoice/Value round-trip.
+        assert_eq!(worktree_default_choice(Some(true)), "on");
+        assert_eq!(worktree_default_choice(Some(false)), "off");
+        assert_eq!(worktree_default_choice(None), "inherit");
+        assert_eq!(worktree_default_value("on"), Some(true));
+        assert_eq!(worktree_default_value("off"), Some(false));
+        assert_eq!(worktree_default_value("inherit"), None);
+        // validateTaskPrefix.
+        assert_eq!(validate_task_prefix(" web "), Ok("WEB".to_owned()));
+        assert_eq!(validate_task_prefix("ab"), Ok("AB".to_owned()));
+        assert_eq!(validate_task_prefix("a"), Err("Use 2 to 5 letters A to Z."));
+        assert_eq!(
+            validate_task_prefix("abcdef"),
+            Err("Use 2 to 5 letters A to Z.")
+        );
+        assert_eq!(
+            validate_task_prefix("w3b"),
+            Err("Use 2 to 5 letters A to Z.")
+        );
+        // folderName + parseFolders/folderText.
+        assert_eq!(folder_name("/a/b/wt-1/"), "wt-1");
+        assert_eq!(folder_name("C:\\work\\repo"), "repo");
+        assert_eq!(
+            parse_folders("target, node_modules target . .. .git a/b dist"),
+            ["target", "node_modules", "dist"]
+        );
+        // visibleProjects filter across every field.
+        let members = vec![("api".to_owned(), "/work/api".to_owned())];
+        let roots = vec![("docs".to_owned(), "/elsewhere/docs".to_owned())];
+        for query in ["", " WEB ", "/work/web", "task", "api", "docs", "elsewhere"] {
+            assert!(
+                project_matches_filter(
+                    "Web",
+                    "/work/web",
+                    Some("TASK"),
+                    &members,
+                    &roots,
+                    query
+                ),
+                "{query}"
+            );
+        }
+        assert!(!project_matches_filter(
+            "Web",
+            "/work/web",
+            None,
+            &members,
+            &roots,
+            "mobile"
+        ));
+        // projectSummaryBadges order + pluralisation.
+        let badges = project_summary_badges(true, 1, 2, Some("Side"), 2, true);
+        let labels: Vec<&str> = badges.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(labels, ["1 repo", "+2 folders", "Side", "Missing folder"]);
+        assert_eq!(badges[3].variant, "warning");
+        assert!(project_summary_badges(false, 0, 0, Some("Side"), 1, false).is_empty());
+        // roots apply payloads: whole list rides, access
+        // defaults read-only, change/remove exact.
+        let roots = vec![
+            ProjectRootRow {
+                id: "r1".into(),
+                path: "/a".into(),
+                alias: "a".into(),
+                access: None,
+            },
+            ProjectRootRow {
+                id: "r2".into(),
+                path: "/b".into(),
+                alias: "b".into(),
+                access: Some("read_write".into()),
+            },
+        ];
+        let changed = roots_apply_params("p1", 7, &roots, Some(("r1", "read_write")), None);
+        assert_eq!(changed["expected_revision"], 7);
+        assert_eq!(changed["roots"][0]["access"], "read_write");
+        assert_eq!(changed["roots"][1]["access"], "read_write");
+        let removed = roots_apply_params("p1", 7, &roots, None, Some("r1"));
+        assert_eq!(removed["roots"].as_array().map(Vec::len), Some(1));
+        assert_eq!(removed["roots"][0]["id"], "r2");
+        // skipWhy copy.
+        assert_eq!(skip_why("in_use", Some("vite")), "in use by vite");
+        assert_eq!(skip_why("tracked", None), "git tracks files in it");
+        assert_eq!(skip_why("other", None), "removing it failed");
+    }
+
+    #[test]
+    fn projects_search_entries_land_on_sub_pages() {
+        assert_eq!(search_entries("global defaults")[0].tab, PROJECTS_TAB);
+        let mut st = Settings::default();
+        assert!(st.open_section("project-defaults-source"));
+        assert_eq!(st.tab, PROJECTS_TAB);
+        assert_eq!(st.projects_page, 1);
+        assert!(st.open_section("project-list"));
+        assert_eq!(st.projects_page, 0);
+    }
+
+    #[test]
+    fn writing_style_doc_round_trip() {
+        let mut st = Settings::default();
+        st.apply_doc(serde_json::json!({
+            "source_control": {"writing_style": "custom", "custom_writing_style": "Short."}
+        }));
+        assert_eq!(st.writing_style, "custom");
+        assert_eq!(st.custom_writing_style.text, "Short.");
+        st.patch("source_control.writing_style", "conventional");
+        let doc = st.doc.expect("doc held");
+        assert_eq!(doc["source_control"]["writing_style"], "conventional");
+        assert_eq!(doc["source_control"]["custom_writing_style"], "Short.");
+        assert_eq!(st.outbox.len(), 1, "settings.update queued");
     }
 
     #[test]
