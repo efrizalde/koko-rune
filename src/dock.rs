@@ -15647,6 +15647,24 @@ fn timeline_filter_counts(events: &[TimelineEvent], counts: Option<TimelineCount
     ]
 }
 
+/// Filter chip labels (v1 `Timeline.tsx` Segmented
+/// options): counts ride only when the detail carried
+/// `timeline_counts` or anything has loaded, so the
+/// chips paint bare while the first page loads and
+/// counted once either source exists.
+fn timeline_chip_texts(events: &[TimelineEvent], totals: Option<TimelineCounts>) -> [String; 4] {
+    let counts = timeline_filter_counts(events, totals);
+    let counted = totals.is_some() || !events.is_empty();
+    std::array::from_fn(|at| {
+        let text = TimelineFilter::ALL[at].2;
+        if counted {
+            format!("{text} {}", counts[at])
+        } else {
+            text.to_owned()
+        }
+    })
+}
+
 /// PR/issue detail (row press): back to the list, the
 /// row snapshot at once, then `github.pr.detail` state /
 /// body / checks and the `github.pr.page` timeline for
@@ -15981,6 +15999,35 @@ fn link_detail_pane(
         // Timeline (v1 Timeline tab, dock-sized): events
         // oldest first, Load more at the cursor.
         body = body.child(label("Timeline", 13.0, 500.0, t.text));
+        // Filter chips (v1 Segmented row above the
+        // loading / problem / entries): paint before the
+        // first page settles, bare until totals or loaded
+        // events give counts (`timeline_chip_texts`).
+        {
+            let totals = fetched.and_then(|fetched| fetched.timeline_counts);
+            let events = dock
+                .pr_timeline
+                .data()
+                .map(|timeline| timeline.events.as_slice())
+                .unwrap_or(&[]);
+            let texts = timeline_chip_texts(events, totals);
+            let mut chips = row().gap(6.0);
+            for (at, (filter, value, _)) in TimelineFilter::ALL.into_iter().enumerate() {
+                let chosen = dock.pr_timeline_filter == filter;
+                chips = chips.child(button(
+                    &format!("dock-link-timeline-filter-{value}"),
+                    &texts[at],
+                    t,
+                    if chosen {
+                        ButtonKind::Secondary
+                    } else {
+                        ButtonKind::Ghost
+                    },
+                    move |s: &mut State| s.dock.pr_timeline_filter = filter,
+                ));
+            }
+            body = body.child(chips);
+        }
         if let Some(reason) = dock.pr_timeline.error() {
             body = body.child(error_line(
                 "dock-link-timeline-problem",
@@ -15995,33 +16042,6 @@ fn link_detail_pane(
                 body = body.child(label("Loading timeline\u{2026}", 12.0, 400.0, t.dim(0.62)));
             }
             Some(timeline) => {
-                // Filter chips (v1 Segmented +
-                // `filterCounts`): full totals from the
-                // detail when it carried them, else held;
-                // counts show once either source exists.
-                let totals = fetched.and_then(|fetched| fetched.timeline_counts);
-                let counts = timeline_filter_counts(&timeline.events, totals);
-                let mut chips = row().gap(6.0);
-                for (at, (filter, value, text)) in TimelineFilter::ALL.into_iter().enumerate() {
-                    let chosen = dock.pr_timeline_filter == filter;
-                    let text = if timeline.events.is_empty() && totals.is_none() {
-                        text.to_owned()
-                    } else {
-                        format!("{text} {}", counts[at])
-                    };
-                    chips = chips.child(button(
-                        &format!("dock-link-timeline-filter-{value}"),
-                        &text,
-                        t,
-                        if chosen {
-                            ButtonKind::Secondary
-                        } else {
-                            ButtonKind::Ghost
-                        },
-                        move |s: &mut State| s.dock.pr_timeline_filter = filter,
-                    ));
-                }
-                body = body.child(chips);
                 // Opening row (v1 Timeline): synthesized
                 // from the detail, leads the history, and
                 // matches only the All filter; chip counts
@@ -18498,6 +18518,23 @@ mod tests {
         assert!(matches!(&commits[2], TimelineItem::Event(e) if e.kind == "force_push"));
         assert_eq!(timeline_items(&events, TimelineFilter::Comments).len(), 1);
         assert_eq!(timeline_items(&events, TimelineFilter::Reviews).len(), 1);
+        // Chips paint before the first page settles:
+        // bare with neither totals nor loaded events,
+        // counted from totals alone while loading, and
+        // from held events once anything has loaded
+        // (v1 Segmented count condition).
+        assert_eq!(
+            timeline_chip_texts(&[], None),
+            ["All", "Comments", "Reviews", "Commits"]
+        );
+        assert_eq!(
+            timeline_chip_texts(&[], Some(totals)),
+            ["All 25", "Comments 9", "Reviews 2", "Commits 14"]
+        );
+        assert_eq!(
+            timeline_chip_texts(&events, None),
+            ["All 5", "Comments 1", "Reviews 1", "Commits 3"]
+        );
     }
 
     #[test]
