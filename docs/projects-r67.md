@@ -22,10 +22,28 @@ Judge: v1 `apps/gpuix/src/settings/Projects.tsx` (1311 lines at
   `writing_style`/`custom_writing_style`, patches write nested
   with siblings kept (`settings.update` via the outbox).
 
-## Remaining (exact)
+- Segmented header (Projects / Global defaults, v1
+  SettingsScreen projects-page-header, no description line).
+- Global defaults pane: Worktrees (3 switches, v1 copy +
+  `projects-global-*` ids), Settling and archiving
+  (older/archive selects when the daemon doc carries them),
+  Source control and memory (writing-style select + Reset,
+  custom instructions field with character count, project
+  memory switch + Experimental badge when present).
+- Projects list: heading + count badge, filter past four
+  projects (name/path; member/root fields owed below),
+  filter-empty card + Clear filter, empty card, per-project
+  accordion cards (folder tile, name, space badge, mono
+  path, chevron; first project open initially, multi-open),
+  General (rename field -> `projects.update {name}`, main
+  folder mono path, Space select -> `moveProjectToSpace`
+  seam when >1 space), When a thread settles (auto-settle
+  inherit select, settle-after, stop/clean switches,
+  build-output folders — all `thread_cleanup[pid]` writes),
+  Worktrees honest unknown-size row, remove footer +
+  confirm card -> `projects.remove`.
 
-- Accordion list UI + Global defaults pane + segmented header
-  (in progress this lane, next commits).
+## Remaining (exact)
 - Per-project fields Rune's `Project` row does not carry yet
   (`src/main.rs` Project / `src/daemon.rs` ProjectRow parse):
   `members` (name/path/status), `roots` + `roots_revision`,

@@ -3697,6 +3697,10 @@ pub struct Settings {
     pub select_width: f32,
     pub select_right: f32,
     pub select_trigger: String,
+    /// Sections-vec index a dynamic popover anchors
+    /// after (Projects accordion cards vary); set by
+    /// the trigger press beside the toggle call.
+    pub select_anchor: usize,
     pub worktrees_default: bool,
     pub fetch_base_branch: bool,
     pub automatic_worktree_cleanup: bool,
@@ -3755,6 +3759,10 @@ pub struct Settings {
     /// Project awaiting remove confirmation (selection
     /// key); empty = no dialog.
     pub projects_remove_confirm: String,
+    /// Project-name field draft + its selection key
+    /// (v1 NameRow local state, keyed by project).
+    pub project_name: TextEdit,
+    pub project_name_for: String,
     /// Daemon `source_control.writing_style` (v1 Global
     /// defaults > Source control): repository /
     /// conventional / custom, absent reads repository.
@@ -4208,6 +4216,7 @@ impl Default for Settings {
             select_width: 190.0,
             select_right: 0.0,
             select_trigger: String::new(),
+            select_anchor: 1,
             worktrees_default: false,
             fetch_base_branch: true,
             automatic_worktree_cleanup: false,
@@ -4225,6 +4234,8 @@ impl Default for Settings {
             projects_expanded: None,
             projects_filter: TextEdit::default(),
             projects_remove_confirm: String::new(),
+            project_name: TextEdit::default(),
+            project_name_for: String::new(),
             writing_style: "repository".to_owned(),
             custom_writing_style: TextEdit::default(),
             tell_agents_about_koko: true,
@@ -4442,6 +4453,10 @@ pub enum SelectMenu {
     ProjectOlderAfter,
     /// Projects > Settle threads.
     ProjectSettleAfter,
+    /// Projects > Space (dynamic, target = project id).
+    ProjectSpace,
+    /// Global defaults > Writing style (dynamic).
+    WritingStyle,
     /// Models > OMP profiles > Default profile source.
     OmpProfile,
     /// Models > OMP profiles > Project picker.
@@ -4487,6 +4502,8 @@ impl SelectMenu {
             Self::ProjectPick
             | Self::ProjectOlderAfter
             | Self::ProjectSettleAfter
+            | Self::ProjectSpace
+            | Self::WritingStyle
             | Self::OmpProfile
             | Self::OmpProject
             | Self::OmpProjectProfile
@@ -4507,6 +4524,8 @@ impl SelectMenu {
             Self::ProjectPick
                 | Self::ProjectOlderAfter
                 | Self::ProjectSettleAfter
+                | Self::ProjectSpace
+                | Self::WritingStyle
                 | Self::OmpProfile
                 | Self::OmpProject
                 | Self::OmpProjectProfile
@@ -4825,6 +4844,13 @@ impl Settings {
                 let pid = self.select_target.clone();
                 let value = self.select_options[index].0.clone();
                 self.set_thread_cleanup(&pid, &serde_json::json!({ "settle_after": value }));
+            }
+            SelectMenu::WritingStyle if index != self.select_selected => {
+                let value = self.select_options[index].0.clone();
+                if value != self.writing_style {
+                    self.writing_style = value.clone();
+                    self.patch("source_control.writing_style", &value);
+                }
             }
             SelectMenu::OmpProfile if index != self.select_selected => {
                 self.pick_omp_profile(None, index);
@@ -8530,9 +8556,7 @@ pub const PROJECT_PAGES: [&str; 2] = ["Projects", "Global defaults"];
 pub fn project_page_for(section: Option<&str>) -> usize {
     match section {
         Some(
-            "project-defaults-worktrees"
-            | "project-defaults-threads"
-            | "project-defaults-source",
+            "project-defaults-worktrees" | "project-defaults-threads" | "project-defaults-source",
         ) => 1,
         _ => 0,
     }
@@ -8587,9 +8611,7 @@ fn worktree_default_value(choice: &str) -> Option<bool> {
 /// uppercased; the error copy is v1's.
 fn validate_task_prefix(input: &str) -> Result<String, &'static str> {
     let normalized = input.trim().to_uppercase();
-    if (2..=5).contains(&normalized.len())
-        && normalized.bytes().all(|b| b.is_ascii_uppercase())
-    {
+    if (2..=5).contains(&normalized.len()) && normalized.bytes().all(|b| b.is_ascii_uppercase()) {
         Ok(normalized)
     } else {
         Err("Use 2 to 5 letters A to Z.")
@@ -8737,10 +8759,7 @@ fn roots_apply_params(
 /// build-output folder stayed, after "Kept <folder>: ".
 fn skip_why(reason: &str, detail: Option<&str>) -> String {
     match reason {
-        "in_use" => format!(
-            "in use by {}",
-            detail.unwrap_or("a running process")
-        ),
+        "in_use" => format!("in use by {}", detail.unwrap_or("a running process")),
         "tracked" => "git tracks files in it".to_owned(),
         "not_ignored" => "git doesn’t ignore it".to_owned(),
         "unchecked" => "Koko couldn’t check which files are open".to_owned(),
@@ -9501,17 +9520,23 @@ fn value_of(st: &Settings, key: &str) -> bool {
 }
 
 fn switch_row(title: &str, desc: &str, key: &'static str, st: &Settings, t: Tokens) -> El {
+    switch_row_id(title, desc, key, &format!("settings-{key}"), st, t)
+}
+
+fn switch_row_id(
+    title: &str,
+    desc: &str,
+    key: &'static str,
+    id: &str,
+    st: &Settings,
+    t: Tokens,
+) -> El {
     setting_row(
         title,
         desc,
-        switch(
-            &format!("settings-{key}"),
-            value_of(st, key).into(),
-            t,
-            move |s: &mut State| {
-                apply_toggle(&mut s.settings, key);
-            },
-        ),
+        switch(id, value_of(st, key).into(), t, move |s: &mut State| {
+            apply_toggle(&mut s.settings, key);
+        }),
         t,
     )
 }
@@ -9855,6 +9880,33 @@ fn settle_row(
     current: &str,
     t: Tokens,
 ) -> El {
+    settle_row_id(
+        title,
+        desc,
+        key,
+        choices,
+        current,
+        match key {
+            "older_after" => "settings-older-after",
+            _ => "settings-archive-settled-after",
+        },
+        t,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "settle row shape; a struct would only rename it"
+)]
+fn settle_row_id(
+    title: &str,
+    desc: &str,
+    key: &'static str,
+    choices: &'static [(&'static str, &'static str)],
+    current: &str,
+    trigger: &'static str,
+    t: Tokens,
+) -> El {
     let idx = choices
         .iter()
         .position(|(value, _)| *value == current)
@@ -9862,20 +9914,12 @@ fn settle_row(
     setting_row(
         title,
         desc,
-        select(
-            match key {
-                "older_after" => "settings-older-after",
-                _ => "settings-archive-settled-after",
-            },
-            choices[idx].1,
-            t,
-            move |s: &mut State| {
-                s.settings.toggle_select_menu(match key {
-                    "older_after" => SelectMenu::OlderAfter,
-                    _ => SelectMenu::ArchiveSettledAfter,
-                });
-            },
-        )
+        select(trigger, choices[idx].1, t, move |s: &mut State| {
+            s.settings.toggle_select_menu(match key {
+                "older_after" => SelectMenu::OlderAfter,
+                _ => SelectMenu::ArchiveSettledAfter,
+            });
+        })
         .w(190.0),
         t,
     )
@@ -10138,7 +10182,14 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
                 .collect(),
             settle_index(&OLDER_AFTER_CHOICES, st.older_after.as_deref()),
             190.0,
-            3,
+            // Global defaults anchors after Settling
+            // (Worktrees, Settling), General after
+            // Threads.
+            if st.tab == PROJECTS_TAB && st.projects_page == 1 {
+                2
+            } else {
+                3
+            },
             // Anchor-relative: -(half row + rows below
             // + pads); archive row only when present.
             -(50.9
@@ -10160,7 +10211,11 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
                 st.archive_settled_after.as_deref(),
             ),
             190.0,
-            3,
+            if st.tab == PROJECTS_TAB && st.projects_page == 1 {
+                2
+            } else {
+                3
+            },
             -(50.9 + 102.8 * 2.0 + 30.0),
         ),
         // Title agent / stop-silent sit above the
@@ -10241,6 +10296,10 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
                 // section (Storage sizes, Worktrees).
                 SelectMenu::AccountIdle | SelectMenu::MaxAgents => 1,
                 SelectMenu::StorageProject => 2,
+                SelectMenu::ProjectOlderAfter
+                | SelectMenu::ProjectSettleAfter
+                | SelectMenu::ProjectSpace
+                | SelectMenu::WritingStyle => st.select_anchor,
                 _ => 1,
             },
             st.select_center,
@@ -10384,7 +10443,21 @@ pub fn select_outside_scrim(s: &State) -> Option<El> {
 /// press did). Every other pick is Settings-only.
 pub(crate) fn pick_select_in(s: &mut State, index: usize) {
     let before = (s.settings.notify.quiet.start, s.settings.notify.quiet.end);
+    // Projects > Space: the move needs the whole State
+    // (v1 moveProjectToSpace), so capture before the
+    // settings pick closes the popover.
+    let space_move = (s.settings.select_menu == Some(SelectMenu::ProjectSpace))
+        .then(|| {
+            s.settings
+                .select_options
+                .get(index)
+                .map(|(space_id, _)| (s.settings.select_target.clone(), space_id.clone()))
+        })
+        .flatten();
     s.settings.pick_select(index);
+    if let Some((project_id, space_id)) = space_move {
+        crate::rest::move_project_to_space(s, &project_id, &space_id);
+    }
     if (s.settings.notify.quiet.start, s.settings.notify.quiet.end) != before {
         s.features.follow.quiet_changed();
     }
@@ -15807,113 +15880,836 @@ fn computer_setup_rows(st: &Settings, live: On, t: Tokens) -> Vec<El> {
     rows
 }
 
-/// Settings > Projects (v1 settings/Projects.tsx):
-/// per-project settle cleanup over the daemon
-/// `thread_cleanup` map. Every control writes through
-/// `set_thread_cleanup` (`settings.update` live); the
-/// auto-settle row paints only when the daemon document
-/// carries the global `older_after` (v1
-/// `settings.older_after !== undefined`). All three
-/// selects are kit Select popovers (r55, same seam as
-/// General): press opens highlighting the saved choice,
-/// pick writes change-only, re-press/Escape close. The
-/// Worktrees list (`cleanup.worktrees` + usage/clean)
-/// is still owed; its section keeps the unknown-size
-/// row rather than inventing sizes.
-fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
-    let st = &s.settings;
-    // Selection identity: daemon id live, name for seed
-    // rows (empty id); unknown/empty selects the first
-    // project, as v1's `projects[0]` fallback.
-    let key_of = |p: &crate::Project| {
-        if p.id.is_empty() {
-            p.name.clone()
-        } else {
-            p.id.clone()
-        }
-    };
-    let Some(project) = s
-        .projects
+/// Selection identity for a project row: daemon id
+/// live, name for seed rows (empty id).
+fn project_key(p: &crate::Project) -> String {
+    if p.id.is_empty() {
+        p.name.clone()
+    } else {
+        p.id.clone()
+    }
+}
+
+/// Real projects for Settings > Projects (v1
+/// `visibleProjects` exclusion): free chat never lists.
+fn real_projects(s: &State) -> Vec<&crate::Project> {
+    s.projects
         .iter()
-        .find(|p| key_of(p) == st.cleanup_project)
-        .or_else(|| s.projects.first())
-    else {
-        return vec![section(
-            "Projects",
-            vec![setting_row(
-                "No projects yet",
-                "Add a project from the sidebar, then choose what happens when its threads settle.",
-                el(),
+        .filter(|p| p.id != crate::daemon::FREE_CHAT_PROJECT_ID)
+        .collect()
+}
+
+/// Whether an accordion paints expanded: the held set,
+/// or v1's initial state (first real project open)
+/// before any toggle.
+fn project_expanded(st: &Settings, key: &str, first_key: Option<&str>) -> bool {
+    match &st.projects_expanded {
+        Some(keys) => keys.iter().any(|held| held == key),
+        None => first_key == Some(key),
+    }
+}
+
+/// Toggle one accordion (v1 `toggleExpanded`), seeding
+/// the held set from the initial state on first use.
+fn toggle_project_expanded(s: &mut State, key: &str) {
+    if s.settings.projects_expanded.is_none() {
+        let first = real_projects(s).first().map(|p| project_key(p));
+        s.settings.projects_expanded = Some(first.into_iter().collect());
+    }
+    let keys = s.settings.projects_expanded.as_mut().expect("seeded");
+    if let Some(at) = keys.iter().position(|held| held == key) {
+        keys.remove(at);
+    } else {
+        keys.push(key.to_owned());
+    }
+}
+
+/// Rename from the accordion NameRow (v1
+/// `renameProject`): optimistic paint, live
+/// `projects.update {name}` through the palette outbox,
+/// refusal restores via the settle fold in rest.rs.
+fn rename_project_from_settings(s: &mut State, key: &str, name: &str) {
+    let name = name.trim().to_owned();
+    let Some(project) = s.projects.iter_mut().find(|p| project_key(p) == key) else {
+        return;
+    };
+    if name.is_empty() || name == project.name {
+        return;
+    }
+    let (project_id, previous) = (project.id.clone(), project.name.clone());
+    if s.client.is_some() && project_id.is_empty() {
+        s.rest.notice =
+            Some("Rename project failed: this project is not on the daemon.".to_owned());
+        return;
+    }
+    project.name.clone_from(&name);
+    if s.client.is_some() {
+        s.rest
+            .palette_outbox
+            .push(crate::rest::PaletteCall::RenameProject {
+                project_id,
+                name,
+                previous,
+            });
+    }
+}
+
+/// Remove after the confirm dialog (v1
+/// `confirmDeleteProject`): live queues
+/// `projects.remove` (card drops on settle), a seeded
+/// card drops locally with the removed notice.
+fn remove_project_from_settings(s: &mut State, key: &str) {
+    s.settings.projects_remove_confirm = String::new();
+    let Some(at) = s.projects.iter().position(|p| project_key(p) == key) else {
+        return;
+    };
+    let (project_id, name) = (s.projects[at].id.clone(), s.projects[at].name.clone());
+    if s.client.is_some() {
+        if project_id.is_empty() {
+            s.rest.notice =
+                Some("Remove project failed: this project is not on the daemon.".to_owned());
+        } else if !s.rest.palette_outbox.iter().any(|call| {
+            matches!(call, crate::rest::PaletteCall::RemoveProject { project_id: queued, .. } if queued == &project_id)
+        }) {
+            s.rest
+                .palette_outbox
+                .push(crate::rest::PaletteCall::RemoveProject { project_id, name });
+        }
+        return;
+    }
+    crate::rest::drop_project(s, at);
+    s.rest.notice = Some(format!("Removed {name}"));
+}
+
+/// Accordion subheading band (v1 `Subheading`): 12/600
+/// secondary on a faint ink wash, pad 18/9.
+fn project_subheading(text: &str, t: Tokens) -> El {
+    row()
+        .items_center()
+        .gap(12.0)
+        .px(18.0)
+        .py(9.0)
+        .fill(t.wash(0.025))
+        .child(label(text, 12.0, 600.0, t.dim(0.62)))
+}
+
+/// Header badge pill (v1 kit `Badge` sm): info accent
+/// tint, outline wash, warning amber tint.
+fn project_badge(badge: &ProjectBadge, t: Tokens) -> El {
+    let (fill, fg) = match badge.variant {
+        "warning" => (hue(0x00E0_9A1A).alpha(0.16), hue(0x00B5_7A10)),
+        "outline" => (t.wash(0.05), t.dim(0.68)),
+        _ => (
+            accent(t).alpha(if t.dark { 0.16 } else { 0.08 }),
+            accent_fg(t),
+        ),
+    };
+    row()
+        .key(format!("project-badge-{}", badge.key))
+        .h(18.0)
+        .items_center()
+        .px(6.0)
+        .radius(6.0)
+        .fill(fill)
+        .child(label(&badge.label, 11.0, 500.0, fg))
+}
+
+/// Settings > Projects (v1 4dcaca7 `Projects.tsx`):
+/// Projects / Global defaults sub-pages. The list is
+/// per-project accordions (header badges, General,
+/// settling rules, worktrees, remove); fields Rune's
+/// project row does not carry yet (members, roots,
+/// task prefix, worktree override/seed, brief,
+/// coordinator, OMP profile) and the
+/// `cleanup.worktrees` list stay owed — see
+/// docs/projects-r67.md. Nothing paints invented data.
+fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
+    if s.settings.projects_page == 1 {
+        return global_defaults_pane(s, t);
+    }
+    projects_list_pane(s, t)
+}
+
+/// Global defaults sub-page (v1 `GlobalProjectDefaults`):
+/// Worktrees, Settling and archiving, Source control
+/// and memory. Every control writes the daemon
+/// document through the settings outbox.
+fn global_defaults_pane(s: &State, t: Tokens) -> Vec<El> {
+    let st = &s.settings;
+    let mut source_rows: Vec<El> = Vec::new();
+    {
+        let style = st.writing_style.clone();
+        let style_label = WRITING_STYLE_OPTIONS
+            .iter()
+            .find(|(value, _)| *value == style)
+            .map_or(WRITING_STYLE_OPTIONS[0].1, |(_, label)| label);
+        let mut control = row().items_center().gap(6.0);
+        if style != "repository" {
+            control = control.child(ghost_button(
+                "projects-global-writing-style-reset",
+                "Reset",
                 t,
-            )],
-            t,
-        )];
-    };
-    let pid = project.id.clone();
-    let sel_key = key_of(project);
-    let cleanup = st.cleanup_of(&pid);
-    let flag = |key: &str| {
-        cleanup
-            .get(key)
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-    };
-    // Popover anchor: zero-height after this section,
-    // centre offset up over the rows below each
-    // trigger (pitches: project 60, two-line-desc
-    // rows 101.8 + 1 divider, one-line switch 79.4,
-    // folders 121.4, section pad 30). Frame-tested.
-    let below_settle = 30.0 + 121.4 + 102.8 + 102.8 + 80.4;
-    let settle_center = -(below_settle + 1.0 + 50.9);
-    let older_center = settle_center - 102.8;
-    let project_center =
-        -(below_settle + 102.8 + if st.older_after.is_some() { 102.8 } else { 0.0 } + 30.0);
-    let mut rows: Vec<El> = Vec::new();
-    if s.projects.len() > 1 {
-        let options: Vec<(String, String)> = s
-            .projects
-            .iter()
-            .map(|p| (key_of(p), p.name.clone()))
-            .collect();
-        let at = options
-            .iter()
-            .position(|(key, _)| *key == sel_key)
-            .unwrap_or(0);
-        rows.push(setting_row(
-            "Project",
-            "",
-            select("projects-select", &project.name, t, move |s: &mut State| {
-                s.settings.toggle_dynamic_select_menu_sized(
-                    SelectMenu::ProjectPick,
-                    options.clone(),
-                    at,
-                    String::new(),
-                    project_center,
-                    190.0,
-                    0.0,
-                    "projects-select",
-                );
-            })
+                |s: &mut State| {
+                    s.settings.writing_style = "repository".to_owned();
+                    s.settings
+                        .patch("source_control.writing_style", "repository");
+                },
+            ));
+        }
+        control = control.child(
+            select(
+                "projects-global-writing-style",
+                style_label,
+                t,
+                move |s: &mut State| {
+                    let options = WRITING_STYLE_OPTIONS
+                        .iter()
+                        .map(|(value, label)| ((*value).to_owned(), (*label).to_owned()))
+                        .collect();
+                    let selected = WRITING_STYLE_OPTIONS
+                        .iter()
+                        .position(|(value, _)| *value == s.settings.writing_style)
+                        .unwrap_or(0);
+                    // Anchor after Source control (the
+                    // third section); the custom row, when
+                    // present, sits below the trigger.
+                    let below = if s.settings.writing_style == "custom" {
+                        150.0
+                    } else {
+                        0.0
+                    };
+                    s.settings.select_anchor = 3;
+                    s.settings.toggle_dynamic_select_menu_sized(
+                        SelectMenu::WritingStyle,
+                        options,
+                        selected,
+                        String::new(),
+                        -(50.9 + below + 30.0),
+                        190.0,
+                        0.0,
+                        "projects-global-writing-style",
+                    );
+                },
+            )
             .w(190.0),
+        );
+        source_rows.push(setting_row(
+            "Writing style",
+            writing_style_hint(&style),
+            control,
+            t,
+        ));
+        if style == "custom" {
+            let draft = st.custom_writing_style.clone();
+            let count = draft.text.chars().count();
+            let status = if count > CUSTOM_WRITING_STYLE_MAX - 200 {
+                format!("{count} of {CUSTOM_WRITING_STYLE_MAX} characters")
+            } else {
+                String::new()
+            };
+            source_rows.push(
+                col()
+                    .pl(19.0)
+                    .pr(19.0)
+                    .pt(17.0)
+                    .pb(15.0)
+                    .gap(4.0)
+                    .child(label("Custom instructions", 14.0, 500.0, t.text))
+                    .child(
+                        label(
+                            "Saved automatically and kept when you switch styles. Wording only: the required format still applies.",
+                            14.0,
+                            400.0,
+                            t.dim(0.57),
+                        )
+                        .wrap()
+                        .w(451.0)
+                        .shrink(),
+                    )
+                    .child(
+                        row()
+                            .mt(6.0)
+                            .h(72.0)
+                            .px(10.0)
+                            .py(8.0)
+                            .radius(8.0)
+                            .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+                            .border(1.0, t.wash(0.09))
+                            .child(
+                                text_input(&draft, font(13.0, 400.0))
+                                    .key("projects-global-writing-style-custom")
+                                    .label("Custom writing style instructions")
+                                    .color(t.text)
+                                    .on_edit(|s: &mut State| {
+                                        &mut s.settings.custom_writing_style
+                                    })
+                                    .on_submit(|s: &mut State, _: &mut rune::Tx| {
+                                        let value =
+                                            s.settings.custom_writing_style.text.clone();
+                                        s.settings.patch(
+                                            "source_control.custom_writing_style",
+                                            &value,
+                                        );
+                                    })
+                                    .on_focus_change(
+                                        |s: &mut State, focused, _: &mut rune::Tx| {
+                                            if !focused {
+                                                let value = s
+                                                    .settings
+                                                    .custom_writing_style
+                                                    .text
+                                                    .clone();
+                                                s.settings.patch(
+                                                    "source_control.custom_writing_style",
+                                                    &value,
+                                                );
+                                            }
+                                        },
+                                    )
+                                    .grow(1.0)
+                                    .shrink(),
+                            ),
+                    )
+                    .child(if status.is_empty() {
+                        el().h(0.0)
+                    } else {
+                        label(&status, 12.0, 400.0, t.dim(0.57))
+                    }),
+            );
+        }
+        if let Some(enabled) = project_memory_doc(st.doc.as_ref()) {
+            source_rows.push(setting_row(
+                "Remember what agents learn",
+                "Koko saves the rules you give, decisions, fixes and finished work from your chats, and starts every new session in the same project with them.",
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(project_badge(
+                        &ProjectBadge {
+                            key: "experimental",
+                            label: "Experimental".to_owned(),
+                            variant: "info",
+                        },
+                        t,
+                    ))
+                    .child(switch(
+                        "projects-global-memory",
+                        enabled.into(),
+                        t,
+                        move |s: &mut State| {
+                            patch_project_memory(s, On::from(!enabled));
+                        },
+                    )),
+                t,
+            ));
+        }
+    }
+    let mut settling_rows: Vec<El> = Vec::new();
+    if let Some(current) = &st.older_after {
+        settling_rows.push(settle_row_id(
+            "Auto-settle inactive threads",
+            "Default for all projects. Threads without a new turn settle into the Settled group. Pinned, working, waiting and unread threads stay active.",
+            "older_after",
+            &OLDER_AFTER_CHOICES,
+            current,
+            "projects-global-older-after",
             t,
         ));
     }
+    if let Some(current) = &st.archive_settled_after {
+        settling_rows.push(settle_row_id(
+            "Archive settled threads",
+            "Settled threads archive after this long. Snoozed, failed and schedule threads stay settled. Archived threads can be brought back.",
+            "archive_settled_after",
+            &ARCHIVE_SETTLED_AFTER_CHOICES,
+            current,
+            "projects-global-archive-settled",
+            t,
+        ));
+    }
+    let mut sections = vec![
+        section(
+            "Worktrees",
+            vec![
+                switch_row_id(
+                    "Use a worktree for new threads",
+                    "Each thread gets its own branch and folder. Individual projects can override this.",
+                    "worktrees_default",
+                    "projects-global-worktrees",
+                    st,
+                    t,
+                ),
+                switch_row_id(
+                    "Fetch the base branch for new worktrees",
+                    "A new worktree starts from the newest remote commit when the local base branch is only behind it. A slow or unreachable remote never blocks a chat.",
+                    "fetch_base_branch",
+                    "projects-global-fetch-base",
+                    st,
+                    t,
+                ),
+                switch_row_id(
+                    "Remove eligible archived worktrees",
+                    "Automatically remove clean, merged worktrees after archiving. Keeps branches and conversation history; continuing restores the folder.",
+                    "automatic_worktree_cleanup",
+                    "projects-global-cleanup",
+                    st,
+                    t,
+                ),
+            ],
+            t,
+        ),
+        section("Settling and archiving", settling_rows, t),
+        section("Source control and memory", source_rows, t),
+    ];
+    if let Some((at, menu)) = select_menu_view(st, t) {
+        sections.insert(at.min(sections.len()), menu);
+    }
+    sections
+}
+
+/// Projects list sub-page (v1 `ProjectsList` +
+/// `ProjectAccordion`): heading with count, filter past
+/// four projects, one accordion card per project.
+fn projects_list_pane(s: &State, t: Tokens) -> Vec<El> {
+    let st = &s.settings;
+    let real = real_projects(s);
+    let query = st.projects_filter.text.clone();
+    let filtered: Vec<&crate::Project> = real
+        .iter()
+        .copied()
+        .filter(|p| project_matches_filter(&p.name, &p.path, None, &[], &[], &query))
+        .collect();
+    let first_key = real.first().map(|p| project_key(p));
+    let mut sections: Vec<El> = Vec::new();
+    // Heading (v1 SectionHeading): title + count badge.
+    let mut heading = row()
+        .h(36.0)
+        .pb(10.0)
+        .items_center()
+        .gap(10.0)
+        .child(label("Projects", 14.0, 600.0, t.text).pl(2.0));
+    if !real.is_empty() {
+        heading = heading.child(project_badge(
+            &ProjectBadge {
+                key: "count",
+                label: real.len().to_string(),
+                variant: "outline",
+            },
+            t,
+        ));
+    }
+    sections.push(heading);
+    if real.len() > 4 {
+        let draft = st.projects_filter.clone();
+        sections.push(
+            col().pb(14.0).child(
+                row()
+                    .h(32.0)
+                    .items_center()
+                    .gap(8.0)
+                    .px(10.0)
+                    .radius(8.0)
+                    .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+                    .border(1.0, t.wash(0.09))
+                    .child(icon(&SEARCH, 14.0).color(t.dim(0.5)))
+                    .child(
+                        text_input(&draft, font(13.0, 400.0))
+                            .key("projects-filter")
+                            .label("Filter projects")
+                            .color(t.text)
+                            .single_line()
+                            .on_edit(|s: &mut State| &mut s.settings.projects_filter)
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            ),
+        );
+    }
+    if real.is_empty() {
+        // v1 hideTitle section: card only, no header.
+        sections.push(col().pb(30.0).child(
+            col()
+                .radius(12.0)
+                .fill(card_fill(t))
+                .border(1.0, t.wash(if t.dark { 0.082 } else { 0.072 }))
+                .clip_rounded(12.0)
+                .child(setting_row(
+                    "No projects yet",
+                    "Add a folder, create a group of repositories, or clone from a Git address to get started.",
+                    el(),
+                    t,
+                )),
+        ));
+        return sections;
+    }
+    if filtered.is_empty() {
+        sections.push(
+            col().pb(30.0).child(
+                row()
+                    .items_center()
+                    .gap(12.0)
+                    .px(18.0)
+                    .py(16.0)
+                    .radius(12.0)
+                    .border(1.0, t.wash(0.09))
+                    .child(
+                        label(
+                            &format!("No projects match “{}”.", query.trim()),
+                            14.0,
+                            400.0,
+                            t.dim(0.62),
+                        )
+                        .grow(1.0)
+                        .shrink(),
+                    )
+                    .child(ghost_button(
+                        "projects-filter-clear",
+                        "Clear filter",
+                        t,
+                        |s: &mut State| {
+                            s.settings.projects_filter = TextEdit::default();
+                        },
+                    )),
+            ),
+        );
+        return sections;
+    }
+    for project in filtered {
+        let card_at = sections.len() + 1;
+        sections.push(project_accordion(
+            s,
+            project,
+            project_expanded(st, &project_key(project), first_key.as_deref()),
+            card_at,
+            t,
+        ));
+    }
+    // Select popover floats after its accordion card.
+    if let Some((at, menu)) = select_menu_view(st, t) {
+        sections.insert(at.min(sections.len()), menu);
+    }
+    // Remove confirmation (v1 AlertDialog, inline card
+    // like the account-projects dialog).
+    if !st.projects_remove_confirm.is_empty()
+        && let Some(project) = real
+            .iter()
+            .find(|p| project_key(p) == st.projects_remove_confirm)
+    {
+        let key = project_key(project);
+        sections.push(
+            col()
+                .key(format!("project-remove-dialog-{key}"))
+                .radius(12.0)
+                .fill(card_fill(t))
+                .border(1.0, t.wash(0.09))
+                .clip_rounded(12.0)
+                .px(18.0)
+                .py(16.0)
+                .gap(10.0)
+                .child(label(
+                    &format!("Remove “{}” from Koko?", project.name),
+                    15.0,
+                    600.0,
+                    t.text,
+                ))
+                .child(
+                    label(
+                        "Removes this project from Koko. Files on disk are never deleted.",
+                        13.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .wrap(),
+                )
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .child(el().grow(1.0))
+                        .child(button(
+                            &format!("project-remove-cancel-{key}"),
+                            "Cancel",
+                            t,
+                            |s: &mut State| {
+                                s.settings.projects_remove_confirm = String::new();
+                            },
+                        ))
+                        .child(destructive_button(
+                            &format!("project-remove-confirm-{key}"),
+                            "Remove project",
+                            On::No,
+                            t,
+                            move |s: &mut State| {
+                                remove_project_from_settings(s, &key);
+                            },
+                        )),
+                ),
+        );
+    }
+    sections
+}
+
+/// One project accordion card (v1 `AccordionCard` +
+/// `ProjectAccordion`): header always paints; expanded
+/// segments follow under hairline dividers.
+fn project_accordion(
+    s: &State,
+    project: &crate::Project,
+    expanded: bool,
+    card_at: usize,
+    t: Tokens,
+) -> El {
+    let st = &s.settings;
+    let key = project_key(project);
+    let spaces = &s.rest.spaces;
+    let space_name = project
+        .space_id
+        .as_deref()
+        .and_then(|id| spaces.iter().find(|space| space.id == id))
+        .map(|space| space.name.as_str());
+    // Member/root counts are not on Rune's project row
+    // yet, so only the space badge can paint honestly.
+    let badges = project_summary_badges(false, 0, 0, space_name, spaces.len(), false);
+    let toggle_key = key.clone();
+    let mut name_row = row()
+        .items_center()
+        .gap(6.0)
+        .child(label(&project.name, 14.0, 600.0, t.text).truncate());
+    for badge in &badges {
+        name_row = name_row.child(project_badge(badge, t));
+    }
+    let header = row()
+        .key(format!("project-accordion-{key}"))
+        .role("button")
+        .label(format!("{}, {}", project.name, project.path))
+        .a11y_selected(expanded)
+        .items_center()
+        .gap(12.0)
+        .px(18.0)
+        .py(14.0)
+        .hover(t.wash(0.04))
+        .on_press(move |s: &mut State| toggle_project_expanded(s, &toggle_key))
+        .child(
+            el().size(32.0, 32.0)
+                .radius(8.0)
+                .center()
+                .fill(t.wash(0.05))
+                .child(icon(&FOLDER, 16.0).color(t.dim(0.62))),
+        )
+        .child(
+            col().grow(1.0).shrink().gap(3.0).child(name_row).child(
+                label(&project.path, 12.0, 400.0, t.dim(0.62))
+                    .font(font(12.0, 400.0).lh(16.0).mono())
+                    .truncate(),
+            ),
+        )
+        .child(icon(if expanded { &CHEV_D } else { &CHEV_R }, 14.0).color(t.dim(0.62)));
+    let mut segments: Vec<El> = vec![header];
+    if expanded {
+        segments.push(project_subheading("General", t));
+        // NameRow: draft keyed by project, blur/submit
+        // saves a trimmed, changed name.
+        let draft = if st.project_name_for == key {
+            st.project_name.clone()
+        } else {
+            TextEdit::new(&project.name)
+        };
+        let edit_key = key.clone();
+        let edit_name = project.name.clone();
+        let submit_key = key.clone();
+        let blur_key = key.clone();
+        segments.push(setting_row(
+            "Project name",
+            "Display name shown in the sidebar and thread headers.",
+            row()
+                .w(220.0)
+                .h(32.0)
+                .items_center()
+                .px(10.0)
+                .radius(8.0)
+                .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+                .border(1.0, t.wash(0.09))
+                .child(
+                    text_input(&draft, font(13.0, 400.0))
+                        .key(format!("project-name-{key}"))
+                        .label("Project name")
+                        .color(t.text)
+                        .single_line()
+                        .on_edit(move |s: &mut State| {
+                            if s.settings.project_name_for != edit_key {
+                                s.settings.project_name = TextEdit::new(&edit_name);
+                                s.settings.project_name_for = edit_key.clone();
+                            }
+                            &mut s.settings.project_name
+                        })
+                        .on_submit(move |s: &mut State, _: &mut rune::Tx| {
+                            if s.settings.project_name_for == submit_key {
+                                let name = s.settings.project_name.text.clone();
+                                rename_project_from_settings(s, &submit_key, &name);
+                            }
+                        })
+                        .on_focus_change(move |s: &mut State, focused, _: &mut rune::Tx| {
+                            if !focused && s.settings.project_name_for == blur_key {
+                                let name = s.settings.project_name.text.clone();
+                                rename_project_from_settings(s, &blur_key, &name);
+                            }
+                        })
+                        .grow(1.0)
+                        .shrink(),
+                ),
+            t,
+        ));
+        segments.push(
+            row()
+                .items_center()
+                .gap(20.0)
+                .pl(19.0)
+                .pr(19.0)
+                .pt(17.0)
+                .pb(15.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(4.0)
+                        .child(label("Main folder", 14.0, 500.0, t.text))
+                        .child(
+                            label(&project.path, 12.5, 400.0, t.dim(0.62))
+                                .font(font(12.5, 400.0).lh(18.0).mono())
+                                .truncate(),
+                        ),
+                ),
+        );
+        if spaces.len() > 1 {
+            let current = project
+                .space_id
+                .clone()
+                .or_else(|| {
+                    spaces
+                        .iter()
+                        .find(|space| space.is_default)
+                        .map(|space| space.id.clone())
+                })
+                .unwrap_or_else(|| spaces[0].id.clone());
+            let current_name = spaces
+                .iter()
+                .find(|space| space.id == current)
+                .map_or("", |space| space.name.as_str());
+            let options: Vec<(String, String)> = spaces
+                .iter()
+                .map(|space| (space.id.clone(), space.name.clone()))
+                .collect();
+            let selected = options
+                .iter()
+                .position(|(id, _)| *id == current)
+                .unwrap_or(0);
+            let pid = project.id.clone();
+            segments.push(setting_row(
+                "Space",
+                "Organizes this project in the sidebar.",
+                select(
+                    &format!("project-space-{key}"),
+                    current_name,
+                    t,
+                    move |s: &mut State| {
+                        s.settings.select_anchor = card_at;
+                        s.settings.toggle_dynamic_select_menu_sized(
+                            SelectMenu::ProjectSpace,
+                            options.clone(),
+                            selected,
+                            pid.clone(),
+                            -420.0,
+                            190.0,
+                            0.0,
+                            &format!("project-space-{key}"),
+                        );
+                    },
+                )
+                .w(190.0),
+                t,
+            ));
+        }
+        segments.push(project_subheading("When a thread settles", t));
+        for row_el in project_settle_rows(s, project, card_at, t) {
+            segments.push(row_el);
+        }
+        segments.push(project_subheading("Worktrees", t));
+        segments.push(value_row(
+            "Worktree disk space",
+            "Across every project on this machine.",
+            "—",
+            t,
+        ));
+        let remove_key = key.clone();
+        segments.push(
+            row()
+                .items_center()
+                .gap(12.0)
+                .px(18.0)
+                .py(12.0)
+                .fill(t.wash(0.015))
+                .child(el().grow(1.0))
+                .child(destructive_button(
+                    &format!("project-remove-{key}"),
+                    "Remove project",
+                    On::No,
+                    t,
+                    move |s: &mut State| {
+                        s.settings.projects_remove_confirm = remove_key.clone();
+                    },
+                )),
+        );
+    }
+    let hairline = t.wash(if t.dark { 0.082 } else { 0.072 });
+    let mut card = col()
+        .key(format!("project-card-{key}"))
+        .radius(12.0)
+        .fill(card_fill(t))
+        .border(1.0, hairline)
+        .clip_rounded(12.0);
+    for (i, segment) in segments.into_iter().enumerate() {
+        if i > 0 {
+            card = card.child(el().h(1.0).mt(1.0).mb(-1.0).fill(hairline));
+        }
+        card = card.child(segment);
+    }
+    col().pb(14.0).child(card)
+}
+
+/// Settling rows for one project (v1 accordion
+/// "When a thread settles"): auto-settle override,
+/// settle-after, stop/clean switches, build-output
+/// folders. Writes merge into `thread_cleanup[pid]`
+/// through `set_thread_cleanup` (`settings.update`).
+fn project_settle_rows(s: &State, project: &crate::Project, card_at: usize, t: Tokens) -> Vec<El> {
+    let st = &s.settings;
+    let pid = project.id.clone();
+    let key = project_key(project);
+    let cleanup = st.cleanup_of(&pid);
+    let flag = |name: &str| {
+        cleanup
+            .get(name)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
+    // Popover centres from the card anchor, rough
+    // pitches (rows below each trigger); frame check
+    // owed with the next refs capture.
+    let mut rows: Vec<El> = Vec::new();
     if st.older_after.is_some() {
-        // inherit + OLDER_AFTER_CHOICES, v1 order.
         let current = cleanup
             .get("older_after")
             .and_then(serde_json::Value::as_str)
             .filter(|v| OLDER_AFTER_CHOICES.iter().any(|(value, _)| value == v))
             .unwrap_or("inherit");
-        let label = if current == "inherit" {
-            "Use the general setting"
+        let label_text = if current == "inherit" {
+            "Use the global default"
         } else {
             OLDER_AFTER_CHOICES
                 .iter()
                 .find(|(value, _)| *value == current)
-                .map_or("Use the general setting", |(_, label)| label)
+                .map_or("Use the global default", |(_, label)| label)
         };
-        let pid = pid.clone();
         let selected = if current == "inherit" {
             0
         } else {
@@ -15922,13 +16718,15 @@ fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
                 .position(|(value, _)| *value == current)
                 .map_or(0, |i| i + 1)
         };
+        let pid = pid.clone();
+        let trigger = format!("projects-older-after-{key}");
         rows.push(setting_row(
             "Auto-settle inactive threads",
             "Threads in this project with no new turn settle into the Settled group. Pinned, working, waiting and unread threads stay active.",
-            select("projects-older-after", label, t, move |s: &mut State| {
+            select(&trigger, label_text, t, move |s: &mut State| {
                 let options = std::iter::once((
                     "inherit".to_owned(),
-                    "Use the general setting".to_owned(),
+                    "Use the global default".to_owned(),
                 ))
                 .chain(
                     OLDER_AFTER_CHOICES
@@ -15936,15 +16734,16 @@ fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
                         .map(|(value, label)| ((*value).to_owned(), (*label).to_owned())),
                 )
                 .collect();
+                s.settings.select_anchor = card_at;
                 s.settings.toggle_dynamic_select_menu_sized(
                     SelectMenu::ProjectOlderAfter,
                     options,
                     selected,
                     pid.clone(),
-                    older_center,
+                    -560.0,
                     190.0,
                     0.0,
-                    "projects-older-after",
+                    &trigger,
                 );
             })
             .w(190.0),
@@ -15957,39 +16756,41 @@ fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
             .and_then(serde_json::Value::as_str)
             .filter(|v| SETTLE_AFTER_CHOICES.iter().any(|(value, _)| value == v))
             .unwrap_or("never");
-        let label = SETTLE_AFTER_CHOICES
+        let label_text = SETTLE_AFTER_CHOICES
             .iter()
             .find(|(value, _)| *value == current)
             .map_or(SETTLE_AFTER_CHOICES[0].1, |(_, label)| label);
-        let pid = pid.clone();
         let selected = SETTLE_AFTER_CHOICES
             .iter()
             .position(|(value, _)| *value == current)
             .unwrap_or(0);
+        let pid = pid.clone();
+        let trigger = format!("projects-settle-after-{key}");
         rows.push(setting_row(
             "Settle threads",
             "A thread settles when you archive it, or after it sits idle this long. Finishing a turn never settles it.",
-            select("projects-settle-after", label, t, move |s: &mut State| {
+            select(&trigger, label_text, t, move |s: &mut State| {
                 let options = SETTLE_AFTER_CHOICES
                     .iter()
                     .map(|(value, label)| ((*value).to_owned(), (*label).to_owned()))
                     .collect();
+                s.settings.select_anchor = card_at;
                 s.settings.toggle_dynamic_select_menu_sized(
                     SelectMenu::ProjectSettleAfter,
                     options,
                     selected,
                     pid.clone(),
-                    settle_center,
+                    -460.0,
                     190.0,
                     0.0,
-                    "projects-settle-after",
+                    &trigger,
                 );
             })
             .w(190.0),
             t,
         ));
     }
-    for (title, desc, key, test_id) in [
+    for (title, desc, name, test_id) in [
         (
             "Stop what a thread started when it settles",
             "Dev servers and other processes its agent or terminals left running.",
@@ -15998,13 +16799,13 @@ fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
         ),
         (
             "Clean build output when it settles",
-            "Removes the build folders below from the thread\u{2019}s worktree. Source, tracked files and files in use stay.",
+            "Removes the build folders below from the thread’s worktree. Source, tracked files and files in use stay.",
             "clean_on_settle",
             "projects-clean-on-settle",
         ),
         (
             "Clean build output when archiving",
-            "Removes the build folders below from the thread\u{2019}s worktree. Source, tracked files and files in use stay.",
+            "Removes the build folders below from the thread’s worktree. Source, tracked files and files in use stay.",
             "clean_on_archive",
             "projects-clean-on-archive",
         ),
@@ -16013,32 +16814,36 @@ fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
         rows.push(setting_row(
             title,
             desc,
-            switch(test_id, flag(key).into(), t, move |s: &mut State| {
-                let on = s
-                    .settings
-                    .cleanup_of(&pid)
-                    .get(key)
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                s.settings
-                    .set_thread_cleanup(&pid, &serde_json::json!({ key: !on }));
-            }),
+            switch(
+                &format!("{test_id}-{key}"),
+                flag(name).into(),
+                t,
+                move |s: &mut State| {
+                    let on = s
+                        .settings
+                        .cleanup_of(&pid)
+                        .get(name)
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    s.settings
+                        .set_thread_cleanup(&pid, &serde_json::json!({ name: !on }));
+                },
+            ),
             t,
         ));
     }
     // Build output folders (v1 FolderRow): full-width
-    // field under the description; Enter and blur save
-    // (v1 onSubmit/onBlur).
-    let draft = if st.cleanup_folders_for == sel_key {
+    // field under the description; Enter and blur save.
+    let draft = if st.cleanup_folders_for == key {
         st.cleanup_folders.clone()
     } else {
         TextEdit::new(folder_text(&cleanup))
     };
-    let edit_key = sel_key.clone();
+    let edit_key = key.clone();
     let edit_pid = pid.clone();
-    let submit_key = sel_key.clone();
+    let submit_key = key.clone();
     let submit_pid = pid.clone();
-    let blur_key = sel_key;
+    let blur_key = key.clone();
     let blur_pid = pid;
     rows.push(
         col()
@@ -16047,9 +16852,7 @@ fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
             .pt(17.0)
             .pb(15.0)
             .gap(4.0)
-            .child(
-                label("Build output folders", 14.0, 500.0, t.text).font(font(14.0, 500.0).lh(21.0)),
-            )
+            .child(label("Build output folders", 14.0, 500.0, t.text))
             .child(
                 label(
                     "Only folders git ignores are removed.",
@@ -16070,7 +16873,7 @@ fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
                     .border(1.0, t.wash(0.09))
                     .child(
                         text_input(&draft, font(13.0, 400.0))
-                            .key("projects-folders")
+                            .key(format!("projects-folders-{key}"))
                             .label("Build output folders")
                             .color(t.text)
                             .single_line()
@@ -16088,7 +16891,6 @@ fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
                                 }
                             })
                             .on_focus_change(move |s: &mut State, focused, _: &mut rune::Tx| {
-                                // Blur saves too (v1 onBlur).
                                 if !focused && s.settings.cleanup_folders_for == blur_key {
                                     s.settings.save_cleanup_folders(&blur_pid);
                                 }
@@ -16098,25 +16900,7 @@ fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
                     ),
             ),
     );
-    let mut sections = vec![
-        section("When a thread settles", rows, t),
-        section(
-            "Worktrees",
-            vec![value_row(
-                "Worktree disk space",
-                "Across every project on this machine.",
-                "\u{2014}",
-                t,
-            )],
-            t,
-        ),
-    ];
-    // Select popover floats over the pane (zero-height
-    // anchor after its section), like General.
-    if let Some((at, menu)) = select_menu_view(st, t) {
-        sections.insert(at.min(sections.len()), menu);
-    }
-    sections
+    rows
 }
 
 /// `browser.status` answer (v1 `BrowserStatus`).
@@ -18410,6 +19194,51 @@ fn pane(s: &State, t: Tokens) -> Vec<El> {
     }
 }
 
+/// Projects sub-pages (v1 PROJECT_PAGES segmented,
+/// fill): Projects / Global defaults. Opens on
+/// Projects.
+fn project_pages(s: &State, t: Tokens) -> El {
+    let mut track = row()
+        .key("projects-page")
+        .h(28.0)
+        .items_center()
+        .padding(2.0)
+        .gap(2.0)
+        .radius(9.0)
+        .fill(t.wash(if t.dark { 0.06 } else { 0.05 }));
+    for (i, name) in PROJECT_PAGES.iter().enumerate() {
+        let on = i == s.settings.projects_page;
+        track = track.child(
+            row()
+                .key(format!("projects-page-{i}"))
+                .role("button")
+                .label((*name).to_owned())
+                .a11y_selected(on)
+                .h(24.0)
+                .grow(1.0)
+                .center()
+                .radius(7.0)
+                .fill(if on {
+                    accent(t).alpha(if t.dark { 0.18 } else { 0.12 })
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.04))
+                .on_press(move |s: &mut State| {
+                    s.settings.projects_page = i;
+                    s.settings.select_menu = None;
+                })
+                .child(label(
+                    name,
+                    13.0,
+                    500.0,
+                    if on { accent_fg(t) } else { t.dim(0.68) },
+                )),
+        );
+    }
+    track
+}
+
 /// Agent-providers sub-pages (v1 AGENT_PAGES segmented,
 /// fill): Agents / Models / Behavior / Coordinator /
 /// Updates. Opens on Agents.
@@ -18490,14 +19319,16 @@ pub fn view(s: &State, t: Tokens) -> El {
         );
     }
     let mut heading = col()
-        .gap(if tab.id == "agents" || tab.id == "appearance" {
-            15.0
-        } else {
-            11.0
-        })
+        .gap(
+            if tab.id == "agents" || tab.id == "appearance" || tab.id == "projects" {
+                15.0
+            } else {
+                11.0
+            },
+        )
         .pb(if tab.id == "appearance" {
             24.0
-        } else if tab.id == "agents" {
+        } else if tab.id == "agents" || tab.id == "projects" {
             20.0
         } else if tab.desc.is_empty() {
             33.0
@@ -18509,6 +19340,11 @@ pub fn view(s: &State, t: Tokens) -> El {
         // v1 agent-page header: title + fill segmented
         // (Agents opens first), no description line.
         heading = heading.child(agent_pages(s, t));
+    } else if tab.id == "projects" {
+        // v1 projects-page header: title + fill
+        // segmented (Projects opens first), no
+        // description line.
+        heading = heading.child(project_pages(s, t));
     } else if !tab.desc.is_empty() {
         heading = heading.child(label(tab.desc, 14.0, 400.0, t.dim(0.57)).wrap());
     }
@@ -28373,7 +29209,7 @@ mod tests {
         assert_eq!(read.blocked_sites, ["ads.example"]);
     }
 
-#[test]
+    #[test]
     fn projects_model_matches_v1() {
         // projectPages.ts: defaults sections open the
         // Global defaults sub-page, the rest Projects.
@@ -28413,14 +29249,7 @@ mod tests {
         let roots = vec![("docs".to_owned(), "/elsewhere/docs".to_owned())];
         for query in ["", " WEB ", "/work/web", "task", "api", "docs", "elsewhere"] {
             assert!(
-                project_matches_filter(
-                    "Web",
-                    "/work/web",
-                    Some("TASK"),
-                    &members,
-                    &roots,
-                    query
-                ),
+                project_matches_filter("Web", "/work/web", Some("TASK"), &members, &roots, query),
                 "{query}"
             );
         }
