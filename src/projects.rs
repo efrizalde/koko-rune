@@ -24,7 +24,7 @@
 mod overlay;
 
 pub use overlay::overlay;
-pub(crate) use overlay::{FOLDER_PLUS, TAG};
+pub(crate) use overlay::{FOLDER_PLUS, FOLDERS, Kind as AddKind, TAG, pick_folders};
 
 use rune::{Color, El, TextEdit, col, el, icon, row};
 
