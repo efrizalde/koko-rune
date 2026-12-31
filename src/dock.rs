@@ -654,9 +654,9 @@ fn has_ext(path: &str, exts: &[&str]) -> bool {
 
 /// Archives and office documents never open in an outside
 /// app on their own (v1 `opensOutsideOnOpen`); that step
-/// stays a deliberate click. Rune has no outside-open arm
-/// yet, so nothing auto-opens — the hold is named in the
-/// binary pane copy below.
+/// stays a deliberate click ("Open outside Koko" on the
+/// binary note). Nothing auto-opens yet: v1's auto-open
+/// for other binary/video files is still owed.
 fn opens_outside_on_open(path: &str) -> bool {
     !has_ext(path, &ARCHIVE_EXTS) && !has_ext(path, &OFFICE_EXTS)
 }
@@ -7071,6 +7071,20 @@ fn error_line(key: &str, action: &str, message: &str, retry: Retry, t: Tokens) -
 
 /// Centred empty state (v1 `DockEmpty`).
 fn dock_empty(key: &str, glyph: &'static Icon, title: &str, body: &str, t: Tokens) -> El {
+    dock_empty_action(key, glyph, title, body, None, t)
+}
+
+/// v1 `DockEmpty` with its optional action: one control
+/// centred directly under the body, an extra 8px below
+/// it (gap 8 + action marginTop 8).
+fn dock_empty_action(
+    key: &str,
+    glyph: &'static Icon,
+    title: &str,
+    body: &str,
+    action: Option<El>,
+    t: Tokens,
+) -> El {
     // v1 `DockEmpty` body is optional: an empty body paints
     // no label (and no gap under the title).
     let mut empty = col()
@@ -7085,6 +7099,9 @@ fn dock_empty(key: &str, glyph: &'static Icon, title: &str, body: &str, t: Token
         .child(label(title, 13.0, 500.0, t.text));
     if !body.is_empty() {
         empty = empty.child(label(body, 12.0, 400.0, t.dim(0.65)).wrap().center());
+    }
+    if let Some(action) = action {
+        empty = empty.child(action.mt(8.0));
     }
     empty
 }
@@ -12355,6 +12372,20 @@ fn copy_dock_file(s: &mut State, relative: &str) {
     copy_notice(s, result);
 }
 
+/// Open a held file in its default app (v1
+/// `actOnThreadFile` open arm, local project root):
+/// failure lands in the notice pill, success is silent
+/// like v1 (no toast on open).
+fn open_dock_file(s: &mut State, relative: &str) {
+    let result = match crate::copy_file::absolute_file(&s.dock.project_path, relative) {
+        Some(absolute) => crate::copy_file::open_file(&absolute),
+        None => Err("Open the conversation again, then retry.".to_owned()),
+    };
+    if let Err(reason) = result {
+        s.rest.notice = Some(reason);
+    }
+}
+
 /// Editor file-actions menu (v1 FileViewer menu subset:
 /// Copy file, Copy relative path, Copy absolute path;
 /// Open/Reveal/Send-to/contents menus are not ported yet,
@@ -13360,20 +13391,44 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
         Some(data) if data.binary => {
             // A listed ZIP container shows its entries (v1
             // `ArchiveListingView`, 4dcaca7); anything else
-            // binary keeps the DockEmpty note. The held-file
-            // "Open outside Koko" button is owed with the
-            // outside-open arm itself (v1 shows it on the
-            // unreadable note only; a listed archive opens
-            // from the file menu).
+            // binary keeps the DockEmpty note.
             match &data.archive {
                 Some(listing) if is_zip_container(&dock.file_path) => {
                     pane.child(archive_listing_view(dock, listing, data.size, t))
                 }
                 _ => {
                     let (title, body) = binary_file_note(&dock.file_path, data.size);
+                    // The unreadable note keeps the deliberate
+                    // open-outside step (v1 `openOutsideAction`,
+                    // 4dcaca7): held archives/office documents
+                    // only, live thread only. A listed archive
+                    // opens from the file menu instead, so the
+                    // action shows once. The press is
+                    // synchronous here, so v1's busy/re-entry
+                    // guard has no frame to paint.
+                    let held_path = dock.file_path.clone();
+                    let action = (!dock.seeded
+                        && !dock.thread_id.is_empty()
+                        && !opens_outside_on_open(&dock.file_path))
+                    .then(|| {
+                        button(
+                            "file-open-outside",
+                            "Open outside Koko",
+                            t,
+                            ButtonKind::Secondary,
+                            move |s: &mut State| open_dock_file(s, &held_path),
+                        )
+                    });
                     // v1 `DockEmpty` with the document glyph
                     // (`N.file`), centred title + body.
-                    pane.child(dock_empty("dock-file-binary", &DIFF, &title, &body, t))
+                    pane.child(dock_empty_action(
+                        "dock-file-binary",
+                        &DIFF,
+                        &title,
+                        &body,
+                        action,
+                        t,
+                    ))
                 }
             }
         }
