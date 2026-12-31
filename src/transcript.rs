@@ -115,6 +115,183 @@ pub struct ToolCall {
     pub output: String,
 }
 
+/// The daemon's structured cause for a failed turn or an
+/// error notice (v1 `Problem` subset the turn row paints;
+/// 4dcaca7 `name_limit_reset` writes the reset time into
+/// `hint` for a `permission`/`rate_limit` problem).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TurnProblem {
+    /// Problem kind wire word (permission, signed_out, …).
+    pub kind: String,
+    /// What the problem is about (`rate_limit`, a tool, …).
+    pub subject: Option<String>,
+    /// Daemon-worded headline, when it sent one.
+    pub title: Option<String>,
+    /// What to do about it; a limit hint names the reset
+    /// time first ("Your limit resets at … UTC. …").
+    pub hint: Option<String>,
+    /// Technical text, detail only, never the headline.
+    pub detail: Option<String>,
+}
+
+/// One failed turn (v1 `TurnFailure`): the raw error plus
+/// the daemon problem when it named one. Carried by the
+/// `turn_summary` entry (`error`/`problem`) and by an
+/// error `notice` row (`text`/`problem`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TurnFailure {
+    /// Raw failure text (v1 `error`).
+    pub error: String,
+    /// Structured cause, when the daemon sent one.
+    pub problem: Option<TurnProblem>,
+}
+
+impl TurnFailure {
+    /// Decode `error`/`problem` off one transcript entry;
+    /// `error_key` is `error` on a summary, `text` on a
+    /// notice. `None` when the entry names no failure.
+    fn parse(entry: &serde_json::Value, error_key: &str) -> Option<Self> {
+        let word = |value: &serde_json::Value, key: &str| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        };
+        let error = word(entry, error_key).unwrap_or_default();
+        let problem = entry
+            .get("problem")
+            .filter(|p| p.is_object())
+            .map(|p| TurnProblem {
+                kind: word(p, "kind").unwrap_or_default(),
+                subject: word(p, "subject"),
+                title: word(p, "title"),
+                hint: word(p, "hint"),
+                detail: word(p, "detail"),
+            });
+        (!error.is_empty() || problem.is_some()).then_some(Self { error, problem })
+    }
+
+    /// Headline + body for the turn's problem row (v1
+    /// `describeTurnFailure` copy arms, desktop wording;
+    /// the fix buttons are owed, docs/delegation-r67.md).
+    /// `provider_kind` is the thread's harness kind.
+    #[must_use]
+    pub fn view(&self, provider_kind: &str) -> (String, String) {
+        let tool = match provider_kind {
+            "claude-code" => "claude",
+            "grok-build" => "grok",
+            other => other,
+        };
+        let label = match tool {
+            "claude" => "Claude Code",
+            "codex" => "Codex",
+            "opencode" => "OpenCode",
+            "cursor" | "cursor-agent" => "Cursor",
+            "antigravity" | "agy" => "Antigravity",
+            "grok" => "Grok Build",
+            "muse" => "Muse Code",
+            "pi" => "Pi",
+            "omp" => "Oh My Pi",
+            "acp" => "The ACP agent",
+            other if !other.is_empty() => other,
+            _ => "The agent",
+        };
+        let Some(problem) = &self.problem else {
+            return (
+                format!("{label} stopped before it could answer"),
+                "Send your message again. If it keeps happening, copy the details and report them."
+                    .to_owned(),
+            );
+        };
+        let subject = problem.subject.as_deref();
+        // An ACP agent is one of many behind one harness:
+        // the daemon words its problems with its own name.
+        if tool == "acp"
+            && let Some(title) = &problem.title
+        {
+            return (
+                title.clone(),
+                problem
+                    .hint
+                    .clone()
+                    .unwrap_or_else(|| "Send your message again.".to_owned()),
+            );
+        }
+        match (problem.kind.as_str(), subject) {
+            ("signed_out", Some(subject)) if subject == tool => (
+                format!("{label} is signed out"),
+                "Sign in, then send your message again.".to_owned(),
+            ),
+            // 4dcaca7: the hint's first sentence names the
+            // reset time; it leads the body verbatim.
+            ("permission", Some("rate_limit")) => {
+                let reset = problem.hint.as_deref().and_then(|hint| {
+                    hint.strip_prefix("Your limit resets ")
+                        .and_then(|rest| rest.split_once(". "))
+                        .map(|(when, _)| format!("Your limit resets {when}."))
+                });
+                let action = "Wait for the limit to reset, or use another account or model, then send your message again.";
+                (
+                    format!("{label} reached its usage limit"),
+                    reset.map_or_else(
+                        || action.to_owned(),
+                        |reset| format!("{reset} {action}"),
+                    ),
+                )
+            }
+            ("invalid_input", Some("request_too_large")) => (
+                "The request was too large".to_owned(),
+                "Send a follow-up and Koko will continue this thread without resending the oversized attachments.".to_owned(),
+            ),
+            ("offline", Some("network_edge")) => (
+                format!("{label} was temporarily blocked by the network"),
+                "This is a temporary network block, not a login problem: your login is fine. Send a message to continue.".to_owned(),
+            ),
+            ("offline", Some("network")) => (
+                format!("Couldn't reach {label}"),
+                "Check the connection, then send your message again.".to_owned(),
+            ),
+            ("update_needed", Some(subject)) if subject == tool => (
+                problem
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| format!("Update {label}")),
+                problem.hint.clone().unwrap_or_else(|| {
+                    format!(
+                        "The installed {label} is older than Koko needs. Update it, then send your message again."
+                    )
+                }),
+            ),
+            ("not_found", Some(subject)) if subject == tool => (
+                format!("{label} couldn't use this model"),
+                "Choose another model, then send your message again.".to_owned(),
+            ),
+            // v1 falls to `describeProblem` here; until that
+            // fold lands the daemon's own words paint, else
+            // the generic stopped line (never raw error as
+            // headline).
+            _ => match (&problem.title, &problem.hint) {
+                (Some(title), hint) => (
+                    title.clone(),
+                    hint.clone()
+                        .unwrap_or_else(|| "Send your message again.".to_owned()),
+                ),
+                (None, Some(hint)) => (
+                    format!("{label} stopped before it could answer"),
+                    hint.clone(),
+                ),
+                (None, None) => (
+                    format!("{label} stopped before it could answer"),
+                    "Send your message again. If it keeps happening, copy the details and report them."
+                        .to_owned(),
+                ),
+            },
+        }
+    }
+}
+
 /// One conversation turn: user bubble + assistant body.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Turn {
@@ -178,6 +355,11 @@ pub struct Turn {
     pub end: bool,
     /// Turn ended in error; never paints working indicators.
     pub failed: bool,
+    /// Why the turn failed (v1 turn_end `error`/`problem`
+    /// from the `turn_summary`, or an error `notice` row
+    /// when the summary named none); paints the problem
+    /// row under the answer, reset time included.
+    pub failure: Option<TurnFailure>,
     /// Turn start, epoch ms (v1 `startedAt` else user `at`);
     /// 0 when the wire carried no parseable stamp.
     pub started_ms: i64,
@@ -2158,6 +2340,30 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
             400.0,
             t.dim(0.68),
         )));
+    }
+    if turn.failed
+        && !live
+        && let Some(failure) = &turn.failure
+    {
+        // v1 `TurnProblem`: the failed turn's problem row
+        // under the answer (flush ProblemRow geometry as
+        // pals_memory's card); a limit body leads with
+        // the reset time the daemon named (4dcaca7).
+        let provider = s
+            .thread_at(s.selected)
+            .map_or("", |th| th.provider_kind.as_str());
+        let (title, body) = failure.view(provider);
+        col_el = col_el.child(
+            col()
+                .key(format!("turn-problem-{idx}"))
+                .gap(6.0)
+                .padding(14.0)
+                .radius(12.0)
+                .fill(t.settings_card)
+                .border(1.0, t.wash(if t.dark { 0.082 } else { 0.072 }))
+                .child(label(&title, 13.0, 600.0, t.text))
+                .child(label(&body, 13.0, 400.0, t.dim(0.75)).wrap()),
+        );
     }
     if turn.edited_card {
         // Card top 371 in every 62b5248 framing (body ink
@@ -7275,12 +7481,30 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                 let consultation = crate::pal_consult::from_entry(entry, &at);
                 crate::pal_consult::attach(&mut turns, consultation);
             }
+            Some("notice") => {
+                // An error notice carries its problem (v1
+                // notice block); it only names the failure
+                // when no summary does, so a retry notice
+                // that later lands never paints stale —
+                // the row paints only on a failed turn.
+                if entry.get("level").and_then(serde_json::Value::as_str) == Some("error")
+                    && let Some(turn) = turns.last_mut()
+                    && turn.failure.is_none()
+                {
+                    turn.failure = TurnFailure::parse(entry, "text");
+                }
+            }
             Some("turn_summary") => {
                 if let Some(turn) = turns.last_mut() {
                     turn.end = true;
                     turn.running = false;
                     let stop = entry.get("stop_reason").and_then(serde_json::Value::as_str);
                     turn.failed = stop == Some("error");
+                    if turn.failed
+                        && let Some(failure) = TurnFailure::parse(entry, "error")
+                    {
+                        turn.failure = Some(failure);
+                    }
                     turn.stopped = stop == Some("interrupted");
                     turn.last_ms = turn.last_ms.max(at_ms);
                     if !turn.tools.is_empty() {
@@ -8951,6 +9175,65 @@ mod tests {
         let mut live = turn.clone();
         live.tools[0].complete = false;
         assert!(has_live_work(&live));
+    }
+
+    #[test]
+    fn fold_names_the_limit_reset_time_in_the_thread() {
+        // 4dcaca7: a limit failure's problem hint names
+        // the reset; the summary carries error + problem
+        // and the row body leads with that sentence (v1
+        // describeTurnFailure rate_limit arm).
+        let problem = json!({"kind":"permission","subject":"rate_limit",
+            "hint":"Your limit resets at 2026-11-22 11:00 UTC. Switch to another account or model, or send your message again then.",
+            "detail":"429","retryable":true});
+        let turns = fold_entries(&[
+            json!({"role":"user","at":"2026-12-09T09:15:00Z",
+                   "message":{"parts":[{"type":"text","text":"go"}]}}),
+            json!({"role":"notice","at":"2026-12-09T09:16:00Z","level":"error",
+                   "text":"429","problem":problem}),
+            json!({"role":"turn_summary","at":"2026-12-09T09:16:05Z",
+                   "stop_reason":"error","duration_ms":5000,
+                   "error":"429","problem":problem}),
+        ]);
+        let turn = &turns[0];
+        assert!(turn.failed && turn.end);
+        let failure = turn.failure.as_ref().expect("failure decoded");
+        assert_eq!(failure.error, "429");
+        let (title, body) = failure.view("antigravity");
+        assert_eq!(title, "Antigravity reached its usage limit");
+        assert_eq!(
+            body,
+            "Your limit resets at 2026-11-22 11:00 UTC. Wait for the limit to reset, or use another account or model, then send your message again."
+        );
+        // No reset named: the generic wait line only, the
+        // short default pause is never displayed as one.
+        let untimed = TurnFailure {
+            error: "429".to_owned(),
+            problem: Some(TurnProblem {
+                kind: "permission".to_owned(),
+                subject: Some("rate_limit".to_owned()),
+                ..TurnProblem::default()
+            }),
+        };
+        assert_eq!(
+            untimed.view("codex"),
+            (
+                "Codex reached its usage limit".to_owned(),
+                "Wait for the limit to reset, or use another account or model, then send your message again.".to_owned(),
+            )
+        );
+        // A retry notice that lands: turn settles clean,
+        // failure stays decoded but never paints (paint
+        // gates on `failed`).
+        let turns = fold_entries(&[
+            json!({"role":"user","at":"2026-12-09T09:15:00Z",
+                   "message":{"parts":[{"type":"text","text":"go"}]}}),
+            json!({"role":"notice","at":"2026-12-09T09:16:00Z","level":"error",
+                   "text":"429","problem":problem}),
+            json!({"role":"turn_summary","at":"2026-12-09T09:17:00Z",
+                   "stop_reason":"completed","duration_ms":60000}),
+        ]);
+        assert!(!turns[0].failed);
     }
 
     #[test]
