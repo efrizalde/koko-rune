@@ -10233,21 +10233,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
     let section = section.child(el().grow(1.0));
     // Trailing cluster at 24px pitch like the project
     // header (ref ink centres 239/263/287).
-    let mut trailing = row().items_center();
-    if ui.view == projects::View::Activity {
-        trailing = trailing.child(press_button(
-            "activity-new-thread",
-            &CHAT_PLUS,
-            t,
-            t.pack(0x006C_B4EE),
-            |s: &mut State| {
-                s.record_nav();
-                enter_new_chat(s);
-                s.pals_ui.close_group();
-                s.transcript.clear();
-            },
-        ));
-    }
+    let trailing = row().items_center();
     // v1 mark-all-read holds its slot dimmed at zero,
     // tooltip naming the scope either way.
     let mark_all = rest::mark_all_read_count(s);
@@ -10280,7 +10266,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 t,
                 // v1 kit IconButton active: accent tint bg,
                 // accentFg glyph.
-                if ui.filtering() || ui.hide_empty {
+                if ui.dimensions() || (ui.view == projects::View::Projects && ui.hide_empty) {
                     t.accent_fg()
                 } else {
                     t.pack(0x006E_B6F0)
@@ -10293,11 +10279,13 @@ fn sidebar(s: &State, t: Tokens) -> El {
                     };
                 },
             )
-            .fill(if ui.filtering() || ui.hide_empty {
-                t.accent().alpha(if t.dark { 0.16 } else { 0.11 })
-            } else {
-                Color::TRANSPARENT
-            }),
+            .fill(
+                if ui.dimensions() || (ui.view == projects::View::Projects && ui.hide_empty) {
+                    t.accent().alpha(if t.dark { 0.16 } else { 0.11 })
+                } else {
+                    Color::TRANSPARENT
+                },
+            ),
         )
         .child(
             press_button(
@@ -10323,6 +10311,24 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 Color::TRANSPARENT
             }),
         );
+    // v1 SectionLabel trailing order: mark-all, filter,
+    // add project, then Activity's New thread last.
+    let trailing = if ui.view == projects::View::Activity {
+        trailing.child(press_button(
+            "activity-new-thread",
+            &CHAT_PLUS,
+            t,
+            t.pack(0x006C_B4EE),
+            |s: &mut State| {
+                s.record_nav();
+                enter_new_chat(s);
+                s.pals_ui.close_group();
+                s.transcript.clear();
+            },
+        ))
+    } else {
+        trailing
+    };
     let section = section.child(trailing);
     let list = if ui.view == projects::View::Activity {
         projects::activity_list(s, t)

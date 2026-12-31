@@ -811,7 +811,21 @@ pub fn shown(th: &crate::Thread, ui: &Ui) -> bool {
                 crate::daemon::now_unix(),
                 ui.dismissals.get(&th.id).copied(),
             )
-            .is_some())
+            .is_some()
+            // v1 `buildRows`: the bell's shown set also
+            // carries every group holding an unseen
+            // personal mention, claim or not.
+            || ui.mentions.iter().any(|kept| kept.group_id == th.id))
+}
+
+/// Newest unseen-mention stamp per group thread (v1
+/// `newestMentionAtByGroup`); `None` = no mention.
+pub fn newest_mention<'a>(ui: &'a Ui, thread_id: &str) -> Option<&'a str> {
+    ui.mentions
+        .iter()
+        .filter(|kept| kept.group_id == thread_id)
+        .map(|kept| kept.at.as_str())
+        .max()
 }
 
 /// A project card paints when it has a visible thread, or
@@ -1648,8 +1662,12 @@ pub fn tag_chips(idx: usize, th: &crate::Thread, s: &State, t: Tokens) -> Option
 /// and an offline machine's cached row dims whole.
 ///
 /// Second hover action on a thread row (v1 rows.tsx
-/// reveal: snoozed wakes, Activity settles/reopens
-/// where `canSettle`, Projects archives).
+/// reveal at 4dcaca7, both views: snoozed wakes,
+/// else settle/reopen where the row model stamps
+/// `settle` — settled reopens, idle/failed settles —
+/// else Archive in Projects and nothing in
+/// Activity, where running/pending rows get no
+/// second action).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoverSecond {
     Wake,
@@ -1668,14 +1686,13 @@ pub enum RowForm {
 }
 
 pub fn hover_second(th: &crate::Thread, form: RowForm) -> HoverSecond {
-    let activity = form == RowForm::Activity;
     if th.snoozed {
         HoverSecond::Wake
-    } else if activity && th.settled {
+    } else if th.settled {
         HoverSecond::Reopen
-    } else if activity && !matches!(th.status, Status::Running | Status::Pending) {
+    } else if !matches!(th.status, Status::Running | Status::Pending) {
         HoverSecond::Settle
-    } else if activity {
+    } else if form == RowForm::Activity {
         HoverSecond::None
     } else {
         HoverSecond::Archive
@@ -1870,6 +1887,51 @@ pub fn working_mark_el(mark: WorkingMark, t: Tokens) -> El {
     }
 }
 
+/// Activity row spoken label (v1 `ThreadRow`
+/// aria-label at 4dcaca7): title (project + remote
+/// machine only when a machine names itself), then
+/// compare, recap, snoozed wake, mention count, and
+/// the pending next-turn pick, comma-joined.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "v1 aria-label parts; a struct would only rename them"
+)]
+pub fn activity_row_label(
+    title: &str,
+    project: &str,
+    machine: Option<&str>,
+    compare: Option<&str>,
+    recap: Option<&str>,
+    snoozed_wake: Option<&str>,
+    mentions: usize,
+    next_turn: Option<&str>,
+) -> String {
+    let title = if title.is_empty() { "Untitled" } else { title };
+    let mut parts = vec![match machine {
+        Some(name) => format!("{title}, {project}, remote machine: {name}"),
+        None => title.to_owned(),
+    }];
+    if let Some(compare) = compare {
+        parts.push(compare.to_owned());
+    }
+    if let Some(recap) = recap {
+        parts.push(recap.to_owned());
+    }
+    if let Some(wake) = snoozed_wake {
+        parts.push(format!("Snoozed {wake}"));
+    }
+    if mentions > 0 {
+        parts.push(format!(
+            "{mentions} mention{} of you",
+            if mentions == 1 { "" } else { "s" }
+        ));
+    }
+    if let Some(next_turn) = next_turn {
+        parts.push(next_turn.to_owned());
+    }
+    parts.join(", ")
+}
+
 fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tokens) -> El {
     let selected = idx == s.selected && !s.new_chat;
     // v1 settled dim: title + secondary ink drop to
@@ -2060,27 +2122,20 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
         // (v1 rows.tsx `remote.offline` opacity 0.5).
         .opacity(if th.machine_offline { 0.5 } else { 1.0 })
         .role("button")
-        .label({
-            // v1 activity aria-label: title, project,
-            // remote machine, compare label, then the
-            // pending next-turn pick (#2323; painted
-            // only on the project line, spoken here).
-            let mut words = match (&machine_name, &th.compare_label) {
-                (Some(name), Some(compare)) => {
-                    format!("{}, {project}, remote machine: {name}, {compare}", th.title)
-                }
-                (Some(name), None) => {
-                    format!("{}, {project}, remote machine: {name}", th.title)
-                }
-                (None, Some(compare)) => format!("{}, {compare}", th.title),
-                (None, None) => th.title.clone(),
-            };
-            if let Some(next_turn) = &th.next_turn_label {
-                words.push_str(", ");
-                words.push_str(next_turn);
-            }
-            words
-        })
+        .label(activity_row_label(
+            &th.title,
+            project,
+            machine_name.as_deref(),
+            th.compare_label.as_deref(),
+            cue.as_ref()
+                .filter(|cue| cue.kind == crate::thread_cue::CueKind::Recap)
+                .map(|cue| cue.full.as_str()),
+            th.snoozed
+                .then(|| crate::rest::wake_label(crate::rest::WakeUntil::of(th), now_secs()))
+                .as_deref(),
+            mentions,
+            th.next_turn_label.as_deref(),
+        ))
         .a11y_selected(selected)
         .h(46.0)
         .w_full()
@@ -2155,12 +2210,42 @@ fn now_secs() -> i64 {
         .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(0))
 }
 
+/// One Activity section (v1 `ActivitySection`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivitySection {
+    Pinned,
+    Active,
+    Working,
+    Snoozed,
+    Settled,
+}
+
+/// Which section a thread lands in (v1 `activityRows`
+/// precedence at 4dcaca7): a snoozed row leaves for
+/// Snoozed unless blocked on approval or holding an
+/// unseen personal mention — a mention wakes it the
+/// same way, no fold may bury it — then pinned, then
+/// blocked-active, then working, then settled. The
+/// pending-child/activity/busy signals have no local
+/// field yet, as in the row glyph.
+pub fn activity_section(th: &crate::Thread, mentioned: bool) -> ActivitySection {
+    if th.snoozed && th.status != Status::Pending && !mentioned {
+        ActivitySection::Snoozed
+    } else if is_pinned(th) {
+        ActivitySection::Pinned
+    } else if th.status == Status::Pending {
+        ActivitySection::Active
+    } else if th.status == Status::Running {
+        ActivitySection::Working
+    } else if th.settled {
+        ActivitySection::Settled
+    } else {
+        ActivitySection::Active
+    }
+}
+
 /// Activity grouping: Pinned / Active / Working /
-/// Snoozed / Settled, section headers with counts
-/// (v1 `activityRows` precedence: a snoozed row
-/// leaves for Snoozed unless blocked on approval,
-/// then pinned, then blocked-active, then
-/// working, then settled).
+/// Snoozed / Settled, section headers with counts.
 pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
     let mut list = col().key("activity-list").w_full().px(6.0);
     let mut idx = 0;
@@ -2170,18 +2255,13 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
     let mut snoozed: Vec<(usize, &crate::Thread, &str)> = Vec::new();
     let mut settled: Vec<(usize, &crate::Thread, &str)> = Vec::new();
     let mut push = |idx: usize, th: &'a crate::Thread, project: &'a str| {
-        if th.snoozed && th.status != Status::Pending {
-            snoozed.push((idx, th, project));
-        } else if is_pinned(th) {
-            pinned.push((idx, th, project));
-        } else if th.status == Status::Pending {
-            active.push((idx, th, project));
-        } else if th.status == Status::Running {
-            working.push((idx, th, project));
-        } else if th.settled {
-            settled.push((idx, th, project));
-        } else {
-            active.push((idx, th, project));
+        let mentioned = newest_mention(&s.projects_ui, &th.id).is_some();
+        match activity_section(th, mentioned) {
+            ActivitySection::Pinned => pinned.push((idx, th, project)),
+            ActivitySection::Active => active.push((idx, th, project)),
+            ActivitySection::Working => working.push((idx, th, project)),
+            ActivitySection::Snoozed => snoozed.push((idx, th, project)),
+            ActivitySection::Settled => settled.push((idx, th, project)),
         }
     };
     for p in &s.projects {
@@ -2214,6 +2294,14 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
         wake(a.1)
             .cmp(&wake(b.1))
             .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
+    });
+    // v1: unseen mentions lead Active, newest mention
+    // first; the rest keep their order (stable sort on
+    // the ISO stamp, v1 `localeCompare`).
+    active.sort_by(|a, b| {
+        newest_mention(&s.projects_ui, &b.1.id)
+            .unwrap_or("")
+            .cmp(newest_mention(&s.projects_ui, &a.1.id).unwrap_or(""))
     });
     let mut first = true;
     for (key, name, rows) in [
@@ -2308,18 +2396,76 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
 
 type EmptyAction = Option<(&'static str, fn(&mut State))>;
 
+/// Empty-list copy + whether the row offers v1
+/// MessageRow's "Show all threads" (`clearFilter`,
+/// which resets only the three dimensions, never the
+/// bell). Activity (v1 `buildRows` activity branch):
+/// the filter copy bare, the bell's caught-up line,
+/// else "No activity yet". Projects: `__filtered`
+/// gains its period and, while free chats still show,
+/// " in projects"; the bell alone is `__caught-up`
+/// with no button either way.
+pub fn empty_copy(ui: &Ui, free_chats_showing: bool) -> (String, bool) {
+    if ui.dimensions() {
+        if ui.view == View::Activity {
+            (ui.empty_text(), true)
+        } else {
+            (
+                format!(
+                    "{}{}.",
+                    ui.empty_text(),
+                    if free_chats_showing {
+                        " in projects"
+                    } else {
+                        ""
+                    }
+                ),
+                true,
+            )
+        }
+    } else if ui.attention {
+        (
+            "You're all caught up. No threads need attention.".to_owned(),
+            false,
+        )
+    } else {
+        ("No activity yet".to_owned(), false)
+    }
+}
+
 /// v1 MessageRow empty states under the Projects header.
 pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
     let ui = &s.projects_ui;
-    let any_visible = s
+    let visible_project = s
         .projects
         .iter()
-        .any(|p| project_visible(p, ui) && s.project_on_machine(p) && s.project_in_space(p))
-        || s.recents
-            .iter()
-            .any(|th| shown(th, ui) && s.thread_on_machine(th));
-    if any_visible {
-        return None;
+        .any(|p| project_visible(p, ui) && s.project_on_machine(p) && s.project_in_space(p));
+    let visible_recent = s
+        .recents
+        .iter()
+        .any(|th| shown(th, ui) && s.thread_on_machine(th));
+    if ui.view == View::Activity {
+        // v1: no Activity rows at all paints the message
+        // row, projects or not.
+        let any_thread = visible_recent
+            || s.projects.iter().any(|p| {
+                s.project_in_space(p)
+                    && p.threads
+                        .iter()
+                        .any(|th| shown(th, ui) && s.thread_on_machine(th))
+            });
+        if any_thread {
+            return None;
+        }
+        let (text, clear) = empty_copy(ui, false);
+        return Some(message_row(
+            &text,
+            clear.then_some((
+                "Show all threads",
+                (|s: &mut State| s.projects_ui.clear_filters()) as fn(&mut State),
+            )),
+            t,
+        ));
     }
     // Empty space (v1 `empty-space` row): the active space
     // holds no project at all. Title, the drag hint when
@@ -2373,6 +2519,22 @@ pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
             );
         return Some(block);
     }
+    // v1 `__filtered` paints above Recents when the
+    // filter empties the projects but free chats show.
+    if ui.dimensions() && !visible_project && visible_recent {
+        let (text, _) = empty_copy(ui, true);
+        return Some(message_row(
+            &text,
+            Some((
+                "Show all threads",
+                (|s: &mut State| s.projects_ui.clear_filters()) as fn(&mut State),
+            )),
+            t,
+        ));
+    }
+    if visible_project || visible_recent {
+        return None;
+    }
     let (text, action): (String, EmptyAction) =
         if s.active_machine().is_some() && !s.projects.is_empty() && !ui.filtering() {
             // Machine filter hid every project (none has a
@@ -2385,22 +2547,15 @@ pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
                 )),
             )
         } else if ui.filtering() {
+            // v1 `__filtered` / `__caught-up`: the button
+            // clears the dimensions only; the bell alone
+            // offers none.
+            let (text, clear) = empty_copy(ui, false);
             (
-                if ui.dimensions() {
-                    // v1 __filtered: filterEmptyText + "."
-                    // (" in projects" only while free chats
-                    // still show, which this row excludes).
-                    format!("{}.", ui.empty_text())
-                } else {
-                    // Bell alone (v1 `__caught-up` row).
-                    "You're all caught up. No threads need attention.".to_owned()
-                },
-                Some((
+                text,
+                clear.then_some((
                     "Show all threads",
-                    (|s: &mut State| {
-                        s.projects_ui.clear_filters();
-                        s.projects_ui.attention = false;
-                    }) as fn(&mut State),
+                    (|s: &mut State| s.projects_ui.clear_filters()) as fn(&mut State),
                 )),
             )
         } else if ui.hide_empty && !s.projects.is_empty() {
@@ -2417,6 +2572,12 @@ pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
                 None,
             )
         };
+    Some(message_row(&text, action, t))
+}
+
+/// v1 `MessageRow`: the sentence and its optional
+/// ghost action, baseline-wrapped in the column.
+fn message_row(text: &str, action: EmptyAction, t: Tokens) -> El {
     let mut row_ = row()
         .key("projects-empty")
         .items_center()
@@ -2427,7 +2588,7 @@ pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
         // 0.48; 14/21, wraps inside the column.
         .child(
             label(
-                &text,
+                text,
                 14.0,
                 400.0,
                 t.muted(if action.is_some() { 0.6 } else { 0.48 }),
@@ -2451,7 +2612,7 @@ pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
                 .child(label(name, 13.5, 500.0, t.text)),
         );
     }
-    Some(row_)
+    row_
 }
 
 #[cfg(test)]
@@ -2490,16 +2651,20 @@ mod tests {
         th.status = Status::Idle;
         th.snoozed = false;
         th.settled = false;
-        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Archive);
+        // Both views settle/reopen (v1 reveal); only
+        // running/pending split Archive vs nothing.
+        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Settle);
         assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Settle);
         th.settled = true;
         assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Reopen);
-        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Archive);
+        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Reopen);
         th.settled = false;
         th.status = Status::Running;
         assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::None);
+        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Archive);
         th.status = Status::Pending;
         assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::None);
+        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Archive);
         th.snoozed = true;
         assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Wake);
         assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Wake);
@@ -2932,6 +3097,133 @@ mod tests {
         s.projects_ui.attention = false;
         assert!(!s.projects_ui.filtering());
         assert!(project_visible(&s.projects[0], &s.projects_ui));
+    }
+
+    #[test]
+    fn mention_wakes_snoozed_and_shows_under_bell() {
+        // v1 activityRows/buildRows at 4dcaca7: an unseen
+        // personal mention keeps its group out of Snoozed
+        // and inside the bell's shown set.
+        let mut s = State::default();
+        let th = &mut s.projects[0].threads[0];
+        th.id = "group-1".to_owned();
+        th.status = Status::Idle;
+        th.pinned = false;
+        th.snoozed = true;
+        assert_eq!(
+            activity_section(&s.projects[0].threads[0], false),
+            ActivitySection::Snoozed
+        );
+        assert_eq!(
+            activity_section(&s.projects[0].threads[0], true),
+            ActivitySection::Active
+        );
+        // Blocked still wins over the mention wake order:
+        // pinned next, then pending-active, then working.
+        s.projects[0].threads[0].pinned = true;
+        assert_eq!(
+            activity_section(&s.projects[0].threads[0], true),
+            ActivitySection::Pinned
+        );
+        s.projects[0].threads[0].pinned = false;
+        s.projects[0].threads[0].status = Status::Pending;
+        assert_eq!(
+            activity_section(&s.projects[0].threads[0], false),
+            ActivitySection::Active
+        );
+        s.projects[0].threads[0].status = Status::Idle;
+        s.projects_ui.attention = true;
+        assert!(!shown(&s.projects[0].threads[0], &s.projects_ui));
+        s.projects_ui
+            .mentions
+            .push(crate::attention::MentionReminder {
+                id: "group-1:m1".to_owned(),
+                group_id: "group-1".to_owned(),
+                message_id: "m1".to_owned(),
+                seq: 1,
+                preview: "@you".to_owned(),
+                at: "2026-12-31T00:00:00Z".to_owned(),
+            });
+        assert!(shown(&s.projects[0].threads[0], &s.projects_ui));
+        assert_eq!(
+            newest_mention(&s.projects_ui, "group-1"),
+            Some("2026-12-31T00:00:00Z")
+        );
+        assert_eq!(newest_mention(&s.projects_ui, "other"), None);
+    }
+
+    #[test]
+    fn empty_copy_matches_v1_message_rows() {
+        // Activity: bare filter copy + clear, caught-up
+        // and no-activity without a button.
+        let mut ui = Ui {
+            view: View::Activity,
+            filter: Filter::Pinned,
+            ..Ui::default()
+        };
+        assert_eq!(
+            empty_copy(&ui, false),
+            ("No pinned threads".to_owned(), true)
+        );
+        ui.filter = Filter::All;
+        ui.attention = true;
+        assert_eq!(
+            empty_copy(&ui, false),
+            (
+                "You're all caught up. No threads need attention.".to_owned(),
+                false
+            )
+        );
+        ui.attention = false;
+        assert_eq!(
+            empty_copy(&ui, false),
+            ("No activity yet".to_owned(), false)
+        );
+        // Projects: period, " in projects" while free
+        // chats show; the bell alone offers no button.
+        ui.view = View::Projects;
+        ui.filter = Filter::Working;
+        assert_eq!(
+            empty_copy(&ui, true),
+            ("No threads are working in projects.".to_owned(), true)
+        );
+        assert_eq!(
+            empty_copy(&ui, false),
+            ("No threads are working.".to_owned(), true)
+        );
+        ui.filter = Filter::All;
+        ui.attention = true;
+        assert!(!empty_copy(&ui, false).1);
+    }
+
+    #[test]
+    fn activity_row_label_matches_v1_aria() {
+        // v1 ThreadRow aria-label order at 4dcaca7.
+        assert_eq!(
+            activity_row_label(
+                "Fix it",
+                "koko",
+                Some("vps"),
+                Some("Compare 1 of 3"),
+                Some("Done: shipped"),
+                Some("until tomorrow 9:00 AM"),
+                2,
+                Some("Next: Codex"),
+            ),
+            "Fix it, koko, remote machine: vps, Compare 1 of 3, \
+             Done: shipped, Snoozed until tomorrow 9:00 AM, \
+             2 mentions of you, Next: Codex"
+        );
+        // No machine: project stays unspoken; empty
+        // title is Untitled; one mention singular.
+        assert_eq!(
+            activity_row_label("", "koko", None, None, None, None, 1, None),
+            "Untitled, 1 mention of you"
+        );
+        assert_eq!(
+            activity_row_label("Fix it", "koko", None, None, None, None, 0, None),
+            "Fix it"
+        );
     }
 
     #[test]
