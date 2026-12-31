@@ -719,6 +719,15 @@ fn parse_checklist_text(text: &str) -> Option<Vec<PlanStep>> {
 const LIST_INDENT: f32 = 2.5 * 14.0;
 const LIST_MARKER_GAP: f32 = 5.0;
 
+/// Table column alignment (v1 `TableAlignment`): the
+/// delimiter row's colons; no colon is the default left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableAlign {
+    Left,
+    Center,
+    Right,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Block {
     Para(String),
@@ -735,7 +744,13 @@ enum Block {
         lang: String,
         body: String,
     },
-    Table(Vec<Vec<String>>),
+    Table {
+        rows: Vec<Vec<String>>,
+        /// Per-column alignment from the delimiter row
+        /// (v1 `tableCopy.ts` `delimiterAlignments`);
+        /// same length as every row.
+        aligns: Vec<TableAlign>,
+    },
     Rule,
 }
 
@@ -829,19 +844,17 @@ fn parse_blocks(md: &str) -> Vec<Block> {
             blocks.push(Block::List { start, items });
         } else if trimmed.starts_with('|') {
             flush(&mut para, &mut blocks);
-            let mut rows = vec![table_row(trimmed)];
+            let mut raw = vec![split_table_row(trimmed)];
             while let Some(next) = lines.peek() {
                 let next = next.trim();
                 if next.starts_with('|') {
-                    if !next.contains("---") {
-                        rows.push(table_row(next));
-                    }
+                    raw.push(split_table_row(next));
                     lines.next();
                 } else {
                     break;
                 }
             }
-            blocks.push(Block::Table(rows));
+            blocks.push(table_block(raw));
         } else {
             para.push(trimmed);
         }
@@ -850,11 +863,86 @@ fn parse_blocks(md: &str) -> Vec<Block> {
     blocks
 }
 
-fn table_row(line: &str) -> Vec<String> {
-    line.trim_matches('|')
-        .split('|')
-        .map(|cell| cell.trim().to_owned())
-        .collect()
+/// Split a table row on unescaped pipes (v1
+/// `splitTableRow`): `\|` is a literal pipe in the
+/// cell, the empty ends a leading/trailing pipe makes
+/// drop, cells trim. Pipes inside code spans still
+/// split, as in GFM.
+fn split_table_row(line: &str) -> Vec<String> {
+    let mut cells: Vec<String> = Vec::new();
+    let mut cell = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            cell.push('|');
+            chars.next();
+        } else if ch == '|' {
+            cells.push(std::mem::take(&mut cell));
+        } else {
+            cell.push(ch);
+        }
+    }
+    cells.push(cell);
+    if cells.len() > 1 && cells[0].trim().is_empty() {
+        cells.remove(0);
+    }
+    if cells.len() > 1 && cells[cells.len() - 1].trim().is_empty() {
+        cells.pop();
+    }
+    cells.iter().map(|c| c.trim().to_owned()).collect()
+}
+
+/// A delimiter row's alignments (v1
+/// `delimiterAlignments`): every cell `:?-+:?` and the
+/// count matching the header, else not a delimiter.
+fn delimiter_aligns(cells: &[String], width: usize) -> Option<Vec<TableAlign>> {
+    if cells.len() != width {
+        return None;
+    }
+    let mut aligns = Vec::with_capacity(width);
+    for cell in cells {
+        let dashes = cell.trim_matches(':');
+        if dashes.is_empty() || !dashes.bytes().all(|b| b == b'-') {
+            return None;
+        }
+        aligns.push(
+            if cell.len() > 1 && cell.starts_with(':') && cell.ends_with(':') {
+                TableAlign::Center
+            } else if cell.ends_with(':') {
+                TableAlign::Right
+            } else {
+                TableAlign::Left
+            },
+        );
+    }
+    Some(aligns)
+}
+
+/// Raw pipe rows into a table block: a delimiter second
+/// row sets the alignments and drops out (a body row
+/// holding `---` is data, never dropped); body rows pad
+/// to the header width, extra cells drop (v1 `tableAt`).
+/// No delimiter keeps every row, padded to the widest.
+fn table_block(mut raw: Vec<Vec<String>>) -> Block {
+    let aligns = if raw.len() > 1 {
+        delimiter_aligns(&raw[1], raw[0].len())
+    } else {
+        None
+    };
+    let (width, aligns) = match aligns {
+        Some(aligns) => {
+            raw.remove(1);
+            (raw[0].len(), aligns)
+        }
+        None => {
+            let width = raw.iter().map(Vec::len).max().unwrap_or(0);
+            (width, vec![TableAlign::Left; width])
+        }
+    };
+    for row in &mut raw {
+        row.resize(width, String::new());
+    }
+    Block::Table { rows: raw, aligns }
 }
 
 /// Inline runs: `code`, **bold**, *italic*, ~~strike~~,
@@ -1407,7 +1495,12 @@ fn diff_block(diff: &str, t: Tokens, find: &mut Option<FindPaint>) -> El {
     block
 }
 
-fn table(rows: &[Vec<String>], t: Tokens, find: &mut Option<FindPaint>) -> El {
+fn table(
+    rows: &[Vec<String>],
+    aligns: &[TableAlign],
+    t: Tokens,
+    find: &mut Option<FindPaint>,
+) -> El {
     let mut block = col()
         .key("table")
         .w_full()
@@ -1428,12 +1521,18 @@ fn table(rows: &[Vec<String>], t: Tokens, find: &mut Option<FindPaint>) -> El {
             if ci + 1 < cells.len() {
                 cell_el = cell_el.grow(1.0).shrink();
             }
+            // Delimiter alignment paints in the cell:
+            // centre/right cells pad both sides and sit
+            // at their edge; left keeps the seeded pl12.
+            let align = aligns.get(ci).copied().unwrap_or(TableAlign::Left);
+            let mut cell_col = col().grow(1.0).h_full().justify_center().pl(12.0);
+            cell_col = match align {
+                TableAlign::Left => cell_col,
+                TableAlign::Center => cell_col.pr(12.0).items_center(),
+                TableAlign::Right => cell_col.pr(12.0).items_end(),
+            };
             row_el = row_el.child(
-                col()
-                    .grow(1.0)
-                    .h_full()
-                    .justify_center()
-                    .pl(12.0)
+                cell_col
                     .border_sides(
                         [0.0, 0.0, 0.0, if ci == 0 { 0.0 } else { 1.0 }],
                         t.border_light(),
@@ -1517,7 +1616,7 @@ fn block_el(block: &Block, t: Tokens, find: &mut Option<FindPaint>) -> El {
                 code_block(lang, body, t, find)
             }
         }
-        Block::Table(rows) => table(rows, t, find),
+        Block::Table { rows, aligns } => table(rows, aligns, t, find),
         Block::Rule => el().h(1.0).w_full().fill(t.border_light()),
     }
 }
@@ -8122,8 +8221,41 @@ mod tests {
         assert_eq!(blocks.len(), 6);
         assert!(matches!(blocks[0], Block::Heading(_)));
         assert!(matches!(blocks[2], Block::List { start: None, ref items } if items.len() == 2));
-        assert!(matches!(blocks[4], Block::Table(ref rows) if rows.len() == 2));
+        assert!(matches!(blocks[4], Block::Table { ref rows, .. } if rows.len() == 2));
         assert!(matches!(blocks[5], Block::Code { ref lang, .. } if lang == "rust"));
+    }
+
+    #[test]
+    fn table_aligns_escaped_pipes_and_padding() {
+        // Delimiter colons set alignment, `\|` stays in
+        // its cell, short rows pad and extra cells drop.
+        let blocks = parse_blocks(
+            "| Name | Mid | Num |\n| :--- | :---: | ---: |\n| a \\| b | x | 1 | extra |\n| y |",
+        );
+        assert!(matches!(
+            blocks[..],
+            [Block::Table { ref rows, ref aligns }]
+                if aligns == &[TableAlign::Left, TableAlign::Center, TableAlign::Right]
+                    && rows == &[
+                        vec!["Name", "Mid", "Num"],
+                        vec!["a | b", "x", "1"],
+                        vec!["y", "", ""],
+                    ]
+        ));
+        // A body row holding `---` is data, and a
+        // delimiter-shaped row past second place stays.
+        let blocks = parse_blocks("| A | B |\n| --- | --- |\n| --- | z |");
+        assert!(matches!(
+            blocks[..],
+            [Block::Table { ref rows, .. }] if rows.len() == 2 && rows[1][0] == "---"
+        ));
+        // No delimiter: every row kept, padded to widest.
+        let blocks = parse_blocks("| A | B | C |\n| 1 | 2 |");
+        assert!(matches!(
+            blocks[..],
+            [Block::Table { ref rows, ref aligns }]
+                if rows[1].len() == 3 && aligns.iter().all(|a| *a == TableAlign::Left)
+        ));
     }
 
     #[test]
