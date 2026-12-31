@@ -1117,6 +1117,11 @@ pub enum MemoryScope {
         /// The Pal.
         pal_id: String,
     },
+    /// One project's shared memory (#2357).
+    Project {
+        /// The project.
+        project_id: String,
+    },
 }
 
 impl MemoryScope {
@@ -1126,6 +1131,9 @@ impl MemoryScope {
         match str_field(value, "kind") {
             "user" => Some(Self::User),
             "pal" => id_field(value, "pal_id").map(|pal_id| Self::Pal { pal_id }),
+            "project" => {
+                id_field(value, "project_id").map(|project_id| Self::Project { project_id })
+            }
             _ => None,
         }
     }
@@ -1135,15 +1143,19 @@ impl MemoryScope {
         match self {
             Self::User => json!({ "kind": "user" }),
             Self::Pal { pal_id } => json!({ "kind": "pal", "pal_id": pal_id }),
+            Self::Project { project_id } => {
+                json!({ "kind": "project", "project_id": project_id })
+            }
         }
     }
 
-    /// Stable key (v1 `memoryScopeKey`): `user` or
-    /// `pal:<id>`.
+    /// Stable key (v1 `memoryScopeKey`): `user`,
+    /// `pal:<id>` or `project:<id>`.
     pub fn key(&self) -> String {
         match self {
             Self::User => "user".to_owned(),
             Self::Pal { pal_id } => format!("pal:{pal_id}"),
+            Self::Project { project_id } => format!("project:{project_id}"),
         }
     }
 }

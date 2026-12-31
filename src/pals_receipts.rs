@@ -549,6 +549,7 @@ pub fn view(s: &State, t: Tokens, turn: &Turn, idx: usize) -> Option<El> {
                 receipt.scope.as_ref().map_or("?", |scope| match scope {
                     Scope::User => "user",
                     Scope::Pal(_) => "pal",
+                    Scope::Project(_) => "project",
                 }),
                 receipt.name
             ),
