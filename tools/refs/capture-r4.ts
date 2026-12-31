@@ -138,7 +138,7 @@ async function shot(app: App, theme: string, scene: string) {
   // must not enter the reference.
   await app.mouse.move({ x: 700, y: 23 })
   await sleep(1500)
-  const dir = path.join(out, 'r4', 'reference-44e1640')
+  const dir = path.join(out, 'r4', 'reference-4dcaca7')
   mkdirSync(dir, { recursive: true })
   const file = path.join(dir, `${scene}-${theme}-1280x820.png`)
   await app.screenshot({ path: file })
