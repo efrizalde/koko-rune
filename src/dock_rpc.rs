@@ -715,6 +715,32 @@ pub struct EntryRow {
     pub is_dir: bool,
 }
 
+/// One entry in a ZIP archive listing (v1 `ArchiveEntry`,
+/// 4dcaca7): name as stored (daemon neutralizes control and
+/// text-direction characters), sizes as the central
+/// directory declares them, ZIP64 resolved daemon-side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveEntry {
+    pub name: String,
+    /// Uncompressed size in bytes.
+    pub size: u64,
+    pub compressed_size: u64,
+    pub directory: bool,
+    pub encrypted: bool,
+}
+
+/// Bounded ZIP central-directory listing on a binary
+/// `files.read` result (v1 `ArchiveListing`): the daemon
+/// reads only the directory, capped, never unpacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveListing {
+    pub entries: Vec<ArchiveEntry>,
+    /// Entries the directory declares, before the shown cap.
+    pub total_entries: u64,
+    /// Entries past the cap, or a malformed tail, left out.
+    pub truncated: bool,
+}
+
 /// Editor tab payload (`files.read` subset).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileData {
@@ -735,6 +761,9 @@ pub struct FileData {
     /// Outside the workspace, user-allowed: nothing writes
     /// to it (v1 `read_only`).
     pub read_only: bool,
+    /// For a binary ZIP container, its bounded entry
+    /// listing (v1 `archive`); absent when unlistable.
+    pub archive: Option<ArchiveListing>,
 }
 
 impl FileData {
@@ -3145,7 +3174,33 @@ pub fn parse_file(result: &Value) -> FileData {
         version: opt_str(result, "version"),
         encoding: opt_str(result, "encoding"),
         read_only: bool_field(result, "read_only"),
+        archive: parse_archive(result.get("archive")),
     }
+}
+
+/// Parses the optional `archive` listing on `files.read`.
+fn parse_archive(value: Option<&Value>) -> Option<ArchiveListing> {
+    let value = value.filter(|v| v.is_object())?;
+    let entries = value
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|row| ArchiveEntry {
+                    name: str_field(row, "name").to_owned(),
+                    size: u64_field(row, "size"),
+                    compressed_size: u64_field(row, "compressed_size"),
+                    directory: bool_field(row, "directory"),
+                    encrypted: bool_field(row, "encrypted"),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ArchiveListing {
+        entries,
+        total_entries: u64_field(value, "total_entries"),
+        truncated: bool_field(value, "truncated"),
+    })
 }
 
 /// Parses `files.write` (`FilesWriteResult`).
@@ -4598,6 +4653,29 @@ mod tests {
         assert_eq!(file.version.as_deref(), Some("v1"));
         assert_eq!(file.encoding.as_deref(), Some("GBK"));
         assert!(!file.read_only);
+        assert!(file.archive.is_none());
+        // v1 `archive` on a binary ZIP container (4dcaca7):
+        // entries, declared total, truncated; absent flags
+        // default false.
+        let zipped = parse_file(&json!({
+            "content": "", "binary": true, "size": 2048,
+            "archive": {
+                "entries": [
+                    {"name": "docs/", "size": 0, "compressed_size": 0, "directory": true},
+                    {"name": "secret.txt", "size": 5000000000u64,
+                     "compressed_size": 123, "directory": false, "encrypted": true},
+                ],
+                "total_entries": 600, "truncated": true,
+            },
+        }));
+        let listing = zipped.archive.expect("archive listing");
+        assert_eq!(listing.total_entries, 600);
+        assert!(listing.truncated);
+        assert!(listing.entries[0].directory);
+        assert!(!listing.entries[0].encrypted);
+        assert_eq!(listing.entries[1].size, 5_000_000_000);
+        assert_eq!(listing.entries[1].compressed_size, 123);
+        assert!(listing.entries[1].encrypted);
         // v1 editable: binary / truncated / read-only / over
         // 2MiB all paint read-only.
         for patch in [
