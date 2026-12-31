@@ -52,7 +52,7 @@ use crate::notes_tabs::NotesTabs;
 use crate::spoken::{
     NotesPane, NotesPaneGroup, notes_pane_spoken, notes_pane_spoken_key, notes_pane_spoken_sections,
 };
-use crate::{ALERT, CHECK, CHEV_D, CHEV_R, SPINNER, State, Tokens, font, glyph, hue, label};
+use crate::{ALERT, CHECK, SPINNER, State, Tokens, font, glyph, hue, label};
 
 /// Dock width at the 1280x820 parity size (v1 default 538,
 /// geometry clamp in `dockGeometry`).
@@ -14719,16 +14719,12 @@ fn pr_reports_section(dock: &Dock, t: Tokens) -> Option<El> {
         if busy {
             row_el = row_el.child(icon(&SPINNER, 12.0).color(t.dim(0.65)));
         }
-        row_el = row_el.child(label(
-            if artifact.expired {
-                "Expired"
-            } else {
-                &report_size(artifact.size_bytes)
-            },
-            12.0,
-            400.0,
-            t.dim(0.5),
-        ));
+        let size = if artifact.expired {
+            "Expired".to_owned()
+        } else {
+            report_size(artifact.size_bytes)
+        };
+        row_el = row_el.child(label(&size, 12.0, 400.0, t.dim(0.5)));
         if !artifact.expired && !blocked {
             let id = artifact.id;
             row_el = row_el
@@ -17211,7 +17207,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn pr_reports_list_once_per_head_and_toggle() {
         use crate::dock_rpc::{ReportArtifact, ReportFile, ReportsAnswer};
         let mut dock = live_dock();
@@ -17278,8 +17273,10 @@ mod tests {
         assert!(dock.take_pending().is_empty());
         dock.toggle_pr_report(9);
         let read = DockFetch::PullReports {
+            project_id: "p1".into(),
+            repo: None,
+            head_sha: "abc123".into(),
             artifact_id: 9,
-            ..list.clone()
         };
         assert_eq!(dock.take_pending(), vec![read.clone()]);
         dock.toggle_pr_report(9);
@@ -17321,8 +17318,10 @@ mod tests {
         // failed list paints no section, not an error.
         landed(&mut dock, "def456");
         let relist = DockFetch::PullReports {
+            project_id: "p1".into(),
+            repo: None,
             head_sha: "def456".into(),
-            ..list
+            artifact_id: 0,
         };
         assert_eq!(dock.take_pending(), vec![relist.clone()]);
         dock.apply(&relist, Err("gone".into()));
