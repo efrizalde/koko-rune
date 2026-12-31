@@ -6734,9 +6734,11 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             continue;
         }
         // v1 page gating (`Palette.tsx` 4dcaca7): Notes
-        // and Tasks have no dock; Split right / Mark
-        // unread / Next attention need home (Split and
-        // Mark also a selected thread, Mark also
+        // and Tasks have no dock; Split right / Settle /
+        // Snooze / Mark unread / Next attention need
+        // home and (bar Next) a selected thread: Settle
+        // also no coordinator/running/awaiting-approval/
+        // archived, Snooze also not archived, Mark also
         // `canMarkUnread`: no parent/subagent/archived/
         // awaiting-approval/failed); Copy surface needs
         // home or pulls. Notes/pulls have no page here
@@ -6745,7 +6747,19 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         let home = s.rest.page == Page::Home;
         let gated = match action {
             PaletteAction::ToggleDock => s.rest.page == Page::Tasks,
-            PaletteAction::SplitRight => !home || s.new_chat,
+            PaletteAction::SplitRight => !home || s.new_chat || s.thread_at(s.selected).is_none(),
+            PaletteAction::SettleThread | PaletteAction::ReopenThread => {
+                !home
+                    || s.new_chat
+                    || s.thread_at(s.selected).is_none_or(|th| {
+                        th.coordinator_project_id.is_some()
+                            || th.archived
+                            || matches!(th.status, Status::Running | Status::Pending)
+                    })
+            }
+            PaletteAction::SnoozeThread | PaletteAction::WakeThread => {
+                !home || s.new_chat || s.thread_at(s.selected).is_none_or(|th| th.archived)
+            }
             PaletteAction::MarkUnread => {
                 !home
                     || s.new_chat
@@ -25458,6 +25472,40 @@ mod tests {
         s.thread_at_mut(s.selected).unwrap().status = Status::Idle;
         s.thread_at_mut(s.selected).unwrap().archived = true;
         assert!(!has(&s, "Mark thread unread"));
+        // Settle/Snooze (v1 `settle-thread`/`snooze-thread`):
+        // home + selected thread only; Settle also drops
+        // coordinator/running/awaiting/archived, Snooze
+        // archived only (running keeps it). Archived here:
+        // both rows gone, Wake included once snoozed.
+        assert!(!has(&s, "Settle thread"));
+        assert!(!has(&s, "Snooze thread"));
+        s.thread_at_mut(s.selected).unwrap().snoozed = true;
+        assert!(!has(&s, "Wake thread"));
+        s.thread_at_mut(s.selected).unwrap().snoozed = false;
+        s.thread_at_mut(s.selected).unwrap().archived = false;
+        for status in [Status::Running, Status::Pending] {
+            s.thread_at_mut(s.selected).unwrap().status = status;
+            assert!(!has(&s, "Settle thread"), "settle hidden {status:?}");
+            assert!(has(&s, "Snooze thread"), "snooze kept {status:?}");
+        }
+        s.thread_at_mut(s.selected).unwrap().status = Status::Idle;
+        s.thread_at_mut(s.selected).unwrap().coordinator_project_id = Some("coord".to_owned());
+        assert!(!has(&s, "Settle thread"));
+        assert!(has(&s, "Snooze thread"));
+        s.thread_at_mut(s.selected).unwrap().coordinator_project_id = None;
+        // Off home and on new chat both rows hide, and a
+        // settled thread's Reopen follows Settle's gate.
+        s.rest.page = Page::Tasks;
+        assert!(!has(&s, "Settle thread"));
+        assert!(!has(&s, "Snooze thread"));
+        s.rest.page = Page::Home;
+        s.new_chat = true;
+        assert!(!has(&s, "Settle thread"));
+        assert!(!has(&s, "Snooze thread"));
+        s.new_chat = false;
+        s.thread_at_mut(s.selected).unwrap().settled = true;
+        s.thread_at_mut(s.selected).unwrap().status = Status::Running;
+        assert!(!has(&s, "Reopen thread"));
     }
 
     #[test]
