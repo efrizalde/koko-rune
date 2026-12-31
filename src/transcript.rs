@@ -1354,6 +1354,109 @@ fn code_block(lang: &str, body: &str, t: Tokens, find: &mut Option<FindPaint>) -
         .child(body_el)
 }
 
+/// A `suggestion` fence tag (v1 `specialFences.ts`
+/// `parseSuggestionTag` at 4dcaca7): the first
+/// whitespace token, case-insensitive, is `suggestion`
+/// or `suggestion:<range>`; anything else is not a
+/// suggestion. Outer `None` = ordinary fence, inner =
+/// the range as written (`None` when absent/empty).
+fn suggestion_range(lang: &str) -> Option<Option<String>> {
+    let first = lang.trim().split_whitespace().next().unwrap_or("");
+    let lower = first.to_lowercase();
+    if lower == "suggestion" {
+        return Some(None);
+    }
+    lower.strip_prefix("suggestion:")?;
+    // The prefix is ASCII, so its byte length slices
+    // the original token at the same place, keeping
+    // the range's own casing.
+    let range = first["suggestion:".len()..].trim();
+    Some((!range.is_empty()).then(|| range.to_owned()))
+}
+
+/// v1 `SuggestionBlock` header words: the range in
+/// parentheses when the tag carried one.
+fn suggestion_title(range: Option<&str>) -> String {
+    match range {
+        Some(range) => format!("Suggested change ({range})"),
+        None => "Suggested change".to_owned(),
+    }
+}
+
+/// v1 `SuggestionBlock` body lines: every source line
+/// prefixed `+ `, an empty body still one `+ ` line.
+fn suggestion_lines(body: &str) -> Vec<String> {
+    if body.is_empty() {
+        return vec!["+ ".to_owned()];
+    }
+    body.lines().map(|line| format!("+ {line}")).collect()
+}
+
+/// A `suggestion` fence (v1 `SuggestionBlock`,
+/// markdown.tsx at 4dcaca7): the code shell and
+/// `codeBar` header naming the suggested change (no
+/// wrap toggle), copy takes the raw code without the
+/// `+ ` prefixes, and the body sits on the diff-add
+/// tint (`diffTint`: green at 0.16 dark / 0.12 light)
+/// with green ink (`diffRunTheme`), soft-wrapped.
+fn suggestion_block(
+    range: Option<&str>,
+    body: &str,
+    t: Tokens,
+    find: &mut Option<FindPaint>,
+) -> El {
+    let header = row()
+        .key("code-header")
+        .h(38.0)
+        .items_center()
+        .gap(6.0)
+        .pl(12.0)
+        .pr(8.0)
+        .child(
+            label(&suggestion_title(range), 12.0, 500.0, t.dim(0.58))
+                .font(font(12.0, 500.0).mono().lh(18.0))
+                .truncate(),
+        )
+        .child(el().grow(1.0))
+        .child(
+            el().size(14.0, 14.0)
+                .role("button")
+                .label("Copy code")
+                .on_press({
+                    let body = body.to_owned();
+                    move |_: &mut State, tx: &mut rune::Tx| tx.copy(body.clone())
+                })
+                .child(icon(&COPY, 14.0).color(t.dim(0.58))),
+        );
+    let mut body_el = col()
+        .key("suggestion-body")
+        .px(9.6)
+        .pt(6.0)
+        .pb(8.0)
+        .fill(t.green.alpha(if t.dark { 0.16 } else { 0.12 }));
+    for line in suggestion_lines(body) {
+        let (plain, spans) = highlight(&line, t);
+        body_el = body_el.child(paint_find(
+            rich(plain.clone(), spans)
+                .font(font(13.0, 400.0).mono().lh(21.125))
+                .color(t.green)
+                .wrap(),
+            &plain,
+            find,
+        ));
+    }
+    col()
+        .key("suggestion-block")
+        .w_full()
+        .radius(crate::output_view::CARD_RADIUS)
+        .border(1.0, t.border_light())
+        .clip_rounded(crate::output_view::CARD_RADIUS)
+        .fill(t.code_bg)
+        .child(header)
+        .child(el().h(1.0).w_full().fill(t.border_light()))
+        .child(body_el)
+}
+
 /// Fence tint slots (keyword, string, fn-name,
 /// type/number): v1's markdown theme is the same
 /// githubSyntax Primer slots as the editor
@@ -1610,7 +1713,9 @@ fn block_el(block: &Block, t: Tokens, find: &mut Option<FindPaint>) -> El {
             .child(el().w(14.0))
             .child(prose(src, t, 14.0, t.dim(0.78), find).grow(1.0).shrink()),
         Block::Code { lang, body } => {
-            if lang == "diff" {
+            if let Some(range) = suggestion_range(lang) {
+                suggestion_block(range.as_deref(), body, t, find)
+            } else if lang == "diff" {
                 diff_block(body, t, find)
             } else {
                 code_block(lang, body, t, find)
@@ -8255,6 +8360,31 @@ mod tests {
             blocks[..],
             [Block::Table { ref rows, ref aligns }]
                 if rows[1].len() == 3 && aligns.iter().all(|a| *a == TableAlign::Left)
+        ));
+    }
+
+    #[test]
+    fn suggestion_fence_tag_title_and_lines() {
+        // v1 parseSuggestionTag: first token only,
+        // case-insensitive, range kept as written.
+        assert_eq!(suggestion_range("suggestion"), Some(None));
+        assert_eq!(
+            suggestion_range("Suggestion:12-14 extra"),
+            Some(Some("12-14".to_owned()))
+        );
+        assert_eq!(suggestion_range("suggestion:"), Some(None));
+        assert_eq!(suggestion_range("suggestionx"), None);
+        assert_eq!(suggestion_range("rust"), None);
+        assert_eq!(suggestion_title(None), "Suggested change");
+        assert_eq!(suggestion_title(Some("12-14")), "Suggested change (12-14)");
+        assert_eq!(suggestion_lines("a\n\nb"), ["+ a", "+ ", "+ b"]);
+        assert_eq!(suggestion_lines(""), ["+ "]);
+        // The fence reaches block parsing with its tag.
+        let blocks = parse_blocks("```suggestion:3-5\nnew line\n```");
+        assert!(matches!(
+            blocks[..],
+            [Block::Code { ref lang, ref body }]
+                if lang == "suggestion:3-5" && body == "new line"
         ));
     }
 
