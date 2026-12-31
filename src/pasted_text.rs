@@ -115,6 +115,108 @@ pub fn is_pasted_text_name(name: &str) -> bool {
         .is_some_and(|n| n.parse::<u64>().is_ok_and(|n| n >= 2))
 }
 
+/// Whether a large paste landing at `at` in the
+/// draft-as-it-was (`before`: the draft with the
+/// replaced selection already removed, as v1
+/// `scanLargePaste` builds it) sits inside a fenced
+/// code block. Inside a fence the paste stays
+/// literal: a chip there would be literal code and
+/// lose its position on send. Fence lines are v1
+/// `fencedCodeRanges` (composerTokens.ts): up to
+/// three leading spaces, optional quote/list
+/// prefixes, a run of 3+ backticks or tildes; a
+/// closing fence carries no info string and is at
+/// least as long as its opener; a backtick fence's
+/// info string cannot itself contain a backtick;
+/// an unclosed fence runs to the end. The paste
+/// point counts at both range ends, as v1.
+pub fn paste_inside_fenced_code(before: &str, at: usize) -> bool {
+    if !before.contains("```") && !before.contains("~~~") {
+        return false;
+    }
+    let mut open: Option<(usize, u8, usize)> = None;
+    let mut pos = 0;
+    loop {
+        let line_end = before[pos..]
+            .find('\n')
+            .map_or(before.len(), |off| pos + off);
+        let line = before[pos..line_end]
+            .strip_suffix('\r')
+            .unwrap_or(&before[pos..line_end]);
+        if let Some((mark, run, info)) = fence_line(line) {
+            match open {
+                Some((start, open_mark, open_run)) => {
+                    if mark == open_mark && run >= open_run && info.trim().is_empty() {
+                        if (start..=pos + line.len()).contains(&at) {
+                            return true;
+                        }
+                        open = None;
+                    }
+                }
+                None => {
+                    if mark == b'~' || !info.contains('`') {
+                        open = Some((pos, mark, run));
+                    }
+                }
+            }
+        }
+        if line_end >= before.len() {
+            break;
+        }
+        pos = line_end + 1;
+    }
+    open.is_some_and(|(start, _, _)| (start..=before.len()).contains(&at))
+}
+
+/// One fence line (v1 `FENCE_LINE`): up to three
+/// spaces, then any number of quote (`> `, `>`) or
+/// list (`- `, `* `, `+ `, `1. `, `1) `) prefixes
+/// each followed by up to three spaces, then the
+/// marker run and its info string.
+fn fence_line(line: &str) -> Option<(u8, usize, &str)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let spaces = |i: &mut usize| {
+        let mut n = 0;
+        while *i < bytes.len() && bytes[*i] == b' ' && n < 3 {
+            *i += 1;
+            n += 1;
+        }
+    };
+    spaces(&mut i);
+    loop {
+        let rest = &line[i..];
+        let prefix = if rest.starts_with("> ") {
+            2
+        } else if rest.starts_with('>') {
+            1
+        } else if ["- ", "* ", "+ "].iter().any(|p| rest.starts_with(p)) {
+            2
+        } else {
+            let digits = rest.chars().take_while(char::is_ascii_digit).count();
+            if (1..=9).contains(&digits)
+                && matches!(rest[digits..].chars().next(), Some('.' | ')'))
+                && rest[digits + 1..].starts_with(' ')
+            {
+                digits + 2
+            } else {
+                0
+            }
+        };
+        if prefix == 0 {
+            break;
+        }
+        i += prefix;
+        spaces(&mut i);
+    }
+    let mark = *bytes.get(i)?;
+    if mark != b'`' && mark != b'~' {
+        return None;
+    }
+    let run = bytes[i..].iter().take_while(|b| **b == mark).count();
+    (run >= 3).then_some((mark, run, &line[i + run..]))
+}
+
 /// Editor footer line (v1 `AttachmentTextPreview`):
 /// `{lines} line(s) · {characters} characters`.
 pub fn editor_meta(text: &str) -> String {
@@ -180,7 +282,7 @@ pub fn can_save(has_saver: bool, dirty: bool, text: &str, busy: bool) -> bool {
 mod tests {
     use super::{
         can_save, editable_attachment_text, editor_meta, format_bytes, is_pasted_text_name,
-        paste_meta, paste_preview, pasted_text_name, validate_save,
+        paste_inside_fenced_code, paste_meta, paste_preview, pasted_text_name, validate_save,
     };
 
     #[test]
@@ -236,6 +338,29 @@ mod tests {
         assert!(is_pasted_text_name("pasted-text-12.txt"));
         assert!(!is_pasted_text_name("pasted-text-1.txt"));
         assert!(!is_pasted_text_name("notes.txt"));
+    }
+
+    #[test]
+    fn a_large_paste_inside_a_code_fence_stays_literal() {
+        // v1 `largePaste.test.ts`: closed and unclosed.
+        assert!(paste_inside_fenced_code("~~~\n\n~~~", 4));
+        assert!(paste_inside_fenced_code("~~~\n", 4));
+        // Prose, and after the closing fence, convert.
+        assert!(!paste_inside_fenced_code("hello ", 6));
+        assert!(!paste_inside_fenced_code("~~~\nx\n~~~\n", 10));
+        // Quote/list-carried fences count (v1
+        // `FENCE_LINE`); a shorter or info-carrying
+        // closer does not close; a backtick in the
+        // info string makes it inline code, no fence.
+        assert!(paste_inside_fenced_code("> ```rust\n", 10));
+        assert!(paste_inside_fenced_code("- ~~~\n", 6));
+        assert!(paste_inside_fenced_code("````\nx\n```\n", 11));
+        assert!(paste_inside_fenced_code("~~~\nx\n~~~ rust\n", 14));
+        assert!(!paste_inside_fenced_code("```a`b\n", 7));
+        // Four leading spaces is indented code, and a
+        // tilde fence's info may hold backticks.
+        assert!(!paste_inside_fenced_code("    ```\n", 8));
+        assert!(paste_inside_fenced_code("~~~a`b\n", 7));
     }
 
     #[test]
