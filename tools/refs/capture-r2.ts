@@ -122,7 +122,10 @@ async function cleanFrame(app: App, theme: string) {
   // scrim never match (first R2 CI run).
   await sleep(1000)
   if ((await app.getByTestId('network-intro').count()) > 0) {
-    await app.getByTestId('network-intro-later').click()
+    // The intro can dismiss itself between count and click
+    // (refs-r2 run 52992270940 at 4dcaca7 died here; the
+    // dock/r4/r5/v052 captures already carry this guard).
+    await app.getByTestId('network-intro-later').click().catch(() => {})
     await sleep(1000)
   }
   await until(app, theme, 'clean', async () =>
