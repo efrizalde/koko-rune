@@ -16618,7 +16618,7 @@ fn project_accordion(
                             options.clone(),
                             selected,
                             pid.clone(),
-                            -420.0,
+                            -820.0,
                             190.0,
                             0.0,
                             &format!("project-space-{key}"),
@@ -16740,7 +16740,7 @@ fn project_settle_rows(s: &State, project: &crate::Project, card_at: usize, t: T
                     options,
                     selected,
                     pid.clone(),
-                    -560.0,
+                    -744.0,
                     190.0,
                     0.0,
                     &trigger,
@@ -16780,7 +16780,11 @@ fn project_settle_rows(s: &State, project: &crate::Project, card_at: usize, t: T
                     options,
                     selected,
                     pid.clone(),
-                    -460.0,
+                    if s.settings.older_after.is_some() {
+                        -641.0
+                    } else {
+                        -538.0
+                    },
                     190.0,
                     0.0,
                     &trigger,

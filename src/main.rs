@@ -25148,9 +25148,10 @@ fn main() {
             ("settings-projects-select", |s: &mut State| {
                 seed_settings_tab(s, Mode::Light, settings::PROJECTS_TAB);
                 s.settings.older_after = Some("seven_days".to_owned());
+                s.settings.select_anchor = 2;
                 s.settings.toggle_dynamic_select_menu(
                     settings::SelectMenu::ProjectOlderAfter,
-                    std::iter::once(("inherit".to_owned(), "Use the general setting".to_owned()))
+                    std::iter::once(("inherit".to_owned(), "Use the global default".to_owned()))
                         .chain(
                             [
                                 ("never", "Never"),
@@ -25168,9 +25169,9 @@ fn main() {
                     0,
                     String::new(),
                     // Anchor the pane computes for the
-                    // seeded rows (project + older rows
+                    // seeded accordion (older row
                     // present); frame-tested below.
-                    -(30.0 + 121.4 + 102.8 + 102.8 + 80.4 + 1.0 + 50.9) - 102.8,
+                    -744.0,
                 );
             }),
             ("settings-omp-select", |s: &mut State| {
@@ -26072,44 +26073,34 @@ mod tests {
 
     #[test]
     fn projects_select_popovers_align_over_triggers() {
-        // Projects pane (r55): each popover's selected
-        // row sits over its 190 trigger, with and
-        // without the auto-settle row. Options/anchor
-        // come from the pane itself via a trigger
-        // press simulated by opening with the pane's
-        // snapshot shape; here we open through the
-        // same toggle the press calls, using the
-        // centres the pane computes.
-        for (menu, trigger, selected, older) in [
-            (
-                settings::SelectMenu::ProjectPick,
-                "projects-select",
-                0,
-                true,
-            ),
+        // Projects accordions (r67): each popover's
+        // selected row sits over its 190 trigger in
+        // the first (expanded) seeded project, with
+        // and without the auto-settle row. Centres
+        // are the pane's own anchor-relative pitches;
+        // the menu anchors after the first card
+        // (heading, card, menu).
+        for (menu, trigger, selected, older, center) in [
             (
                 settings::SelectMenu::ProjectOlderAfter,
-                "projects-older-after",
+                "projects-older-after-Alpha Service",
                 0,
                 true,
+                -744.0,
             ),
             (
                 settings::SelectMenu::ProjectSettleAfter,
-                "projects-settle-after",
+                "projects-settle-after-Alpha Service",
                 0,
                 true,
+                -641.0,
             ),
             (
                 settings::SelectMenu::ProjectSettleAfter,
-                "projects-settle-after",
+                "projects-settle-after-Alpha Service",
                 0,
                 false,
-            ),
-            (
-                settings::SelectMenu::ProjectPick,
-                "projects-select",
-                0,
-                false,
+                -538.0,
             ),
         ] {
             let mut state = State::default();
@@ -26118,25 +26109,9 @@ mod tests {
             if older {
                 state.settings.older_after = Some("seven_days".to_owned());
             }
-            // Render once closed so the pane paints its
-            // triggers, then open with the pane centre
-            // formula (below_settle + rows above).
-            let below_settle = 30.0 + 121.4 + 102.8 + 102.8 + 80.4;
-            let center = match menu {
-                settings::SelectMenu::ProjectPick => {
-                    -(below_settle + 102.8 + if older { 102.8 } else { 0.0 } + 30.0)
-                }
-                settings::SelectMenu::ProjectOlderAfter => -(below_settle + 1.0 + 50.9) - 102.8,
-                _ => -(below_settle + 1.0 + 50.9),
-            };
             let options = match menu {
-                settings::SelectMenu::ProjectPick => state
-                    .projects
-                    .iter()
-                    .map(|p| (p.name.clone(), p.name.clone()))
-                    .collect(),
                 settings::SelectMenu::ProjectOlderAfter => {
-                    std::iter::once(("inherit".to_owned(), "Use the general setting".to_owned()))
+                    std::iter::once(("inherit".to_owned(), "Use the global default".to_owned()))
                         .chain(
                             [("never", "Never"), ("one_day", "1 day")]
                                 .iter()
@@ -26146,6 +26121,7 @@ mod tests {
                 }
                 _ => vec![("never".to_owned(), "Only when archived".to_owned())],
             };
+            state.settings.select_anchor = 2;
             state.settings.toggle_dynamic_select_menu(
                 menu,
                 options,
