@@ -50,7 +50,8 @@ use crate::front_matter::{self, EntryKind as FmKind};
 use crate::markdown_preview::{self, Expected, MoveKey, Segment};
 use crate::notes_tabs::NotesTabs;
 use crate::spoken::{
-    NotesPane, NotesPaneGroup, notes_pane_spoken, notes_pane_spoken_key, notes_pane_spoken_sections,
+    BranchSearch, NotesPane, NotesPaneGroup, announcer, branch_spoken, notes_pane_spoken,
+    notes_pane_spoken_key, notes_pane_spoken_sections,
 };
 use crate::{ALERT, CHECK, SPINNER, State, Tokens, font, glyph, hue, label};
 
@@ -775,6 +776,22 @@ fn find_spoken(searching: bool, loading: bool, count_text: &str) -> String {
     } else {
         count_text.to_owned()
     }
+}
+
+/// Spoken base-picker search result (v1 DiffBaseMenu
+/// `branchSpoken`, 4dcaca7): browsing stays silent, a
+/// query speaks its match count and, when the page
+/// hides some matches, which slice is on screen. The
+/// empty line is the same words the no-match row
+/// paints, without a sentence period.
+fn base_spoken(query: &str, matches: usize, start: usize) -> String {
+    branch_spoken(BranchSearch {
+        query,
+        matches,
+        start,
+        shown: BASE_PAGE_SIZE.min(matches.saturating_sub(start)),
+        empty_text: &format!("No branches match \u{201c}{}\u{201d}", query.trim()),
+    })
 }
 
 /// Zero-size polite status announcer (v1 role status,
@@ -9725,6 +9742,13 @@ fn base_menu(dock: &Dock, t: Tokens) -> El {
             .px(4.0),
         );
     }
+    // Polite announcer (v1 `diff-base-announcer`, absolute
+    // so the menu geometry is unchanged): silent while
+    // browsing, speaks the search result as it narrows.
+    menu = menu.child(announcer(
+        "diff-base-announcer",
+        base_spoken(query, matches.len(), start),
+    ));
     if matches.is_empty() && !query.trim().is_empty() {
         menu = menu.child(item(
             "diff-base-nomatch".into(),
@@ -17768,6 +17792,27 @@ mod tests {
         assert_eq!(find_spoken(false, false, "3 matches"), "");
         assert_eq!(find_spoken(true, true, "3 matches"), "Searching.");
         assert_eq!(find_spoken(true, false, "3 matches"), "3 matches");
+        // v1 DiffBaseMenu branchSpoken: browsing silent,
+        // query speaks count + page slice, no-match line
+        // matches the painted row (no period).
+        assert_eq!(base_spoken("", 70, 0), "");
+        assert_eq!(base_spoken("  ", 70, 32), "");
+        assert_eq!(
+            base_spoken(" fix ", 1, 0),
+            "1 branch matches \u{201c}fix\u{201d}."
+        );
+        assert_eq!(
+            base_spoken("feat", 70, 32),
+            "70 branches match \u{201c}feat\u{201d}. Showing 33 to 64."
+        );
+        assert_eq!(
+            base_spoken("feat", 70, 64),
+            "70 branches match \u{201c}feat\u{201d}. Showing 65 to 70."
+        );
+        assert_eq!(
+            base_spoken("zzz", 0, 0),
+            "No branches match \u{201c}zzz\u{201d}"
+        );
     }
 
     #[test]
