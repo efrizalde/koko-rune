@@ -465,7 +465,7 @@ pub fn copy_file(file: &str) -> Result<String, String> {
 /// Files Windows runs, installs or loads when "opened"
 /// instead of showing them (v1 `RUNNABLE_EXTENSIONS`:
 /// PATHEXT plus the shell's script and link types).
-const RUNNABLE_EXTENSIONS: [&str; 34] = [
+const RUNNABLE_EXTENSIONS: [&str; 33] = [
     ".com",
     ".exe",
     ".bat",
