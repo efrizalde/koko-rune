@@ -7556,6 +7556,9 @@ impl State {
     /// follow alphabetically). Free chats land
     /// in Recents; child/archived threads hide.
     fn apply_lists(&mut self, lists: &daemon::Lists) {
+        // Live cards now own the fold flags; poll may
+        // sync them into the persisted sets.
+        self.projects_ui.folds_live = true;
         self.last_seq = self.last_seq.max(lists.head_seq);
         // Selection follows its thread across the
         // reorder/refresh shuffle, by daemon id.
@@ -7803,9 +7806,23 @@ impl State {
                         .map(row)
                         .collect(),
                     archived: lists.archived_projects.contains(&p.id),
-                    collapsed: fold.is_some_and(|(_, collapsed, ..)| *collapsed),
-                    settled_open: fold.is_some_and(|(_, _, open, ..)| *open),
-                    snoozed_open: fold.is_some_and(|(_, _, _, open, _)| *open),
+                    // Session fold wins; a card with no
+                    // prior (first live list after a
+                    // relaunch) seeds from the persisted
+                    // sets (v1 `collapsed`/`olderOpen`/
+                    // `snoozedOpen` in nav prefs).
+                    collapsed: fold.map_or_else(
+                        || self.projects_ui.collapsed_projects.contains(&p.id),
+                        |(_, collapsed, ..)| *collapsed,
+                    ),
+                    settled_open: fold.map_or_else(
+                        || self.projects_ui.older_open.contains(&p.id),
+                        |(_, _, open, ..)| *open,
+                    ),
+                    snoozed_open: fold.map_or_else(
+                        || self.projects_ui.snoozed_open.contains(&p.id),
+                        |(_, _, _, open, _)| *open,
+                    ),
                     show_all: fold.is_some_and(|(_, _, _, _, show)| *show),
                     group: p.group,
                     is_git: p.is_git,
@@ -22698,10 +22715,27 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             s.rest.notice = Some(format!("Thread details could not be saved: {reason}"));
         }
     }
-    if s.client.is_some()
-        && let Some(reason) = s.projects_ui.persist_prefs()
-    {
-        s.rest.notice = Some(reason);
+    if s.client.is_some() {
+        // Card folds sync into the persisted sets
+        // (v1 nav prefs) before the prefs write, so
+        // every toggle site — header, disclosures,
+        // reveal paths — records without its own
+        // save. Show-all stays session-only, as v1.
+        if s.projects_ui.folds_live {
+            for p in &s.projects {
+                if !p.id.is_empty() {
+                    s.projects_ui.record_project_folds(
+                        &p.id,
+                        p.collapsed,
+                        p.settled_open,
+                        p.snoozed_open,
+                    );
+                }
+            }
+        }
+        if let Some(reason) = s.projects_ui.persist_prefs() {
+            s.rest.notice = Some(reason);
+        }
     }
     if apply_clipboard_paste(s) {
         return true;
