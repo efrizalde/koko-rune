@@ -73,10 +73,6 @@ pub fn paste_meta(text: &str) -> String {
 /// First non-empty line for the notice preview
 /// (v1 `pastePreview(text, 1)`: 72 wide, ellipsis
 /// past that; JS counts UTF-16 units, chars here).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "v1 model port; surface wiring owed")
-)]
 pub fn paste_preview(text: &str) -> String {
     let Some(line) = text.split('\n').find(|line| !line.trim().is_empty()) else {
         return String::new();
@@ -87,6 +83,36 @@ pub fn paste_preview(text: &str) -> String {
     } else {
         line.to_owned()
     }
+}
+
+/// A pasted-text file name no current attachment
+/// uses (v1 `pastedTextName`): `pasted-text.txt`,
+/// then `pasted-text-2.txt` and up, case-insensitive.
+pub fn pasted_text_name<'a>(existing: impl IntoIterator<Item = &'a str>) -> String {
+    let taken: Vec<String> = existing.into_iter().map(str::to_lowercase).collect();
+    if !taken.iter().any(|name| name == "pasted-text.txt") {
+        return "pasted-text.txt".to_owned();
+    }
+    let mut n = 2_u64;
+    loop {
+        let name = format!("pasted-text-{n}.txt");
+        if !taken.contains(&name) {
+            return name;
+        }
+        n += 1;
+    }
+}
+
+/// Whether a chip name is a pasted-text name above,
+/// so the numbered chips keep the pencil, meta and
+/// "Pasted text" title the first one gets.
+pub fn is_pasted_text_name(name: &str) -> bool {
+    if name == "pasted-text.txt" {
+        return true;
+    }
+    name.strip_prefix("pasted-text-")
+        .and_then(|rest| rest.strip_suffix(".txt"))
+        .is_some_and(|n| n.parse::<u64>().is_ok_and(|n| n >= 2))
 }
 
 /// Editor footer line (v1 `AttachmentTextPreview`):
@@ -153,8 +179,8 @@ pub fn can_save(has_saver: bool, dirty: bool, text: &str, busy: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        can_save, editable_attachment_text, editor_meta, format_bytes, paste_meta, paste_preview,
-        validate_save,
+        can_save, editable_attachment_text, editor_meta, format_bytes, is_pasted_text_name,
+        paste_meta, paste_preview, pasted_text_name, validate_save,
     };
 
     #[test]
@@ -197,6 +223,19 @@ mod tests {
         );
         assert_eq!(editor_meta("a\nb"), "2 lines · 3 characters");
         assert_eq!(editor_meta("x"), "1 line · 1 characters");
+    }
+
+    #[test]
+    fn pasted_text_names_never_collide() {
+        assert_eq!(pasted_text_name([]), "pasted-text.txt");
+        assert_eq!(
+            pasted_text_name(["Pasted-Text.txt", "pasted-text-2.txt"]),
+            "pasted-text-3.txt"
+        );
+        assert!(is_pasted_text_name("pasted-text.txt"));
+        assert!(is_pasted_text_name("pasted-text-12.txt"));
+        assert!(!is_pasted_text_name("pasted-text-1.txt"));
+        assert!(!is_pasted_text_name("notes.txt"));
     }
 
     #[test]

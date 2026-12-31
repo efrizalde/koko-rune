@@ -4393,7 +4393,7 @@ fn settle_group_upload(s: &mut State, key: u64, result: &Result<daemon::AssetRow
 
 /// Text pastes at or above this size become attachments
 /// (v1 `LARGE_PASTE_BYTES`).
-const LARGE_PASTE_BYTES: usize = 32 * 1024;
+const LARGE_PASTE_BYTES: usize = 4 * 1024;
 
 /// Composer paste (v1): copied files attach as files, a
 /// clipboard image attaches as `pasted-image.png`, a large
@@ -4422,11 +4422,17 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
     // attachment (v1): a key inside stays inline
     // and is held, never uploaded as a file.
     if content.text().len() >= LARGE_PASTE_BYTES && secret::find_secret(content.text()).is_none() {
-        attach_bytes(
-            s,
-            "pasted-text.txt".to_owned(),
-            content.text().as_bytes().to_vec(),
-        );
+        // v1 `pastedTextName`: a second large paste
+        // gets its own name, never a colliding chip.
+        let name = pasted_text::pasted_text_name(s.attachments.iter().map(|att| att.name.as_str()));
+        attach_bytes(s, name, content.text().as_bytes().to_vec());
+        // Conversion is never silent (v1
+        // `PasteNotice`): the notice stays until
+        // the file is kept, put back inline, or
+        // removed, and its chip leaves the strip.
+        if let Some(att) = s.attachments.last() {
+            s.paste_notices.push(att.key);
+        }
         return true;
     }
     false
@@ -4437,7 +4443,7 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
 fn chip_title(att: &Attachment) -> &str {
     if att.name == "pasted-image.png" && att.image {
         "Pasted image"
-    } else if att.name == "pasted-text.txt" {
+    } else if pasted_text::is_pasted_text_name(&att.name) {
         "Pasted text"
     } else {
         &att.name
@@ -5635,6 +5641,11 @@ struct State {
     /// Open pasted-text editor (v1
     /// `AttachmentTextPreview` edit mode), when up.
     text_editor: Option<TextAttachmentEditor>,
+    /// Large-paste notices still up (v1
+    /// `PasteNotice`), by attachment key: the
+    /// noticed chip shows in the notice row, not
+    /// the strip, until kept / inlined / removed.
+    paste_notices: Vec<u64>,
     /// Group composer attach batch in flight (v1
     /// `uploadGroupFiles`): picks upload one at a
     /// time in order; the batch lands as chips only
@@ -5930,6 +5941,7 @@ impl Default for State {
             attachments: Vec::new(),
             next_attach_key: 1,
             text_editor: None,
+            paste_notices: Vec::new(),
             group_attach: None,
             quotes: Vec::new(),
             next_quote_key: 1,
@@ -11438,6 +11450,135 @@ fn save_quote_comment(s: &mut State) {
     }
 }
 
+/// End a paste notice (v1 `finishPaste` /
+/// Keep file): keep leaves the chip in the strip,
+/// inline puts the text back in the draft at the
+/// caret and drops the chip, remove drops both.
+fn finish_paste_notice(s: &mut State, key: u64, action: PasteNoticeAction) {
+    s.paste_notices.retain(|k| *k != key);
+    match action {
+        PasteNoticeAction::Keep => {}
+        PasteNoticeAction::Inline | PasteNoticeAction::Remove => {
+            if let Some(i) = s.attachments.iter().position(|att| att.key == key) {
+                let att = s.attachments.remove(i);
+                if action == PasteNoticeAction::Inline
+                    && let Some(text) = att.text
+                {
+                    s.draft.insert(&text);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PasteNoticeAction {
+    Keep,
+    Inline,
+    Remove,
+}
+
+/// Large-paste notices above the editor (v1
+/// `PasteNotice` at `4dcaca7`): file glyph, title
+/// with lines/bytes meta, one-line preview, then
+/// Edit / Paste inline / Keep file / remove. Edit
+/// waits for the upload to land, as v1's preview
+/// does; the spoken announcer is still owed.
+fn paste_notices(s: &State, t: Tokens) -> El {
+    let mut col_ = col().key("paste-notices").w_full().gap(6.0).pb(8.0);
+    for att in s
+        .attachments
+        .iter()
+        .filter(|att| s.paste_notices.contains(&att.key))
+    {
+        let key = att.key;
+        let editable = att.text.is_some() && matches!(att.state, AttachState::Ready { .. });
+        let meta = match &att.text {
+            Some(text) => pasted_text::paste_meta(text),
+            None => String::new(),
+        };
+        let preview = att
+            .text
+            .as_deref()
+            .map(pasted_text::paste_preview)
+            .unwrap_or_default();
+        let button = |name: &str, text: &str, action: PasteNoticeAction| {
+            el().key(format!("paste-{name}-{key}"))
+                .role("button")
+                .label(text.to_owned())
+                .h(26.0)
+                .px(8.0)
+                .radius(7.0)
+                .center()
+                .hover(t.wash(0.07))
+                .on_press(move |s: &mut State| finish_paste_notice(s, key, action))
+                .child(label(text, 12.0, 500.0, t.dim(0.85)))
+        };
+        let mut notice = row()
+            .key(format!("paste-notice-{key}"))
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .padding(6.0)
+            .pl(10.0)
+            .radius(12.0)
+            .border(1.0, t.wash(0.08))
+            .child(icon(&DRAFT_PENCIL, 16.0).color(t.dim(0.72)))
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .gap(2.0)
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(8.0)
+                            .child(label(chip_title(att), 12.0, 500.0, t.text))
+                            .child(label(&meta, 11.0, 400.0, t.dim(0.55)).truncate()),
+                    )
+                    .child(if preview.is_empty() {
+                        el().size(0.0, 0.0)
+                    } else {
+                        label(&preview, 12.0, 400.0, t.dim(0.62))
+                            .shrink()
+                            .truncate()
+                    }),
+            );
+        if editable {
+            notice = notice.child(
+                el().key(format!("paste-edit-{key}"))
+                    .role("button")
+                    .label(format!("Edit {}", att.name))
+                    .h(26.0)
+                    .px(8.0)
+                    .radius(7.0)
+                    .center()
+                    .hover(t.wash(0.07))
+                    .on_press(move |s: &mut State| open_text_editor(s, key))
+                    .child(label("Edit", 12.0, 500.0, t.dim(0.85))),
+            );
+        }
+        notice = notice
+            .child(button("inline", "Paste inline", PasteNoticeAction::Inline))
+            .child(button("keep", "Keep file", PasteNoticeAction::Keep))
+            .child(
+                el().key(format!("paste-remove-{key}"))
+                    .role("button")
+                    .label("Remove pasted text".to_owned())
+                    .size(26.0, 26.0)
+                    .radius(7.0)
+                    .center()
+                    .hover(t.wash(0.07))
+                    .on_press(move |s: &mut State| {
+                        finish_paste_notice(s, key, PasteNoticeAction::Remove)
+                    })
+                    .child(icon(&X, 14.0).color(t.dim(0.62))),
+            );
+        col_ = col_.child(notice);
+    }
+    col_
+}
+
 /// Attachments row inside the editor pill: 28px chips with a
 /// remove button, v1 compact attachment chips.
 fn attachments_row(s: &State, t: Tokens) -> El {
@@ -11448,6 +11589,11 @@ fn attachments_row(s: &State, t: Tokens) -> El {
         .gap(6.0)
         .pb(6.0);
     for (i, att) in s.attachments.iter().enumerate() {
+        // A noticed paste has one row (the notice),
+        // not a strip chip too (v1).
+        if s.paste_notices.contains(&att.key) {
+            continue;
+        }
         let att_key = att.key;
         let editable = att.text.is_some() && matches!(att.state, AttachState::Ready { .. });
         row_ = row_.child(
@@ -11467,7 +11613,7 @@ fn attachments_row(s: &State, t: Tokens) -> El {
                     // 4dcaca7: `paste && item.remove ?
                     // G.pencil : G.file`); it opens for
                     // editing, a plain file does not.
-                    if att.name == "pasted-text.txt" {
+                    if pasted_text::is_pasted_text_name(&att.name) {
                         icon(&DRAFT_PENCIL, 14.0).color(t.dim(0.72))
                     } else {
                         let (glyph, color) = file_icons::paint_for_attachment(
@@ -11489,11 +11635,13 @@ fn attachments_row(s: &State, t: Tokens) -> El {
                                 // Paste-notice meta (v1
                                 // `PasteNotice`): lines and
                                 // bytes beside the title.
-                                Some(text) if att.name == "pasted-text.txt" => format!(
-                                    "{} \u{b7} {}",
-                                    chip_title(att),
-                                    pasted_text::paste_meta(text)
-                                ),
+                                Some(text) if pasted_text::is_pasted_text_name(&att.name) => {
+                                    format!(
+                                        "{} \u{b7} {}",
+                                        chip_title(att),
+                                        pasted_text::paste_meta(text)
+                                    )
+                                }
                                 _ => attachment_name::fit_attachment_name(
                                     chip_title(att),
                                     202.0,
@@ -12903,7 +13051,16 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     if !current_quotes(s).is_empty() {
         pill = pill.child(quote_chips(s, t));
     }
-    if !s.attachments.is_empty() {
+    if s.attachments
+        .iter()
+        .any(|att| s.paste_notices.contains(&att.key))
+    {
+        pill = pill.child(paste_notices(s, t));
+    }
+    if s.attachments
+        .iter()
+        .any(|att| !s.paste_notices.contains(&att.key))
+    {
         pill = pill.child(attachments_row(s, t));
     }
     // Legacy moves add + send into the footer inside the
@@ -28127,6 +28284,27 @@ mod tests {
         assert_eq!(req.name, "pasted-text.txt");
         assert_eq!(req.media_type, "text/plain");
         assert_eq!(req.bytes.len(), LARGE_PASTE_BYTES);
+        // The conversion is never silent: a notice
+        // is up for the chip (v1 `PasteNotice`), a
+        // second large paste takes the next name,
+        // Keep file drops only the notice, and
+        // Paste inline puts the text back.
+        let first_key = s.attachments.last().unwrap().key;
+        assert_eq!(s.paste_notices, vec![first_key]);
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new("y".repeat(LARGE_PASTE_BYTES))
+        ));
+        assert_eq!(s.attachments.last().unwrap().name, "pasted-text-2.txt");
+        assert_eq!(chip_title(s.attachments.last().unwrap()), "Pasted text");
+        let _ = commands_rx.try_recv().unwrap();
+        finish_paste_notice(&mut s, first_key, PasteNoticeAction::Keep);
+        assert!(s.attachments.iter().any(|att| att.key == first_key));
+        let second_key = s.attachments.last().unwrap().key;
+        finish_paste_notice(&mut s, second_key, PasteNoticeAction::Inline);
+        assert!(!s.attachments.iter().any(|att| att.key == second_key));
+        assert!(s.draft.text.contains(&"y".repeat(LARGE_PASTE_BYTES)));
+        assert!(s.paste_notices.is_empty());
         // No client: chip lands failed, never faked ready.
         s.client = None;
         let image = rune::ClipboardImage::from_rgba(1, 1, &[0, 255, 0, 255]).unwrap();
