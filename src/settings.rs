@@ -25046,40 +25046,49 @@ fn request_well_expandable(st: &Settings, front: &Request) -> bool {
 /// digits and arrows for the field.
 pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
     use rune::Key;
-    let st = &s.settings;
-    if !st.requests_open
-        || st.open
-        || s.rest.page != crate::rest::Page::Home
-        || s.rest.palette_open
-        || s.rest.dialog.is_some()
-        || s.rest.find_open
-        || s.rest.term_focused
-        || s.sessions.open
-    {
-        return false;
-    }
-    let Some(front) = st.requests.first() else {
-        return false;
-    };
-    if front
-        .card
-        .as_ref()
-        .is_some_and(|card| !card.placeholder.is_empty())
-    {
-        return false;
-    }
-    let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
-    // Expand shortcut (v1 ExpandLink "or press cmd-E").
-    if ev.is_command('e') && !ev.mods.alt && !ev.mods.shift {
-        if !request_well_expandable(st, front) {
+    // Front-card facts, owned so answering can mutate.
+    let (id, count, custom, expandable, expanded, highlight, engaged) = {
+        let st = &s.settings;
+        if !st.requests_open
+            || st.open
+            || s.rest.page != crate::rest::Page::Home
+            || s.rest.palette_open
+            || s.rest.dialog.is_some()
+            || s.rest.find_open
+            || s.rest.term_focused
+            || s.sessions.open
+        {
             return false;
         }
-        let expanded = st.request_well_expanded_for == front.id && !front.id.is_empty();
-        let id = front.id.clone();
+        let Some(front) = st.requests.first() else {
+            return false;
+        };
+        if front
+            .card
+            .as_ref()
+            .is_some_and(|card| !card.placeholder.is_empty())
+        {
+            return false;
+        }
+        (
+            front.id.clone(),
+            front.options.len(),
+            front.custom,
+            request_well_expandable(st, front),
+            st.request_well_expanded_for == front.id && !front.id.is_empty(),
+            request_highlight(st, front),
+            st.request_keys_for == front.id,
+        )
+    };
+    // Expand shortcut (v1 ExpandLink "or press cmd-E").
+    if ev.is_command('e') && !ev.mods.alt && !ev.mods.shift {
+        if !expandable {
+            return false;
+        }
         s.settings.request_well_expanded_for = if expanded { String::new() } else { id };
         return true;
     }
-    if !plain {
+    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
         return false;
     }
     if ev.key == Key::Escape {
@@ -25088,31 +25097,24 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
     // Digits/arrows/Return only from the empty composer
     // (v1 `someoneIsTyping`): typed text is never an
     // answer, and a custom-answer field keeps its keys.
-    if !s.draft.text.is_empty() || front.custom {
-        return false;
-    }
-    let count = front.options.len();
-    if count == 0 {
+    if !s.draft.text.is_empty() || custom || count == 0 {
         return false;
     }
     match &ev.key {
         Key::Up | Key::Down => {
             // v1 stepHighlight wraps at both ends.
             let dir: isize = if ev.key == Key::Down { 1 } else { -1 };
-            let from = request_highlight(st, front) as isize;
-            let next = (from + dir).rem_euclid(count as isize) as usize;
-            let id = front.id.clone();
+            let next = (highlight as isize + dir).rem_euclid(count as isize) as usize;
             s.settings.request_highlight = next;
             s.settings.request_highlight_for = id.clone();
             s.settings.request_keys_for = id;
             true
         }
         Key::Enter => {
-            if st.request_keys_for != front.id {
+            if !engaged {
                 return false;
             }
-            let at = request_highlight(st, front);
-            crate::answer_request(s, at);
+            crate::answer_request(s, highlight);
             true
         }
         Key::Text(text) => {
@@ -25128,7 +25130,7 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
                 return false;
             }
             s.settings.request_highlight = at;
-            s.settings.request_highlight_for = front.id.clone();
+            s.settings.request_highlight_for = id;
             crate::answer_request(s, at);
             true
         }
@@ -25767,9 +25769,9 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 })
                 .hover(t.wash(0.045))
                 .on_press(move |s: &mut State| {
-                    if let Some(front) = s.settings.requests.first() {
+                    if let Some(id) = s.settings.requests.first().map(|front| front.id.clone()) {
                         s.settings.request_highlight = i;
-                        s.settings.request_highlight_for = front.id.clone();
+                        s.settings.request_highlight_for = id;
                     }
                     crate::answer_request(s, i);
                 })
