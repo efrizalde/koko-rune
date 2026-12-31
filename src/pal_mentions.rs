@@ -574,6 +574,87 @@ pub fn mention_at_caret(text: &str, caret: usize, continuation: Option<usize>) -
     })
 }
 
+/// The open picker's spaced-query continuation
+/// (v1 `MentionContinuation`, #2437): the `@` that
+/// opened it, the end of its active query, and the
+/// draft snapshot both were recorded against.
+/// Byte offsets here, UTF-16 units in v1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Continuation {
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+}
+
+/// Carry an open picker's continuation across one
+/// edit inside its query or caret movement within
+/// `[start + 1, end]` (v1
+/// `advanceMentionContinuation`): moving the caret
+/// past the query into existing prose, editing
+/// outside the query, or touching the `@` itself
+/// ends it, so an old `@` never swallows later
+/// words.
+#[must_use]
+pub fn advance_continuation(
+    prev: Option<&Continuation>,
+    text: &str,
+    caret: usize,
+) -> Option<Continuation> {
+    let prev = prev?;
+    let mut at = caret.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    if text == prev.text {
+        return (at > prev.start && at <= prev.end).then(|| prev.clone());
+    }
+    let mut edit_start = 0;
+    for ((held_at, held), (_, next)) in prev.text.char_indices().zip(text.char_indices()) {
+        if held != next {
+            break;
+        }
+        edit_start = held_at + held.len_utf8();
+    }
+    let mut suffix = 0;
+    for ((held_at, held), (next_at, next)) in prev
+        .text
+        .char_indices()
+        .rev()
+        .zip(text.char_indices().rev())
+    {
+        if held != next || held_at < edit_start || next_at < edit_start {
+            break;
+        }
+        suffix += held.len_utf8();
+    }
+    let old_end = prev.text.len() - suffix;
+    if edit_start <= prev.start || old_end > prev.end {
+        return None;
+    }
+    let end = prev.end + text.len() - prev.text.len();
+    if at <= prev.start || at > end {
+        return None;
+    }
+    Some(Continuation {
+        start: prev.start,
+        end,
+        text: text.to_owned(),
+    })
+}
+
+/// A spaced query that matched nothing is dead:
+/// the picker closes at once instead of searching
+/// every word typed after it (v1
+/// `deadSpacedMention`, #2437; cb24643 unmounts it
+/// without the exit animation). v1 also requires
+/// not-loading and not-attachments-only; the Rune
+/// Pal list is local (never loading) and carries
+/// no attachment rows, so neither arm exists here.
+#[must_use]
+pub fn dead_spaced_mention(query: &str, term: &str, items: usize) -> bool {
+    query.ends_with(' ') && !term.is_empty() && items == 0
+}
+
 /// A typed `@pal:`/`@pals:` prefix (v1
 /// `parseMentionQuery` Pal arm): the kind and the
 /// term after it; any other query searches as-is.
@@ -756,10 +837,11 @@ pub struct Composer {
     pub dismissed: Option<String>,
     pub sel_sig: String,
     pub sel_index: usize,
-    /// The `@` the picker last stood open at, so a
-    /// spaced multi-word query keeps it open (v1
-    /// `mentionStart`).
-    pub continuation: Option<usize>,
+    /// The open picker's spaced-query continuation,
+    /// so a multi-word query keeps it open only
+    /// while the caret and edits stay inside it
+    /// (v1 `mentionContinuation`, #2437).
+    pub continuation: Option<Continuation>,
     /// Picks waiting for their thread's composer to
     /// show (v1 `waitingChips`): (thread id, pal id,
     /// name), applied by poll when it does.
@@ -1106,6 +1188,91 @@ mod tests {
             Some("Code Rev".to_owned())
         );
         assert_eq!(mention_at_caret("@Code  Rev", 10, Some(0)), None);
+    }
+
+    // v1 composerMentions.test.ts
+    // advanceMentionContinuation (#2437): multi-word
+    // edits inside the query carry it; caret or edit
+    // leaving the query ends it.
+    #[test]
+    fn continuation_advances_inside_query_only() {
+        let start = Continuation {
+            start: 4,
+            end: 8,
+            text: "see @Rel".to_owned(),
+        };
+        let typed = advance_continuation(Some(&start), "see @Release", 12).expect("typed");
+        assert_eq!(
+            typed,
+            Continuation {
+                start: 4,
+                end: 12,
+                text: "see @Release".to_owned(),
+            }
+        );
+        let spaced = advance_continuation(Some(&typed), "see @Release ", 13).expect("spaced");
+        let multi =
+            advance_continuation(Some(&spaced), "see @Release notes", 18).expect("multi-word");
+        assert_eq!(multi.end, 18);
+        // Inserting a word mid-query and backspacing
+        // both stay alive.
+        let mid = advance_continuation(Some(&multi), "see @Release draft notes", 18)
+            .expect("mid-query edit");
+        assert_eq!(mid.end, 24);
+        let back = advance_continuation(Some(&spaced), "see @Release", 12).expect("backspace");
+        assert_eq!(back.end, 12);
+        // Caret past the query into prose, or onto /
+        // before the `@`, closes it.
+        let sentence = Continuation {
+            start: 0,
+            end: 4,
+            text: "@foo what can you learn".to_owned(),
+        };
+        assert_eq!(
+            advance_continuation(Some(&sentence), &sentence.text, 4),
+            Some(sentence.clone())
+        );
+        assert_eq!(
+            advance_continuation(Some(&sentence), &sentence.text, 5),
+            None
+        );
+        assert_eq!(
+            advance_continuation(Some(&sentence), &sentence.text, sentence.text.len()),
+            None
+        );
+        assert_eq!(advance_continuation(Some(&multi), &multi.text, 4), None);
+        assert_eq!(advance_continuation(Some(&multi), &multi.text, 2), None);
+        // Editing before the `@`, after `end`, or
+        // deleting the `@` closes it.
+        assert_eq!(
+            advance_continuation(Some(&sentence), "hey @foo what can you learn", 8),
+            None
+        );
+        assert_eq!(
+            advance_continuation(Some(&sentence), "@foo what can you learn!", 4),
+            None
+        );
+        assert_eq!(advance_continuation(Some(&start), "see Rel", 7), None);
+        // A caret past the text clamps, not drops.
+        assert_eq!(
+            advance_continuation(Some(&spaced), "see @Release", 13).map(|held| held.end),
+            Some(12)
+        );
+        assert_eq!(advance_continuation(None, "@Release", 8), None);
+    }
+
+    // v1 `deadSpacedMention` (#2437) + cb24643: a
+    // trailing space after a term with no matches
+    // closes at once; matches, no term, or no
+    // trailing space keep the picker up.
+    #[test]
+    fn dead_spaced_mention_closes_only_on_empty_term_space() {
+        assert!(dead_spaced_mention("zzz ", "zzz", 0));
+        assert!(dead_spaced_mention("pal:zzz ", "zzz", 0));
+        assert!(!dead_spaced_mention("zzz ", "zzz", 2));
+        assert!(!dead_spaced_mention("zzz", "zzz", 0));
+        assert!(!dead_spaced_mention("pal: ", "", 0));
+        assert!(!dead_spaced_mention("", "", 0));
     }
 
     #[test]
