@@ -271,6 +271,10 @@ pub(crate) static UNDO: Icon = glyph(
     "go-back",
     r#"<path d="M19.5 12h-15M10 5.5 4.5 12l5.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
+pub(crate) static REDO: Icon = glyph(
+    "go-forward",
+    r#"<path d="M4.5 12h15M14 5.5l5.5 6.5L14 18.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
 pub(crate) static CHECK_CIRCLE: Icon = glyph(
     "settle",
     r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="m8.5 12.5 2.5 2.5 4.5-5.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -6010,7 +6014,9 @@ enum PaletteAction {
     ResumeSession,
     SplitRight,
     GoBack,
+    GoForward,
     SettleThread,
+    ReopenThread,
     MarkUnread,
     NextAttention,
     CopySurface,
@@ -6330,6 +6336,40 @@ fn palette_ranked(query: &PaletteQuery, item: PaletteItem) -> Option<(u8, Palett
         .map(|tier| (tier, item))
 }
 
+/// Search keywords for a Suggested command (v1
+/// `Palette.tsx` `keywords` at 4dcaca7, verbatim for the
+/// commands v1 has; commands only koko-rune lists keep
+/// searching by label, so `None`).
+fn palette_keywords(action: &PaletteAction) -> Option<&'static str> {
+    Some(match action {
+        PaletteAction::ResumeSession => "resume sessions import saved external conversation",
+        PaletteAction::NewChat => "new thread create",
+        PaletteAction::ToggleDock => "panel dock changes terminal",
+        PaletteAction::SplitRight => "split pane thread column",
+        PaletteAction::GoBack => "back previous history navigate return",
+        PaletteAction::GoForward => "forward next history navigate",
+        PaletteAction::SettleThread | PaletteAction::ReopenThread => {
+            "settle reopen done shelf inactive thread"
+        }
+        PaletteAction::SnoozeThread | PaletteAction::WakeThread => {
+            "snooze wake later remind tomorrow sleep defer thread"
+        }
+        PaletteAction::MarkUnread => "unread mark flag later revisit attention",
+        PaletteAction::NextAttention => "attention next waiting approval failed unread triage",
+        PaletteAction::CopySurface => {
+            "copy link url path reference clipboard share surface page pull request file diff commit thread"
+        }
+        PaletteAction::NewSpace => "new space create group projects",
+        PaletteAction::AddSecret => {
+            "add secret api key token password credential env store private"
+        }
+        PaletteAction::OpenTasks => "tasks open list board todo",
+        PaletteAction::NewTask => "new task create todo add",
+        PaletteAction::OpenSettings => "settings preferences",
+        _ => return None,
+    })
+}
+
 fn palette_items(s: &State) -> Vec<PaletteItem> {
     palette_items_counted(s).0
 }
@@ -6351,7 +6391,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         &'static Icon,
         u32,
         PaletteAction,
-    ); 23] = [
+    ); 24] = [
         (
             "Resume session",
             &[],
@@ -6386,6 +6426,16 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             &UNDO,
             0x0070_B8F3,
             PaletteAction::GoBack,
+        ),
+        (
+            // v1 `go-forward`: paints only with forward
+            // history outside Settings (skipped below),
+            // so the seeded scene is unchanged.
+            "Go forward",
+            &["Alt", "\u{2192}"],
+            &REDO,
+            0x0070_B8F3,
+            PaletteAction::GoForward,
         ),
         (
             "Settle thread",
@@ -6530,9 +6580,22 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             } else {
                 (name, keys, glyph, action)
             }
+        } else if matches!(action, PaletteAction::SettleThread)
+            && s.thread_at(s.selected).is_some_and(|th| th.settled)
+        {
+            // v1 settle row flips to Reopen on a settled
+            // thread (same keywords, back glyph).
+            ("Reopen thread", keys, &UNDO, PaletteAction::ReopenThread)
         } else {
             (name, keys, glyph, action)
         };
+        // v1 `go-forward` paints only when forward
+        // history can move, never inside Settings.
+        if matches!(action, PaletteAction::GoForward)
+            && (s.settings.open || s.rest.nav_forward.is_empty())
+        {
+            continue;
+        }
         // v1 `secret-add` paints only with a workspace
         // (selected thread, or a draft project).
         if matches!(action, PaletteAction::AddSecret) && secret_workspace(s).is_none() {
@@ -6541,13 +6604,9 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         let item = PaletteItem {
             group: "Suggested",
             label: name.to_owned(),
-            // v1 keywords for secret-add; other Suggested
-            // rows search by label (existing subset rule).
-            keywords: if matches!(action, PaletteAction::AddSecret) {
-                "add secret api key token password credential env store private".to_owned()
-            } else {
-                name.to_owned()
-            },
+            // v1 command keywords; rows v1 does not list
+            // search by label.
+            keywords: palette_keywords(&action).unwrap_or(name).to_owned(),
             highlights: query.label_ranges(name),
             meta: String::new(),
             updated_at: String::new(),
@@ -9007,6 +9066,17 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
         }
         PaletteAction::GoBack => {
             go_back(s);
+        }
+        PaletteAction::GoForward => {
+            go_forward(s);
+        }
+        PaletteAction::ReopenThread => {
+            // The row paints only on a settled thread;
+            // settle_at toggles it back out of Settled
+            // (optimistic, live Reopen call queued).
+            if s.thread_at(s.selected).is_some_and(|th| th.settled) {
+                settle_at(s, s.selected);
+            }
         }
         PaletteAction::SettleThread => {
             // v1 settle refusals the local model can see:
@@ -24840,6 +24910,40 @@ mod tests {
         assert_eq!(items[6].label, "Wake thread");
         assert!(items[6].keys.is_empty());
         state.thread_at_mut(state.selected).unwrap().snoozed = false;
+        // Settled open thread flips Settle to Reopen
+        // (v1), and running it reopens locally.
+        state.thread_at_mut(state.selected).unwrap().settled = true;
+        let items = palette_items(&state);
+        assert_eq!(items[5].label, "Reopen thread");
+        run_palette(&mut state, PaletteAction::ReopenThread);
+        assert!(!state.thread_at(state.selected).unwrap().settled);
+        // No Go forward row without forward history;
+        // with it, the row follows Go back (v1 order).
+        assert!(
+            palette_items(&state)
+                .iter()
+                .all(|i| i.label != "Go forward")
+        );
+        state.rest.nav_forward.push(state.nav_entry());
+        let items = palette_items(&state);
+        assert_eq!(items[5].label, "Go forward");
+        assert_eq!(items[5].keys, ["Alt", "\u{2192}"]);
+        state.rest.nav_forward.clear();
+        // v1 command keywords match: "dock" finds Toggle
+        // right sidebar, "clipboard" finds Copy surface.
+        state.rest.palette_query = TextEdit::new("dock");
+        assert!(
+            palette_items(&state)
+                .iter()
+                .any(|i| i.label == "Toggle right sidebar")
+        );
+        state.rest.palette_query = TextEdit::new("clipboard");
+        assert!(
+            palette_items(&state)
+                .iter()
+                .any(|i| i.label == "Copy link or path of this surface")
+        );
+        state.rest.palette_query = TextEdit::default();
         // The seed failure's claim expired with its
         // 2026-12-09 stamp (v1 four-hour bound), so next
         // attention finds nothing until it is fresh;
