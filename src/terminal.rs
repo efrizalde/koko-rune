@@ -4075,17 +4075,33 @@ impl Session {
             }
             ('\0', 's') => self.grid.save_cursor(),
             ('\0', 'u') => self.grid.restore_cursor(),
-            ('\0', 't') => match params.first().copied().unwrap_or(0) {
-                22 => {
-                    if let Some(title) = &self.title_override {
-                        self.grid.title_stack.push(title.clone());
+            // Window ops (v1 `windowOps`): only the
+            // title forms (second param 0 or 2, missing
+            // counts as 0) push/pop; the icon form (1)
+            // and anything else is inert. Push records
+            // the current title even when empty, capped
+            // at 10 with the oldest dropped; pop on an
+            // empty stack leaves the title alone.
+            ('\0', 't') => {
+                let second = params.get(1).copied().unwrap_or(0);
+                if matches!(second, 0 | 2) {
+                    match params.first().copied().unwrap_or(0) {
+                        22 => {
+                            let title = self.title_override.clone().unwrap_or_default();
+                            self.grid.title_stack.push(title);
+                            if self.grid.title_stack.len() > 10 {
+                                self.grid.title_stack.remove(0);
+                            }
+                        }
+                        23 => {
+                            if let Some(title) = self.grid.title_stack.pop() {
+                                self.title_override = Some(title);
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                23 => {
-                    self.title_override = self.grid.title_stack.pop();
-                }
-                _ => {}
-            },
+            }
             _ => {}
         }
     }
@@ -8076,5 +8092,39 @@ mod tests {
         // OSC 104 resets every named index.
         session.push_bytes(b"\x1b]104;1;2\x07");
         assert!(session.grid.palette_overrides.is_empty());
+    }
+
+    #[test]
+    fn title_stack_gate_cap_and_empty_push() {
+        let mut session = Session::new(info("term-1"));
+        // Empty title pushes too (v1 title starts ''),
+        // so pop restores empty over a later OSC title.
+        session.push_bytes(b"\x1b[22t\x1b]2;later\x07\x1b[23t");
+        assert_eq!(session.title_override.as_deref(), Some(""));
+        // Icon form (second param 1) and other seconds
+        // are inert for both push and pop.
+        session.push_bytes(b"\x1b]2;kept\x07\x1b[22;1t\x1b[22;3t");
+        assert!(session.grid.title_stack.is_empty());
+        session.push_bytes(b"\x1b[22;2t\x1b]2;other\x07\x1b[23;1t");
+        assert_eq!(session.title_override.as_deref(), Some("other"));
+        assert_eq!(session.grid.title_stack, ["kept"]);
+        session.push_bytes(b"\x1b[23;0t");
+        assert_eq!(session.title_override.as_deref(), Some("kept"));
+        // Pop on an empty stack leaves the title alone.
+        session.push_bytes(b"\x1b[23t");
+        assert_eq!(session.title_override.as_deref(), Some("kept"));
+        // Cap 10: the eleventh push drops the oldest.
+        for at in 0..11 {
+            session.push_bytes(format!("\x1b]2;t{at}\x07\x1b[22t").as_bytes());
+        }
+        assert_eq!(session.grid.title_stack.len(), 10);
+        assert_eq!(
+            session.grid.title_stack.first().map(String::as_str),
+            Some("t1")
+        );
+        assert_eq!(
+            session.grid.title_stack.last().map(String::as_str),
+            Some("t10")
+        );
     }
 }
