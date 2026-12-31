@@ -22,9 +22,10 @@
 //! landing a moment after settle is waited for up to 3s,
 //! and a newer turn or an archive supersedes it.
 //!
-//! Named gaps: delegated-child requests are not announced
-//! on their root thread (this client keeps no children
-//! map), summoned-card waiting lines (visual/pick/login/
+//! A delegated child's approval/question is announced on
+//! its root thread under the child's name (v1 `rootOf`;
+//! the children map is fed from `threads.list` rows).
+//! Named gaps: summoned-card waiting lines (visual/pick/login/
 //! prompt/permission/secret/provision) fall back to the
 //! approval summary, and idle
 //! compactions are not distinguished (their turns are
@@ -75,6 +76,50 @@ pub struct Gate {
     pub known: bool,
     /// Prefs allow this kind to announce.
     pub allowed: bool,
+}
+
+/// One child thread row (v1 nav `children`): title for
+/// the waiting line, parent for the root walk, and
+/// whether it is a delegated agent at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Child {
+    pub title: String,
+    pub parent_thread_id: Option<String>,
+    pub delegation: bool,
+}
+
+/// Child threads by id (v1 nav `children`).
+pub type Children = HashMap<String, Child>;
+
+/// The top-level thread a delegated agent works for
+/// (v1 `rootOf`): `(root id, child name)`, walking
+/// parents through the children map (depth-capped at
+/// 8) until a top-level thread is named. `None` for a
+/// thread that is not a delegated agent, a parentless
+/// chain, or a root this window does not know.
+pub fn root_of(
+    children: &Children,
+    is_top_level: &dyn Fn(&str) -> bool,
+    thread_id: &str,
+) -> Option<(String, String)> {
+    let child = children.get(thread_id)?;
+    if !child.delegation {
+        return None;
+    }
+    let name = if child.title.is_empty() {
+        "An agent".to_owned()
+    } else {
+        child.title.clone()
+    };
+    let mut cursor = child;
+    for _ in 0..8 {
+        let parent = cursor.parent_thread_id.as_deref()?;
+        if is_top_level(parent) {
+            return Some((parent.to_owned(), name));
+        }
+        cursor = children.get(parent)?;
+    }
+    None
 }
 
 /// One parsed daemon thread event this lane cares about.
@@ -533,6 +578,12 @@ struct PendingDone {
 pub struct Delivery {
     pub kind: Kind,
     pub thread_id: String,
+    /// Root thread a delegated child's blocked notice is
+    /// titled/viewed under (v1 `rootOf`); `None` for a
+    /// top-level thread's own notice. The caller stamps
+    /// it; `thread_id` stays the child's (toast open,
+    /// OS group and resolution all key on it in v1).
+    pub root_thread_id: Option<String>,
     pub seq: i64,
     pub approval_id: Option<String>,
     pub body: String,
@@ -580,6 +631,7 @@ impl Toasts {
                 vec![Delivery {
                     kind: Kind::Done,
                     thread_id,
+                    root_thread_id: None,
                     seq: pending.seq,
                     approval_id: None,
                     body: first_line_quote(&text).unwrap_or_else(|| DONE_GENERIC_BODY.into()),
@@ -647,6 +699,7 @@ impl Toasts {
                         return vec![Delivery {
                             kind,
                             thread_id,
+                            root_thread_id: None,
                             seq,
                             approval_id: None,
                             body: first_line_quote(&text)
@@ -667,6 +720,7 @@ impl Toasts {
                 vec![Delivery {
                     kind,
                     thread_id,
+                    root_thread_id: None,
                     seq,
                     approval_id,
                     body,
@@ -773,6 +827,7 @@ impl Toasts {
                 out.push(Delivery {
                     kind: Kind::Done,
                     thread_id: pending.thread_id,
+                    root_thread_id: None,
                     seq: pending.seq,
                     approval_id: None,
                     body: DONE_GENERIC_BODY.into(),
@@ -1056,6 +1111,7 @@ mod tests {
         let delivery = Delivery {
             kind: Kind::Blocked,
             thread_id: "t1".into(),
+            root_thread_id: None,
             seq: 1,
             approval_id: Some("a1".into()),
             body: "Needs approval: run tests".into(),
@@ -1144,6 +1200,42 @@ mod tests {
         let id = toasts.visible[0].id.clone();
         toasts.dismiss(&id);
         assert!(!toasts.hovered);
+    }
+
+    #[test]
+    fn root_of_walks_delegated_parents_to_top_level() {
+        let child = |title: &str, parent: Option<&str>, delegation: bool| Child {
+            title: title.into(),
+            parent_thread_id: parent.map(str::to_owned),
+            delegation,
+        };
+        let children: Children = [
+            // Delegated grandchild under a delegated child.
+            ("gc".into(), child("Parser audit", Some("c"), true)),
+            ("c".into(), child("Coordinator", Some("root"), true)),
+            // Native subagent: never announced (v1 check).
+            ("sub".into(), child("Explore", Some("root"), false)),
+            // Delegated but parentless / root unknown.
+            ("orphan".into(), child("", None, true)),
+            ("lost".into(), child("Lost", Some("gone"), true)),
+            // Untitled delegated child of the root.
+            ("anon".into(), child("", Some("root"), true)),
+        ]
+        .into_iter()
+        .collect();
+        let top = |id: &str| id == "root";
+        assert_eq!(
+            root_of(&children, &top, "gc"),
+            Some(("root".into(), "Parser audit".into()))
+        );
+        assert_eq!(
+            root_of(&children, &top, "anon"),
+            Some(("root".into(), "An agent".into()))
+        );
+        assert_eq!(root_of(&children, &top, "sub"), None);
+        assert_eq!(root_of(&children, &top, "orphan"), None);
+        assert_eq!(root_of(&children, &top, "lost"), None);
+        assert_eq!(root_of(&children, &top, "root"), None);
     }
 
     #[test]
