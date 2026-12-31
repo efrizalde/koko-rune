@@ -4,7 +4,7 @@
 //!
 //! Geometry measured off the koko-v2 parity transcript refs
 //! (rich-top/mid/bottom, work-expanded, 1280x820): centred
-//! 735px column, user bubble h37 r14 right-aligned, assistant
+//! 735px column, user bubble px12 py9 r12 right-aligned, assistant
 //! prose 14/23, turn pitch 135 for two-line answers, footer
 //! (copy/fork/time) under each assistant turn, user footer as
 //! a hover overlay at the bubble's lower right, composer box
@@ -1225,7 +1225,16 @@ fn code_block(lang: &str, body: &str, t: Tokens, find: &mut Option<FindPaint>) -
         )
         .child(el().grow(1.0))
         .child(icon(&WRAP_ICON, 14.0).color(t.dim(0.58)))
-        .child(icon(&COPY, 14.0).color(t.dim(0.58)));
+        .child(
+            el().size(14.0, 14.0)
+                .role("button")
+                .label("Copy code")
+                .on_press({
+                    let body = body.to_owned();
+                    move |_: &mut State, tx: &mut rune::Tx| tx.copy(body.clone())
+                })
+                .child(icon(&COPY, 14.0).color(t.dim(0.58))),
+        );
     let mut lines: Vec<El> = Vec::new();
     for line in body.lines() {
         let (plain, spans) = highlight(line, t);
@@ -1245,8 +1254,12 @@ fn code_block(lang: &str, body: &str, t: Tokens, find: &mut Option<FindPaint>) -
     col()
         .key("code-block")
         .w_full()
-        // CODE.radius 12 (4dcaca7, was 10.4).
-        .radius(12.0)
+        // CODE.radius 12 (4dcaca7, was 10.4) on the
+        // unified shell: 1px borderLight rim over the
+        // codeSurface well, corners clipped.
+        .radius(crate::output_view::CARD_RADIUS)
+        .border(1.0, t.border_light())
+        .clip_rounded(crate::output_view::CARD_RADIUS)
         .fill(t.code_bg)
         .child(header)
         .child(el().h(1.0).w_full().fill(t.border_light()))
@@ -1357,10 +1370,14 @@ fn highlight(line: &str, t: Tokens) -> (String, Vec<Span>) {
 
 /// Unified diff rows: + green wash, - red wash, mono 12.5/19.
 fn diff_block(diff: &str, t: Tokens, find: &mut Option<FindPaint>) -> El {
+    // Unified shell (feac857): radius 12, 1px
+    // borderLight rim, codeSurface well (was r8, no rim).
     let mut block = col()
         .key("diff")
         .w_full()
-        .radius(8.0)
+        .radius(crate::output_view::CARD_RADIUS)
+        .border(1.0, t.border_light())
+        .clip_rounded(crate::output_view::CARD_RADIUS)
         .fill(t.code_bg)
         .py(6.0);
     for line in diff.lines() {
@@ -1391,7 +1408,12 @@ fn diff_block(diff: &str, t: Tokens, find: &mut Option<FindPaint>) -> El {
 }
 
 fn table(rows: &[Vec<String>], t: Tokens, find: &mut Option<FindPaint>) -> El {
-    let mut block = col().key("table").w_full().border(1.0, t.wash(0.10));
+    let mut block = col()
+        .key("table")
+        .w_full()
+        .radius(crate::output_view::CARD_RADIUS)
+        .border(1.0, t.border_light())
+        .clip_rounded(crate::output_view::CARD_RADIUS);
     for (ri, cells) in rows.iter().enumerate() {
         let mut row_el = row().h(37.0).items_center();
         if ri == 0 {
@@ -1414,13 +1436,13 @@ fn table(rows: &[Vec<String>], t: Tokens, find: &mut Option<FindPaint>) -> El {
                     .pl(12.0)
                     .border_sides(
                         [0.0, 0.0, 0.0, if ci == 0 { 0.0 } else { 1.0 }],
-                        t.wash(0.10),
+                        t.border_light(),
                     )
                     .child(cell_el),
             );
         }
         if ri > 0 {
-            row_el = row_el.border_sides([1.0, 0.0, 0.0, 0.0], t.wash(0.10));
+            row_el = row_el.border_sides([1.0, 0.0, 0.0, 0.0], t.border_light());
         }
         block = block.child(row_el);
     }
@@ -1496,7 +1518,7 @@ fn block_el(block: &Block, t: Tokens, find: &mut Option<FindPaint>) -> El {
             }
         }
         Block::Table(rows) => table(rows, t, find),
-        Block::Rule => el().h(1.0).w_full().fill(t.wash(0.10)),
+        Block::Rule => el().h(1.0).w_full().fill(t.border_light()),
     }
 }
 
@@ -1510,7 +1532,19 @@ enum FooterKind {
     Last,
 }
 
-fn footer(at: &str, t: Tokens, key: &str, kind: FooterKind) -> El {
+/// Footer copy action (v1 `CopyAction`): the glyph
+/// keeps its seeded 13px box; pressing copies the
+/// turn's words through the clipboard.
+fn copy_button(copy_text: &str, label: &str, t: Tokens) -> El {
+    let copy_text = copy_text.to_owned();
+    el().size(13.0, 13.0)
+        .role("button")
+        .label(label.to_owned())
+        .on_press(move |_: &mut State, tx: &mut rune::Tx| tx.copy(copy_text.clone()))
+        .child(icon(&COPY, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
+}
+
+fn footer(at: &str, t: Tokens, key: &str, kind: FooterKind, copy_text: &str) -> El {
     // 8e4c057 refs: footer glyphs are muted ink, 32px pitch.
     // v1 Turn.tsx 4dcaca7: marginTop 6 (was 2).
     let mut row = row()
@@ -1523,7 +1557,7 @@ fn footer(at: &str, t: Tokens, key: &str, kind: FooterKind) -> El {
     if kind == FooterKind::Last {
         row = row.child(icon(&REGEN, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })));
     }
-    row.child(icon(&COPY, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
+    row.child(copy_button(copy_text, "Copy message", t))
         .child(icon(&FORK, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
         .child(icon(&EDIT_SQ, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
         .child(icon(&PIN_DIAG, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
@@ -1549,7 +1583,7 @@ fn interaction_marker(mode: &str) -> Option<&'static str> {
 /// absolute overlay so it never shifts the turn pitch
 /// (v1 behaviour; v1's footer is in-flow at opacity 0
 /// until hover, same visibility).
-fn user_footer(at: &str, mode: &str, t: Tokens) -> El {
+fn user_footer(at: &str, mode: &str, t: Tokens, copy_text: &str) -> El {
     let mut footer = row().key("user-footer").h(20.0).items_center().gap(10.0);
     if let Some(marker) = interaction_marker(mode) {
         // v1: Label color t.link (= --color-text-accent),
@@ -1560,7 +1594,7 @@ fn user_footer(at: &str, mode: &str, t: Tokens) -> El {
         // v1 bubble.tsx 4dcaca7: clock reads
         // textSecondary, not muted at 0.45.
         .child(label(at, 12.5, 400.0, t.dim(0.58)))
-        .child(icon(&COPY, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
+        .child(copy_button(copy_text, "Copy your message", t))
         .child(icon(&FORK, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
 }
 
@@ -1577,9 +1611,9 @@ fn attachment_tile(t: Tokens) -> El {
     let mut tile = col()
         .key("attachment")
         .size(64.0, 64.0)
-        .radius(10.0)
-        .clip_rounded(10.0)
-        .border(1.0, t.wash(0.10));
+        .radius(crate::output_view::CARD_RADIUS)
+        .clip_rounded(crate::output_view::CARD_RADIUS)
+        .border(1.0, t.border_light());
     for (color, h) in bands {
         tile = tile.child(el().h(h).w_full().fill(hue(color)));
     }
@@ -2159,7 +2193,7 @@ fn work_fold(turn: &Turn, idx: usize, t: Tokens, find: &mut Option<FindPaint>) -
         members = members.child(member_rows(&turn.tools, t, find, Tense::Settled));
         fold = fold.child(members);
     }
-    fold.child(el().h(1.0).w_full().fill(t.wash(0.08)).mt(6.0))
+    fold.child(el().h(1.0).w_full().fill(t.border_light()).mt(6.0))
 }
 
 /// Edited-files card (v1 turn diff card): header + one row per
@@ -2388,10 +2422,12 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
                 .key("date-sep")
                 .h(28.0)
                 .items_center()
-                .gap(16.0)
-                .child(el().grow(1.0).h(1.0).fill(t.wash(0.08)))
+                // WavyLine (feac857): row gap 16 -> 12,
+                // rules borderLight.
+                .gap(12.0)
+                .child(el().grow(1.0).h(1.0).fill(t.border_light()))
                 .child(label(&turn.date, 12.5, 400.0, t.dim(0.45)))
-                .child(el().grow(1.0).h(1.0).fill(t.wash(0.08))),
+                .child(el().grow(1.0).h(1.0).fill(t.border_light())),
         );
     }
     if turn.attachment {
@@ -2449,8 +2485,10 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
         {
             // Overlay below-right of the bubble, over the next
             // turn's first line, like the rich-bottom ref.
-            bubble_row = bubble_row
-                .child(user_footer(&turn.user_at, &turn.interaction_mode, t).absolute(548.0, 42.0));
+            bubble_row = bubble_row.child(
+                user_footer(&turn.user_at, &turn.interaction_mode, t, &turn.user)
+                    .absolute(548.0, 42.0),
+            );
         }
         col_el = col_el.child(bubble_row);
     }
@@ -2576,10 +2614,13 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
             col()
                 .key(format!("turn-problem-{idx}"))
                 .gap(6.0)
-                .padding(14.0)
-                .radius(12.0)
-                .fill(t.settings_card)
-                .border(1.0, t.wash(if t.dark { 0.082 } else { 0.072 }))
+                // Unified shell (feac857): padding 12,
+                // codeSurface well, 1px borderLight rim
+                // (was padding 14, settings card, wash).
+                .padding(12.0)
+                .radius(crate::output_view::CARD_RADIUS)
+                .fill(t.code_bg)
+                .border(1.0, t.border_light())
                 .child(label(&title, 13.0, 600.0, t.text))
                 .child(label(&body, 13.0, 400.0, t.dim(0.75)).wrap()),
         );
@@ -2608,6 +2649,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
                 } else {
                     FooterKind::Earlier
                 },
+                &turn.assistant,
             ));
     }
     col_el
@@ -3026,6 +3068,9 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
                     t,
                     "footer-tail-prev",
                     FooterKind::Earlier,
+                    s.transcript
+                        .get(s.transcript.len().saturating_sub(2))
+                        .map_or("", |turn| turn.assistant.as_str()),
                 ))
                 .child(el().h(16.0));
             if let Some(turn) = s.transcript.last() {
@@ -3049,6 +3094,9 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
                     t,
                     "footer-dock-prev",
                     FooterKind::Earlier,
+                    s.transcript
+                        .get(s.transcript.len().saturating_sub(2))
+                        .map_or("", |turn| turn.assistant.as_str()),
                 ))
                 .child(el().h(14.0));
             if let Some(turn) = s.transcript.last() {
@@ -3068,6 +3116,9 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
                     t,
                     "footer-palette-prev",
                     FooterKind::Earlier,
+                    s.transcript
+                        .get(s.transcript.len().saturating_sub(2))
+                        .map_or("", |turn| turn.assistant.as_str()),
                 ))
                 .child(el().h(16.0));
             if let Some(turn) = s.transcript.last() {
