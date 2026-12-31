@@ -84,17 +84,21 @@
 //! paints v1's own fallback, the hue initial disc
 //! (`oklch(0.62 0.12 hue)`).
 
-use rune::{Color, El, Icon, Key, ScrollSpec, TextEdit, auto_grow, col, el, icon, row, text_input};
+use rune::{
+    Color, El, Icon, Key, ScrollSpec, Shape, TextEdit, auto_grow, canvas_with, col, el, icon, row,
+    text_input,
+};
 use serde_json::Value;
 
 use crate::dock::Link;
 use crate::pals_create::CreateForm;
 use crate::pals_rpc::{
-    CreateGroup, PAL_GROUP_KEEP_TALKING_MAX_ROUNDS, PAL_GROUP_MAX_MEMBERS, PAL_GROUP_MIN_MEMBERS,
-    PAL_GROUP_NAME_MAX_CHARS, PAL_GROUP_PROMPT_MAX_CHARS, PalAction, PalAttentionReason, PalAvatar,
-    PalGroup, PalGroupAttachment, PalGroupAuthor, PalGroupMember, PalGroupMemberStatus,
-    PalGroupMessage, PalGroupMessageKind, PalGroupPlan, PalGroupReplyMode, PalGroupSpeakingMode,
-    PalGroupsChanged, PalLifecycleAction, PalModel, PalOutcome, PalPreset, PalStatus, UpdateGroup,
+    CreateGroup, HeartbeatAction, HeartbeatMessage, PAL_GROUP_KEEP_TALKING_MAX_ROUNDS,
+    PAL_GROUP_MAX_MEMBERS, PAL_GROUP_MIN_MEMBERS, PAL_GROUP_NAME_MAX_CHARS,
+    PAL_GROUP_PROMPT_MAX_CHARS, PalAction, PalAttentionReason, PalAvatar, PalGroup,
+    PalGroupAttachment, PalGroupAuthor, PalGroupMember, PalGroupMemberStatus, PalGroupMessage,
+    PalGroupMessageKind, PalGroupPlan, PalGroupReplyMode, PalGroupSpeakingMode, PalGroupsChanged,
+    PalHeartbeat, PalLifecycleAction, PalModel, PalOutcome, PalPreset, PalStatus, UpdateGroup,
 };
 use crate::pals_transfer::{
     ComputerChoice, ComputerPals, Dialog as TransferDialog, InspectBusy, MachineFacts, PendingSave,
@@ -176,6 +180,18 @@ static EXPORT: Icon = glyph(
 static TRASH: Icon = glyph(
     "pals-trash",
     r#"<path d="M4 7h16M9.5 7V4.8A.8.8 0 0 1 10.3 4h3.4a.8.8 0 0 1 .8.8V7m3 0-.8 12.2a1.8 1.8 0 0 1-1.8 1.8H9.1a1.8 1.8 0 0 1-1.8-1.8L6.5 7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+
+/// v1 `palHeartbeatMark` (icons/meanings.ts): open
+/// heart outline around a pulse, stroke 1.9.
+static HEARTBEAT_MARK: Icon = glyph(
+    "pals-heartbeat-mark",
+    r#"<path d="M2.5 9C2 3.3 8 1 12 5.9C16 1 22 3.3 21.5 9M5 15.5L10.6 20.5Q12 21.7 13.4 20.5L19 15.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M1.5 12.3H8L10.4 8.7L13 15.7L15.3 12.3H22.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+/// v1 menu `N.clock` (clock-01).
+static CLOCK: Icon = glyph(
+    "pals-clock",
+    r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.75"/><path d="M12 7v5l3.5 2" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 
 const COLS: usize = 4;
@@ -274,6 +290,9 @@ pub struct Pal {
     /// Unsent composer draft for its canonical thread
     /// (v1 per-thread composer drafts).
     pub draft: String,
+    /// Heartbeat state as last read (v1 `pal.heartbeat`);
+    /// the in-flow check-in card reads its message.
+    pub heartbeat: Option<PalHeartbeat>,
 }
 
 /// Live thread state feeding `palMark` (v1
@@ -303,6 +322,20 @@ impl Pal {
         !thread_id.is_empty()
             && (self.canonical_thread_id.as_deref() == Some(thread_id)
                 || self.thread_ids.iter().any(|id| id == thread_id))
+    }
+
+    /// v1 `heartbeatCard` on the folded card: the
+    /// waiting suggestion, only for an active Pal in
+    /// its canonical chat with heartbeat on and the
+    /// message left in that chat.
+    pub fn heartbeat_message(&self, thread_id: &str) -> Option<&HeartbeatMessage> {
+        let heartbeat = self.heartbeat.as_ref()?;
+        let message = heartbeat.message.as_ref()?;
+        (self.status == PalStatus::Active
+            && self.canonical_thread_id.as_deref() == Some(thread_id)
+            && heartbeat.enabled
+            && message.thread_id == thread_id)
+            .then_some(message)
     }
 
     /// v1 `palMark` precedence from live thread state.
@@ -676,6 +709,10 @@ pub enum Intent {
     OpenPal(String),
     /// Card menu Settings: open the settings drawer.
     OpenSettings(String),
+    /// Heartbeat More menu: settings drawer on its
+    /// Heartbeat page (v1 `openPalSettings(id,
+    /// 'heartbeat')`, 44e1640 #2447).
+    OpenHeartbeatSettings(String),
     NewPal,
     SetUpPals,
     ImportPal,
@@ -838,6 +875,16 @@ pub enum DragEnd {
     Cancel,
 }
 
+/// Which Heartbeat card action is in flight (v1
+/// `busy: 'explore' | 'later' | 'dismiss' | 'less'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeartbeatBusy {
+    Explore,
+    Later,
+    Dismiss,
+    Less,
+}
+
 #[derive(Debug, Default)]
 pub struct PalsUi {
     /// `None` until the daemon answers; only `Some(true)`
@@ -975,6 +1022,27 @@ pub struct PalsUi {
     /// Starter prompt pressed on the empty hero; the
     /// owner sends it into the canonical thread.
     pub starter: Option<String>,
+    /// Heartbeat card action in flight (v1 card
+    /// `busy` state, 44e1640 #2447): one shared guard
+    /// across Reply/Explore/Later/More/Dismiss.
+    pub heartbeat_busy: Option<HeartbeatBusy>,
+    /// Heartbeat More menu open (v1 `Menu`).
+    pub heartbeat_more_open: bool,
+    /// Reply pressed: (message id, text, thread id)
+    /// for the owner to stage as a quote chip (v1
+    /// `insertQuoteIntoComposer`).
+    pub heartbeat_reply: Option<(String, String, String)>,
+    /// Explore pressed: (pal id, revision, message
+    /// id, text, thread id) for the owner to send
+    /// through the normal chat, then dismiss (v1
+    /// `sendToThread` + `changeHeartbeat` dismiss).
+    pub heartbeat_explore: Option<(String, u64, String, String, String)>,
+    /// Explore sent, its dismiss still owed once the
+    /// send settles: (pal id, revision, message id).
+    pub heartbeat_explore_dismiss: Option<(String, u64, String)>,
+    /// Send settles ahead of the explore send in
+    /// submission order, to skip before dismissing.
+    pub heartbeat_explore_wait: usize,
     /// Desk children from `threads.list
     /// {parent_thread_id}` (v1 `useChildThreads` cache).
     pub desk_fetched: Vec<DeskTask>,
@@ -1062,6 +1130,8 @@ pub enum Effect {
     },
     /// Open the Pal settings drawer for this Pal.
     OpenSettings(String),
+    /// Open the Pal settings drawer on Heartbeat.
+    OpenHeartbeatSettings(String),
     /// Onboarding chat-apps finish: the Pal opened,
     /// its settings drawer opens on Chat apps (v1
     /// `openPal` then `openPalSettings(id,
@@ -2571,6 +2641,13 @@ impl PalsUi {
                     refusal("That Pal isn't loaded yet — its settings were not opened.")
                 }
             }
+            Intent::OpenHeartbeatSettings(pal_id) => {
+                if self.details.iter().any(|pal| pal.id == pal_id) {
+                    Some(Effect::OpenHeartbeatSettings(pal_id))
+                } else {
+                    refusal("That Pal isn't loaded yet — its settings were not opened.")
+                }
+            }
             Intent::SetUpPals => {
                 if live == Link::Offline {
                     return refusal("Not connected to kokod \u{2014} Pals were not set up.");
@@ -3583,6 +3660,42 @@ impl PalsUi {
                 }
                 Some(Effect::Notice(reason))
             }
+            (PalAction::Heartbeat { pal_id, action, .. }, result) => {
+                // Card actions settle here (the drawer
+                // settles its own page writes and the
+                // shell suppresses this effect then):
+                // busy clears either way (v1 `finally`),
+                // "Check less often" toasts the new
+                // interval on success only, a refusal
+                // names itself (v1 `toastProblem`
+                // "update heartbeat").
+                let was_less = self.heartbeat_busy == Some(HeartbeatBusy::Less);
+                self.heartbeat_busy = None;
+                self.heartbeat_more_open = false;
+                match result {
+                    Ok(_) => {
+                        if was_less
+                            && let HeartbeatAction::Configure {
+                                interval_minutes, ..
+                            } = action
+                        {
+                            let name = self.pals.iter().find(|pal| &pal.id == pal_id).map_or_else(
+                                || "Your Pal".to_owned(),
+                                |pal| pal.display_name().to_owned(),
+                            );
+                            Some(Effect::Notice(format!(
+                                "{name} will check every {}",
+                                crate::pals_rpc::format_heartbeat_interval(*interval_minutes)
+                            )))
+                        } else {
+                            None
+                        }
+                    }
+                    Err(reason) => Some(Effect::Notice(format!(
+                        "Couldn't update heartbeat. {reason}"
+                    ))),
+                }
+            }
             (other, Err(reason)) if other.is_mutation() => Some(Effect::Notice(reason)),
             _ => None,
         }
@@ -3700,6 +3813,7 @@ impl PalsUi {
             model_ready: true,
             model_label: String::new(),
             draft: String::new(),
+            heartbeat: None,
         };
         let preset = |id: &str| Avatar::Preset(id.to_owned());
         Self {
@@ -4448,6 +4562,7 @@ fn fold_pal(pal: &crate::pals_rpc::Pal) -> Pal {
         model_ready,
         model_label,
         draft: String::new(),
+        heartbeat: pal.heartbeat.clone(),
     };
     folded.mark = folded.effective_mark(LiveState::default());
     folded
@@ -4701,6 +4816,7 @@ pub(crate) fn avatar_for(
         model_ready: true,
         model_label: String::new(),
         draft: String::new(),
+        heartbeat: None,
     };
     avatar(&pal, size, ring, t)
 }
@@ -7611,11 +7727,525 @@ pub fn floating_header(pal: &Pal, mark: Mark, status: Option<String>, t: Tokens)
         )
 }
 
+/// One side of v1 `WavyLine` (transcript/WavyLine.tsx):
+/// height 8, half-wavelength 10, amplitude 1.75,
+/// stroke 1.5, brand accent at the event alpha. Each
+/// side starts its wave at the label, so the halves
+/// mirror however wide the column is. Painted as a
+/// sampled quadratic (v1's `q`/`t` path) on a canvas
+/// sized by layout; the fresh-arrival draw-out and
+/// the label hover `Tip` have no Rune substrate yet,
+/// so the hover words ride the row's label.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaveSide {
+    Left,
+    Right,
+}
+
+fn wavy_line(key: &str, side: WaveSide, t: Tokens) -> El {
+    let color = t.brand_accent(if t.dark { 0.36 } else { 0.45 });
+    canvas_with(move |size, _scale| {
+        let width = size[0].max(0.0);
+        let mut points: Vec<[f32; 2]> = Vec::new();
+        let mut x = 0.0;
+        loop {
+            // Distance from the label edge: the wave
+            // starts there on both sides (mirrored).
+            let d = if side == WaveSide::Left { width - x } else { x };
+            let segment = (d / 10.0).floor();
+            let u = (d - segment * 10.0) / 10.0;
+            // Quadratic peak: control 3.5 out, curve
+            // reaches 7u(1-u), max 1.75 at u = 0.5.
+            let lift = 7.0 * u * (1.0 - u);
+            let y = if segment.rem_euclid(2.0) == 0.0 {
+                4.0 - lift
+            } else {
+                4.0 + lift
+            };
+            points.push([x, y]);
+            if x >= width {
+                break;
+            }
+            x = (x + 2.0).min(width);
+        }
+        Shape::new().stroke(points, 1.5, color)
+    })
+    .key(key.to_owned())
+    .h(8.0)
+    .min_w(24.0)
+    .grow(1.0)
+}
+
+/// Kit `Button` size sm (24 high, padX 8, radius 8,
+/// 12/16 label) in its primary/secondary/ghost
+/// variants (kit/controls.ts Direction C tokens).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeartbeatButton {
+    Primary,
+    Secondary,
+    Ghost,
+}
+
+/// One action's press state under the busy guard:
+/// ready, the busy action itself (spinner), or
+/// disabled while another action runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeartbeatButtonState {
+    Ready,
+    Busy,
+    Disabled,
+}
+
+fn heartbeat_button(
+    key: &str,
+    text: &str,
+    variant: HeartbeatButton,
+    state: HeartbeatButtonState,
+    t: Tokens,
+    act: impl Fn(&mut State) + 'static,
+) -> El {
+    let busy = state == HeartbeatButtonState::Busy;
+    let disabled = state != HeartbeatButtonState::Ready;
+    let (fill, hover, ink, weight) = if disabled && !busy {
+        (
+            if variant == HeartbeatButton::Ghost {
+                Color::TRANSPARENT
+            } else {
+                t.wash(0.035)
+            },
+            Color::TRANSPARENT,
+            t.dim(0.45),
+            if variant == HeartbeatButton::Primary {
+                600.0
+            } else {
+                500.0
+            },
+        )
+    } else {
+        match variant {
+            HeartbeatButton::Primary => (
+                t.accent().alpha(if t.dark { 0.16 } else { 0.11 }),
+                t.accent().alpha(if t.dark { 0.21 } else { 0.16 }),
+                t.accent_fg(),
+                600.0,
+            ),
+            HeartbeatButton::Secondary => (
+                t.wash(if t.dark { 0.075 } else { 0.05 }),
+                t.wash(if t.dark { 0.105 } else { 0.08 }),
+                t.text,
+                500.0,
+            ),
+            HeartbeatButton::Ghost => (
+                Color::TRANSPARENT,
+                t.wash(0.06),
+                t.dim(if t.dark { 0.70 } else { 0.68 }),
+                500.0,
+            ),
+        }
+    };
+    let act = std::rc::Rc::new(act);
+    let key_act = act.clone();
+    let mut button = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .focusable(!disabled)
+        .h(24.0)
+        .items_center()
+        .gap(4.0)
+        .px(8.0)
+        .radius(8.0)
+        .fill(fill)
+        .hover(hover)
+        .child(label(text, 12.0, weight, ink));
+    if busy {
+        // v1 busy: label kept, led by a 12px spinner.
+        button = row()
+            .key(key.to_owned())
+            .role("button")
+            .label(text.to_owned())
+            .h(24.0)
+            .items_center()
+            .gap(4.0)
+            .px(8.0)
+            .radius(8.0)
+            .fill(fill)
+            .child(icon(&WORKING, 12.0).color(ink))
+            .child(label(text, 12.0, weight, ink));
+    }
+    if disabled {
+        button
+    } else {
+        button.on_press(move |s: &mut State| act(s)).on_key(
+            move |s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| {
+                if ev.key == Key::Enter || ev.key == Key::Text(" ".into()) {
+                    key_act(s);
+                    return true;
+                }
+                false
+            },
+        )
+    }
+}
+
+/// Kit `IconButton` size sm: 24 square, radius 8,
+/// glyph 14, ghost until hover.
+fn heartbeat_icon_button(
+    key: &str,
+    glyph_icon: &'static Icon,
+    name: &str,
+    state: HeartbeatButtonState,
+    t: Tokens,
+    act: impl Fn(&mut State) + 'static,
+) -> El {
+    let disabled = state != HeartbeatButtonState::Ready;
+    let act = std::rc::Rc::new(act);
+    let key_act = act.clone();
+    let button = el()
+        .key(key.to_owned())
+        .role("button")
+        .label(name.to_owned())
+        .focusable(!disabled)
+        .size(24.0, 24.0)
+        .radius(8.0)
+        .center()
+        .hover(if disabled {
+            Color::TRANSPARENT
+        } else {
+            t.wash(0.06)
+        })
+        .child(icon(glyph_icon, 14.0).color(if disabled { t.dim(0.45) } else { t.muted(1.0) }));
+    if disabled {
+        button
+    } else {
+        button.on_press(move |s: &mut State| act(s)).on_key(
+            move |s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| {
+                if ev.key == Key::Enter || ev.key == Key::Text(" ".into()) {
+                    key_act(s);
+                    return true;
+                }
+                false
+            },
+        )
+    }
+}
+
+/// Pal Heartbeat check-in, in-flow (44e1640 #2447,
+/// v1 `pals/Heartbeat.tsx` `HeartbeatCard`): boxless
+/// full-width transcript prose introduced by the
+/// mirrored wavy divider, inline trigger reason,
+/// grouped actions (Reply, Explore this, Later, a
+/// More menu, Dismiss) under one busy guard. The
+/// caller gates it (Pal chat, composer present,
+/// thread idle, explicit model — v1 Transcript);
+/// this paints nothing without a matching message.
+/// No floating overlay: it sits at the transcript
+/// tail (or in the empty hero), never over messages.
+pub fn heartbeat_card(ui: &PalsUi, pal: &Pal, thread_id: &str, t: Tokens) -> Option<El> {
+    let message = pal.heartbeat_message(thread_id)?;
+    let heartbeat = pal.heartbeat.as_ref()?;
+    let busy = ui.heartbeat_busy;
+    let name = pal.display_name().to_owned();
+    let reason = message.reason.trim().to_owned();
+    let config_interval = heartbeat.interval_minutes;
+    let can_less_often = config_interval < 1440;
+    let next_action = HeartbeatAction::less_often(Some(heartbeat));
+    let next_interval = match &next_action {
+        HeartbeatAction::Configure {
+            interval_minutes, ..
+        } => *interval_minutes,
+        _ => config_interval,
+    };
+    // Hover words (v1 `eventHint(at, name)`): who,
+    // then when. Rune has no tooltip substrate, so
+    // they ride the divider row's label.
+    let when = crate::pals_detail::when_label(&message.at, crate::daemon::now_unix());
+    let hint = if when.is_empty() {
+        name.clone()
+    } else {
+        format!("{name} \u{b7} {when}")
+    };
+
+    let heading = if reason.is_empty() {
+        format!("{name} \u{b7} Heartbeat")
+    } else {
+        "Heartbeat".to_owned()
+    };
+    let mut label_slot = row()
+        .key("pal-heartbeat-label")
+        .label(hint)
+        .h(22.0)
+        .items_center()
+        .gap(6.0)
+        .px(8.0)
+        .shrink()
+        .min_w(0.0)
+        .child(icon(&HEARTBEAT_MARK, 12.0).color(t.brand_accent(if t.dark { 0.8 } else { 0.7 })))
+        .child(label(&heading, 12.0, 500.0, t.muted(1.0)));
+    if !reason.is_empty() {
+        label_slot = label_slot
+            .child(label("\u{b7}", 12.0, 400.0, t.muted(0.45)))
+            .child(
+                label(&reason, 12.0, 400.0, t.muted(0.65))
+                    .key("pal-heartbeat-reason")
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            );
+    }
+
+    let pal_id = pal.id.clone();
+    let revision = heartbeat.revision;
+    let message_id = message.id.clone();
+    let message_text = message.text.clone();
+    let thread = thread_id.to_owned();
+    let button_state = |own: Option<HeartbeatBusy>| match busy {
+        None => HeartbeatButtonState::Ready,
+        Some(running) if Some(running) == own => HeartbeatButtonState::Busy,
+        Some(_) => HeartbeatButtonState::Disabled,
+    };
+    let reply = {
+        let (id, text, thread) = (message_id.clone(), message_text.clone(), thread.clone());
+        heartbeat_button(
+            "pal-heartbeat-reply",
+            "Reply",
+            HeartbeatButton::Primary,
+            button_state(None),
+            t,
+            move |s: &mut State| {
+                if s.pals_ui.heartbeat_busy.is_none() {
+                    s.pals_ui.heartbeat_reply = Some((id.clone(), text.clone(), thread.clone()));
+                }
+            },
+        )
+    };
+    let explore = {
+        let (pal_id, id, text, thread) = (
+            pal_id.clone(),
+            message_id.clone(),
+            message_text.clone(),
+            thread,
+        );
+        heartbeat_button(
+            "pal-heartbeat-explore",
+            "Explore this",
+            HeartbeatButton::Secondary,
+            button_state(Some(HeartbeatBusy::Explore)),
+            t,
+            move |s: &mut State| {
+                if s.pals_ui.heartbeat_busy.is_none() {
+                    s.pals_ui.heartbeat_busy = Some(HeartbeatBusy::Explore);
+                    s.pals_ui.heartbeat_more_open = false;
+                    s.pals_ui.heartbeat_explore = Some((
+                        pal_id.clone(),
+                        revision,
+                        id.clone(),
+                        text.clone(),
+                        thread.clone(),
+                    ));
+                }
+            },
+        )
+    };
+    let later = {
+        let (pal_id, id) = (pal_id.clone(), message_id.clone());
+        heartbeat_button(
+            "pal-heartbeat-later",
+            "Later",
+            HeartbeatButton::Ghost,
+            button_state(Some(HeartbeatBusy::Later)),
+            t,
+            move |s: &mut State| {
+                if s.pals_ui.heartbeat_busy.is_none() {
+                    s.pals_ui.heartbeat_busy = Some(HeartbeatBusy::Later);
+                    s.pals_ui.heartbeat_more_open = false;
+                    s.pals_ui.queue(PalAction::Heartbeat {
+                        pal_id: pal_id.clone(),
+                        revision,
+                        action: HeartbeatAction::Later { id: id.clone() },
+                    });
+                }
+            },
+        )
+        .label("Remind me later")
+    };
+    let more = heartbeat_icon_button(
+        "pal-heartbeat-more",
+        &DOTS,
+        "More heartbeat options",
+        button_state(None),
+        t,
+        |s: &mut State| {
+            if s.pals_ui.heartbeat_busy.is_none() {
+                s.pals_ui.heartbeat_more_open = !s.pals_ui.heartbeat_more_open;
+            }
+        },
+    );
+    let dismiss = {
+        let (pal_id, id) = (pal_id.clone(), message_id);
+        heartbeat_icon_button(
+            "pal-heartbeat-dismiss",
+            &CLOSE,
+            "Dismiss",
+            button_state(None),
+            t,
+            move |s: &mut State| {
+                if s.pals_ui.heartbeat_busy.is_none() {
+                    s.pals_ui.heartbeat_busy = Some(HeartbeatBusy::Dismiss);
+                    s.pals_ui.heartbeat_more_open = false;
+                    s.pals_ui.queue(PalAction::Heartbeat {
+                        pal_id: pal_id.clone(),
+                        revision,
+                        action: HeartbeatAction::Dismiss { id: id.clone() },
+                    });
+                }
+            },
+        )
+    };
+
+    let mut card = col()
+        .key("pal-heartbeat-message")
+        .role("region")
+        .label(format!("{name} heartbeat suggestion"))
+        .w_full()
+        .min_w(0.0)
+        .pt(20.0)
+        .pb(8.0)
+        .child(
+            row()
+                .key("pal-heartbeat-divider")
+                .items_center()
+                .gap(12.0)
+                .pb(12.0)
+                .min_w(0.0)
+                .child(wavy_line("pal-heartbeat-wave-left", WaveSide::Left, t))
+                .child(label_slot)
+                .child(wavy_line("pal-heartbeat-wave-right", WaveSide::Right, t)),
+        )
+        .child(
+            label(&message_text, 14.0, 400.0, t.text)
+                .key("pal-heartbeat-text")
+                .font(font(14.0, 400.0).lh(22.75))
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            row()
+                .key("pal-heartbeat-actions")
+                .items_center()
+                .gap(6.0)
+                .mt(10.0)
+                .min_w(0.0)
+                .child(reply)
+                .child(explore)
+                .child(el().grow(1.0))
+                .child(later)
+                .child(more)
+                .child(dismiss),
+        );
+
+    if ui.heartbeat_more_open && busy.is_none() {
+        // v1 `Menu` side top, align end, sideOffset
+        // 6, minWidth 210: panel above the More
+        // trigger, right edges aligned. Rune menus
+        // paint absolute in the card; an outside
+        // press does not dismiss (the trigger
+        // toggles, a pick closes).
+        let item = |key: &str,
+                    text: &str,
+                    detail: Option<String>,
+                    glyph_icon: &'static Icon,
+                    act: Box<dyn Fn(&mut State)>| {
+            let mut row_el = row()
+                .key(key.to_owned())
+                .role("menuitem")
+                .label(text.to_owned())
+                .min_h(26.0)
+                .items_center()
+                .gap(8.0)
+                .px(8.0)
+                .py(1.0)
+                .radius(8.0)
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| act(s))
+                .child(icon(glyph_icon, 16.0).color(t.dim(0.8)))
+                .child(label(text, 13.5, 400.0, t.text).grow(1.0).truncate());
+            if let Some(detail) = detail {
+                row_el = row_el.child(label(&detail, 12.0, 400.0, t.muted(1.0)));
+            }
+            row_el
+        };
+        let mut menu = col()
+            .key("pal-heartbeat-more-menu")
+            .role("menu")
+            .label("More heartbeat options")
+            .w(210.0)
+            .padding(4.0)
+            .radius(10.0)
+            .fill(t.popover)
+            .border(1.0, t.wash(0.08))
+            .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+        if can_less_often {
+            let pal_id = pal_id.clone();
+            menu = menu.child(item(
+                "pal-heartbeat-less-often",
+                "Check less often",
+                Some(format!(
+                    "Every {}",
+                    crate::pals_rpc::format_heartbeat_interval(next_interval)
+                )),
+                &CLOCK,
+                Box::new(move |s: &mut State| {
+                    if s.pals_ui.heartbeat_busy.is_none() {
+                        s.pals_ui.heartbeat_busy = Some(HeartbeatBusy::Less);
+                        s.pals_ui.heartbeat_more_open = false;
+                        s.pals_ui.queue(PalAction::Heartbeat {
+                            pal_id: pal_id.clone(),
+                            revision,
+                            action: next_action.clone(),
+                        });
+                    }
+                }),
+            ));
+        }
+        let settings_id = pal_id;
+        menu = menu.child(item(
+            "pal-heartbeat-settings",
+            "Heartbeat settings\u{2026}",
+            None,
+            &GEAR,
+            Box::new(move |s: &mut State| {
+                s.pals_ui.heartbeat_more_open = false;
+                s.pals_ui.intent = Some(Intent::OpenHeartbeatSettings(settings_id.clone()));
+            }),
+        ));
+        // Above the actions row (24 + card pb 8 +
+        // offset 6), right edge at the More
+        // trigger's (Dismiss 24 + gap 6 in from the
+        // card edge). Item rows are 28 with the
+        // panel's 4 padding each way.
+        let items = if can_less_often { 2.0 } else { 1.0 };
+        let menu_h = items * 28.0 + 8.0;
+        card = card.child(menu.absolute_frac(1.0, 1.0).ml(-240.0).mt(-(38.0 + menu_h)));
+    }
+    Some(card)
+}
+
 /// Empty Pal chat hero (v1 `PalEmptyHero`): 76 avatar,
 /// name, intro, welcome + starters right after a model
 /// is picked. No model guide: a no-model Pal runs on
 /// the computer default and the composer stays open.
-pub fn empty_hero(ui: &PalsUi, pal: &Pal, mark: Mark, status: Option<String>, t: Tokens) -> El {
+/// A waiting Heartbeat check-in replaces the starter
+/// prompts (44e1640 #2447: in-flow, max 560 wide);
+/// the caller gates it like the transcript tail.
+pub fn empty_hero(
+    ui: &PalsUi,
+    pal: &Pal,
+    mark: Mark,
+    status: Option<String>,
+    heartbeat: Option<El>,
+    t: Tokens,
+) -> El {
     let name = pal.display_name().to_owned();
     let intro = pal.description.trim().to_owned();
     let welcome = ui
@@ -7723,8 +8353,13 @@ pub fn empty_hero(ui: &PalsUi, pal: &Pal, mark: Mark, status: Option<String>, t:
                         .border(1.0, t.wash(0.08))
                         .child(label(&pal.welcome_copy(&model_label), 13.5, 400.0, t.text).wrap()),
                 )
-                .child(starters),
+                .child(match heartbeat {
+                    Some(card) => col().w_full().max_w(560.0).child(card),
+                    None => starters,
+                }),
         );
+    } else if let Some(card) = heartbeat {
+        hero = hero.child(col().w_full().max_w(560.0).child(card));
     }
     hero
 }
@@ -9947,5 +10582,59 @@ mod tests {
         assert_eq!(save.file_name, "Scout.kokopal");
         assert_eq!(save.pal_name, "Scout");
         assert_eq!(save.gap_line.as_deref(), Some("Left out deploy. Missing."));
+    }
+
+    #[test]
+    fn heartbeat_card_gate_and_less_often_toast() {
+        // v1 Heartbeat.test (44e1640 #2447): nothing
+        // without a matching message; the card gate is
+        // active + canonical + enabled + same thread.
+        let mut ui = PalsUi::seeded();
+        let pal = &mut ui.pals[0];
+        pal.canonical_thread_id = Some("thread-riri".into());
+        pal.heartbeat = Some(PalHeartbeat {
+            revision: 1,
+            enabled: true,
+            interval_minutes: 60,
+            message: Some(HeartbeatMessage {
+                id: "hb-1".into(),
+                thread_id: "thread-riri".into(),
+                at: "2026-12-26T08:00:00Z".into(),
+                text: "Pick one task.".into(),
+                reason: "A saved idea was due".into(),
+            }),
+            ..PalHeartbeat::default()
+        });
+        assert_eq!(
+            ui.pals[0]
+                .heartbeat_message("thread-riri")
+                .map(|m| m.id.as_str()),
+            Some("hb-1")
+        );
+        assert!(ui.pals[0].heartbeat_message("other").is_none());
+        // Check less often settles with the interval
+        // toast and clears the shared busy guard.
+        ui.heartbeat_busy = Some(HeartbeatBusy::Less);
+        let action = PalAction::Heartbeat {
+            pal_id: ui.pals[0].id.clone(),
+            revision: 1,
+            action: HeartbeatAction::less_often(ui.pals[0].heartbeat.as_ref()),
+        };
+        let effect = ui.apply(&action, Ok(serde_json::json!({})));
+        assert_eq!(ui.heartbeat_busy, None);
+        assert_eq!(
+            effect,
+            Some(Effect::Notice("Riri will check every 2h".to_owned()))
+        );
+        // A refusal names itself and clears busy.
+        ui.heartbeat_busy = Some(HeartbeatBusy::Dismiss);
+        let effect = ui.apply(&action, Err("moved".into()));
+        assert_eq!(ui.heartbeat_busy, None);
+        assert_eq!(
+            effect,
+            Some(Effect::Notice(
+                "Couldn't update heartbeat. moved".to_owned()
+            ))
+        );
     }
 }

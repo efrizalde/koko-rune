@@ -2660,6 +2660,16 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
             }
         }
     }
+    // Heartbeat check-in in-flow at the tail (44e1640
+    // #2447): last row of the scroll column, before
+    // the bottom space — never floating over messages
+    // or stacked on the composer. Live only; seeded
+    // slices keep their framed parity geometry.
+    if s.slice == Slice::Live
+        && let Some(card) = crate::heartbeat_card_el(s, t)
+    {
+        column = column.child(card);
+    }
     column = column.child(el().h(24.0));
     // items_start: without it the row stretches the column
     // to the viewport height (cross-axis stretch), Rune

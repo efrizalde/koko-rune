@@ -333,6 +333,18 @@ impl Tokens {
         self.accent_fg_c
     }
 
+    /// v1 `brandAccent(t, a)` (transcript kit): the
+    /// brand olive/lime on the default Koko theme,
+    /// the theme's own accent ink otherwise. The
+    /// wavy event rule + heartbeat mark paint this.
+    pub(crate) fn brand_accent(self, a: f32) -> Color {
+        if self.syntax.is_none() {
+            hue(if self.dark { 0x00D8_F795 } else { 0x0052_6D28 }).alpha(a)
+        } else {
+            self.accent_fg_c.alpha(a)
+        }
+    }
+
     /// Glyph ink on a solid accent fill: white on light
     /// blue, dark on solid lime (#1583).
     pub(crate) fn on_accent(self) -> Color {
@@ -2708,6 +2720,24 @@ pub(crate) fn pal_desk(s: &State, t: Tokens) -> Option<El> {
     pals_ui::desk_strip(&s.pals_ui, pal, t)
 }
 
+/// Heartbeat check-in card for the open Pal chat
+/// (44e1640 #2447): in-flow at the transcript tail
+/// or in the empty hero, never a floating overlay.
+/// Gate is v1 Transcript's: Pal chat, composer
+/// present (both surfaces paint one), thread idle
+/// (`composer_running` is Rune's Pal-thread proxy
+/// for v1 `thread.status === 'idle'`), explicit
+/// Pal model; the card itself checks the waiting
+/// message matches this canonical chat.
+pub(crate) fn heartbeat_card_el(s: &State, t: Tokens) -> Option<El> {
+    let pal = current_pal(s)?;
+    let thread_id = current_thread_id(s);
+    if thread_id.is_empty() || !pal.model_ready || composer_running(s) {
+        return None;
+    }
+    pals_ui::heartbeat_card(&s.pals_ui, pal, &thread_id, t)
+}
+
 /// Live mark for the open Pal: list-feed running/
 /// waiting plus this transcript's streaming turn and
 /// pending requests (v1 `usePalMark`).
@@ -3599,6 +3629,13 @@ fn pals_effect(s: &mut State, effect: pals_ui::Effect, tx: Option<&mut Tx>) {
                 for call in s.settings.memory.open_pal(&pal_id) {
                     s.settings.queue_call(settings::Call::Memory(call));
                 }
+            }
+        }
+        pals_ui::Effect::OpenHeartbeatSettings(pal_id) => {
+            // v1 `openPalSettings(pal.id, 'heartbeat')`.
+            pals_effect(s, pals_ui::Effect::OpenSettings(pal_id), None);
+            if let Some(drawer) = &mut s.pals_settings {
+                drawer.page = pals_settings::Page::Heartbeat;
             }
         }
         pals_ui::Effect::OpenDeskThread { thread_id } => {
@@ -6218,6 +6255,7 @@ impl State {
                 // clears a later plain send's state
                 // or yanks the open thread.
                 let delivery = self.send_order.pop_front();
+                let send_ok = result.is_ok();
                 if delivery == Some(daemon::Delivery::Queue) {
                     let pending = self.queued_pending.pop_front();
                     if let Some(pending) = &pending {
@@ -6306,6 +6344,28 @@ impl State {
                         }
                         Err(reason) => {
                             self.send_error = Some(format!("Send failed: {reason}"));
+                        }
+                    }
+                }
+                // Heartbeat Explore (44e1640 #2447):
+                // dismiss only after its send lands
+                // (v1 await send, then dismiss); a
+                // failed send keeps the check-in and
+                // clears busy, the send error stands.
+                if self.pals_ui.heartbeat_explore_dismiss.is_some() {
+                    if self.pals_ui.heartbeat_explore_wait > 0 {
+                        self.pals_ui.heartbeat_explore_wait -= 1;
+                    } else if let Some((pal_id, revision, message_id)) =
+                        self.pals_ui.heartbeat_explore_dismiss.take()
+                    {
+                        if send_ok {
+                            self.pals_ui.queue(pals_rpc::PalAction::Heartbeat {
+                                pal_id,
+                                revision,
+                                action: pals_rpc::HeartbeatAction::Dismiss { id: message_id },
+                            });
+                        } else {
+                            self.pals_ui.heartbeat_busy = None;
                         }
                     }
                 }
@@ -13744,6 +13804,7 @@ fn content(s: &State, t: Tokens) -> El {
                     pal,
                     pal_mark_live(s, pal),
                     pal_smart_status(s, pal),
+                    heartbeat_card_el(s, t),
                     t,
                 ))
                 .child(settings::requests_view(s, t, 736.0))
@@ -13857,6 +13918,7 @@ fn content(s: &State, t: Tokens) -> El {
                 pal,
                 pal_mark_live(s, pal),
                 pal_smart_status(s, pal),
+                heartbeat_card_el(s, t),
                 t,
             ))
             .child(settings::requests_view(s, t, 736.0));
@@ -21990,6 +22052,73 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.pals_ui.welcome = None;
         s.draft = TextEdit::new(&prompt);
         send(s);
+        changed = true;
+    }
+    // Heartbeat Reply (44e1640 #2447): stage the
+    // check-in as an assistant quote chip in this
+    // thread's composer (v1 `makeQuote` +
+    // `insertQuoteIntoComposer`); re-quoting the
+    // same message merges, a full draft (8 chips)
+    // keeps what it has (v1 `mergeQuote`).
+    if let Some((message_id, text, thread_id)) = s.pals_ui.heartbeat_reply.take() {
+        let held = s
+            .quotes
+            .iter()
+            .filter(|quote| quote.thread_id == thread_id)
+            .count();
+        let already = s
+            .quotes
+            .iter()
+            .any(|quote| quote.source_id == message_id && !message_id.is_empty());
+        if !already && held < quote::MAX_QUOTES {
+            let id = s.next_quote_key;
+            s.next_quote_key += 1;
+            if let Some(chip) = quote::make_message_quote(id, message_id, thread_id, &text) {
+                s.quotes.push(chip);
+            }
+        }
+        changed = true;
+    }
+    // Heartbeat Explore this (44e1640 #2447): send
+    // the follow-up through the normal chat (v1
+    // `sendToThread`), then dismiss once that send
+    // settles. The composer's own draft, attachments
+    // and chips are swapped out and back so the
+    // explore text goes alone and nothing typed is
+    // lost; busy holds until the dismiss settles.
+    if let Some((pal_id, revision, message_id, text, _thread_id)) =
+        s.pals_ui.heartbeat_explore.take()
+    {
+        let draft = std::mem::replace(
+            &mut s.draft,
+            TextEdit::new(pals_rpc::explore_heartbeat(&text)),
+        );
+        let attachments = std::mem::take(&mut s.attachments);
+        let thread_id = current_thread_id(s);
+        let chips: Vec<quote::TerminalQuote> = s
+            .quotes
+            .iter()
+            .filter(|quote| quote.thread_id == thread_id)
+            .cloned()
+            .collect();
+        s.quotes.retain(|quote| quote.thread_id != thread_id);
+        let order_before = s.send_order.len();
+        s.send_error = None;
+        send(s);
+        let dispatched = s.send_order.len() > order_before;
+        s.draft = draft;
+        s.attachments = attachments;
+        s.quotes.extend(chips);
+        if dispatched {
+            s.pals_ui.heartbeat_explore_wait = order_before;
+            s.pals_ui.heartbeat_explore_dismiss = Some((pal_id, revision, message_id));
+        } else {
+            s.pals_ui.heartbeat_busy = None;
+            if s.send_error.is_none() {
+                s.rest.notice =
+                    Some("Couldn't explore this idea — the message was not sent.".to_owned());
+            }
+        }
         changed = true;
     }
     // Pal detail pane: live reads while it is up (v1
