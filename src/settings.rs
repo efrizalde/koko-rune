@@ -8589,6 +8589,10 @@ const CUSTOM_WRITING_STYLE_MAX: usize = 2000;
 
 /// v1 `worktreeDefaultChoice`: per-project override
 /// `true`/`false`/absent as the select value.
+#[allow(
+    dead_code,
+    reason = "v1 model port; its row is owed, see docs/projects-r67.md"
+)]
 fn worktree_default_choice(value: Option<bool>) -> &'static str {
     match value {
         Some(true) => "on",
@@ -8599,6 +8603,10 @@ fn worktree_default_choice(value: Option<bool>) -> &'static str {
 
 /// v1 `worktreeDefaultValue`: select value back to the
 /// wire override (`inherit` clears it with null).
+#[allow(
+    dead_code,
+    reason = "v1 model port; its row is owed, see docs/projects-r67.md"
+)]
 fn worktree_default_value(choice: &str) -> Option<bool> {
     match choice {
         "on" => Some(true),
@@ -8609,6 +8617,10 @@ fn worktree_default_value(choice: &str) -> Option<bool> {
 
 /// v1 `validateTaskPrefix`: 2 to 5 ASCII letters A-Z,
 /// uppercased; the error copy is v1's.
+#[allow(
+    dead_code,
+    reason = "v1 model port; its row is owed, see docs/projects-r67.md"
+)]
 fn validate_task_prefix(input: &str) -> Result<String, &'static str> {
     let normalized = input.trim().to_uppercase();
     if (2..=5).contains(&normalized.len()) && normalized.bytes().all(|b| b.is_ascii_uppercase()) {
@@ -8620,6 +8632,10 @@ fn validate_task_prefix(input: &str) -> Result<String, &'static str> {
 
 /// v1 `folderName`: last path component, for a
 /// worktree with no thread.
+#[allow(
+    dead_code,
+    reason = "v1 model port; its row is owed, see docs/projects-r67.md"
+)]
 fn folder_name(path: &str) -> &str {
     path.split(['\\', '/'])
         .rfind(|part| !part.is_empty())
@@ -8714,6 +8730,10 @@ fn project_summary_badges(
 /// One extra folder as `projects.roots.apply` carries
 /// it (v1 `ProjectRoot` subset the payload needs).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "v1 model port; roots rows owed, see docs/projects-r67.md"
+)]
 pub struct ProjectRootRow {
     pub id: String,
     pub path: String,
@@ -8725,6 +8745,10 @@ pub struct ProjectRootRow {
 /// the whole roots list rides every apply, access
 /// defaulting read-only; `change` rewrites one root's
 /// access, `remove` drops one root.
+#[allow(
+    dead_code,
+    reason = "v1 model port; its row is owed, see docs/projects-r67.md"
+)]
 fn roots_apply_params(
     project_id: &str,
     expected_revision: u64,
@@ -8757,6 +8781,10 @@ fn roots_apply_params(
 
 /// v1 `skipWhy` (Projects.tsx WorktreeRow): why a
 /// build-output folder stayed, after "Kept <folder>: ".
+#[allow(
+    dead_code,
+    reason = "v1 model port; its row is owed, see docs/projects-r67.md"
+)]
 fn skip_why(reason: &str, detail: Option<&str>) -> String {
     match reason {
         "in_use" => format!("in use by {}", detail.unwrap_or("a running process")),
@@ -15916,11 +15944,12 @@ fn toggle_project_expanded(s: &mut State, key: &str) {
         let first = real_projects(s).first().map(|p| project_key(p));
         s.settings.projects_expanded = Some(first.into_iter().collect());
     }
-    let keys = s.settings.projects_expanded.as_mut().expect("seeded");
-    if let Some(at) = keys.iter().position(|held| held == key) {
-        keys.remove(at);
-    } else {
-        keys.push(key.to_owned());
+    if let Some(keys) = s.settings.projects_expanded.as_mut() {
+        if let Some(at) = keys.iter().position(|held| held == key) {
+            keys.remove(at);
+        } else {
+            keys.push(key.to_owned());
+        }
     }
 }
 
