@@ -2420,6 +2420,631 @@ fn clamped_well(well: &str, limit: usize, expanded: bool) -> (String, Option<usi
     (lines[..limit].join("\n"), Some(lines.len()))
 }
 
+/// One command of a chain (v1 requests/shell.ts
+/// `ShellSegment`): `op` joins it to the one before
+/// (`None` first, `"\n"` for a plain new line).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShellSegment {
+    op: Option<&'static str>,
+    text: String,
+}
+
+/// A context the splitter is inside (v1 `Context`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellCtx {
+    Single,
+    Double,
+    DollarParen,
+    Paren,
+    Arith,
+    DollarBrace,
+    Backtick,
+    Test,
+}
+
+/// The heredoc delimiter starting just after `<<` at
+/// `s[i]`: delimiter with quotes/escapes removed, where
+/// it ends, and whether `<<-` strips tabs.
+fn heredoc_delimiter(s: &[char], i: usize) -> Option<(String, usize, bool)> {
+    let mut j = i;
+    let strip = s.get(j) == Some(&'-');
+    if strip {
+        j += 1;
+    }
+    while matches!(s.get(j), Some(' ' | '\t')) {
+        j += 1;
+    }
+    let start = j;
+    let mut delimiter = String::new();
+    while j < s.len()
+        && !matches!(
+            s[j],
+            ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')'
+        )
+    {
+        let c = s[j];
+        if c == '\'' || c == '"' {
+            let close = s[j + 1..].iter().position(|&x| x == c)? + j + 1;
+            delimiter.extend(&s[j + 1..close]);
+            j = close + 1;
+        } else if c == '\\' {
+            if let Some(&next) = s.get(j + 1) {
+                delimiter.push(next);
+            }
+            j += 2;
+        } else {
+            delimiter.push(c);
+            j += 1;
+        }
+    }
+    if j == start || delimiter.is_empty() {
+        return None;
+    }
+    Some((delimiter, j, strip))
+}
+
+/// Non-space text with line continuations removed: what
+/// a split may rearrange but never lose or add.
+fn shell_essence(text: &str) -> String {
+    text.replace("\\\n", "")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect()
+}
+
+/// Splits a command on `&&`, `||`, `;`, `|`, `|&`, a
+/// background `&` and unquoted newlines (v1
+/// `splitShell`). Quotes, escapes, `$(…)`, `(…)`,
+/// `((…))`, `${…}`, backticks, `[[ … ]]`, comments and
+/// heredoc bodies are never split; redirections keep
+/// their operator. A command that does not read as a
+/// plain chain comes back whole: the well must show
+/// exactly what runs.
+fn split_shell(command: &str) -> Vec<ShellSegment> {
+    let s: Vec<char> = command
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .collect();
+    let whole = |s: &[char]| -> Vec<ShellSegment> {
+        let text: String = s.iter().collect();
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![ShellSegment { op: None, text }]
+        }
+    };
+    fn flush(
+        cur: &mut String,
+        op: &mut Option<&'static str>,
+        out: &mut Vec<ShellSegment>,
+        unsure: &mut bool,
+        next: Option<&'static str>,
+    ) {
+        let text = cur.trim().to_owned();
+        cur.clear();
+        if !text.is_empty() {
+            let seg_op = if out.is_empty() {
+                None
+            } else {
+                Some(op.unwrap_or("\n"))
+            };
+            out.push(ShellSegment { op: seg_op, text });
+            *op = next;
+            return;
+        }
+        if next.is_none() || next == Some("\n") {
+            return;
+        }
+        // An operator with no command before it.
+        *unsure = true;
+        *op = next;
+    }
+    let mut out: Vec<ShellSegment> = Vec::new();
+    let mut cur = String::new();
+    let mut op: Option<&'static str> = None;
+    let mut unsure = false;
+    let mut stack: Vec<ShellCtx> = Vec::new();
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
+    let word_start = |prev: Option<char>| {
+        matches!(
+            prev,
+            None | Some(' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')')
+        )
+    };
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        let next = s.get(i + 1).copied();
+        let top = stack.last().copied();
+        if top == Some(ShellCtx::Single) {
+            cur.push(c);
+            if c == '\'' {
+                stack.pop();
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\\' {
+            if next == Some('\n') {
+                // Line continuation joins the lines.
+                if !cur.ends_with(|ch: char| ch.is_whitespace()) {
+                    cur.push(' ');
+                }
+                i += 2;
+                while matches!(s.get(i), Some(' ' | '\t')) {
+                    i += 1;
+                }
+                continue;
+            }
+            cur.push(c);
+            if let Some(n) = next {
+                cur.push(n);
+            }
+            i += 2;
+            continue;
+        }
+        if top == Some(ShellCtx::Double) {
+            cur.push(c);
+            if c == '"' {
+                stack.pop();
+                i += 1;
+            } else if c == '`' {
+                stack.push(ShellCtx::Backtick);
+                i += 1;
+            } else if c == '$' && next == Some('(') {
+                cur.push('(');
+                stack.push(ShellCtx::DollarParen);
+                i += 2;
+            } else if c == '$' && next == Some('{') {
+                cur.push('{');
+                stack.push(ShellCtx::DollarBrace);
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        // Code: top level and inside substitutions/tests.
+        if c == '\'' || c == '"' {
+            stack.push(if c == '\'' {
+                ShellCtx::Single
+            } else {
+                ShellCtx::Double
+            });
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '`' {
+            if top == Some(ShellCtx::Backtick) {
+                stack.pop();
+            } else {
+                stack.push(ShellCtx::Backtick);
+            }
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '$' && next == Some('{') {
+            stack.push(ShellCtx::DollarBrace);
+            cur.push_str("${");
+            i += 2;
+            continue;
+        }
+        if c == '$' && next == Some('(') && s.get(i + 2) == Some(&'(') {
+            stack.push(ShellCtx::Arith);
+            cur.push_str("$((");
+            i += 3;
+            continue;
+        }
+        if c == '$' && next == Some('(') {
+            stack.push(ShellCtx::DollarParen);
+            cur.push_str("$(");
+            i += 2;
+            continue;
+        }
+        if c == '(' && next == Some('(') && top != Some(ShellCtx::Arith) {
+            stack.push(ShellCtx::Arith);
+            cur.push_str("((");
+            i += 2;
+            continue;
+        }
+        if c == '(' {
+            stack.push(ShellCtx::Paren);
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if c == ')' && top == Some(ShellCtx::Arith) && next == Some(')') {
+            stack.pop();
+            cur.push_str("))");
+            i += 2;
+            continue;
+        }
+        if c == ')' && matches!(top, Some(ShellCtx::DollarParen | ShellCtx::Paren)) {
+            stack.pop();
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '}' && top == Some(ShellCtx::DollarBrace) {
+            stack.pop();
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        let prev = if i == 0 { None } else { Some(s[i - 1]) };
+        if c == '['
+            && next == Some('[')
+            && word_start(prev)
+            && s.get(i + 2).is_some_and(|ch| ch.is_whitespace())
+            && top != Some(ShellCtx::Arith)
+            && top != Some(ShellCtx::DollarBrace)
+        {
+            stack.push(ShellCtx::Test);
+            cur.push_str("[[");
+            i += 2;
+            continue;
+        }
+        if c == ']'
+            && next == Some(']')
+            && top == Some(ShellCtx::Test)
+            && prev.is_some_and(|ch| ch.is_whitespace())
+            && match s.get(i + 2) {
+                None => true,
+                Some(ch) => ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | ')'),
+            }
+        {
+            stack.pop();
+            cur.push_str("]]");
+            i += 2;
+            continue;
+        }
+        if c == '#'
+            && word_start(prev)
+            && !matches!(
+                top,
+                Some(ShellCtx::Backtick | ShellCtx::DollarBrace | ShellCtx::Arith | ShellCtx::Test)
+            )
+        {
+            while i < s.len() && s[i] != '\n' {
+                cur.push(s[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if c == '<'
+            && next == Some('<')
+            && s.get(i + 2) != Some(&'<')
+            && prev != Some('<')
+            && !matches!(
+                top,
+                Some(ShellCtx::Arith | ShellCtx::DollarBrace | ShellCtx::Test)
+            )
+            && let Some((delimiter, end, strip)) = heredoc_delimiter(&s, i + 2)
+        {
+            heredocs.push((delimiter, strip));
+            cur.extend(&s[i..end]);
+            i = end;
+            continue;
+        }
+        if c == '\n' && !heredocs.is_empty() {
+            // Bodies follow this line, at any depth: copy
+            // them whole, delimiter line included.
+            let mut pos = i + 1;
+            let mut body = String::new();
+            for (delimiter, strip) in &heredocs {
+                while pos <= s.len() {
+                    let end = s[pos.min(s.len())..]
+                        .iter()
+                        .position(|&ch| ch == '\n')
+                        .map_or(s.len(), |p| pos + p);
+                    let line: String = s[pos.min(s.len())..end].iter().collect();
+                    body.push('\n');
+                    body.push_str(&line);
+                    pos = if end >= s.len() { s.len() + 1 } else { end + 1 };
+                    let cmp = if *strip {
+                        line.trim_start_matches('\t')
+                    } else {
+                        &line
+                    };
+                    if cmp == delimiter {
+                        break;
+                    }
+                }
+            }
+            cur.push_str(&body);
+            heredocs.clear();
+            // Resume on the newline ending the last
+            // delimiter line (it separates the next command).
+            i = pos.saturating_sub(1);
+            continue;
+        }
+        if !stack.is_empty() {
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '\n' {
+            flush(&mut cur, &mut op, &mut out, &mut unsure, Some("\n"));
+            i += 1;
+            continue;
+        }
+        if c == '&' {
+            if next == Some('&') {
+                flush(&mut cur, &mut op, &mut out, &mut unsure, Some("&&"));
+                i += 2;
+                continue;
+            }
+            if matches!(prev, Some('>' | '<')) || next == Some('>') {
+                cur.push(c);
+                i += 1;
+                continue;
+            }
+            flush(&mut cur, &mut op, &mut out, &mut unsure, Some("&"));
+            i += 1;
+            continue;
+        }
+        if c == '|' {
+            if next == Some('|') {
+                flush(&mut cur, &mut op, &mut out, &mut unsure, Some("||"));
+                i += 2;
+                continue;
+            }
+            if prev == Some('>') {
+                cur.push(c);
+                i += 1;
+                continue;
+            }
+            if next == Some('&') {
+                flush(&mut cur, &mut op, &mut out, &mut unsure, Some("|&"));
+                i += 2;
+                continue;
+            }
+            flush(&mut cur, &mut op, &mut out, &mut unsure, Some("|"));
+            i += 1;
+            continue;
+        }
+        if c == ';' {
+            // `;;`, `;&`, `;;&` end a `case` branch.
+            if let Some(n @ (';' | '&')) = next {
+                cur.push(c);
+                cur.push(n);
+                i += 2;
+                if s.get(i) == Some(&'&') {
+                    cur.push('&');
+                    i += 1;
+                }
+                continue;
+            }
+            flush(&mut cur, &mut op, &mut out, &mut unsure, Some(";"));
+            i += 1;
+            continue;
+        }
+        cur.push(c);
+        i += 1;
+    }
+    flush(&mut cur, &mut op, &mut out, &mut unsure, None);
+    // A background `&` stays on its command, a trailing
+    // `;` means nothing, a dangling `&&`/`||`/`|` is not
+    // a whole command.
+    let mut trailing = "";
+    if op == Some("&")
+        && let Some(last) = out.last_mut()
+    {
+        last.text.push_str(" &");
+    } else if op == Some(";") {
+        trailing = ";";
+    } else if op.is_some() && op != Some("\n") {
+        unsure = true;
+    }
+    if unsure {
+        return whole(&s);
+    }
+    let rebuilt: String = out
+        .iter()
+        .map(|seg| {
+            let op_text = match seg.op {
+                Some(o) if o != "\n" => o,
+                _ => "",
+            };
+            format!("{op_text}{}", seg.text)
+        })
+        .collect::<Vec<_>>()
+        .join("")
+        + trailing;
+    let original: String = s.iter().collect();
+    if shell_essence(&rebuilt) == shell_essence(&original) {
+        out
+    } else {
+        whole(&s)
+    }
+}
+
+/// Token roles in a command line (v1 `TokenKind` minus
+/// `body`, which paints as a whole row).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellTokenKind {
+    Cmd,
+    Arg,
+    Flag,
+    Str,
+    Op,
+    Var,
+    Comment,
+}
+
+/// The words of one command line, coloured by role (v1
+/// `shellTokens`): command, flags, quoted strings,
+/// redirections and `VAR=` prefixes.
+fn shell_tokens(line: &str) -> Vec<(String, ShellTokenKind)> {
+    let s: Vec<char> = line.chars().collect();
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if let Some(q) = quote {
+            cur.push(c);
+            if c == '\\' && q == '"' {
+                if let Some(&n) = s.get(i + 1) {
+                    cur.push(n);
+                }
+                i += 2;
+            } else {
+                if c == q {
+                    quote = None;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c == '\\' {
+            cur.push(c);
+            if let Some(&n) = s.get(i + 1) {
+                cur.push(n);
+            }
+            i += 2;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            quote = Some(c);
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if c == ' ' || c == '\t' {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            i += 1;
+            continue;
+        }
+        if c == '#' && cur.is_empty() {
+            words.push(s[i..].iter().collect());
+            cur.clear();
+            break;
+        }
+        cur.push(c);
+        i += 1;
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    let mut seen_command = false;
+    words
+        .into_iter()
+        .map(|w| {
+            let kind = if w.starts_with('#') {
+                ShellTokenKind::Comment
+            } else if {
+                let rest = w.trim_start_matches(|ch: char| ch.is_ascii_digit());
+                rest.starts_with('>') || rest.starts_with('<') || rest.starts_with("&>")
+            } {
+                ShellTokenKind::Op
+            } else if w.starts_with('"') || w.starts_with('\'') {
+                ShellTokenKind::Str
+            } else if !seen_command && {
+                let mut chars = w.chars();
+                chars
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+                    && w.split('=').next().is_some_and(|name| {
+                        name.len() < w.len()
+                            && name
+                                .chars()
+                                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                    })
+            } {
+                ShellTokenKind::Var
+            } else if !seen_command {
+                seen_command = true;
+                ShellTokenKind::Cmd
+            } else if w.starts_with('-') {
+                ShellTokenKind::Flag
+            } else if w.contains('"') || w.contains('\'') {
+                ShellTokenKind::Str
+            } else {
+                ShellTokenKind::Arg
+            };
+            (w, kind)
+        })
+        .collect()
+}
+
+/// One drawn line of the command well (v1 `CodeRow`): a
+/// heredoc body line has no gutter and no colours.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CodeRow {
+    gutter: String,
+    text: String,
+    body: bool,
+}
+
+/// Every line the shell will see, heredoc bodies
+/// included (v1 `commandRows` + `gutterOf`).
+fn command_rows(command: &str) -> Vec<CodeRow> {
+    let mut rows = Vec::new();
+    for segment in split_shell(command) {
+        let mut lines = segment.text.split('\n');
+        let first = lines.next().unwrap_or_default();
+        rows.push(CodeRow {
+            gutter: match segment.op {
+                None | Some("\n") => "$".to_owned(),
+                Some(op) => op.to_owned(),
+            },
+            text: first.to_owned(),
+            body: false,
+        });
+        for line in lines {
+            rows.push(CodeRow {
+                gutter: String::new(),
+                text: line.to_owned(),
+                body: true,
+            });
+        }
+    }
+    rows
+}
+
+/// At most `max` lines of the well (v1 `clampRows`,
+/// 84 columns): a wrapping row counts for every line it
+/// takes, a single row longer than the budget is cut.
+/// `max: None` is the expanded well (no cap). Returns
+/// shown rows, whole line count, and whether clamped.
+fn clamp_command_rows(rows: Vec<CodeRow>, max: Option<usize>) -> (Vec<CodeRow>, usize, bool) {
+    const COLUMNS: usize = 84;
+    let wrapped = |text: &str| text.chars().count().div_ceil(COLUMNS).max(1);
+    let total: usize = rows.iter().map(|row| wrapped(&row.text)).sum();
+    let Some(max) = max else {
+        return (rows, total, false);
+    };
+    if total <= max {
+        return (rows, total, false);
+    }
+    let mut shown = Vec::new();
+    let mut used = 0;
+    for row in rows {
+        let lines = wrapped(&row.text);
+        if used + lines > max {
+            if shown.is_empty() {
+                let cut: String = row.text.chars().take(max * COLUMNS - 1).collect();
+                shown.push(CodeRow {
+                    text: format!("{}\u{2026}", cut.trim_end()),
+                    ..row
+                });
+            }
+            break;
+        }
+        shown.push(row);
+        used += lines;
+    }
+    (shown, total, true)
+}
+
 /// Maps one daemon `ApprovalRequest` to a request card
 /// (requests/model.ts subset: command, edit, question,
 /// generic). `chip` is the thread cwd folder label.
@@ -24650,7 +25275,10 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             );
         }
     }
-    // Content well: command mono with $ gutter, else plain.
+    // Content well: a command paints as v1 CodeWell (one
+    // command per line, operator in the gutter, tokens
+    // coloured by role, clamp counts wrapped lines);
+    // other mono wells keep the $ gutter, else plain.
     // Long wells clamp with an ExpandLink (v1 CodeWell /
     // TextWell / PlanWell); notes previews keep their own
     // checklist clamp in v1, so they are not line-clamped.
@@ -24660,12 +25288,90 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
         8
     };
     let well_expanded = st.request_well_expanded_for == front.id && !front.id.is_empty();
-    let (well_shown, well_total) = if front.tool == "koko_notes_tasks" {
+    // Seeded command card carries no tool name.
+    let is_command = matches!(front.tool.as_str(), "Bash" | "bash" | "shell")
+        || (front.tool.is_empty() && front.title == "Run this command?");
+    let command = is_command.then(|| {
+        clamp_command_rows(
+            command_rows(&front.well),
+            if well_expanded { None } else { Some(6) },
+        )
+    });
+    let (well_shown, well_total) = if let Some((_, total, clamped)) = &command {
+        (String::new(), (well_expanded || *clamped).then_some(*total))
+    } else if front.tool == "koko_notes_tasks" {
         (front.well.clone(), None)
     } else {
         clamped_well(&front.well, well_limit, well_expanded)
     };
-    let well_text = if front.mono_well {
+    let well_text = if let Some((rows, _, _)) = command {
+        // v1 useCardTokens + KIND_COLOR + CodeLine: gutter
+        // 22 wide, mono 12/18, operator ink #0160bd light /
+        // #8cc1f4 dark, string #1a7f37 / #9fd3a6, flag ink
+        // 0.52 / 0.56, arg ink 0.8, command full text ink.
+        let op_ink = hue(if t.dark { 0x008C_C1F4 } else { 0x0001_60BD });
+        let str_ink = hue(if t.dark { 0x009F_D3A6 } else { 0x001A_7F37 });
+        let flag_ink = t.dim(if t.dark { 0.56 } else { 0.52 });
+        let mut lines = col();
+        for code_row in rows {
+            let is_op = !code_row.gutter.is_empty() && code_row.gutter != "$";
+            let gutter_weight = if is_op { 600.0 } else { 400.0 };
+            let mut line = row().items_start().child(
+                el().w(22.0).child(
+                    label(
+                        &code_row.gutter,
+                        12.0,
+                        gutter_weight,
+                        if is_op { op_ink } else { t.dim(0.45) },
+                    )
+                    .font(font(12.0, gutter_weight).mono().lh(18.0)),
+                ),
+            );
+            if code_row.body {
+                line = line.child(
+                    label(
+                        if code_row.text.is_empty() {
+                            " "
+                        } else {
+                            &code_row.text
+                        },
+                        12.0,
+                        400.0,
+                        flag_ink,
+                    )
+                    .font(font(12.0, 400.0).mono().lh(18.0))
+                    .wrap()
+                    .grow(1.0)
+                    .shrink(),
+                );
+            } else {
+                let mut tokens = row().flex_wrap().grow(1.0).shrink();
+                for (text, kind) in shell_tokens(&code_row.text) {
+                    let weight = if kind == ShellTokenKind::Op {
+                        600.0
+                    } else {
+                        400.0
+                    };
+                    let ink = match kind {
+                        ShellTokenKind::Cmd => t.text,
+                        ShellTokenKind::Flag | ShellTokenKind::Comment | ShellTokenKind::Var => {
+                            flag_ink
+                        }
+                        ShellTokenKind::Str => str_ink,
+                        ShellTokenKind::Op => op_ink,
+                        ShellTokenKind::Arg => t.dim(0.80),
+                    };
+                    tokens = tokens.child(
+                        label(&format!("{text} "), 12.0, weight, ink)
+                            .font(font(12.0, weight).mono().lh(18.0)),
+                    );
+                }
+                line = line.child(tokens);
+            }
+            lines = lines.child(line);
+        }
+        lines
+    } else if front.mono_well {
         row()
             .gap(10.0)
             .child(label("$", 12.0, 400.0, t.dim(0.45)).font(font(12.0, 400.0).mono()))
@@ -30646,6 +31352,124 @@ mod tests {
         // Expanded plan caps at 60 lines (v1 PlanWell).
         let plan = vec!["x"; 70].join("\n");
         assert_eq!(clamped_well(&plan, 6, true).0.lines().count(), 60);
+    }
+
+    #[test]
+    fn shell_well_matches_v1_shell_ts() {
+        let texts = |cmd: &str| {
+            split_shell(cmd)
+                .iter()
+                .map(|seg| seg.text.clone())
+                .collect::<Vec<_>>()
+        };
+        let ops = |cmd: &str| {
+            split_shell(cmd)
+                .iter()
+                .map(|seg| seg.op)
+                .collect::<Vec<_>>()
+        };
+        // Chain keeps every command, operator on the
+        // segment it joins.
+        assert_eq!(
+            texts("pnpm run typecheck && bun test src"),
+            ["pnpm run typecheck", "bun test src"]
+        );
+        assert_eq!(
+            ops("a && b || c; d | e |& f"),
+            [
+                None,
+                Some("&&"),
+                Some("||"),
+                Some(";"),
+                Some("|"),
+                Some("|&")
+            ]
+        );
+        // Quotes, substitutions, comments hide operators;
+        // redirections keep their ampersand.
+        assert_eq!(
+            texts("echo \"a && b\" 'c; d' && ls"),
+            ["echo \"a && b\" 'c; d'", "ls"]
+        );
+        assert_eq!(texts("echo $(a && b) && c"), ["echo $(a && b)", "c"]);
+        assert_eq!(
+            texts("bun test 2>&1 | tee out.log"),
+            ["bun test 2>&1", "tee out.log"]
+        );
+        assert_eq!(texts("ls # a && b\npwd"), ["ls # a && b", "pwd"]);
+        assert_eq!(
+            texts("[[ -f a || -f b ]] && echo yes"),
+            ["[[ -f a || -f b ]]", "echo yes"]
+        );
+        // Newlines separate; trailing operator continues.
+        assert_eq!(ops("a\nb"), [None, Some("\n")]);
+        assert_eq!(texts("a &&\n  b"), ["a", "b"]);
+        assert_eq!(texts("a \\\n  --flag b"), ["a --flag b"]);
+        // Not a plain chain: stays whole, nothing lost.
+        assert_eq!(texts("&& a"), ["&& a"]);
+        assert_eq!(texts("a &&"), ["a &&"]);
+        assert_eq!(texts("a; ; b"), ["a; ; b"]);
+        assert_eq!(texts("pnpm dev &"), ["pnpm dev &"]);
+        assert!(split_shell("  \n  ").is_empty());
+        // Heredoc body is gutterless body rows.
+        assert_eq!(
+            command_rows("a && cat <<E\nx\nE"),
+            vec![
+                CodeRow {
+                    gutter: "$".to_owned(),
+                    text: "a".to_owned(),
+                    body: false
+                },
+                CodeRow {
+                    gutter: "&&".to_owned(),
+                    text: "cat <<E".to_owned(),
+                    body: false
+                },
+                CodeRow {
+                    gutter: String::new(),
+                    text: "x".to_owned(),
+                    body: true
+                },
+                CodeRow {
+                    gutter: String::new(),
+                    text: "E".to_owned(),
+                    body: true
+                },
+            ]
+        );
+        // Token roles.
+        assert_eq!(
+            shell_tokens("FOO=1 bun test src --timeout 20000 \"a b\" 2>&1"),
+            vec![
+                ("FOO=1".to_owned(), ShellTokenKind::Var),
+                ("bun".to_owned(), ShellTokenKind::Cmd),
+                ("test".to_owned(), ShellTokenKind::Arg),
+                ("src".to_owned(), ShellTokenKind::Arg),
+                ("--timeout".to_owned(), ShellTokenKind::Flag),
+                ("20000".to_owned(), ShellTokenKind::Arg),
+                ("\"a b\"".to_owned(), ShellTokenKind::Str),
+                ("2>&1".to_owned(), ShellTokenKind::Op),
+            ]
+        );
+        // Clamp: six rows fit, eight clamp to six with
+        // the whole count; a wrapping row counts lines.
+        let (rows, total, clamped) =
+            clamp_command_rows(command_rows("a && b && c && d && e && f"), Some(6));
+        assert_eq!((rows.len(), total, clamped), (6, 6, false));
+        let (rows, total, clamped) = clamp_command_rows(
+            command_rows("a && b && c && d && e && f && g && h"),
+            Some(6),
+        );
+        assert_eq!((rows.len(), total, clamped), (6, 8, true));
+        let long = format!("echo {} && b", "x".repeat(200));
+        let (rows, _, clamped) = clamp_command_rows(command_rows(&long), Some(3));
+        assert_eq!((rows.len(), clamped), (1, true));
+        let (rows, _, _) = clamp_command_rows(command_rows(&"x".repeat(2000)), Some(6));
+        assert!(rows[0].text.ends_with('\u{2026}'));
+        // Expanded well has no cap.
+        let (rows, total, clamped) =
+            clamp_command_rows(command_rows("a && b && c && d && e && f && g && h"), None);
+        assert_eq!((rows.len(), total, clamped), (8, 8, false));
     }
 
     #[test]
