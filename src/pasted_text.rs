@@ -1,0 +1,212 @@
+//! Editing a pasted-text (or draft text) attachment
+//! in its preview (v1 `feat(chat): edit pasted text`,
+//! `feac857`): sent attachments stay read-only, and
+//! editing a draft creates a new upload only on
+//! Save, so a borrowed upload or the file on disk
+//! never changes. The chip and its position stay;
+//! the saved text reopens under the same chip, and
+//! cancelling leaves the last save intact.
+//!
+//! Pure rules here; the editor surface and the
+//! upload settle live in main. `editableAttachmentText`
+//! itself sits in v1 `composer/attached.ts`, which
+//! is another lane's file in this round, so its rule
+//! is ported here verbatim instead of touching it.
+
+/// Only offer a lossless edit (v1
+/// `editableAttachmentText`): a preview may end
+/// mid-character, and a decoder normally strips a
+/// leading BOM. The full bytes must be present,
+/// hold no NUL, and decode as UTF-8 with the BOM
+/// kept.
+pub fn editable_attachment_text(bytes: &[u8], expected_size: u64) -> Result<String, String> {
+    if expected_size != 0 && u64::try_from(bytes.len()).unwrap_or(u64::MAX) != expected_size {
+        return Err("The full file could not be loaded. Try again.".to_owned());
+    }
+    if bytes.contains(&0) {
+        return Err("This file doesn't look like text.".to_owned());
+    }
+    // `String::from_utf8` keeps a leading BOM as
+    // U+FEFF, like v1's `ignoreBOM: true` decoder.
+    String::from_utf8(bytes.to_vec()).map_err(|_| "Only UTF-8 text can be edited.".to_owned())
+}
+
+/// Byte size as v1 `formatBytes` (`textPreview.ts`).
+pub fn format_bytes(size: u64) -> String {
+    if size < 1024 {
+        return format!("{size} B");
+    }
+    let units = ["KB", "MB", "GB", "TB"];
+    let mut value = size as f64 / 1024.0;
+    let mut unit = units[0];
+    for next in &units[1..] {
+        if value < 1023.5 {
+            break;
+        }
+        value /= 1024.0;
+        unit = next;
+    }
+    if value >= 100.0 {
+        format!("{:.0} {unit}", value.round())
+    } else {
+        let one = format!("{value:.1}");
+        format!("{} {unit}", one.strip_suffix(".0").unwrap_or(&one))
+    }
+}
+
+/// Paste-notice meta line (v1 `PasteNotice` at
+/// `4dcaca7`): `{lines} line(s) · {bytes}`, beside a
+/// one-line preview of the pasted text.
+pub fn paste_meta(text: &str) -> String {
+    let lines = text.split('\n').count();
+    format!(
+        "{lines} {} · {}",
+        if lines == 1 { "line" } else { "lines" },
+        format_bytes(u64::try_from(text.len()).unwrap_or(u64::MAX))
+    )
+}
+
+/// First non-empty line for the notice preview
+/// (v1 `pastePreview(text, 1)`: 72 wide, ellipsis
+/// past that; JS counts UTF-16 units, chars here).
+pub fn paste_preview(text: &str) -> String {
+    let Some(line) = text.split('\n').find(|line| !line.trim().is_empty()) else {
+        return String::new();
+    };
+    if line.chars().count() > 72 {
+        let head: String = line.chars().take(71).collect();
+        format!("{head}\u{2026}")
+    } else {
+        line.to_owned()
+    }
+}
+
+/// Editor footer line (v1 `AttachmentTextPreview`):
+/// `{lines} line(s) · {characters} characters`.
+pub fn editor_meta(text: &str) -> String {
+    let lines = text.split('\n').count();
+    let characters = text.chars().count();
+    format!(
+        "{lines} {} · {characters} characters",
+        if lines == 1 { "line" } else { "lines" }
+    )
+}
+
+/// Save validation (v1 `saveAttachmentText`): the
+/// chip must still be the one that was opened (not
+/// removed, stale, or moving), the edited text must
+/// not duplicate another chip or an in-flight
+/// upload, and it must fit the attachment budget.
+/// Rune chips carry no content hash, so duplication
+/// compares the known texts byte for byte — the
+/// same outcome v1's hash comparison gives.
+/// `others` are the other chips' known texts
+/// (`None` when a chip's bytes are not local);
+/// `budget_left` is the remaining attachment bytes
+/// after the other chips, or `None` for no cap
+/// beyond the per-file one the upload path enforces.
+pub fn validate_save(
+    source_present: bool,
+    source_stale: bool,
+    source_moving: bool,
+    value: &str,
+    others: &[Option<&str>],
+    budget_left: Option<u64>,
+) -> Result<(), String> {
+    if !source_present || source_stale || source_moving {
+        return Err("The attachment changed. Open it again to edit.".to_owned());
+    }
+    if others.iter().any(|other| *other == Some(value)) {
+        return Err("This text is already attached.".to_owned());
+    }
+    if let Some(left) = budget_left
+        && u64::try_from(value.len()).unwrap_or(u64::MAX) > left
+    {
+        return Err("This text is too large to attach.".to_owned());
+    }
+    Ok(())
+}
+
+/// Whether Save is offered (v1 footer): a saver
+/// exists, the text changed, it is non-empty, and
+/// no save is already landing.
+pub fn can_save(has_saver: bool, dirty: bool, text: &str, busy: bool) -> bool {
+    has_saver && dirty && !text.is_empty() && !busy
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        can_save, editable_attachment_text, editor_meta, format_bytes, paste_meta, paste_preview,
+        validate_save,
+    };
+
+    #[test]
+    fn editing_an_attachment_requires_the_full_lossless_text() {
+        // v1 `attached.test.ts` case, byte for byte.
+        let bytes = "\u{feff}hello\r\n🌴".as_bytes();
+        assert_eq!(
+            editable_attachment_text(bytes, bytes.len() as u64).unwrap(),
+            "\u{feff}hello\r\n🌴"
+        );
+        assert!(
+            editable_attachment_text(&bytes[..5], bytes.len() as u64)
+                .unwrap_err()
+                .contains("full file")
+        );
+        assert!(
+            editable_attachment_text(&bytes[..bytes.len() - 1], 0)
+                .unwrap_err()
+                .contains("UTF-8")
+        );
+        let mut binary = vec![65_u8; 9000];
+        binary[8999] = 0;
+        assert!(
+            editable_attachment_text(&binary, 9000)
+                .unwrap_err()
+                .contains("text")
+        );
+    }
+
+    #[test]
+    fn paste_notice_meta_and_preview_match_v1() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2 KB");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(paste_meta("one"), "1 line · 3 B");
+        assert_eq!(paste_meta("a\nb\nc"), "3 lines · 5 B");
+        assert_eq!(
+            paste_preview("\n\n  hello world  \nnext"),
+            "  hello world  "
+        );
+        assert_eq!(editor_meta("a\nb"), "2 lines · 3 characters");
+        assert_eq!(editor_meta("x"), "1 line · 1 characters");
+    }
+
+    #[test]
+    fn save_validation_names_each_refusal() {
+        assert!(validate_save(true, false, false, "new", &[Some("old")], None).is_ok());
+        assert_eq!(
+            validate_save(false, false, false, "new", &[], None).unwrap_err(),
+            "The attachment changed. Open it again to edit."
+        );
+        assert_eq!(
+            validate_save(true, true, false, "new", &[], None).unwrap_err(),
+            "The attachment changed. Open it again to edit."
+        );
+        assert_eq!(
+            validate_save(true, false, true, "new", &[], None).unwrap_err(),
+            "The attachment changed. Open it again to edit."
+        );
+        assert_eq!(
+            validate_save(true, false, false, "same", &[Some("same")], None).unwrap_err(),
+            "This text is already attached."
+        );
+        assert!(validate_save(true, false, false, "new", &[None], Some(2)).is_err());
+        assert!(can_save(true, true, "x", false));
+        assert!(!can_save(true, false, "x", false));
+        assert!(!can_save(true, true, "", false));
+        assert!(!can_save(true, true, "x", true));
+        assert!(!can_save(false, true, "x", false));
+    }
+}
