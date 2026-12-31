@@ -711,6 +711,7 @@ mod tests {
             tags: Vec::new(),
             recap: None,
             next_turn_label: None,
+            coordinator_project_id: None,
         }
     }
 

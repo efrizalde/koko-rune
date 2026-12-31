@@ -917,9 +917,21 @@ struct Thread {
     /// after the tag chips. `None` for seed rows, no
     /// pending pick, and once the pick runs.
     next_turn_label: Option<String>,
+    /// Coordinator thread (wire
+    /// `coordinator_project_id`): lists first in its
+    /// project, never joins Snoozed/Settled, paints
+    /// as "Coordinator" (v1 sidebar/model.ts,
+    /// rows.tsx). `None` for plain/seed rows.
+    coordinator_project_id: Option<String>,
 }
 
 impl Thread {
+    /// This row is its project's coordinator (v1
+    /// `thread.coordinator_project_id` truthiness).
+    fn coordinator(&self) -> bool {
+        self.coordinator_project_id.is_some()
+    }
+
     /// Unsent-draft marker state: the live composer draft
     /// on the selected thread, the stashed draft elsewhere.
     fn has_draft(&self, live: Option<&str>) -> bool {
@@ -1021,6 +1033,7 @@ impl From<&SeedThread> for Thread {
             tags: Vec::new(),
             recap: None,
             next_turn_label: None,
+            coordinator_project_id: None,
         }
     }
 }
@@ -7833,6 +7846,7 @@ impl State {
                 tags: t.tags.clone(),
                 recap: t.recap.clone(),
                 next_turn_label: t.next_turn_label.clone(),
+                coordinator_project_id: t.coordinator_project_id.clone(),
             }
         };
         // Child rows feed the toast children map (v1
@@ -7992,11 +8006,18 @@ impl State {
                     id: p.id.clone(),
                     name: p.name.clone(),
                     path: p.path.clone(),
-                    threads: all_threads
-                        .iter()
-                        .filter(|t| visible(t) && t.project_id == p.id)
-                        .map(row)
-                        .collect(),
+                    threads: {
+                        // Coordinator first (v1 buildRows
+                        // unshifts it ahead of pinned/recent);
+                        // the rest keep daemon order.
+                        let mut threads: Vec<Thread> = all_threads
+                            .iter()
+                            .filter(|t| visible(t) && t.project_id == p.id)
+                            .map(row)
+                            .collect();
+                        threads.sort_by_key(|th| !th.coordinator());
+                        threads
+                    },
                     archived: lists.archived_projects.contains(&p.id),
                     // Session fold wins; a card with no
                     // prior (first live list after a
@@ -9565,7 +9586,11 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         .label({
             // Title, then compare label, then status
             // words (v1 aria-label order, #1888).
-            let mut parts = vec![th.title.clone()];
+            let mut parts = vec![if th.coordinator() {
+                "Coordinator".to_owned()
+            } else {
+                th.title.clone()
+            }];
             if let Some(compare) = &th.compare_label {
                 parts.push(compare.clone());
             }
@@ -9657,18 +9682,26 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
                 rest::open_thread_menu(s, idx, e.window_x, e.window_y);
             },
         )
-        .child(
-            el().size(16.0, 16.0).center().child(
-                pals_ui::thread_avatar(&s.pals_ui, &th.id, 14.0, t)
-                    .unwrap_or_else(|| icon(&MARK, 14.0).color(CLAUDE)),
-            ),
-        )
+        .child(el().size(16.0, 16.0).center().child(if th.coordinator() {
+            // v1 `CoordinatorMark`: network glyph,
+            // ink 0.76, in the provider-mark slot.
+            icon(&ANTENNA, 14.0).color(t.dim(0.76))
+        } else {
+            pals_ui::thread_avatar(&s.pals_ui, &th.id, 14.0, t)
+                .unwrap_or_else(|| icon(&MARK, 14.0).color(CLAUDE))
+        }))
         .child(
             label(
-                &th.title,
+                // v1 paints the coordinator row as
+                // "Coordinator", never its thread title.
+                if th.coordinator() {
+                    "Coordinator"
+                } else {
+                    &th.title
+                },
                 14.0,
                 if th.unread { 600.0 } else { 400.0 },
-                if th.settled && !selected {
+                if th.settled && !th.coordinator() && !selected {
                     t.dim(0.52)
                 } else if selected {
                     t.text
@@ -9869,13 +9902,19 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
         .child(
             row()
                 .items_center()
-                .child(icon_button_glyph(
-                    &format!("project-{pi}-coordinator"),
-                    &ANTENNA,
-                    14.0,
-                    t,
-                    t.pack(0x00F8_9FBE),
-                ))
+                // v1 `ProjectActions`: Create coordinator
+                // paints only while the project has none.
+                .child(if p.threads.iter().any(Thread::coordinator) {
+                    el().size(0.0, 0.0)
+                } else {
+                    icon_button_glyph(
+                        &format!("project-{pi}-coordinator"),
+                        &ANTENNA,
+                        14.0,
+                        t,
+                        t.pack(0x00F8_9FBE),
+                    )
+                })
                 .child(
                     icon_button(
                         &format!("project-{pi}-new"),
@@ -9945,19 +9984,23 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
             th.snoozed,
             th.status == Status::Pending,
             s.projects_ui.filtering(),
+            th.coordinator(),
         )
     };
+    // The coordinator is exempt from Settled too (v1
+    // `inOlder` branch skips it), even with `older_at`.
+    let settled_grouped = |th: &Thread| th.settled && !th.coordinator();
     let settled_count = p
         .threads
         .iter()
-        .filter(|th| th.settled && !snoozed_grouped(th) && visible(th))
+        .filter(|th| settled_grouped(th) && !snoozed_grouped(th) && visible(th))
         .count();
     let settled_open = p.settled_open
         || s.projects_ui.filtering()
         || p.threads
             .iter()
             .enumerate()
-            .any(|(i, th)| th.settled && first_idx + i == s.selected);
+            .any(|(i, th)| settled_grouped(th) && first_idx + i == s.selected);
     // Group by worktree (a29d4c6 #267): main-checkout
     // threads keep the plain list; each worktree follows
     // as a labeled cluster, before Settled/Archived like
@@ -9969,7 +10012,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
         .threads
         .iter()
         .enumerate()
-        .filter(|(_, th)| visible(th) && !th.settled && !snoozed_grouped(th))
+        .filter(|(_, th)| visible(th) && !settled_grouped(th) && !snoozed_grouped(th))
         .map(|(i, _)| i)
         .collect();
     let grouped = (s.projects_ui.group_by_worktree && !s.projects_ui.filtering()).then(|| {
@@ -10231,7 +10274,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
     }
     if settled_open {
         for (i, th) in p.threads.iter().enumerate() {
-            if !visible(th) || !th.settled || snoozed_grouped(th) {
+            if !visible(th) || !settled_grouped(th) || snoozed_grouped(th) {
                 continue;
             }
             block = block
@@ -24755,6 +24798,7 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             tags: Vec::new(),
             recap: None,
             next_turn_label: None,
+            coordinator_project_id: None,
         })
         .collect();
 }
@@ -29301,6 +29345,7 @@ mod tests {
                     tags: Vec::new(),
                     recap: None,
                     next_turn_label: None,
+                    coordinator_project_id: None,
                 },
                 daemon::ThreadRow {
                     id: "t2".to_owned(),
@@ -29341,6 +29386,7 @@ mod tests {
                     tags: Vec::new(),
                     recap: None,
                     next_turn_label: None,
+                    coordinator_project_id: None,
                 },
                 daemon::ThreadRow {
                     id: "t3".to_owned(),
@@ -29381,6 +29427,7 @@ mod tests {
                     tags: Vec::new(),
                     recap: None,
                     next_turn_label: None,
+                    coordinator_project_id: None,
                 },
             ],
             archived_projects: vec!["p1".to_owned()],
@@ -29544,6 +29591,7 @@ mod tests {
             tags: Vec::new(),
             recap: None,
             next_turn_label: None,
+            coordinator_project_id: None,
         };
         s.apply(lists(true, vec![row("t1"), row("t2")]));
         s.projects[0].threads[1].draft = "keep me".to_owned();
@@ -29555,6 +29603,80 @@ mod tests {
         assert!(s.projects[0].threads[1].unread);
         s.apply(lists(true, vec![row("t1")]));
         assert_eq!(s.projects[0].threads.len(), 1, "complete list prunes");
+    }
+
+    #[test]
+    fn coordinator_lists_first_and_stays_plain() {
+        // v1 buildRows unshifts the coordinator ahead of
+        // the rest and exempts it from Snoozed/Older
+        // even when snoozed and settled on the wire.
+        let mut s = State::default();
+        let row = |id: &str, coordinator: bool| daemon::ThreadRow {
+            id: id.to_owned(),
+            project_id: "p1".to_owned(),
+            title: id.to_owned(),
+            pinned: false,
+            failed: false,
+            pending: false,
+            running: false,
+            settled: coordinator,
+            snoozed: coordinator,
+            snoozed_until: None,
+            snoozed_indefinitely: coordinator,
+            cwd: String::new(),
+            model: String::new(),
+            archived: false,
+            child: false,
+            parent_thread_id: None,
+            delegation: false,
+            subagent: false,
+            machine_id: None,
+            own_project_id: None,
+            own_project_name: None,
+            machine_offline: false,
+            last_seen_at: None,
+            origin: None,
+            worktree_branch: None,
+            worktree_path: None,
+            updated_at: String::new(),
+            provider_kind: String::new(),
+            interaction_mode: String::new(),
+            problem: None,
+            comparison_group_id: None,
+            created_at: String::new(),
+            inbound: false,
+            last_seq: 0,
+            group_members: false,
+            tags: Vec::new(),
+            recap: None,
+            next_turn_label: None,
+            coordinator_project_id: coordinator.then(|| "p1".to_owned()),
+        };
+        s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
+            projects: vec![daemon::ProjectRow {
+                id: "p1".to_owned(),
+                name: "Live".to_owned(),
+                path: "/repos/live".to_owned(),
+                checkout_machines: Some(Vec::new()),
+                space_id: None,
+                group: false,
+                is_git: false,
+                repo: None,
+                repos: Vec::new(),
+            }],
+            threads: vec![row("t1", false), row("coord", true), row("t2", false)],
+            archived_projects: Vec::new(),
+            head_seq: 1,
+            complete: true,
+            remote: Vec::new(),
+        })));
+        let ids: Vec<&str> = s.projects[0]
+            .threads
+            .iter()
+            .map(|th| th.id.as_str())
+            .collect();
+        assert_eq!(ids, ["coord", "t1", "t2"], "coordinator first");
+        assert!(s.projects[0].threads[0].coordinator());
     }
 
     #[test]
@@ -29628,6 +29750,7 @@ mod tests {
             tags: Vec::new(),
             recap: None,
             next_turn_label: None,
+            coordinator_project_id: None,
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: vec![project("p-local", "root-1")],
@@ -29755,6 +29878,7 @@ mod tests {
             tags: Vec::new(),
             recap: None,
             next_turn_label: None,
+            coordinator_project_id: None,
         };
         let child = |id: &str, running: bool| {
             let mut row = thread(id, "p-there");
@@ -29920,6 +30044,7 @@ mod tests {
             tags: Vec::new(),
             recap: None,
             next_turn_label: None,
+            coordinator_project_id: None,
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: Vec::new(),
