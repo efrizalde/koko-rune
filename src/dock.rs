@@ -1059,6 +1059,9 @@ struct FileFind {
 /// Go to line field state (v1 FileEditor `goto`).
 struct FileGoto {
     value: TextEdit,
+    /// Value last seen by the tick: editing clears a
+    /// range error (v1 goto `onChange` drops `error`).
+    seen_value: String,
     error: Option<String>,
     current: usize,
     total: usize,
@@ -2728,6 +2731,20 @@ impl Dock {
         true
     }
 
+    /// The field's clear circle (v1 kit SearchField):
+    /// `onChange('')` re-selects nothing, so the count,
+    /// index, and any pattern error clear with the
+    /// query; options and replacement stand.
+    fn clear_file_find_query(&mut self) {
+        if let Some(find) = &mut self.file_find {
+            find.query = TextEdit::default();
+            find.seen_query.clear();
+            find.index = None;
+            find.count = 0;
+            find.error = None;
+        }
+    }
+
     /// ⌘G / ⇧⌘G while the find bar has a query (v1
     /// `findNext`); false lets the chord fall through.
     fn file_find_next(&mut self, step: crate::rest::Step) -> bool {
@@ -2823,6 +2840,7 @@ impl Dock {
         };
         self.file_goto = Some(Box::new(FileGoto {
             value: TextEdit::default(),
+            seen_value: String::new(),
             error: None,
             current: crate::file_find::line_of(
                 &buffer.edit.text,
@@ -4122,6 +4140,15 @@ impl Dock {
                 .as_ref()
                 .map_or(0, |buffer| buffer.edit.anchor.min(buffer.edit.focus));
             self.select_file_match(crate::rest::Step::Next, Some(from));
+        }
+        // Editing the go to line entry drops its range
+        // error; the hint reads `Line {current} of
+        // {total}` again (v1 goto `onChange`).
+        if let Some(goto) = &mut self.file_goto
+            && goto.value.text != goto.seen_value
+        {
+            goto.seen_value.clone_from(&goto.value.text);
+            goto.error = None;
         }
         let before = self.pending.len();
         if self.history_search.text != self.seen_history_query {
@@ -12346,17 +12373,39 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
     row().justify_end().pr(4.0).py(4.0).child(menu)
 }
 
-/// One find-bar option toggle (v1 Aa / ab / .* icon
-/// buttons, accent ink while on).
-fn find_option_btn(key: &'static str, text: &str, name: &str, on: On, size: f32, t: Tokens) -> El {
+/// One find-bar option toggle (v1 Aa / ab / .* kit
+/// IconButtons with `active`): accent ink on the
+/// accent-tint `iconButton.activeBg` while on (hover
+/// and press keep the tint), tertiary ink off — the
+/// regex toggle's `.*` is secondary ink — and the
+/// whole-word `ab` underlined.
+fn find_option_btn(
+    key: &'static str,
+    text: &str,
+    name: &str,
+    on: On,
+    size: f32,
+    off: Color,
+    t: Tokens,
+) -> El {
+    let active = on == On::Yes;
+    let tint = t.accent().alpha(if t.dark { 0.16 } else { 0.11 });
+    let mut glyph = label(text, size, 400.0, if active { accent_fg(t) } else { off });
+    if key == "file-find-word" {
+        glyph = glyph.border_sides(
+            [0.0, 0.0, 1.0, 0.0],
+            if active { accent_fg(t) } else { off },
+        );
+    }
     el().key(key.to_owned())
         .role("button")
         .label(name.to_owned())
         .size(28.0, 28.0)
         .radius(9.0)
         .center()
-        .hover(t.wash(0.06))
-        .press_fill(t.wash(0.09))
+        .fill(if active { tint } else { Color::TRANSPARENT })
+        .hover(if active { tint } else { t.wash(0.06) })
+        .press_fill(if active { tint } else { t.wash(0.09) })
         .on_press(move |s: &mut State| {
             s.dock.toggle_file_find_option(match key {
                 "file-find-case" => "case",
@@ -12364,16 +12413,33 @@ fn find_option_btn(key: &'static str, text: &str, name: &str, on: On, size: f32,
                 _ => "regex",
             });
         })
-        .child(label(
-            text,
-            size,
-            400.0,
-            if on == On::Yes {
-                accent_fg(t)
-            } else {
-                t.dim(0.45)
-            },
-        ))
+        .child(glyph)
+}
+
+/// One find-bar icon button (v1 kit IconButton):
+/// labelled, and truly disabled — no hover, press, or
+/// tab stop — while `disabled` (prev/next with no
+/// matches), glyph in the disabled ink.
+fn find_icon_btn(
+    key: &str,
+    glyph: &'static Icon,
+    name: &str,
+    t: Tokens,
+    color: Color,
+    disabled: bool,
+    on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
+    el().key(key.to_owned())
+        .role("button")
+        .label(name.to_owned())
+        .disabled(disabled)
+        .size(28.0, 28.0)
+        .radius(9.0)
+        .center()
+        .hover(t.wash(0.06))
+        .press_fill(t.wash(0.09))
+        .on_press(on_press)
+        .child(icon(glyph, 16.0).color(color))
 }
 
 /// Find/replace bar over the editable buffer (v1
@@ -12398,7 +12464,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
     } else {
         "No results".to_owned()
     };
-    let field = row()
+    let mut field = row()
         .key("file-find-shell")
         .w(240.0)
         .shrink()
@@ -12417,7 +12483,8 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
         .border(
             1.0,
             if find.error.is_some() {
-                t.red
+                // Kit `field.invalid`, both variants.
+                hue(0x00E0_2E2A)
             } else {
                 Color::TRANSPARENT
             },
@@ -12465,6 +12532,29 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                 .grow(1.0)
                 .shrink(),
         );
+    if !find.query.text.is_empty() {
+        // Kit SearchField clear circle: clears the
+        // query inside the field, focus stays put.
+        field = field.child(
+            el().key("file-find-clear")
+                .role("button")
+                .label("Clear search")
+                .size(16.0, 16.0)
+                .radius(8.0)
+                .center()
+                .fill(t.wash(0.12))
+                .hover(t.wash(0.2))
+                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                    s.dock.clear_file_find_query();
+                    tx.focus("file-find-field", false);
+                })
+                .child(icon(&X, 9.0).color(if t.dark {
+                    hue(0x0018_1818)
+                } else {
+                    Color::WHITE
+                })),
+        );
+    }
     let mut bar = col()
         .key("file-find-bar")
         .border_sides([0.0, 0.0, 0.6, 0.0], t.border_light())
@@ -12475,12 +12565,17 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                 .gap(6.0)
                 .pl(4.0)
                 .pr(4.0)
-                .child(icon_btn(
+                .child(find_icon_btn(
                     "file-find-replace-toggle",
                     if dock.file_replace_open {
                         &CHEV_D
                     } else {
                         &CHEV_R
+                    },
+                    if dock.file_replace_open {
+                        "Hide replace"
+                    } else {
+                        "Show replace"
                     },
                     t,
                     if dock.file_replace_open {
@@ -12488,7 +12583,10 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                     } else {
                         t.dim(0.55)
                     },
-                    |s: &mut State| s.dock.file_replace_open = !s.dock.file_replace_open,
+                    false,
+                    |s: &mut State, _tx: &mut rune::Tx| {
+                        s.dock.file_replace_open = !s.dock.file_replace_open;
+                    },
                 ))
                 .child(field)
                 .child(find_option_btn(
@@ -12497,6 +12595,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                     "Match case",
                     find.options.case_sensitive.into(),
                     11.0,
+                    t.dim(0.34),
                     t,
                 ))
                 .child(find_option_btn(
@@ -12505,6 +12604,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                     "Whole word",
                     find.options.whole_word.into(),
                     11.0,
+                    t.dim(0.34),
                     t,
                 ))
                 .child(find_option_btn(
@@ -12513,6 +12613,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                     "Regex",
                     find.options.regex.into(),
                     if find.options.regex { 11.0 } else { 13.0 },
+                    t.dim(0.58),
                     t,
                 ))
                 .child(
@@ -12529,31 +12630,40 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                     .key("file-find-count"),
                 )
                 .child(el().grow(1.0).shrink().min_w(0.0))
-                .child(icon_btn(
+                .child(find_icon_btn(
                     "file-find-previous",
                     &CHEV_U,
+                    "Previous match",
                     t,
-                    t.dim(if find.count > 0 { 0.68 } else { 0.3 }),
-                    |s: &mut State| {
+                    t.dim(if find.count > 0 { 0.68 } else { 0.34 }),
+                    find.count == 0,
+                    |s: &mut State, _tx: &mut rune::Tx| {
                         s.dock.select_file_match(crate::rest::Step::Prev, None);
                     },
                 ))
-                .child(icon_btn(
+                .child(find_icon_btn(
                     "file-find-next",
                     &CHEV_D,
+                    "Next match",
                     t,
-                    t.dim(if find.count > 0 { 0.68 } else { 0.3 }),
-                    |s: &mut State| {
+                    t.dim(if find.count > 0 { 0.68 } else { 0.34 }),
+                    find.count == 0,
+                    |s: &mut State, _tx: &mut rune::Tx| {
                         s.dock.select_file_match(crate::rest::Step::Next, None);
                     },
                 ))
-                .child(icon_btn(
+                .child(find_icon_btn(
                     "file-find-close",
                     &X,
+                    "Close find",
                     t,
                     t.dim(0.68),
-                    |s: &mut State| {
+                    false,
+                    // v1 `closeFind` hands focus back to
+                    // the editor, as Escape already does.
+                    |s: &mut State, tx: &mut rune::Tx| {
                         s.dock.file_find = None;
+                        tx.focus("dock-file-input", false);
                     },
                 )),
         );
@@ -12679,7 +12789,8 @@ fn file_goto_bar(goto: &FileGoto, t: Tokens) -> El {
                 .border(
                     1.0,
                     if goto.error.is_some() {
-                        t.red
+                        // Kit `field.invalid`, both variants.
+                        hue(0x00E0_2E2A)
                     } else {
                         Color::TRANSPARENT
                     },
@@ -12698,6 +12809,7 @@ fn file_goto_bar(goto: &FileGoto, t: Tokens) -> El {
                                 .get_or_insert_with(|| {
                                     Box::new(FileGoto {
                                         value: TextEdit::default(),
+                                        seen_value: String::new(),
                                         error: None,
                                         current: 1,
                                         total: 1,
@@ -19924,6 +20036,13 @@ mod tests {
         let find = dock.file_find.as_ref().unwrap();
         assert_eq!(find.error.as_deref(), Some("Bad pattern"));
         assert_eq!(find.count, 0);
+        // The clear circle empties the query and its
+        // error/count with it (v1 SearchField clear).
+        dock.clear_file_find_query();
+        let find = dock.file_find.as_ref().unwrap();
+        assert!(find.query.text.is_empty());
+        assert_eq!((find.index, find.count), (None, 0));
+        assert!(find.error.is_none());
         // Go to line: range error stays, good entry lands.
         assert!(dock.open_file_goto());
         dock.file_goto.as_mut().unwrap().value.text = "9".into();
@@ -19932,6 +20051,11 @@ mod tests {
             dock.file_goto.as_ref().unwrap().error.as_deref(),
             Some("Line 1 to 3")
         );
+        // Editing the entry drops the range error (v1
+        // goto `onChange`).
+        dock.file_goto.as_mut().unwrap().value.text = "2".into();
+        dock.tick(3.0);
+        assert!(dock.file_goto.as_ref().unwrap().error.is_none());
         dock.file_goto.as_mut().unwrap().value.text = "2:3".into();
         assert!(dock.submit_file_goto());
         assert!(dock.file_goto.is_none());
