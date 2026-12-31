@@ -65,6 +65,7 @@ mod keybindings;
 mod machines_rpc;
 mod markdown_preview;
 mod merged;
+mod negative_cache;
 mod network_intro;
 mod notes_tabs;
 mod notify;

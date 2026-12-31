@@ -31,13 +31,17 @@ use serde_json::{Value, json};
 
 use crate::dock_rpc::{
     BlobOutcome, BlobSide, BlobWant, ChangesData, DockData, DockFetch, EDITABLE_BYTES, GitAction,
-    HISTORY_PAGE, LINKS_LIMIT, LinksKind, git_notice, parse_artifacts, parse_blob_meta,
+    GitRow, HISTORY_PAGE, LINKS_LIMIT, LinksKind, git_notice, parse_artifacts, parse_blob_meta,
     parse_branches, parse_diff, parse_file, parse_file_saved, parse_find_patch, parse_git,
     parse_history, parse_issues, parse_note, parse_notes, parse_pulls, parse_search, parse_tree,
     parse_turns, publish_prompt,
 };
 use crate::machines_rpc::{
     MachineAction, MachineOutcome, NetworkStatus, parse_network_changed, parse_outcome,
+};
+use crate::negative_cache::{
+    GitStatusMisses, NegativeCache, PermanentMissKind, directory_miss_key, git_status_miss_key,
+    permanent_miss_kind_problem,
 };
 use crate::rest::{
     PaletteCall, PaletteOutcome, SecretTarget, Space, Task, TaskBatchSettle, TaskCall, TaskFailure,
@@ -2755,6 +2759,12 @@ fn run_loop(
     fixed: Option<&Endpoint>,
 ) {
     let mut backoff = Backoff::default();
+    // The shared negative cache (#479) outlives sessions:
+    // a reconnect inside the window must not re-probe a
+    // deleted/denied folder. Account scoping inside it
+    // keeps a different daemon/account from inheriting
+    // misses.
+    let mut misses = Misses::default();
     let mut ever_connected = false;
     let mut open_thread: Option<String> = None;
     // Sends/uploads/refreshes queued while disconnected run
@@ -2779,6 +2789,7 @@ fn run_loop(
             events,
             commands,
             waker,
+            &mut misses,
             fixed,
             &mut ever_connected,
             &mut open_thread,
@@ -2891,9 +2902,37 @@ fn lagged_named(params: &Value) -> Option<&str> {
     }
 }
 
+/// The shared negative cache plus the git-status answers
+/// it serves (#479, v1 `sharedNegativeCache` +
+/// `gitStatusMisses`): one per client process, owned by
+/// the serve loop so the window survives reconnects.
+#[derive(Default)]
+struct Misses {
+    cache: NegativeCache,
+    git: GitStatusMisses<GitRow>,
+}
+
+/// The negative-cache account scope for one endpoint (v1
+/// `activeEnvironment().id`): the daemon address plus a
+/// hash of its credential, so re-pairing the same address
+/// under another account never inherits misses. Scoping
+/// only; never persisted or logged.
+fn account_of(endpoint: &Endpoint) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in endpoint.token.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{}#{hash:016x}", endpoint.ws_url)
+}
+
 struct Client<'a> {
     ws: Socket,
     endpoint: Endpoint,
+    /// Shared negative cache (#479); see [`Misses`].
+    misses: &'a mut Misses,
+    /// This session's negative-cache account scope.
+    account: String,
     pending: VecDeque<Command>,
     providers_at: Option<Instant>,
     providers_rereads: u32,
@@ -4998,10 +5037,46 @@ impl Client<'_> {
     /// recorded in `crate::dock_rpc`).
     fn dock_call(&mut self, fetch: &DockFetch) -> Result<Result<DockData, String>, End> {
         let data = match fetch {
-            DockFetch::Changes { thread_id, source } => {
-                let git = self
-                    .call_rpc("git.status", json!({ "thread_id": thread_id }))?
-                    .map(|result| parse_git(&result));
+            DockFetch::Changes {
+                thread_id,
+                source,
+                explicit,
+            } => {
+                // Git status through the negative cache
+                // (#479): a deleted folder's `missing` answer
+                // and a denied read are remembered for the
+                // window; explicit Refresh always asks. The
+                // fetch carries no machine (the daemon routes
+                // the thread), so the key scopes by thread.
+                let key = git_status_miss_key("local", thread_id, None);
+                let git = match self.misses.git.remembered(
+                    &mut self.misses.cache,
+                    &self.account,
+                    &key,
+                    *explicit,
+                ) {
+                    Some(remembered) => remembered,
+                    None => {
+                        let probe = self.misses.cache.begin(&self.account);
+                        let answer = self
+                            .call_rpc_full("git.status", json!({ "thread_id": thread_id }))?
+                            .map(|result| parse_git(&result))
+                            .map_err(|error| {
+                                let kind = permanent_miss_kind_problem(
+                                    error.problem.as_ref().map(|problem| problem.kind.as_str()),
+                                );
+                                (error.message, kind)
+                            });
+                        self.misses.git.settle(
+                            &mut self.misses.cache,
+                            &probe,
+                            &self.account,
+                            &key,
+                            |row| row.missing,
+                            answer,
+                        )
+                    }
+                };
                 let files = self
                     .call_rpc(
                         "threads.diff",
@@ -5143,18 +5218,71 @@ impl Client<'_> {
                     DockData::History { commits, has_more }
                 })
             }
-            DockFetch::Tree { project_id, path } => self
-                .call_rpc(
-                    "files.list",
-                    json!({ "project_id": project_id, "path": path }),
-                )?
-                .map(|result| DockData::Tree(parse_tree(&result))),
-            DockFetch::Search { project_id, query } => self
-                .call_rpc(
-                    "files.search",
-                    json!({ "project_id": project_id, "query": query, "limit": 80 }),
-                )?
-                .map(|result| DockData::Search(parse_search(&result))),
+            DockFetch::Tree {
+                project_id,
+                path,
+                explicit,
+            } => {
+                // Directory listings remember a deleted or
+                // denied folder (#479, v1 Explorer
+                // `fetchDir`): remounts serve the remembered
+                // error, explicit Retry always probes. The
+                // fetch carries no thread/root kind, so the
+                // key root is the project.
+                let key = directory_miss_key("local", &format!("{project_id}/{path}"));
+                if let Some(entry) = self.misses.cache.lookup(&self.account, &key, *explicit) {
+                    Err(match entry.kind {
+                        PermanentMissKind::Permission => "Permission denied",
+                        PermanentMissKind::NotFound => "No such directory",
+                    }
+                    .to_owned())
+                } else {
+                    let probe = self.misses.cache.begin(&self.account);
+                    match self.call_rpc_full(
+                        "files.list",
+                        json!({ "project_id": project_id, "path": path }),
+                    )? {
+                        Ok(result) => {
+                            self.misses.cache.forget(&self.account, &key);
+                            Ok(DockData::Tree(parse_tree(&result)))
+                        }
+                        Err(error) => {
+                            if let Some(kind) = permanent_miss_kind_problem(
+                                error.problem.as_ref().map(|problem| problem.kind.as_str()),
+                            ) {
+                                self.misses.cache.record(&probe, &key, kind);
+                            }
+                            Err(error.message)
+                        }
+                    }
+                }
+            }
+            DockFetch::Search {
+                project_id,
+                query,
+                explicit,
+            } => {
+                // Search shares the root listing's miss
+                // window (#479): a timed refresh is skipped
+                // while the root folder's miss is remembered;
+                // typed search is explicit and always asks.
+                let root_key = directory_miss_key("local", &format!("{project_id}/"));
+                if !explicit
+                    && self
+                        .misses
+                        .cache
+                        .lookup(&self.account, &root_key, false)
+                        .is_some()
+                {
+                    Ok(DockData::SearchSkipped)
+                } else {
+                    self.call_rpc(
+                        "files.search",
+                        json!({ "project_id": project_id, "query": query, "limit": 80 }),
+                    )?
+                    .map(|result| DockData::Search(parse_search(&result)))
+                }
+            }
             DockFetch::File { project_id, path } => self
                 .call_rpc(
                     "files.read",
@@ -6438,6 +6566,7 @@ fn session(
     events: &Sender<Event>,
     commands: &Receiver<Command>,
     waker: &rune::Waker,
+    misses: &mut Misses,
     fixed: Option<&Endpoint>,
     ever_connected: &mut bool,
     open_thread: &mut Option<String>,
@@ -6484,9 +6613,12 @@ fn session(
     drop(tcp.set_read_timeout(Some(READ_TICK)));
     drop(tcp.set_nodelay(true));
 
+    let account = account_of(&endpoint);
     let mut client = Client {
         ws,
         endpoint,
+        misses,
+        account,
         pending: std::mem::take(pending),
         providers_at: None,
         providers_rereads: 0,
@@ -8004,6 +8136,7 @@ mod tests {
                 source: DiffSource::Commit {
                     commit: "a41f9c2".into(),
                 },
+                explicit: false,
             },
         )
         .unwrap();
@@ -8044,6 +8177,7 @@ mod tests {
             DockFetch::Tree {
                 project_id: "p1".into(),
                 path: "src".into(),
+                explicit: false,
             },
         )
         .unwrap();

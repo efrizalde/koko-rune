@@ -2032,6 +2032,16 @@ pub struct Rest {
     /// keys within 500 ms extend the prefix.
     select_typed: (String, String, i64),
     pub find_open: bool,
+    /// An output dialog above the thread owns the Find
+    /// shortcut while open (v1 `registerOutputFind` in
+    /// `find/keys.ts`): ⌘F routes to it instead of opening
+    /// thread find. The output viewer registers on open and
+    /// unregisters on close; `output_find_requested` is the
+    /// routed press it consumes to focus its own find.
+    pub output_find_registered: bool,
+    /// A Find press routed to the registered output dialog,
+    /// awaiting its consume.
+    pub output_find_requested: bool,
     pub find_query: TextEdit,
     pub find_from: TextEdit,
     pub find_to: TextEdit,
@@ -2592,6 +2602,8 @@ impl Default for Rest {
             machine_menu_open: false,
             select_typed: (String::new(), String::new(), 0),
             find_open: false,
+            output_find_registered: false,
+            output_find_requested: false,
             find_query: TextEdit::default(),
             find_from: TextEdit::default(),
             find_to: TextEdit::default(),
@@ -2876,6 +2888,33 @@ impl Rest {
     /// empty, its session deleted on close (a switch
     /// with the bar open closes it instead — see
     /// `tick`).
+    /// The output dialog takes Find while open (v1
+    /// `registerOutputFind`); closing hands it back.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "output viewer owed (v1 OutputView); find keys seam landed first"
+        )
+    )]
+    pub fn register_output_find(&mut self) {
+        self.output_find_registered = true;
+    }
+
+    /// The output dialog closed: thread Find owns ⌘F again
+    /// (v1 unregister closure).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "output viewer owed (v1 OutputView); find keys seam landed first"
+        )
+    )]
+    pub fn unregister_output_find(&mut self) {
+        self.output_find_registered = false;
+        self.output_find_requested = false;
+    }
+
     pub fn open_find(&mut self, thread_id: &str) {
         let was_open = self.find_open;
         if !thread_id.is_empty() && thread_id != self.find_thread {
@@ -9704,6 +9743,13 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         "find-in-thread" => {
             if s.rest.page != Page::Home || s.settings.open {
                 return false;
+            }
+            // Output dialogs live above the thread and own
+            // its Find shortcut until closed (v1
+            // `registerOutputFind`).
+            if s.rest.output_find_registered {
+                s.rest.output_find_requested = true;
+                return true;
             }
             let thread_id = crate::current_thread_id(s);
             if thread_id.is_empty() && !s.open_thread.is_empty() {
@@ -25832,6 +25878,30 @@ mod tests {
     }
 
     #[test]
+    // v1 find.test.ts: the output viewer takes Find only
+    // while open.
+    #[test]
+    fn output_viewer_takes_find_only_while_open() {
+        use rune::Mods;
+        let find = KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods {
+                cmd: true,
+                ctrl: !crate::keybindings::is_mac(),
+                ..Mods::default()
+            },
+        };
+        let mut s = State::default();
+        let mut tx = rune::Tx::default();
+        s.rest.register_output_find();
+        assert!(key(&mut s, &find, &mut tx));
+        assert!(s.rest.output_find_requested);
+        assert!(!s.rest.find_open, "thread find stays closed");
+        s.rest.unregister_output_find();
+        assert!(key(&mut s, &find, &mut tx));
+        assert!(s.rest.find_open, "thread find owns the chord again");
+    }
+
     fn rebindable_long_tail_dispatches_through_table() {
         use rune::Mods;
         let cmd_shift = |c: char| KeyEvent {
