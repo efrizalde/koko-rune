@@ -72,6 +72,7 @@ mod onboarding;
 mod onboarding_hero;
 mod onboarding_style;
 mod orbital;
+mod output_view;
 mod pal_consult;
 mod pals_create;
 mod pals_detail;
@@ -5389,6 +5390,10 @@ struct State {
     /// Open read-image viewer (v1 `ImageViewer`);
     /// `None` = closed. Seeded scenes never open it.
     image_viewer: Option<image_viewer::Viewer>,
+    /// Open tool-output / changed-files viewer (v1
+    /// `OutputView`, feac857); `None` = closed. While
+    /// open it owns the Find shortcut (95c64dd).
+    output_view: Option<output_view::Viewer>,
     /// Epoch ms stamped by poll while a turn is live, so
     /// "Working for {elapsed}" ticks once a second.
     live_epoch_ms: i64,
@@ -5692,6 +5697,7 @@ impl Default for State {
             checklist_open: false,
             stopping: false,
             image_viewer: None,
+            output_view: None,
             live_epoch_ms: 0,
             orbit_ms: 0.0,
             steered_ids: Vec::new(),
@@ -20833,6 +20839,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s.image_viewer = None;
                 return true;
             }
+            // Output viewer: Escape closes its find bar
+            // first, then the viewer (v1 OutputView
+            // interceptKeys + Dialog close), never
+            // stopping the turn behind it.
+            if ev.key == Key::Escape
+                && let Some(viewer) = &mut s.output_view
+            {
+                if viewer.find_open() {
+                    viewer.close_find();
+                } else {
+                    s.output_view = None;
+                }
+                return true;
+            }
             // New Pal dialog: Escape closes it (v1 Dialog).
             if ev.key == Key::Escape && s.features.plan_edit.is_some() {
                 s.features.plan_edit = None;
@@ -21140,6 +21160,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(corner);
     }
     if let Some(overlay) = image_viewer::overlay(s, t) {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = output_view::overlay(s, t) {
         root = root.child(overlay);
     }
     if let Some(overlay) = network_intro::overlay(s, t) {

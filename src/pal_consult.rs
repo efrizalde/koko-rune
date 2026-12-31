@@ -598,12 +598,16 @@ pub fn row_el(s: &State, consultation: &Consultation, t: Tokens) -> El {
     let running = consultation.status == Status::Running;
     let failed = consultation.status == Status::Failed;
     let stopped = consultation.status == Status::Stopped;
+    // Unified card shell (feac857 PalConsultationRow):
+    // padding 12, 1px border, radius 12; the settled
+    // edge is borderLight, failed/running keep their
+    // tinted edge. The old 2px left rule is gone.
     let rule = if failed {
         t.red.alpha(0.55)
     } else if running {
         t.accent().alpha(0.65)
     } else {
-        t.wash(0.14)
+        t.border_light()
     };
     let mut out = col()
         .key(format!("pal-consultation:{}", consultation.id))
@@ -611,10 +615,9 @@ pub fn row_el(s: &State, consultation: &Consultation, t: Tokens) -> El {
         .label(consultation.announcement(&name))
         .w_full()
         .gap(6.0)
-        .pt(10.0)
-        .pb(14.0)
-        .pl(12.0)
-        .border_sides([0.0, 0.0, 0.0, 2.0], rule);
+        .padding(12.0)
+        .radius(crate::output_view::CARD_RADIUS)
+        .border(1.0, rule);
 
     // Header: avatar (details press when the Pal lives),
     // name, Pal chip, clock, live status + Stop.
@@ -648,15 +651,9 @@ pub fn row_el(s: &State, consultation: &Consultation, t: Tokens) -> El {
                 .shrink()
                 .truncate(),
         )
-        .child(
-            row()
-                .h(18.0)
-                .items_center()
-                .px(6.0)
-                .radius(9.0)
-                .fill(t.wash(0.06))
-                .child(label("Pal", 11.0, 500.0, t.muted(0.8))),
-        );
+        // The Pal pill is a plain 12px secondary label
+        // now (feac857), no chip fill.
+        .child(label("Pal", 12.0, 400.0, t.dim(0.68)));
     if !consultation.at.is_empty() {
         header = header.child(label(&consultation.at, 12.0, 400.0, t.muted(0.55)));
     }

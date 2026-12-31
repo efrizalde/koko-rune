@@ -1502,6 +1502,37 @@ fn member_rows(tools: &[ToolCall], t: Tokens, find: &mut Option<FindPaint>, tens
                     .child(diff_block(diff, ctx.t, find)),
             );
         }
+        // Full tool output opens the unified viewer
+        // (v1 rows.tsx ToolResult footer + OutputView,
+        // feac857): expand glyph + 12px secondary label.
+        // The inline result card itself is not ported
+        // yet (docs/chat-cards-r67.md), so the footer
+        // row is the entry for any non-empty output.
+        if let Some(output) = output_text(&parse_input(&tool.output), 0)
+            .map(|text| strip_ansi(&text))
+            .filter(|text| !text.trim().is_empty())
+        {
+            out = out.child(
+                row()
+                    .key(format!("tool-output-open-{}", tool.id))
+                    .role("button")
+                    .label("Show full output")
+                    .h(24.0)
+                    .items_center()
+                    .gap(6.0)
+                    .pl(indent)
+                    .radius(6.0)
+                    .hover(ctx.t.wash(0.037))
+                    .on_press(move |s: &mut State| {
+                        s.output_view = Some(crate::output_view::Viewer::new(
+                            "Tool output",
+                            output.clone(),
+                        ));
+                    })
+                    .child(icon(&crate::output_view::EXPAND_GLYPH, 12.0).color(ctx.t.dim(0.68)))
+                    .child(label("Show full output", 12.0, 400.0, ctx.t.dim(0.68))),
+            );
+        }
         if let Some(kids) = ctx.children.get(&tool.id) {
             for &kid in kids {
                 out = walk(kid, depth + 1, ctx, find, out);
@@ -1716,7 +1747,14 @@ fn live_work(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Fi
                 .child(icon(chevron, 12.0).color(t.dim(0.45))),
         );
     if !summary.label.is_empty() {
-        line = line.child(label(&summary.label, 13.0, 400.0, t.dim(0.68)));
+        // Unified disclosure tone (feac857 WorkRun):
+        // open reads full text ink, closed secondary.
+        line = line.child(label(
+            &summary.label,
+            13.0,
+            400.0,
+            if turn.work_open { t.text } else { t.dim(0.68) },
+        ));
     }
     if let Some(live) = &summary.live {
         if !summary.label.is_empty() {
@@ -1847,14 +1885,13 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
             "edited-card-prev"
         })
         .w_full()
-        .radius(12.0)
+        .radius(crate::output_view::CARD_RADIUS)
         // Ref card interior is the content surface; only
-        // the hairline border/divider paint.
+        // the hairline border/divider paint. Unified
+        // shell (feac857): the edge is borderLight in
+        // both variants, no dark-alpha discount.
         .fill(Color::TRANSPARENT)
-        // Hairline measured off the 62b5248 refs: 228 on
-        // the 241 content light, 27 on 21 dark — one ink
-        // for border and row dividers alike.
-        .border(1.0, t.wash(if t.dark { 0.026 } else { 0.057 }));
+        .border(1.0, t.border_light());
     if header {
         card = card.child(
             row()
@@ -1868,12 +1905,12 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                 // Header band fill: 237 light / 23 dark
                 // on the 241/21 content surface.
                 .fill(t.wash(if t.dark { 0.009 } else { 0.018 }))
-                .child(icon(&FILE_ICON, 14.0).color(t.dim(0.55)))
+                .child(icon(&FILE_ICON, 16.0).color(t.dim(0.68)))
                 .child(
                     col()
                         .grow(1.0)
                         .gap(1.0)
-                        .child(label("Edited 4 files", 13.5, 400.0, t.text))
+                        .child(label("Edited 4 files", 13.5, 600.0, t.text))
                         .child(
                             row()
                                 .gap(6.0)

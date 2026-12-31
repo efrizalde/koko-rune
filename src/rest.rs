@@ -9702,6 +9702,17 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             true
         }
         "find-in-thread" => {
+            // The output viewer sits above the thread
+            // and owns Find while open (v1
+            // `registerOutputFind`, 95c64dd): the press
+            // opens/refocuses its find bar and the
+            // thread's bar never opens under it. Closing
+            // the viewer hands the shortcut back.
+            if let Some(viewer) = &mut s.output_view {
+                viewer.claim_find();
+                tx.focus("output-query", false);
+                return true;
+            }
             if s.rest.page != Page::Home || s.settings.open {
                 return false;
             }
