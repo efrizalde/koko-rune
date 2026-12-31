@@ -42,8 +42,11 @@ Tests: `shell_well_matches_v1_shell_ts` ports the
 `shell.test.ts` cases for chains, quotes, redirections,
 comments, `[[ ]]`, heredoc rows, dangling operators,
 token roles and clamp/wrap counts. Local: `cargo fmt`
-on the touched file plus that targeted test; full
-test/clippy left to CI (12 lanes, 1.5 CPU).
+on the touched file, and the pure shell functions plus
+that test extracted and run standalone with rustc
+(passed); the in-crate targeted test was killed after
+18m still compiling dependencies under 12-lane CPU
+starvation, so full test/clippy is left to CI.
 
 Still owed, named plainly: cmd/ctrl-E expand shortcut
 (link click works; no window key handler wired for it),
