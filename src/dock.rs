@@ -1054,6 +1054,10 @@ struct FileFind {
     /// Query last selected for; typing re-selects from
     /// the caret on the next tick (v1 field onChange).
     seen_query: String,
+    /// Kit FieldShell focus paint per field (v1
+    /// TextField `focused` state).
+    query_focused: bool,
+    replacement_focused: bool,
 }
 
 /// Go to line field state (v1 FileEditor `goto`).
@@ -1065,6 +1069,9 @@ struct FileGoto {
     error: Option<String>,
     current: usize,
     total: usize,
+    /// Kit FieldShell focus paint (v1 TextField
+    /// `focused`); blur dismisses the bar instead.
+    focused: bool,
 }
 
 /// Branch base picker state (v1 `branchBase`/`bases` +
@@ -2677,6 +2684,8 @@ impl Dock {
                     index: None,
                     count: 0,
                     error: None,
+                    query_focused: false,
+                    replacement_focused: false,
                 }));
             }
         }
@@ -2851,6 +2860,7 @@ impl Dock {
                 buffer.edit.anchor.min(buffer.edit.focus),
             ),
             total: buffer.edit.text.matches('\n').count() + 1,
+            focused: false,
         }));
         true
     }
@@ -2881,6 +2891,14 @@ impl Dock {
                 false
             }
         }
+    }
+
+    /// Go to line blur (v1 goto `onBlur`): leaving the
+    /// field dismisses the bar, entry and range error
+    /// with it; already closed is a no-op (submit and
+    /// Escape close before their focus hand-off blurs).
+    fn blur_file_goto(&mut self) {
+        self.file_goto = None;
     }
 
     /// Close-dirty bar, Save: save, then close if the save
@@ -12449,6 +12467,46 @@ fn find_icon_btn(
         .child(icon(glyph, 16.0).color(color))
 }
 
+/// Kit `FieldShell` paint for the editor find fields
+/// (v1 `kit/Field.tsx`, `kit/controls.ts` `field`):
+/// focus is a 1.5px accent edge over the accent wash
+/// `acc(0.07)`; invalid a 1px `field.invalid` edge
+/// winning over the focus edge while the wash stays;
+/// hover a 1px `field.hover` ink(0.10) edge at rest
+/// only (focused/invalid hover keeps its own edge).
+/// The invalid 3px halo is an outline, which Rune
+/// has no primitive for yet (docs/find-r70.md).
+struct FindFieldShell {
+    fill: Color,
+    edge_width: f32,
+    edge: Color,
+    hover_edge: Color,
+}
+
+fn find_field_shell(t: Tokens, focused: bool, invalid: bool) -> FindFieldShell {
+    let edge = if invalid {
+        hue(0x00E0_2E2A)
+    } else if focused {
+        accent(t)
+    } else {
+        Color::TRANSPARENT
+    };
+    FindFieldShell {
+        fill: if focused {
+            accent(t).alpha(0.07)
+        } else {
+            field_fill(t)
+        },
+        edge_width: if focused && !invalid { 1.5 } else { 1.0 },
+        edge,
+        hover_edge: if focused || invalid {
+            edge
+        } else {
+            t.wash(0.10)
+        },
+    }
+}
+
 /// Find/replace bar over the editable buffer (v1
 /// FileEditor `file-find-bar`: 40px rows, field 240,
 /// count, prev/next/close; replace row indented 38).
@@ -12471,6 +12529,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
     } else {
         "No results".to_owned()
     };
+    let shell = find_field_shell(t, find.query_focused, find.error.is_some());
     let mut field = row()
         .key("file-find-shell")
         .w(240.0)
@@ -12482,20 +12541,9 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
         .pl(10.0)
         .pr(8.0)
         .radius(9.0)
-        .fill(if t.dark {
-            hue(0x0023_2323)
-        } else {
-            t.wash(0.04)
-        })
-        .border(
-            1.0,
-            if find.error.is_some() {
-                // Kit `field.invalid`, both variants.
-                hue(0x00E0_2E2A)
-            } else {
-                Color::TRANSPARENT
-            },
-        )
+        .fill(shell.fill)
+        .border(shell.edge_width, shell.edge)
+        .hover_border(shell.hover_edge)
         .child(icon(&SEARCH, 14.0).color(t.dim(if t.dark { 0.28 } else { 0.34 })))
         .child(
             text_input(&find.query, font(13.0, 400.0))
@@ -12517,12 +12565,19 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                                 count: 0,
                                 error: None,
                                 seen_query: String::new(),
+                                query_focused: false,
+                                replacement_focused: false,
                             })
                         })
                         .query
                 })
                 .on_submit(|s: &mut State, _tx: &mut rune::Tx| {
                     s.dock.select_file_match(crate::rest::Step::Next, None);
+                })
+                .on_focus_change(|s: &mut State, focused, _: &mut rune::Tx| {
+                    if let Some(find) = &mut s.dock.file_find {
+                        find.query_focused = focused;
+                    }
                 })
                 .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
                     if ev.key == Key::Enter && ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl {
@@ -12675,6 +12730,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                 )),
         );
     if dock.file_replace_open {
+        let shell = find_field_shell(t, find.replacement_focused, false);
         bar = bar.child(
             row()
                 .key("file-replace-row")
@@ -12693,11 +12749,9 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                         .pl(10.0)
                         .pr(8.0)
                         .radius(9.0)
-                        .fill(if t.dark {
-                            hue(0x0023_2323)
-                        } else {
-                            t.wash(0.04)
-                        })
+                        .fill(shell.fill)
+                        .border(shell.edge_width, shell.edge)
+                        .hover_border(shell.hover_edge)
                         .child(
                             text_input(&find.replacement, font(13.0, 400.0))
                                 .single_line()
@@ -12718,12 +12772,19 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                                                 count: 0,
                                                 error: None,
                                                 seen_query: String::new(),
+                                                query_focused: false,
+                                                replacement_focused: false,
                                             })
                                         })
                                         .replacement
                                 })
                                 .on_submit(|s: &mut State, _tx: &mut rune::Tx| {
                                     s.dock.replace_file_match();
+                                })
+                                .on_focus_change(|s: &mut State, focused, _: &mut rune::Tx| {
+                                    if let Some(find) = &mut s.dock.file_find {
+                                        find.replacement_focused = focused;
+                                    }
                                 })
                                 .on_key_preview(
                                     |s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
@@ -12770,6 +12831,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
 /// Go to line bar (v1 `file-goto-bar`: field 160, hint
 /// `Line {current} of {total}` or the range error).
 fn file_goto_bar(goto: &FileGoto, t: Tokens) -> El {
+    let shell = find_field_shell(t, goto.focused, goto.error.is_some());
     row()
         .key("file-goto-bar")
         .h(40.0)
@@ -12788,20 +12850,9 @@ fn file_goto_bar(goto: &FileGoto, t: Tokens) -> El {
                 .pl(10.0)
                 .pr(8.0)
                 .radius(9.0)
-                .fill(if t.dark {
-                    hue(0x0023_2323)
-                } else {
-                    t.wash(0.04)
-                })
-                .border(
-                    1.0,
-                    if goto.error.is_some() {
-                        // Kit `field.invalid`, both variants.
-                        hue(0x00E0_2E2A)
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                )
+                .fill(shell.fill)
+                .border(shell.edge_width, shell.edge)
+                .hover_border(shell.hover_edge)
                 .child(
                     text_input(&goto.value, font(13.0, 400.0))
                         .single_line()
@@ -12820,6 +12871,7 @@ fn file_goto_bar(goto: &FileGoto, t: Tokens) -> El {
                                         error: None,
                                         current: 1,
                                         total: 1,
+                                        focused: false,
                                     })
                                 })
                                 .value
@@ -12827,6 +12879,15 @@ fn file_goto_bar(goto: &FileGoto, t: Tokens) -> El {
                         .on_submit(|s: &mut State, tx: &mut rune::Tx| {
                             if s.dock.submit_file_goto() {
                                 tx.focus("dock-file-input", false);
+                            }
+                        })
+                        .on_focus_change(|s: &mut State, focused, _: &mut rune::Tx| {
+                            if focused {
+                                if let Some(goto) = &mut s.dock.file_goto {
+                                    goto.focused = true;
+                                }
+                            } else {
+                                s.dock.blur_file_goto();
                             }
                         })
                         .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
@@ -20247,9 +20308,47 @@ mod tests {
         assert!(dock.submit_file_goto());
         assert!(dock.file_goto.is_none());
         assert_eq!(dock.buffer.as_ref().unwrap().edit.focus, 10);
+        // Blur dismisses the bar, range error and all
+        // (v1 goto `onBlur`); a second blur is a no-op.
+        assert!(dock.open_file_goto());
+        dock.file_goto.as_mut().unwrap().value.text = "9".into();
+        assert!(!dock.submit_file_goto());
+        dock.blur_file_goto();
+        assert!(dock.file_goto.is_none());
+        dock.blur_file_goto();
+        assert!(dock.file_goto.is_none());
         // A file switch closes both bars.
         dock.open_file("src/other.rs".into());
         assert!(dock.file_find.is_none());
+    }
+
+    #[test]
+    fn editor_find_field_shell_matches_kit_states() {
+        // v1 kit FieldShell + controls `field`: rest,
+        // focus (1.5 accent edge, acc(0.07) wash),
+        // invalid (1px #e02e2a winning over focus, wash
+        // stays), hover ink(0.10) at rest only.
+        for t in [
+            Tokens::of(crate::Mode::Dark),
+            Tokens::of(crate::Mode::Light),
+        ] {
+            let rest = find_field_shell(t, false, false);
+            assert_eq!(rest.fill, field_fill(t));
+            assert_eq!((rest.edge_width, rest.edge), (1.0, Color::TRANSPARENT));
+            assert_eq!(rest.hover_edge, t.wash(0.10));
+            let focused = find_field_shell(t, true, false);
+            assert_eq!(focused.fill, accent(t).alpha(0.07));
+            assert_eq!((focused.edge_width, focused.edge), (1.5, accent(t)));
+            assert_eq!(focused.hover_edge, focused.edge);
+            let invalid = find_field_shell(t, true, true);
+            assert_eq!(invalid.fill, accent(t).alpha(0.07));
+            assert_eq!((invalid.edge_width, invalid.edge), (1.0, hue(0x00E0_2E2A)));
+            assert_eq!(invalid.hover_edge, invalid.edge);
+            let invalid_rest = find_field_shell(t, false, true);
+            assert_eq!(invalid_rest.fill, field_fill(t));
+            assert_eq!(invalid_rest.edge, hue(0x00E0_2E2A));
+            assert_eq!(invalid_rest.hover_edge, invalid_rest.edge);
+        }
     }
 
     #[test]
