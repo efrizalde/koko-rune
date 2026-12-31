@@ -5509,6 +5509,14 @@ pub struct Settings {
     pub check_harness_versions: bool,
     pub ask_deadlines: bool,
     pub max_active_children: usize,
+    /// Coordinator defaults (v1 `orchestration`
+    /// `lead_autonomy` / `lead_workspace` /
+    /// `lead_push_without_asking`): wire values, with
+    /// the v1 built-ins (`propose_large` / `shared` /
+    /// off) when the document sets none.
+    pub coordinator_autonomy: String,
+    pub coordinator_workspace: String,
+    pub coordinator_push: bool,
     // Background
     pub save_power_on_battery: bool,
     pub keep_awake_while_working: bool,
@@ -5933,6 +5941,9 @@ impl Default for Settings {
             check_harness_versions: true,
             ask_deadlines: true,
             max_active_children: 4,
+            coordinator_autonomy: "propose_large".to_owned(),
+            coordinator_workspace: "shared".to_owned(),
+            coordinator_push: false,
             save_power_on_battery: false,
             keep_awake_while_working: true,
             extra: (0..24).map(|i| i != 9).collect(), // 9: daemon auto-update off
@@ -6147,6 +6158,10 @@ pub enum SelectMenu {
     /// thread (v1 NumberField 1..16; popover here
     /// instead of the old cycle press).
     MaxAgents,
+    /// Coordinator > Before starting work (dynamic).
+    CoordinatorAutonomy,
+    /// Coordinator > Agents work in (dynamic).
+    CoordinatorWorkspace,
 }
 
 impl SelectMenu {
@@ -6178,6 +6193,8 @@ impl SelectMenu {
             | Self::QuietUntil
             | Self::AccountIdle
             | Self::StorageProject
+            | Self::CoordinatorAutonomy
+            | Self::CoordinatorWorkspace
             | Self::MaxAgents => 0,
         }
     }
@@ -6200,6 +6217,8 @@ impl SelectMenu {
                 | Self::QuietUntil
                 | Self::AccountIdle
                 | Self::StorageProject
+                | Self::CoordinatorAutonomy
+                | Self::CoordinatorWorkspace
                 | Self::MaxAgents
         )
     }
@@ -6580,6 +6599,20 @@ impl Settings {
                 {
                     self.max_active_children = next;
                     self.patch("max_active_children", &next.to_string());
+                }
+            }
+            SelectMenu::CoordinatorAutonomy if index != self.select_selected => {
+                let next = self.select_options[index].0.clone();
+                if COORDINATOR_AUTONOMY.iter().any(|(v, _, _)| *v == next) {
+                    self.coordinator_autonomy = next.clone();
+                    self.patch("lead_autonomy", &next);
+                }
+            }
+            SelectMenu::CoordinatorWorkspace if index != self.select_selected => {
+                let next = self.select_options[index].0.clone();
+                if COORDINATOR_WORKSPACE.iter().any(|(v, _)| *v == next) {
+                    self.coordinator_workspace = next.clone();
+                    self.patch("lead_workspace", &next);
                 }
             }
             SelectMenu::StorageProject => {
@@ -7454,6 +7487,26 @@ impl Settings {
         {
             self.max_active_children = usize::try_from(n).unwrap_or(4).clamp(1, 16);
         }
+        // Coordinator defaults (v1
+        // `effectiveCoordinatorSettings`): a set field
+        // wins, an absent/unknown one reads as the
+        // built-in (`propose_large` / `shared` / off).
+        self.coordinator_autonomy = doc
+            .pointer("/orchestration/lead_autonomy")
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| COORDINATOR_AUTONOMY.iter().any(|(w, _, _)| w == v))
+            .unwrap_or("propose_large")
+            .to_owned();
+        self.coordinator_workspace = doc
+            .pointer("/orchestration/lead_workspace")
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| COORDINATOR_WORKSPACE.iter().any(|(w, _)| w == v))
+            .unwrap_or("shared")
+            .to_owned();
+        self.coordinator_push = doc
+            .pointer("/orchestration/lead_push_without_asking")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
         if let Some(list) = doc
             .get("disabled_providers")
             .and_then(serde_json::Value::as_array)
@@ -10121,6 +10174,32 @@ const OLDER_AFTER_CHOICES: [(&str, &str); 7] = [
     ("thirty_days", "30 days"),
 ];
 
+/// v1 `AUTONOMY_OPTIONS` (koko-client
+/// coordinatorSettings.ts): wire value, label, and
+/// the hint the row paints as its description.
+const COORDINATOR_AUTONOMY: [(&str, &str, &str); 3] = [
+    (
+        "act",
+        "Act",
+        "Starts work right away and reports when it's done.",
+    ),
+    (
+        "propose_large",
+        "Propose large",
+        "Small fixes start right away. Larger work and protocol changes get a plan first.",
+    ),
+    (
+        "propose_first",
+        "Propose all",
+        "Proposes a plan before any work.",
+    ),
+];
+
+/// v1 `WORKSPACE_OPTIONS` (koko-client
+/// coordinatorSettings.ts): wire value + label.
+const COORDINATOR_WORKSPACE: [(&str, &str); 2] =
+    [("shared", "This checkout"), ("worktree", "Own worktree")];
+
 /// v1 `SETTLE_CHOICES` (settings/Projects.tsx): when a
 /// project's thread settles on idle, wire + label.
 const SETTLE_AFTER_CHOICES: [(&str, &str); 4] = [
@@ -10634,6 +10713,36 @@ fn apply_patch_to_doc(doc: &mut serde_json::Value, key: &str, value: &str) {
                     .and_then(serde_json::Value::as_object_mut)
             {
                 orch.insert(key.to_owned(), serde_json::Value::from(n));
+            }
+        }
+        // Coordinator defaults (v1 primary.tsx `change`:
+        // `{...orchestration, ...patch}`): nested,
+        // siblings kept. No orchestration object =
+        // older daemon without the section; write
+        // nothing rather than inventing a partial one,
+        // as `max_active_children` above.
+        "lead_autonomy" if COORDINATOR_AUTONOMY.iter().any(|(v, _, _)| *v == value) => {
+            if let Some(orch) = obj
+                .get_mut("orchestration")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                orch.insert(key.to_owned(), serde_json::Value::String(value.to_owned()));
+            }
+        }
+        "lead_workspace" if COORDINATOR_WORKSPACE.iter().any(|(v, _)| *v == value) => {
+            if let Some(orch) = obj
+                .get_mut("orchestration")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                orch.insert(key.to_owned(), serde_json::Value::String(value.to_owned()));
+            }
+        }
+        "lead_push_without_asking" => {
+            if let Some(orch) = obj
+                .get_mut("orchestration")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                orch.insert(key.to_owned(), boolean(value));
             }
         }
         "disabled_providers" => {
@@ -11230,6 +11339,7 @@ fn value_of(st: &Settings, key: &str) -> bool {
         "auto_update_harnesses" => st.auto_update_harnesses,
         "check_harness_versions" => st.check_harness_versions,
         "ask_deadlines" => st.ask_deadlines,
+        "lead_push_without_asking" => st.coordinator_push,
         "save_power_on_battery" => st.save_power_on_battery,
         "keep_awake_while_working" => st.keep_awake_while_working,
         _ => false,
@@ -11281,6 +11391,7 @@ fn apply_toggle(st: &mut Settings, key: &str) {
         "auto_update_harnesses" => flip(&mut st.auto_update_harnesses),
         "check_harness_versions" => flip(&mut st.check_harness_versions),
         "ask_deadlines" => flip(&mut st.ask_deadlines),
+        "lead_push_without_asking" => flip(&mut st.coordinator_push),
         "save_power_on_battery" => flip(&mut st.save_power_on_battery),
         "keep_awake_while_working" => flip(&mut st.keep_awake_while_working),
         _ => return,
@@ -16366,18 +16477,107 @@ fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
             }
             sections
         }
-        // Coordinator defaults are not ported yet; say so
-        // rather than painting controls that do nothing.
-        3 => vec![section(
-            "Coordinator",
-            vec![setting_row(
+        // Coordinator defaults (v1 primary.tsx
+        // coordinator page): autonomy/workspace selects
+        // and the push switch are daemon-backed; the
+        // per-role model rows and the MCP tools section
+        // below them are still owed, so the models row
+        // says so rather than painting dead selects.
+        // Popover centres are anchor-relative (anchor
+        // after this section, 30 section pad): rows
+        // below each trigger at 79.4 (one desc line) /
+        // 101.8 (two), plus half the trigger row.
+        3 => {
+            let autonomy_idx = COORDINATOR_AUTONOMY
+                .iter()
+                .position(|(v, _, _)| *v == st.coordinator_autonomy)
+                .unwrap_or(1);
+            let workspace_idx = COORDINATOR_WORKSPACE
+                .iter()
+                .position(|(v, _)| *v == st.coordinator_workspace)
+                .unwrap_or(0);
+            // The propose_large hint wraps two lines;
+            // the other two hints fit one.
+            let autonomy_center =
+                -(30.0 + 101.8 + 79.4 + 101.8 + if autonomy_idx == 1 { 50.9 } else { 39.7 });
+            let mut sections = vec![section(
                 "Coordinator defaults",
-                "Not ported yet. Coordinator settings still live in Koko v1.",
-                el().size(0.0, 0.0),
+                vec![
+                    setting_row(
+                        "Before starting work",
+                        COORDINATOR_AUTONOMY[autonomy_idx].2,
+                        select(
+                            "settings-coordinator-autonomy",
+                            COORDINATOR_AUTONOMY[autonomy_idx].1,
+                            t,
+                            move |s: &mut State| {
+                                let options = COORDINATOR_AUTONOMY
+                                    .iter()
+                                    .map(|(v, l, _)| ((*v).to_owned(), (*l).to_owned()))
+                                    .collect();
+                                s.settings.toggle_dynamic_select_menu_sized(
+                                    SelectMenu::CoordinatorAutonomy,
+                                    options,
+                                    autonomy_idx,
+                                    String::new(),
+                                    autonomy_center,
+                                    190.0,
+                                    0.0,
+                                    "settings-coordinator-autonomy",
+                                );
+                            },
+                        )
+                        .w(190.0),
+                        t,
+                    ),
+                    setting_row(
+                        "Agents work in",
+                        "Where the Coordinator's agents edit when it doesn't choose. An own worktree keeps parallel work apart.",
+                        select(
+                            "settings-coordinator-workspace",
+                            COORDINATOR_WORKSPACE[workspace_idx].1,
+                            t,
+                            move |s: &mut State| {
+                                let options = COORDINATOR_WORKSPACE
+                                    .iter()
+                                    .map(|(v, l)| ((*v).to_owned(), (*l).to_owned()))
+                                    .collect();
+                                s.settings.toggle_dynamic_select_menu_sized(
+                                    SelectMenu::CoordinatorWorkspace,
+                                    options,
+                                    workspace_idx,
+                                    String::new(),
+                                    -(30.0 + 101.8 + 79.4 + 50.9),
+                                    190.0,
+                                    0.0,
+                                    "settings-coordinator-workspace",
+                                );
+                            },
+                        )
+                        .w(190.0),
+                        t,
+                    ),
+                    switch_row(
+                        "Push and open pull requests without asking",
+                        "Merging a pull request always asks.",
+                        "lead_push_without_asking",
+                        st,
+                        t,
+                    ),
+                    setting_row(
+                        "Models for each kind of work",
+                        "When the Coordinator delegates without choosing a model. Each project can override these in its Project tab.",
+                        label("Not ported yet", 14.0, 400.0, t.dim(0.62)),
+                        t,
+                    ),
+                ],
                 t,
-            )],
-            t,
-        )],
+            )];
+            if let Some((at, menu)) = select_menu_view(st, t) {
+                sections.insert(at.min(sections.len()), menu);
+            }
+            sections
+        }
         // Updates: the pre-redesign section, now its page.
         4 => vec![section(
             "Updates",
@@ -31316,6 +31516,77 @@ mod tests {
         assert_eq!(st.max_active_children, 16);
         assert_eq!(st.patches, ["max_active_children=16"]);
         assert_eq!(st.select_menu, None);
+    }
+
+    #[test]
+    fn coordinator_defaults_read_pick_and_patch() {
+        let mut st = Settings::default();
+        // Built-ins when the document sets none (v1
+        // BUILTIN_COORDINATOR_SETTINGS).
+        assert_eq!(st.coordinator_autonomy, "propose_large");
+        assert_eq!(st.coordinator_workspace, "shared");
+        assert!(!st.coordinator_push);
+        st.apply_doc(serde_json::json!({
+            "orchestration": {
+                "max_active_children": 8,
+                "lead_autonomy": "act",
+                "lead_workspace": "worktree",
+                "lead_push_without_asking": true,
+            },
+        }));
+        assert_eq!(st.coordinator_autonomy, "act");
+        assert_eq!(st.coordinator_workspace, "worktree");
+        assert!(st.coordinator_push);
+        // Unknown wire values read as the built-ins.
+        st.apply_doc(serde_json::json!({
+            "orchestration": {"lead_autonomy": "yolo", "lead_workspace": "moon"},
+        }));
+        assert_eq!(st.coordinator_autonomy, "propose_large");
+        assert_eq!(st.coordinator_workspace, "shared");
+        assert!(!st.coordinator_push);
+        // Picks patch nested, siblings kept.
+        let options: Vec<(String, String)> = COORDINATOR_AUTONOMY
+            .iter()
+            .map(|(v, l, _)| ((*v).to_owned(), (*l).to_owned()))
+            .collect();
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::CoordinatorAutonomy,
+            options,
+            1,
+            String::new(),
+            -363.9,
+            190.0,
+            0.0,
+            "settings-coordinator-autonomy",
+        );
+        st.pick_select(1);
+        assert!(st.patches.is_empty());
+        let options: Vec<(String, String)> = COORDINATOR_WORKSPACE
+            .iter()
+            .map(|(v, l)| ((*v).to_owned(), (*l).to_owned()))
+            .collect();
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::CoordinatorWorkspace,
+            options,
+            0,
+            String::new(),
+            -262.1,
+            190.0,
+            0.0,
+            "settings-coordinator-workspace",
+        );
+        st.pick_select(1);
+        assert_eq!(st.coordinator_workspace, "worktree");
+        apply_toggle(&mut st, "lead_push_without_asking");
+        assert!(st.coordinator_push);
+        assert_eq!(
+            st.patches,
+            ["lead_workspace=worktree", "lead_push_without_asking=true"]
+        );
+        let doc = st.doc.as_ref().unwrap();
+        assert_eq!(doc["orchestration"]["lead_workspace"], "worktree");
+        assert_eq!(doc["orchestration"]["lead_push_without_asking"], true);
+        assert_eq!(doc["orchestration"]["lead_autonomy"], "yolo");
     }
 
     #[test]
