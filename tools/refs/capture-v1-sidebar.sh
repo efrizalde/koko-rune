@@ -19,9 +19,9 @@
 # fails with the exact apt line instead of hanging in the app.
 set -euo pipefail
 
-V1_REV=44e16407c58ee05702896b6c861ace88cb463a0e
+V1_REV=4dcaca7d27cb1a14bde82e59d8db4e7be95eefda
 here=$(cd "$(dirname "$0")" && pwd)
-out=${1:-"$here/../../parity/sidebar/reference-44e1640"}
+out=${1:-"$here/../../parity/sidebar/reference-4dcaca7"}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 work=${REFS_WORK:-"$HOME/.cache/koko-rune-refs"}
