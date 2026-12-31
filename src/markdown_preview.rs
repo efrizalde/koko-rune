@@ -1487,8 +1487,16 @@ mod tests {
         // Mixed cells keep every preview; ordinary, code,
         // escaped, blocked-scheme, video and missing-ref
         // cells preview nothing.
-        let mixed = "| **Dark** | Left ![A](a.png) and ![B](b.png) |\n| --- | --- |";
+        let mixed = "| **Dark** | Left ![A](a.png) and ![B](b.png) |";
         assert_eq!(table_images(mixed).len(), 0, "no delimiter row, no table");
+        // v1 imageTableRows maps [header, ...rows], so header
+        // images preview too.
+        let mixed = "| **Dark** | Left ![A](a.png) and ![B](b.png) |\n| --- | --- |";
+        assert_eq!(
+            table_images(mixed).len(),
+            2,
+            "header images preview like v1"
+        );
         let mixed = "| H | H |\n| --- | --- |\n| **Dark** | Left ![A](a.png) and ![B](b.png) |";
         assert_eq!(table_images(mixed).len(), 2);
         for cell in [
