@@ -50,9 +50,10 @@ named neither child nor card.
 
 ## Verification
 
-- `rustfmt --check` on the touched file (see commit);
-  targeted test / clippy gated via CI on the pushed
-  branch, not run locally (1.5 shared CPUs, 12 lanes).
+- `cargo fmt` applied to the touched file; targeted
+  test / clippy gated via CI on the pushed branch
+  (queued at push), not run locally (no warm target
+  dir, 1.5 shared CPUs, 12 lanes).
   No parity number claimed; no seeded scene covers
   these states. Not release-ready: unsigned, no
   device test.
