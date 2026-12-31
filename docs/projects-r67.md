@@ -45,6 +45,12 @@ tree, not redone.
   Agent/Tag are plain MenuItems and close on pick;
   only the hide-empty/group-by-worktree checkboxes
   keep the menu open. Ours kept it open for all.
+- Hover second action (`rows.tsx` reveal +
+  `model.ts` `settleOf`): both views settle/reopen
+  (settled reopens, idle/failed settles); Archive
+  only for running/pending Projects rows, nothing
+  for running/pending Activity rows. Ours archived
+  from every Projects row.
 - Activity row spoken label (`rows.tsx` `ThreadRow`
   aria-label): recap, snoozed wake, and mention
   count now spoken in v1 order after compare,

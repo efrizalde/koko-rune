@@ -1662,8 +1662,12 @@ pub fn tag_chips(idx: usize, th: &crate::Thread, s: &State, t: Tokens) -> Option
 /// and an offline machine's cached row dims whole.
 ///
 /// Second hover action on a thread row (v1 rows.tsx
-/// reveal: snoozed wakes, Activity settles/reopens
-/// where `canSettle`, Projects archives).
+/// reveal at 4dcaca7, both views: snoozed wakes,
+/// else settle/reopen where the row model stamps
+/// `settle` — settled reopens, idle/failed settles —
+/// else Archive in Projects and nothing in
+/// Activity, where running/pending rows get no
+/// second action).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoverSecond {
     Wake,
@@ -1682,14 +1686,13 @@ pub enum RowForm {
 }
 
 pub fn hover_second(th: &crate::Thread, form: RowForm) -> HoverSecond {
-    let activity = form == RowForm::Activity;
     if th.snoozed {
         HoverSecond::Wake
-    } else if activity && th.settled {
+    } else if th.settled {
         HoverSecond::Reopen
-    } else if activity && !matches!(th.status, Status::Running | Status::Pending) {
+    } else if !matches!(th.status, Status::Running | Status::Pending) {
         HoverSecond::Settle
-    } else if activity {
+    } else if form == RowForm::Activity {
         HoverSecond::None
     } else {
         HoverSecond::Archive
@@ -2648,16 +2651,20 @@ mod tests {
         th.status = Status::Idle;
         th.snoozed = false;
         th.settled = false;
-        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Archive);
+        // Both views settle/reopen (v1 reveal); only
+        // running/pending split Archive vs nothing.
+        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Settle);
         assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Settle);
         th.settled = true;
         assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Reopen);
-        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Archive);
+        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Reopen);
         th.settled = false;
         th.status = Status::Running;
         assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::None);
+        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Archive);
         th.status = Status::Pending;
         assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::None);
+        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Archive);
         th.snoozed = true;
         assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Wake);
         assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Wake);
