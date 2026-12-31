@@ -1407,6 +1407,39 @@ pub fn seed_schedules() -> Vec<ScheduleRow> {
     ]
 }
 
+/// Folder chip label (v1 `folderLabel`, ApprovalCard):
+/// home-relative, tail only past 30 chars.
+fn folder_label(cwd: &str, home: &str) -> String {
+    let rel = if home.is_empty() {
+        cwd
+    } else {
+        cwd.strip_prefix(home)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .unwrap_or(cwd)
+    };
+    if rel.chars().count() > 30 {
+        let tail: String = rel.chars().skip(rel.chars().count() - 29).collect();
+        format!("\u{2026}{tail}")
+    } else {
+        rel.to_owned()
+    }
+}
+
+/// Clamped well text (v1 CodeWell 6 rows / TextWell 8 /
+/// PlanWell 6, expanded plan capped at 60): shown text
+/// plus total lines when an ExpandLink paints.
+fn clamped_well(well: &str, limit: usize, expanded: bool) -> (String, Option<usize>) {
+    let lines: Vec<&str> = well.split('\n').collect();
+    if lines.len() <= limit {
+        return (well.to_owned(), None);
+    }
+    if expanded {
+        let cap = if limit == 6 { 60 } else { lines.len() };
+        return (lines[..cap.min(lines.len())].join("\n"), Some(lines.len()));
+    }
+    (lines[..limit].join("\n"), Some(lines.len()))
+}
+
 /// Maps one daemon `ApprovalRequest` to a request card
 /// (requests/model.ts subset: command, edit, question,
 /// generic). `chip` is the thread cwd folder label.
@@ -2114,7 +2147,8 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
     Request {
         id: get("id").to_owned(),
         title,
-        chip: chip_override.unwrap_or_else(|| chip.to_owned()),
+        chip: chip_override
+            .unwrap_or_else(|| folder_label(chip, &std::env::var("HOME").unwrap_or_default())),
         well,
         mono_well: mono,
         options,
@@ -4192,6 +4226,10 @@ pub struct Settings {
     /// Front card first seen (v1 answerFloorMs stamp).
     pub request_seen_for: String,
     pub request_seen_at: Option<std::time::Instant>,
+    /// Front card id whose clamped well is expanded
+    /// (v1 CardUi `expanded`, keyed by request id: a
+    /// new front card starts clamped).
+    pub request_well_expanded_for: String,
     /// Kept question drafts (v1 questionDrafts store).
     pub question_drafts: Vec<QuestionDraft>,
     /// Drafts were loaded from disk (live only): only then
@@ -4414,6 +4452,7 @@ impl Default for Settings {
             request_custom_for: String::new(),
             request_seen_for: String::new(),
             request_seen_at: None,
+            request_well_expanded_for: String::new(),
             question_drafts: Vec::new(),
             drafts_loaded: false,
             answered: Vec::new(),
@@ -23444,7 +23483,7 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 .items_center()
                 .px(6.0)
                 .radius(6.0)
-                .fill(accent(t).alpha(if t.dark { 0.16 } else { 0.10 }))
+                .fill(accent(t).alpha(if t.dark { 0.20 } else { 0.10 }))
                 .child(label(
                     &format!("1 of {}", st.requests.len()),
                     11.5,
@@ -23453,14 +23492,22 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 )),
         );
     }
-    header = header.child(
-        row()
-            .h(20.0)
-            .items_center()
-            .gap(5.0)
-            .child(icon(&FOLDER, 12.0).color(t.pack(0x00FE_C844)))
-            .child(label(&front.chip, 12.0, 500.0, t.dim(0.68)).truncate()),
-    );
+    // Chip: a named surface (connector server, Computer
+    // use, Plan mode) paints bare; only the folder chip
+    // carries the folder glyph, in tertiary ink (v1
+    // RequestHeader chipGlyph). No folder = no chip.
+    if !front.chip.is_empty() {
+        let named_surface = matches!(
+            front.tool.as_str(),
+            "mcp_elicitation" | "koko_computer_use" | "ExitPlanMode"
+        );
+        let mut chip_row = row().h(20.0).items_center().gap(5.0);
+        if !named_surface {
+            chip_row = chip_row.child(icon(&FOLDER, 12.0).color(t.dim(0.45)));
+        }
+        header =
+            header.child(chip_row.child(label(&front.chip, 12.0, 500.0, t.dim(0.68)).truncate()));
+    }
     // Hide folds to the collapsed bar from the title row
     // (v1 ApprovalHide + HideRequestControl, 4dcaca7):
     // a quiet chevron, never an answer.
@@ -23533,12 +23580,26 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
         }
     }
     // Content well: command mono with $ gutter, else plain.
+    // Long wells clamp with an ExpandLink (v1 CodeWell /
+    // TextWell / PlanWell); notes previews keep their own
+    // checklist clamp in v1, so they are not line-clamped.
+    let well_limit = if front.tool == "ExitPlanMode" || front.mono_well {
+        6
+    } else {
+        8
+    };
+    let well_expanded = st.request_well_expanded_for == front.id && !front.id.is_empty();
+    let (well_shown, well_total) = if front.tool == "koko_notes_tasks" {
+        (front.well.clone(), None)
+    } else {
+        clamped_well(&front.well, well_limit, well_expanded)
+    };
     let well_text = if front.mono_well {
         row()
             .gap(10.0)
             .child(label("$", 12.0, 400.0, t.dim(0.45)).font(font(12.0, 400.0).mono()))
             .child(
-                label(&front.well, 12.0, 400.0, t.dim(0.88))
+                label(&well_shown, 12.0, 400.0, t.dim(0.88))
                     .font(font(12.0, 400.0).mono())
                     .wrap()
                     .grow(1.0)
@@ -23546,25 +23607,72 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             )
     } else {
         row().child(
-            label(&front.well, 13.0, 400.0, t.dim(0.88))
+            label(&well_shown, 13.0, 400.0, t.dim(0.88))
                 .wrap()
                 .grow(1.0)
                 .shrink(),
         )
     };
     if front.card.is_none() || !front.well.is_empty() {
-        body = body.child(
-            col()
-                .key("request-well")
-                .mt(10.0)
-                .pl(10.0)
-                .pr(12.0)
-                .py(8.0)
-                .radius(8.0)
-                .fill(t.code_bg)
-                .border(1.0, t.border_light())
-                .child(well_text),
-        );
+        let mut well_col = col()
+            .key("request-well")
+            .mt(10.0)
+            .pl(10.0)
+            .pr(12.0)
+            .py(8.0)
+            .radius(8.0)
+            .fill(t.code_bg)
+            .border(1.0, t.border_light())
+            .child(well_text);
+        if let Some(total) = well_total {
+            // ExpandLink (v1 Card.tsx): chevron, label,
+            // "or press" and the command-E key chips.
+            let front_id = front.id.clone();
+            let link_label = if well_expanded {
+                "Show less".to_owned()
+            } else if front.tool == "ExitPlanMode" {
+                "Show full plan".to_owned()
+            } else {
+                format!("Show all {total} lines")
+            };
+            let kbd_chip = |keys: &str| {
+                row()
+                    .h(18.0)
+                    .items_center()
+                    .px(5.0)
+                    .radius(5.0)
+                    .border(1.0, t.wash(0.10))
+                    .child(label(keys, 11.0, 500.0, t.dim(0.50)))
+            };
+            well_col = well_col.child(
+                row()
+                    .key("approval-expand")
+                    .role("button")
+                    .label(link_label.clone())
+                    .h(22.0)
+                    .mt(4.0)
+                    .items_center()
+                    .gap(4.0)
+                    .radius(6.0)
+                    .hover(t.wash(0.045))
+                    .on_press(move |s: &mut State| {
+                        s.settings.request_well_expanded_for = if well_expanded {
+                            String::new()
+                        } else {
+                            front_id.clone()
+                        };
+                    })
+                    .child(
+                        icon(if well_expanded { &CHEV_D } else { &CHEV_R }, 12.0)
+                            .color(t.dim(0.45)),
+                    )
+                    .child(label(&link_label, 12.0, 500.0, t.dim(0.68)))
+                    .child(label("or press", 12.0, 400.0, t.dim(0.45)).ml(4.0))
+                    .child(kbd_chip("\u{2318}"))
+                    .child(kbd_chip("E")),
+            );
+        }
+        body = body.child(well_col);
     }
     // Typed answer (v1 QuestionCard custom field /
     // ui_input form): declining returns it to the composer.
@@ -23703,14 +23811,14 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 }),
         );
     }
-    // Numbered rows, bled 8 into the gutter. Ref pitch:
-    // highlighted fill 32 tall, plain rows 36, no gap —
-    // badges land y577/611/647.
+    // Numbered rows, bled 8 into the gutter (v1
+    // OptionList gap 2, OptionRow minHeight 32 for
+    // every row; ref highlight fill y597..629).
     let is_prompt = front
         .card
         .as_ref()
         .is_some_and(|card| !card.placeholder.is_empty());
-    let mut rows = col().mt(10.0).mx(-8.0);
+    let mut rows = col().mt(10.0).mx(-8.0).gap(2.0);
     for (i, (name, _kind)) in front.options.iter().enumerate() {
         let highlighted = i == 0;
         let fg = if highlighted { accent_fg(t) } else { t.text };
@@ -23719,14 +23827,14 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 .key(format!("request-option-{i}"))
                 .role("button")
                 .label(name.clone())
-                .min_h(if highlighted { 32.0 } else { 36.0 })
+                .min_h(32.0)
                 .items_center()
                 .gap(10.0)
                 .px(8.0)
                 .py(7.0)
                 .radius(8.0)
                 .fill(if highlighted {
-                    accent(t).alpha(if t.dark { 0.16 } else { 0.09 })
+                    accent(t).alpha(if t.dark { 0.17 } else { 0.09 })
                 } else {
                     Color::TRANSPARENT
                 })
@@ -23836,9 +23944,9 @@ fn option_label(name: &str, fg: Color, weight: f32, t: Tokens) -> El {
         if i % 2 == 1 {
             row_el = row_el.child(
                 row()
-                    .h(18.0)
+                    .h(20.0)
                     .items_center()
-                    .px(6.0)
+                    .px(5.0)
                     .radius(5.0)
                     .fill(if weight > 500.0 {
                         accent(t).alpha(0.2)
@@ -29377,6 +29485,27 @@ mod tests {
         assert_eq!(project_memory_doc(Some(&serde_json::json!({}))), None);
         let doc = serde_json::json!({ "project_memory": { "enabled": false } });
         assert_eq!(project_memory_doc(Some(&doc)), Some(false));
+    }
+
+    #[test]
+    fn folder_label_and_well_clamp_match_v1() {
+        assert_eq!(folder_label("/seed", "/home/x"), "/seed");
+        assert_eq!(folder_label("/home/x/proj", "/home/x"), "proj");
+        assert_eq!(folder_label("/home/xy/proj", "/home/x"), "/home/xy/proj");
+        let labelled = folder_label("/very/long/path/that/keeps/going/on", "");
+        assert_eq!(labelled.chars().count(), 30);
+        assert!(labelled.starts_with('\u{2026}'));
+        let well = (1..=9)
+            .map(|n| format!("line{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(clamped_well(&well, 8, false).1, Some(9));
+        assert_eq!(clamped_well(&well, 8, false).0.lines().count(), 8);
+        assert_eq!(clamped_well(&well, 8, true).0, well);
+        assert_eq!(clamped_well("one\ntwo", 6, false).1, None);
+        // Expanded plan caps at 60 lines (v1 PlanWell).
+        let plan = vec!["x"; 70].join("\n");
+        assert_eq!(clamped_well(&plan, 6, true).0.lines().count(), 60);
     }
 
     #[test]
