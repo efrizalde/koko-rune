@@ -32,10 +32,14 @@ Tests: `notes_well_checklist_matches_v1` covers prose/
 item split, checked marks, indented and `[o]` lines
 staying prose, backtick and tilde fences, trimming,
 empty preview, and the 7-item count behind the 5 clamp.
-Verification actually run is recorded in the lane
-return; full test/clippy left to CI under 12-lane CPU
-starvation unless the return says otherwise, stated
-plainly. Seeded requests scene unchanged (no seeded
+Verification actually run: `cargo fmt` on the touched
+file; the pure split function plus its test extracted
+and run standalone with rustc (passed).
+`cargo check --tests -j 1` (reusing the r71-requests
+target dir) was killed after ~13m still compiling
+under 12-lane CPU starvation with no output, so
+in-crate test/clippy is left to CI, stated plainly —
+not run to completion locally. Seeded requests scene unchanged (no seeded
 notes card); no parity % claimed. Not release-ready:
 unsigned, no device test.
 
