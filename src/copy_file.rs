@@ -10,7 +10,11 @@
 //! are refused with a plain reason. Remote files are not
 //! downloaded here: the dock reads the local project, and
 //! the chat/edited/video menus that can name a remote file
-//! are not ported yet (docs/delta-141-b.md).
+//! are not ported yet (docs/delta-141-b.md). The open arm
+//! (`open_file`, v1 `openTarget`/`windowsTarget` at
+//! 4dcaca7) lives here too: the same local-path seam,
+//! with Windows runnables revealed instead of run and
+//! network/device/other-scheme targets refused.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -68,17 +72,22 @@ impl Platform {
     }
 }
 
-/// One clipboard writer invocation (v1 `Cmd` subset).
+/// One OS invocation (v1 `Cmd` subset).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cmd {
     pub command: String,
     pub args: Vec<String>,
+    /// Windows: hand `args` over unquoted (Explorer's
+    /// `/select,"path"` carries its own quotes, v1
+    /// `verbatim`).
+    pub verbatim: bool,
 }
 
 fn cmd(command: &str, args: &[&str]) -> Cmd {
     Cmd {
         command: command.to_owned(),
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        verbatim: false,
     }
 }
 
@@ -100,6 +109,7 @@ fn powershell(script: &str, apartment: Apartment) -> Cmd {
     Cmd {
         command: "powershell.exe".to_owned(),
         args,
+        verbatim: false,
     }
 }
 
@@ -221,6 +231,8 @@ pub struct Env {
     pub xdg_config_home: Option<String>,
     pub xdg_cache_home: Option<String>,
     pub koko_client_config_dir: Option<String>,
+    /// Windows `PATHEXT` (v1 `runnableExtensions`).
+    pub pathext: Option<String>,
 }
 
 impl Env {
@@ -235,6 +247,7 @@ impl Env {
             xdg_config_home: var("XDG_CONFIG_HOME"),
             xdg_cache_home: var("XDG_CACHE_HOME"),
             koko_client_config_dir: var("KOKO_CLIENT_CONFIG_DIR"),
+            pathext: var("PATHEXT"),
         }
     }
 }
@@ -449,6 +462,249 @@ pub fn copy_file(file: &str) -> Result<String, String> {
     Ok(format!("File copied — {name} pastes as a file now."))
 }
 
+/// Files Windows runs, installs or loads when "opened"
+/// instead of showing them (v1 `RUNNABLE_EXTENSIONS`:
+/// PATHEXT plus the shell's script and link types).
+const RUNNABLE_EXTENSIONS: [&str; 33] = [
+    ".com",
+    ".exe",
+    ".bat",
+    ".cmd",
+    ".vbs",
+    ".vbe",
+    ".js",
+    ".jse",
+    ".wsf",
+    ".wsh",
+    ".msc",
+    ".cpl",
+    ".lnk",
+    ".url",
+    ".hta",
+    ".scr",
+    ".msi",
+    ".msp",
+    ".ps1",
+    ".psm1",
+    ".psc1",
+    ".reg",
+    ".scf",
+    ".appref-ms",
+    ".application",
+    ".gadget",
+    ".pif",
+    ".jar",
+    ".inf",
+    ".library-ms",
+    ".settingcontent-ms",
+    ".diagcab",
+    ".dll",
+];
+
+/// What opening a target on Windows means (v1
+/// `WindowsTarget`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowsTarget {
+    Link(String),
+    Open(String),
+    Reveal(String),
+}
+
+/// Decide what opening `target` on Windows means (v1
+/// `windowsTarget`, 4dcaca7): a web/mail/phone/editor
+/// link goes to its handler; a path on a local drive
+/// opens with its default app, except programs, scripts
+/// and shortcuts, which are shown in Explorer instead of
+/// run. Network paths (which send the user's NTLM hash
+/// to the host) and device paths are refused, as is any
+/// other scheme. The refusal sentences are v1's.
+pub fn windows_target(target: &str, pathext: Option<&str>) -> Result<WindowsTarget, String> {
+    // A scheme has two or more characters; `C:` is a drive.
+    let scheme = target.split(':').next().filter(|head| {
+        head.len() >= 2
+            && target[head.len()..].starts_with(':')
+            && head.chars().enumerate().all(|(at, ch)| {
+                if at == 0 {
+                    ch.is_ascii_alphabetic()
+                } else {
+                    ch.is_ascii_alphanumeric() || matches!(ch, '+' | '.' | '-')
+                }
+            })
+    });
+    if let Some(scheme) = scheme {
+        if [
+            "http", "https", "mailto", "tel", "vscode", "cursor", "windsurf",
+        ]
+        .iter()
+        .any(|link| scheme.eq_ignore_ascii_case(link))
+        {
+            return Ok(WindowsTarget::Link(target.to_owned()));
+        }
+        return Err(
+            "Koko opens web, email, phone and editor links only. Open this one from the program that owns it."
+                .to_owned(),
+        );
+    }
+    let file = target.replace('/', "\\");
+    if file.starts_with("\\\\") {
+        return Err(
+            "Koko doesn\u{2019}t open network or device paths. Copy the file to this computer, then open it."
+                .to_owned(),
+        );
+    }
+    let drive = file.as_bytes();
+    if !(drive.len() > 2 && drive[0].is_ascii_alphabetic() && drive[1] == b':' && drive[2] == b'\\')
+    {
+        return Err("Open files by their full path, such as C:\\Users\\you\\notes.md.".to_owned());
+    }
+    if file[2..].contains(':')
+        || file
+            .chars()
+            .any(|ch| matches!(ch, '"' | '<' | '>' | '|' | '*' | '?') || (ch as u32) < 0x20)
+    {
+        return Err(
+            "This path has characters Windows doesn\u{2019}t allow in file names. Rename the file, then try again."
+                .to_owned(),
+        );
+    }
+    // Windows ignores trailing dots and spaces, so
+    // `payload.exe.` is `payload.exe`.
+    let name = file
+        .trim_end_matches(['.', ' '])
+        .rsplit('\\')
+        .next()
+        .unwrap_or_default();
+    let ext = name
+        .rfind('.')
+        .filter(|at| *at > 0)
+        .map(|at| name[at..].to_ascii_lowercase());
+    let runnable = ext.is_some_and(|ext| {
+        RUNNABLE_EXTENSIONS.contains(&ext.as_str())
+            || pathext.is_some_and(|pathext| {
+                pathext
+                    .split(';')
+                    .any(|held| held.trim().eq_ignore_ascii_case(&ext))
+            })
+    });
+    if runnable {
+        Ok(WindowsTarget::Reveal(file))
+    } else {
+        Ok(WindowsTarget::Open(file))
+    }
+}
+
+/// What opens a file with its default app, in the order
+/// to try (v1 `openCommands`, 4dcaca7). On Windows a
+/// link goes through `url.dll`, never cmd.exe, so `&`
+/// in a link cannot start another command; files go to
+/// Explorer, which opens them without parsing the name
+/// as a link; a runnable file is revealed, not run.
+pub fn open_commands(
+    platform: Platform,
+    target: &str,
+    pathext: Option<&str>,
+) -> Result<Vec<Cmd>, String> {
+    match platform {
+        Platform::Macos => Ok(vec![cmd("open", &[target])]),
+        Platform::Windows => match windows_target(target, pathext)? {
+            WindowsTarget::Link(link) => Ok(vec![cmd(
+                "rundll32.exe",
+                &["url.dll,FileProtocolHandler", &link],
+            )]),
+            WindowsTarget::Reveal(file) => Ok(vec![Cmd {
+                command: "explorer.exe".to_owned(),
+                // `/select,` ends at the first comma unless
+                // the path is quoted; a Windows path never
+                // holds a quote of its own (v1 verbatim).
+                args: vec![format!("/select,\"{file}\"")],
+                verbatim: true,
+            }]),
+            WindowsTarget::Open(file) => Ok(vec![cmd("explorer.exe", &[&file])]),
+        },
+        Platform::Linux => Ok(vec![
+            cmd("xdg-open", &[target]),
+            cmd("gio", &["open", target]),
+        ]),
+    }
+}
+
+fn spawn_open(command: &Cmd) -> std::io::Result<std::process::Child> {
+    let mut builder = Command::new(&command.command);
+    #[cfg(windows)]
+    if command.verbatim {
+        use std::os::windows::process::CommandExt;
+        for arg in &command.args {
+            builder.raw_arg(arg);
+        }
+    }
+    #[cfg(not(windows))]
+    builder.args(&command.args);
+    #[cfg(windows)]
+    if !command.verbatim {
+        builder.args(&command.args);
+    }
+    builder
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+}
+
+/// Open `file` in its default app (v1 `actOnThreadFile`
+/// open arm over `openTarget`, local path): the
+/// deliberate step behind "Open outside Koko" for held
+/// archives/office documents. Explorer exits 1 even when
+/// it opened the file, so on Windows only "did not
+/// start" is a failure (v1 `ignoreExit`); elsewhere the
+/// opener's exit decides, with v1's 10s timeout.
+pub fn open_file(file: &str) -> Result<(), String> {
+    let platform = Platform::current();
+    let commands = open_commands(platform, file, Env::current().pathext.as_deref())?;
+    let missing = if platform == Platform::Linux {
+        "Opening links needs xdg-open (xdg-utils). Install it, then try again."
+    } else {
+        "Unable to open this. Check your default apps, then try again."
+    };
+    let mut last_error = missing.to_owned();
+    for command in &commands {
+        let mut child = match spawn_open(command) {
+            Ok(child) => child,
+            Err(error) => {
+                last_error = error.to_string();
+                continue;
+            }
+        };
+        if platform == Platform::Windows {
+            return Ok(());
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => {
+                    last_error = format!("{} exited with {status}", command.command);
+                    break;
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    if let Err(reason) = child.kill() {
+                        eprintln!("opener kill failed: {reason}");
+                    }
+                    last_error = format!("{} did not finish", command.command);
+                    break;
+                }
+                Err(error) => {
+                    last_error = error.to_string();
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
+
 /// Absolute path for a project-relative file, or the file
 /// itself when already absolute (v1 `absoluteThreadFile`
 /// local arm, project root). `None` when no root is known.
@@ -625,5 +881,61 @@ mod tests {
             Some("/work/app/src/lib.rs")
         );
         assert_eq!(absolute_file("", "src/lib.rs"), None);
+    }
+
+    #[test]
+    fn windows_open_reveals_runnables_and_refuses_unsafe_targets() {
+        // v1 os.ts windowsTarget/openCommands (4dcaca7).
+        assert_eq!(
+            windows_target("C:\\Users\\ada\\report.docx", None),
+            Ok(WindowsTarget::Open(
+                "C:\\Users\\ada\\report.docx".to_owned()
+            ))
+        );
+        // Forward slashes normalise; trailing dots/spaces
+        // do not disguise a runnable.
+        assert_eq!(
+            windows_target("C:/Users/ada/payload.exe. ", None),
+            Ok(WindowsTarget::Reveal(
+                "C:\\Users\\ada\\payload.exe. ".to_owned()
+            ))
+        );
+        // PATHEXT extends the runnable set.
+        assert_eq!(
+            windows_target("C:\\tools\\run.xyz", Some(".XYZ;.EXE")),
+            Ok(WindowsTarget::Reveal("C:\\tools\\run.xyz".to_owned()))
+        );
+        assert_eq!(
+            windows_target("https://example.com/a?b=1&c=2", None),
+            Ok(WindowsTarget::Link(
+                "https://example.com/a?b=1&c=2".to_owned()
+            ))
+        );
+        for refused in [
+            "file:///C:/secret",
+            "ms-msdt:/id",
+            "\\\\host\\share\\report.docx",
+            "\\\\?\\C:\\report.docx",
+            "report.docx",
+            "C:\\Users\\ada\\bad:name.docx",
+        ] {
+            assert!(
+                windows_target(refused, None).is_err(),
+                "{refused} must be refused"
+            );
+        }
+        let reveal = open_commands(Platform::Windows, "C:\\tools\\setup.msi", None).unwrap();
+        assert_eq!(reveal[0].command, "explorer.exe");
+        assert_eq!(reveal[0].args, vec!["/select,\"C:\\tools\\setup.msi\""]);
+        assert!(reveal[0].verbatim);
+        let link = open_commands(Platform::Windows, "https://example.com/?a=1&b=2", None).unwrap();
+        assert_eq!(link[0].command, "rundll32.exe");
+        assert_eq!(
+            open_commands(Platform::Macos, "/Users/ada/report.docx", None).unwrap()[0].args,
+            vec!["/Users/ada/report.docx"]
+        );
+        let linux = open_commands(Platform::Linux, "/home/ada/report.docx", None).unwrap();
+        assert_eq!(linux[0].command, "xdg-open");
+        assert_eq!(linux[1].command, "gio");
     }
 }
