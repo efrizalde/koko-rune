@@ -1324,6 +1324,12 @@ pub struct Dock {
     find_in_flight: Option<String>,
     history_search: TextEdit,
     links_search: TextEdit,
+    /// Key of the focused kit SearchField painted by
+    /// `search` (diff find/filter, history, explorer,
+    /// links, branch base), empty when none: one flag
+    /// for the shared helper, v1 FieldShell focus paint
+    /// follows it (r73).
+    search_focused: String,
     links_kind: usize,
     links_state: usize,
     artifact_path: TextEdit,
@@ -1589,6 +1595,7 @@ impl Default for Dock {
             find_in_flight: None,
             history_search: TextEdit::default(),
             links_search: TextEdit::default(),
+            search_focused: String::new(),
             links_kind: 0,
             links_state: 0,
             artifact_path: TextEdit::default(),
@@ -2759,6 +2766,18 @@ impl Dock {
             find.error = None;
         }
         true
+    }
+
+    /// Focus bookkeeping for the shared `search`
+    /// fields: focus claims the key, blur releases it
+    /// only if it still holds it, so a late blur from
+    /// the previous field never unpaints the next.
+    fn note_search_focus(&mut self, key: &str, focused: bool) {
+        if focused {
+            self.search_focused = key.to_owned();
+        } else if self.search_focused == key {
+            self.search_focused.clear();
+        }
     }
 
     /// The field's clear circle (v1 kit SearchField):
@@ -6980,17 +6999,28 @@ fn segmented(
     track
 }
 
-/// Search field: h28 (md) / h24 (sm), field wash, 14 glyph.
+/// Kit SearchField (v1 `kit/SearchField.tsx` over
+/// FieldShell): h28 (md) / h24 (sm), 14 glyph, shell
+/// focus/hover paint through `field_shell`, and the
+/// 16px clear circle once there is a value. Serves
+/// diff find/filter, history, explorer, links, and
+/// the branch-base search.
 fn search(
     key: &str,
     edit: &TextEdit,
+    label: &str,
     placeholder: &str,
     height: f32,
+    focused: bool,
     t: Tokens,
-    on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
+    on_edit: impl Fn(&mut State) -> &mut TextEdit + Clone + 'static,
 ) -> El {
     let small = height < 28.0;
-    row()
+    let shell = crate::field_shell(t, field_fill(t), focused, false);
+    let focus_key = key.to_owned();
+    let clear_edit = on_edit.clone();
+    let clear_key = format!("{key}-input");
+    let mut field = row()
         .key(key.to_owned())
         .grow(1.0)
         .shrink()
@@ -7002,28 +7032,60 @@ fn search(
         // files); sm fields sit exact at pl8
         // (history search is pixel-exact).
         .pl(if small { 8.0 } else { 10.0 })
-        .pr(8.0)
+        // FieldShell paddingRight follows size too:
+        // sm 8, md 10 (the clear circle's right inset).
+        .pr(if small { 8.0 } else { 10.0 })
         // Radius 7 sm: ref field corners fuller than 9
         // painted (04b022b changes bottom row
         // x744-1254 vs ours x745-1253). Md keeps 9:
         // 8 measured -0.0006 files-dark on clean CI
         // snaps, 7 worse.
         .radius(if small { 7.0 } else { 9.0 })
-        .fill(field_fill(t))
+        .fill(shell.fill)
+        .border(shell.edge_width, shell.edge)
+        .hover_border(shell.hover_edge)
         .child(icon(&SEARCH, 14.0).color(t.dim(if t.dark { 0.28 } else { 0.34 })))
         .child(
             text_input(edit, font(if small { 12.0 } else { 13.0 }, 400.0))
                 .key(format!("{key}-input"))
-                .label(placeholder.to_owned())
+                .label(label.to_owned())
                 .color(t.text)
                 .placeholder(
                     placeholder.to_owned(),
                     t.dim(if t.dark { 0.39 } else { 0.41 }),
                 )
                 .on_edit(on_edit)
+                .on_focus_change(move |s: &mut State, focused, _: &mut rune::Tx| {
+                    s.dock.note_search_focus(&focus_key, focused);
+                })
                 .grow(1.0)
                 .shrink(),
-        )
+        );
+    if !edit.text.is_empty() {
+        // Kit SearchField clear circle: onChange('')
+        // through the caller's own edit path (branch
+        // base resets its page), focus stays put.
+        field = field.child(
+            el().key(format!("{key}-clear"))
+                .role("button")
+                .label("Clear search")
+                .size(16.0, 16.0)
+                .radius(8.0)
+                .center()
+                .fill(t.wash(0.12))
+                .hover(t.wash(0.2))
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    *clear_edit(s) = TextEdit::default();
+                    tx.focus(&clear_key, false);
+                })
+                .child(icon(&X, 9.0).color(if t.dark {
+                    hue(0x0018_1818)
+                } else {
+                    Color::WHITE
+                })),
+        );
+    }
+    field
 }
 
 fn divider(t: Tokens) -> El {
@@ -8712,8 +8774,10 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
         .child(search(
             "history-search",
             &dock.history_search,
+            "Search history",
             "Message, author, or hash",
             24.0,
+            dock.search_focused == "history-search",
             t,
             |s: &mut State| &mut s.dock.history_search,
         ))
@@ -9772,7 +9836,9 @@ fn base_menu(dock: &Dock, t: Tokens) -> El {
                 "diff-base-search",
                 &dock.base_picker.base_query,
                 "Search branches",
+                "Search branches",
                 24.0,
+                dock.search_focused == "diff-base-search",
                 t,
                 |s: &mut State| {
                     s.dock.base_picker.base_page = 0;
@@ -10110,7 +10176,9 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             "diff-files-filter",
             &dock.changes_filter,
             "Filter files",
+            "Filter files",
             24.0,
+            dock.search_focused == "diff-files-filter",
             t,
             |s: &mut State| &mut s.dock.changes_filter,
         )
@@ -10148,7 +10216,9 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             "diff-find",
             &dock.find_query,
             "Find in diff",
+            "Find in diff",
             24.0,
+            dock.search_focused == "diff-find",
             t,
             |s: &mut State| &mut s.dock.find_query,
         ));
@@ -10545,7 +10615,9 @@ fn diff_pane(dock: &Dock, t: Tokens) -> El {
             "diff-files-filter",
             &dock.changes_filter,
             "Filter files",
+            "Filter files",
             24.0,
+            dock.search_focused == "diff-files-filter",
             t,
             |s: &mut State| &mut s.dock.changes_filter,
         ));
@@ -10569,7 +10641,9 @@ fn diff_pane(dock: &Dock, t: Tokens) -> El {
             "diff-find",
             &dock.find_query,
             "Find in diff",
+            "Find in diff",
             24.0,
+            dock.search_focused == "diff-find",
             t,
             |s: &mut State| &mut s.dock.find_query,
         ));
@@ -12112,8 +12186,10 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
                 .child(search(
                     "dock-file-search",
                     &dock.file_search,
+                    "Search files",
                     "Search files\u{2026}",
                     28.0,
+                    dock.search_focused == "dock-file-search",
                     t,
                     |s: &mut State| &mut s.dock.file_search,
                 ));
@@ -16514,7 +16590,13 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
             } else {
                 "Search issues"
             },
+            if dock.links_kind == 0 {
+                "Search pull requests"
+            } else {
+                "Search issues"
+            },
             24.0,
+            dock.search_focused == "dock-links-search",
             t,
             |s: &mut State| &mut s.dock.links_search,
         )
@@ -20464,6 +20546,22 @@ mod tests {
         // A file switch closes both bars.
         dock.open_file("src/other.rs".into());
         assert!(dock.file_find.is_none());
+    }
+
+    #[test]
+    fn search_focus_claims_and_releases_by_key() {
+        // Shared `search` fields (r73): focus paints
+        // only the claimed field; a late blur from the
+        // previous field keeps the next one's edge.
+        let mut dock = Dock::default();
+        assert!(dock.search_focused.is_empty());
+        dock.note_search_focus("diff-find", true);
+        assert_eq!(dock.search_focused, "diff-find");
+        dock.note_search_focus("diff-files-filter", true);
+        dock.note_search_focus("diff-find", false);
+        assert_eq!(dock.search_focused, "diff-files-filter");
+        dock.note_search_focus("diff-files-filter", false);
+        assert!(dock.search_focused.is_empty());
     }
 
     #[test]
