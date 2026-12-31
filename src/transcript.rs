@@ -1560,7 +1560,50 @@ fn prose(src: &str, t: Tokens, size: f32, color: Color, find: &mut Option<FindPa
     el
 }
 
-fn code_block(lang: &str, body: &str, t: Tokens, find: &mut Option<FindPaint>) -> El {
+/// Row-state key for a code fence (v1 `useRowState`
+/// keyed by the fence's content): language + body
+/// lengths and a content hash, so the same fence
+/// keeps its wrap choice across remounts and a
+/// different fence never inherits it.
+fn code_key(lang: &str, body: &str) -> String {
+    content_key("code", lang, body)
+}
+
+fn code_block(
+    lang: &str,
+    body: &str,
+    t: Tokens,
+    find: &mut Option<FindPaint>,
+    wrap_state: Option<&CodeWrap>,
+) -> El {
+    // v1 Transcript.tsx at 4dcaca7: desktop code
+    // starts unwrapped; the header toggle flips the
+    // fence's row state and the body soft-wraps
+    // (`CodeChunk` `softWrap`). Preview surfaces
+    // carry no row state, so there the fence paints
+    // unwrapped and the toggle has no press.
+    let key = code_key(lang, body);
+    let wrap = wrap_state
+        .and_then(|state| state.get(&key))
+        .copied()
+        .unwrap_or(false);
+    let mut wrap_button = el()
+        .size(14.0, 14.0)
+        .radius(4.0)
+        .role("button")
+        // v1 `CodeHeader` toggle words.
+        .label(if wrap { "Disable line wrap" } else { "Wrap lines" })
+        .child(icon(&WRAP_ICON, 14.0).color(if wrap { t.accent_fg() } else { t.dim(0.58) }));
+    if wrap {
+        // v1 IconButton `active`: accent tint behind
+        // the glyph (`selected` in kit/controls.ts).
+        wrap_button = wrap_button.fill(t.accent().alpha(if t.dark { 0.16 } else { 0.11 }));
+    }
+    if wrap_state.is_some() {
+        wrap_button = wrap_button.on_press(move |s: &mut State| {
+            s.code_wrap.insert(key, !wrap);
+        });
+    }
     // v1 kit.tsx `codeBar` (4dcaca7): min-height
     // 38, pl12 pr8 py5, gap6, borderLight rule
     // under; language 12/18 weight 500
@@ -1578,7 +1621,7 @@ fn code_block(lang: &str, body: &str, t: Tokens, find: &mut Option<FindPaint>) -
                 .truncate(),
         )
         .child(el().grow(1.0))
-        .child(icon(&WRAP_ICON, 14.0).color(t.dim(0.58)))
+        .child(wrap_button)
         .child(
             el().size(14.0, 14.0)
                 .role("button")
@@ -1592,14 +1635,18 @@ fn code_block(lang: &str, body: &str, t: Tokens, find: &mut Option<FindPaint>) -
     let mut lines: Vec<El> = Vec::new();
     for line in body.lines() {
         let (plain, spans) = highlight(line, t);
-        lines.push(paint_find(
-            rich(plain.clone(), spans)
-                .font(font(13.0, 400.0).mono().lh(20.0))
-                .color(t.text)
-                .truncate(),
-            &plain,
-            find,
-        ));
+        let line_el = rich(plain.clone(), spans)
+            .font(font(13.0, 400.0).mono().lh(20.0))
+            .color(t.text);
+        // Wrapped lines soft-wrap; unwrapped lines
+        // truncate (v1 scrolls them horizontally in
+        // the native code node, still owed here).
+        let line_el = if wrap {
+            line_el.wrap()
+        } else {
+            line_el.truncate()
+        };
+        lines.push(paint_find(line_el, &plain, find));
     }
     let mut body_el = col().key("code-body").px(12.0).pb(12.0);
     for line in lines {
@@ -1927,7 +1974,7 @@ pub(crate) fn markdown_el(key: &str, src: &str, t: Tokens) -> El {
         // No row state in the preview surfaces: a
         // details block paints its `open` default and
         // its toggle carries no press there.
-        body = body.child(block_el(&block, t, &mut find, None));
+        body = body.child(block_el(&block, t, &mut find, None, None));
     }
     body
 }
@@ -1937,11 +1984,17 @@ pub(crate) fn markdown_el(key: &str, src: &str, t: Tokens) -> El {
 /// means the block's `open` attribute default.
 pub(crate) type DetailsOpen = std::collections::HashMap<String, bool>;
 
+/// Reader wrap toggles for code fences, keyed by
+/// content (v1 `useRowState` `${key}:wrap`): absent
+/// means unwrapped, the desktop default.
+pub(crate) type CodeWrap = std::collections::HashMap<String, bool>;
+
 fn block_el(
     block: &Block,
     t: Tokens,
     find: &mut Option<FindPaint>,
     details: Option<&DetailsOpen>,
+    code_wrap: Option<&CodeWrap>,
 ) -> El {
     match block {
         Block::Para(src) => prose(src, t, 14.0, t.text, find),
@@ -1997,7 +2050,7 @@ fn block_el(
             } else if lang == "diff" {
                 diff_block(body, t, find)
             } else {
-                code_block(lang, body, t, find)
+                code_block(lang, body, t, find, code_wrap)
             }
         }
         Block::Table { rows, aligns } => table(rows, aligns, t, find),
@@ -2005,19 +2058,25 @@ fn block_el(
             summary,
             body,
             open,
-        } => details_block(summary, body, *open, t, find, details),
+        } => details_block(summary, body, *open, t, find, details, code_wrap),
         Block::Rule => el().h(1.0).w_full().fill(t.border_light()),
     }
+}
+
+/// Content row-state key: kind, head/body lengths,
+/// and an FNV-1a hash of both (v1 `contentHash`).
+fn content_key(kind: &str, head: &str, body: &str) -> String {
+    let mut hash = 0x811c_9dc5u32;
+    for byte in head.bytes().chain([0]).chain(body.bytes()) {
+        hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+    }
+    format!("{kind}:{}:{}:{hash:x}", head.len(), body.len())
 }
 
 /// Row-state key for a details block (v1 `DetailsBlock`
 /// key: summary/body lengths + content hash).
 fn details_key(summary: &str, body: &str) -> String {
-    let mut hash = 0x811c_9dc5u32;
-    for byte in summary.bytes().chain([0]).chain(body.bytes()) {
-        hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
-    }
-    format!("details:{}:{}:{hash:x}", summary.len(), body.len())
+    content_key("details", summary, body)
 }
 
 /// A `<details>` disclosure (v1 `DetailsBlock`,
@@ -2036,6 +2095,7 @@ fn details_block(
     t: Tokens,
     find: &mut Option<FindPaint>,
     details: Option<&DetailsOpen>,
+    code_wrap: Option<&CodeWrap>,
 ) -> El {
     let key = details_key(summary, body);
     let expanded = details
@@ -2086,7 +2146,7 @@ fn details_block(
             .pt(2.0)
             .pb(10.0);
         for block in parse_blocks(body) {
-            inner = inner.child(block_el(&block, t, find, details));
+            inner = inner.child(block_el(&block, t, find, details, code_wrap));
         }
         shell = shell.child(inner);
     }
@@ -3144,7 +3204,13 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
     };
     let mut body = col().key(format!("assistant-{idx}")).gap(14.0).pt(body_pt);
     for block in &blocks {
-        body = body.child(block_el(block, t, find, Some(&s.details_open)));
+        body = body.child(block_el(
+            block,
+            t,
+            find,
+            Some(&s.details_open),
+            Some(&s.code_wrap),
+        ));
     }
     col_el = col_el.child(body);
     // Pal consultations under the answer (v1 Turn:
@@ -8806,6 +8872,21 @@ mod tests {
         assert!(details_open_tag("    <details>").is_none());
         assert!(!details_is_open(" data-opened=\"1\""));
         assert!(details_is_open(" open=\"\""));
+    }
+
+    #[test]
+    fn code_wrap_key_follows_v1() {
+        // Same fence, same row-state key across
+        // remounts; language or body changes make a
+        // different fence, and a details key never
+        // collides with a code key.
+        assert_eq!(
+            code_key("rust", "fn main() {}"),
+            code_key("rust", "fn main() {}")
+        );
+        assert_ne!(code_key("rust", "x"), code_key("go", "x"));
+        assert_ne!(code_key("rust", "x"), code_key("rust", "y"));
+        assert_ne!(code_key("rust", "x"), details_key("rust", "x"));
     }
 
     #[test]
