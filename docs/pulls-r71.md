@@ -45,7 +45,14 @@ per PR (v1 `viewState`).
 
 ## Verification
 
-Pending at first push; updated after targeted tests / CI.
+`cargo fmt` applied (only touched files changed);
+`ohmyrust audit --changed`: 0 errors (187 pre-existing
+warnings). Targeted `CARGO_BUILD_JOBS=2 cargo test
+pr_detail_parse_and_issues_paging` timed out at 280s
+still compiling dependencies on the shared box — no
+local pass claimed; branch CI run 53037412799 queued
+at push gates clippy/test. Parity vs `4dcaca7` refs
+not measured in this lane.
 
 ## Owed still
 
