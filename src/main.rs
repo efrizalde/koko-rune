@@ -4534,6 +4534,48 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
         && secret::find_secret(content.text()).is_none()
         && !pasted_text::paste_inside_fenced_code(&before, sel_start)
     {
+        // The same text already attached or still
+        // uploading (v1 `addPastedText` hash match;
+        // Rune compares the known text, and the
+        // tracked original for a NUL-bearing paste
+        // whose chip carries none): point at its
+        // chip instead of converting a second one.
+        // Only a pasted-text chip counts — a picked
+        // file carries no hash in v1, so its text
+        // pasted large still converts. A failed
+        // chip holds nothing, so it never matches.
+        let duplicate = s.attachments.iter().find(|att| {
+            pasted_text::is_pasted_text_name(&att.name)
+                && !matches!(att.state, AttachState::Failed(_))
+                && (att.text.as_deref() == Some(content.text())
+                    || s.paste_conversions
+                        .iter()
+                        .any(|(k, text)| *k == att.key && text == content.text()))
+        });
+        if let Some(att) = duplicate {
+            let name = att.name.clone();
+            s.rest.notice = Some(pasted_text::already_attached_text(&name));
+            return true;
+        }
+        // Still uploading but cancelled (inlined or
+        // removed before settle): keep this paste
+        // inline rather than naming a chip that
+        // may never land, feedback named with the
+        // fresh name v1 computes over the occupied
+        // names, the cancelled chip's included.
+        if s.cancelled_pastes
+            .iter()
+            .any(|(_, _, text)| text == content.text())
+        {
+            let name = pasted_text::pasted_text_name(
+                s.attachments
+                    .iter()
+                    .map(|att| att.name.as_str())
+                    .chain(s.cancelled_pastes.iter().map(|(_, name, _)| name.as_str())),
+            );
+            s.rest.notice = Some(pasted_text::already_attached_text(&name));
+            return false;
+        }
         // v1 `pastedTextName`: a second large paste
         // gets its own name, never a colliding chip.
         let name = pasted_text::pasted_text_name(s.attachments.iter().map(|att| att.name.as_str()));
@@ -5783,6 +5825,14 @@ struct State {
     /// Dropped when the upload lands, or when the
     /// user inlines/removes first (v1 cancelled).
     paste_conversions: Vec<(u64, String)>,
+    /// Converted pastes inlined/removed before
+    /// their upload settled (v1 `cancelledPastes`):
+    /// key, chip name, original text. The upload
+    /// still occupies its name until it settles,
+    /// and re-pasting the same text meanwhile
+    /// stays inline instead of naming a chip
+    /// that may never land (v1 `addPastedText`).
+    cancelled_pastes: Vec<(u64, String, String)>,
     /// Group composer attach batch in flight (v1
     /// `uploadGroupFiles`): picks upload one at a
     /// time in order; the batch lands as chips only
@@ -6086,6 +6136,7 @@ impl Default for State {
             text_editor: None,
             paste_notices: Vec::new(),
             paste_conversions: Vec::new(),
+            cancelled_pastes: Vec::new(),
             group_attach: None,
             quotes: Vec::new(),
             next_quote_key: 1,
@@ -7628,6 +7679,10 @@ impl State {
                 }
             },
             daemon::Event::UploadSettled { key, result } => {
+                // A cancelled paste's upload settled:
+                // its name and text are free again
+                // (v1 clears `cancelledPastes`).
+                self.cancelled_pastes.retain(|(k, _, _)| *k != key);
                 if self
                     .text_editor
                     .as_ref()
@@ -11894,6 +11949,17 @@ fn finish_paste_notice(s: &mut State, key: u64, action: PasteNoticeAction) {
             let original = take_paste_conversion(s, key);
             if let Some(i) = s.attachments.iter().position(|att| att.key == key) {
                 let att = s.attachments.remove(i);
+                // Cancelled while still uploading:
+                // remember it until the upload
+                // settles (v1 `cancelledPastes`), so
+                // a re-paste of the same text stays
+                // inline with feedback.
+                if matches!(att.state, AttachState::Uploading)
+                    && let Some(text) = &original
+                {
+                    s.cancelled_pastes
+                        .push((key, att.name.clone(), text.clone()));
+                }
                 if action == PasteNoticeAction::Inline
                     && let Some(text) = original.or(att.text)
                 {
@@ -12172,7 +12238,14 @@ fn attachments_row(s: &State, t: Tokens) -> El {
                         .center()
                         .hover(t.wash(0.07))
                         .on_press(move |s: &mut State| {
-                            if i < s.attachments.len() {
+                            // Removing a kept paste
+                            // chip still uploading
+                            // cancels its conversion
+                            // (v1 `cancelledPastes`),
+                            // like the notice's remove.
+                            if s.paste_conversions.iter().any(|(k, _)| *k == att_key) {
+                                finish_paste_notice(s, att_key, PasteNoticeAction::Remove);
+                            } else if i < s.attachments.len() {
                                 s.attachments.remove(i);
                             }
                         })
@@ -28974,6 +29047,100 @@ mod tests {
         assert_eq!(s.attachments.len(), chips);
         assert_eq!(s.rest.notice.as_deref(), Some("Not connected to kokod."));
         assert!(s.paste_conversions.is_empty());
+    }
+
+    #[test]
+    fn duplicate_large_paste_points_at_the_existing_chip() {
+        // v1 `addPastedText`: the same text already
+        // attached (or still uploading) points at
+        // its chip with feedback, never a second
+        // chip; cancelled while uploading, the
+        // re-paste stays inline until it settles.
+        let mut s = State::default();
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        let large = "a".repeat(LARGE_PASTE_BYTES);
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new(large.clone())
+        ));
+        let key = s.attachments.last().unwrap().key;
+        let _ = commands_rx.try_recv().unwrap();
+        // Still uploading: consumed, one chip, no
+        // second upload, feedback names the chip.
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new(large.clone())
+        ));
+        assert_eq!(s.attachments.len(), 1);
+        assert!(commands_rx.try_recv().is_err(), "no second upload");
+        assert_eq!(
+            s.rest.notice.as_deref(),
+            Some("pasted-text.txt is already attached.")
+        );
+        assert_eq!(s.paste_notices, vec![key]);
+        // Landed ready: the same again, and a
+        // different large paste still converts.
+        s.apply(daemon::Event::UploadSettled {
+            key,
+            result: Ok(daemon::AssetRow {
+                id: "asset-paste".to_owned(),
+                name: "pasted-text.txt".to_owned(),
+                media_type: "text/plain".to_owned(),
+                size: LARGE_PASTE_BYTES as u64,
+            }),
+        });
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new(large.clone())
+        ));
+        assert_eq!(s.attachments.len(), 1);
+        assert!(commands_rx.try_recv().is_err(), "no second upload");
+        // A picked file's text carries no hash in
+        // v1: pasting it large still converts.
+        let picked = "p".repeat(LARGE_PASTE_BYTES);
+        attach_bytes(&mut s, "notes.txt".to_owned(), picked.clone().into_bytes());
+        let _ = commands_rx.try_recv().unwrap();
+        assert!(paste_into_composer(&mut s, &ClipboardContent::new(picked)));
+        assert_eq!(s.attachments.len(), 3);
+        assert_eq!(s.attachments.last().unwrap().name, "pasted-text-2.txt");
+        let _ = commands_rx.try_recv().unwrap();
+        // Cancelled while uploading: the re-paste
+        // stays inline (not taken), feedback named
+        // over the occupied names, until settle
+        // frees the text to convert again.
+        let cancelled = "c".repeat(LARGE_PASTE_BYTES);
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new(cancelled.clone())
+        ));
+        let key = s.attachments.last().unwrap().key;
+        let _ = commands_rx.try_recv().unwrap();
+        finish_paste_notice(&mut s, key, PasteNoticeAction::Inline);
+        let chips = s.attachments.len();
+        assert!(!paste_into_composer(
+            &mut s,
+            &ClipboardContent::new(cancelled.clone())
+        ));
+        assert_eq!(s.attachments.len(), chips);
+        assert_eq!(
+            s.rest.notice.as_deref(),
+            Some("pasted-text-4.txt is already attached.")
+        );
+        s.apply(daemon::Event::UploadSettled {
+            key,
+            result: Err("Upload failed (500)".to_owned()),
+        });
+        assert!(s.cancelled_pastes.is_empty());
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new(cancelled)
+        ));
+        assert_eq!(s.attachments.len(), chips + 1);
     }
 
     #[test]
