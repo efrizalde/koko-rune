@@ -58,10 +58,17 @@ impl Skill {
     }
 
     /// Trailing source label (v1
-    /// `skillSourceLabel`).
+    /// `skillSourceLabel`, 4dcaca7): a plugin
+    /// skill (with `plugin` set) reads plain
+    /// "Plugin" — the daemon lists one row per
+    /// skill, the plugin row, so no combined
+    /// "Plugin · Personal" label remains.
     #[must_use]
     pub fn source_label(&self) -> String {
-        let own = match self.scope.as_str() {
+        if self.plugin.is_some() {
+            return "Plugin".to_owned();
+        }
+        match self.scope.as_str() {
             "project" => "Project",
             "repo" => "Repo",
             "user" => "Personal",
@@ -69,12 +76,8 @@ impl Skill {
             "plugin" => "Plugin",
             "system" | "admin" => "System",
             _ => "Provider",
-        };
-        match &self.plugin {
-            None => own.to_owned(),
-            Some(_) if self.scope == "app" => "Plugin".to_owned(),
-            Some(_) => format!("Plugin \u{b7} {own}"),
         }
+        .to_owned()
     }
 }
 
@@ -755,6 +758,35 @@ mod tests {
         assert_eq!(skills[0].source_label(), "Personal");
         assert_eq!(skills[1].source_label(), "Plugin");
         assert!(skills[1].other_agent);
+    }
+
+    #[test]
+    fn plugin_skill_label_has_no_combined_form() {
+        // v1 skill-sources.test (4dcaca7): any
+        // scope with `plugin` set reads plain
+        // "Plugin"; without it scopes keep their
+        // own labels, unknown reads "Provider".
+        let labelled = |scope: &str, plugin: Option<&str>| {
+            let mut row = skill("better-colors");
+            row.scope = scope.to_owned();
+            row.plugin = plugin.map(str::to_owned);
+            row.source_label()
+        };
+        assert_eq!(labelled("app", Some("interfaces")), "Plugin");
+        assert_eq!(labelled("user", Some("interfaces")), "Plugin");
+        assert_eq!(labelled("project", Some("interfaces")), "Plugin");
+        assert_eq!(labelled("toString", Some("interfaces")), "Plugin");
+        let scopes = [
+            "project", "repo", "user", "app", "plugin", "system", "admin", "other",
+        ];
+        let labels: Vec<String> = scopes.iter().map(|scope| labelled(scope, None)).collect();
+        assert_eq!(
+            labels,
+            [
+                "Project", "Repo", "Personal", "App", "Plugin", "System", "System", "Provider"
+            ]
+        );
+        assert_eq!(labelled("constructor", None), "Provider");
     }
 
     #[test]
