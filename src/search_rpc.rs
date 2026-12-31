@@ -1,6 +1,7 @@
 //! Search daemon RPC: request/response shapes for the
-//! palette's archived-thread search and find-in-thread,
-//! recorded from v1 `efrizalde/koko` `b482d8f`
+//! palette's chat-history message search (#2325) and
+//! find-in-thread, recorded from v1 `efrizalde/koko`
+//! `fa16153`
 //! (`packages/koko-client/src/types.ts`
 //! `ThreadsSearchParams`/`ThreadSearchHit` and
 //! `ThreadsFindParams`/`ThreadFindHit`,
@@ -11,11 +12,14 @@
 //! Seeded parity scenes never touch this module.
 //!
 //! Recorded v1 calls (docs/search-r5.md has the record):
-//! palette archived `threads.search{all_projects:true,
-//! query|null, include_archived:true, archived_only:true,
-//! limit:40}` (active threads are the local list, filtered;
-//! the daemon search is archived-only), debounced 180ms
-//! with a query, immediate browsing without one; find
+//! palette history `threads.search{all_projects:true,
+//! query|null, include_archived, archived_only, limit:40}`
+//! per status (#2325 `threadHistorySearch.ts`): a query
+//! searches active and archived separately so neither
+//! starves the other, browsing reads archived only;
+//! local title matches paint instantly while message
+//! hits stream in. Debounced 180ms with a query,
+//! immediate browsing without one; find
 //! `threads.find{thread_id, query, limit:500, from_at?,
 //! to_at?, offset?}` over the whole persisted history,
 //! debounced 120ms, date days inclusive.
@@ -105,14 +109,35 @@ pub fn find_count(count: &FindCount<'_>) -> String {
     )
 }
 
+/// Which thread status one history call searches (v1
+/// `statuses: term ? [false, true] : [true]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryStatus {
+    /// Non-archived threads.
+    Active,
+    /// Archived threads only.
+    Archived,
+}
+
+impl HistoryStatus {
+    /// Wire `include_archived` / `archived_only` value.
+    pub fn archived(self) -> bool {
+        self == Self::Archived
+    }
+}
+
 /// One search fetch/write the rest surfaces queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchFetch {
-    /// Palette archived threads for `query` (trimmed;
-    /// empty browses most-recent-first).
-    Archived {
+    /// Palette history threads for `query` (trimmed;
+    /// empty browses archived most-recent-first), one
+    /// status per call (v1 `statuses: term ? [false,
+    /// true] : [true]`).
+    History {
         /// Trimmed palette query.
         query: String,
+        /// Status this call searches.
+        status: HistoryStatus,
     },
     /// Find in one thread's whole history. `from`/`to` are
     /// committed inclusive days (`YYYY-MM-DD`) or empty.
@@ -134,10 +159,11 @@ impl SearchFetch {
     /// Same surface: a newer fetch supersedes a queued one
     /// of the same kind (daemon pending coalescing).
     pub fn same_kind(&self, other: &Self) -> bool {
-        matches!(
-            (self, other),
-            (Self::Archived { .. }, Self::Archived { .. }) | (Self::Find { .. }, Self::Find { .. })
-        )
+        match (self, other) {
+            (Self::History { status: a, .. }, Self::History { status: b, .. }) => a == b,
+            (Self::Find { .. }, Self::Find { .. }) => true,
+            _ => false,
+        }
     }
 
     /// Wire method + params, exactly as v1 sends them.
@@ -146,13 +172,13 @@ impl SearchFetch {
     /// before any call).
     pub fn call(&self) -> Option<(&'static str, Value)> {
         match self {
-            Self::Archived { query } => Some((
+            Self::History { query, status } => Some((
                 "threads.search",
                 json!({
                     "all_projects": true,
                     "query": if query.is_empty() { Value::Null } else { json!(query) },
-                    "include_archived": true,
-                    "archived_only": true,
+                    "include_archived": status.archived(),
+                    "archived_only": status.archived(),
                     "limit": PALETTE_ARCHIVED_LIMIT,
                 }),
             )),
@@ -184,11 +210,12 @@ impl SearchFetch {
     }
 }
 
-/// One archived palette row (`ThreadSearchHit` subset):
-/// the thread plus the matched message identity when a
-/// message matched (absent for title/browse hits).
+/// One history palette row (`ThreadSearchHit` subset):
+/// the thread plus the matched message identity and
+/// excerpt when a message matched (absent for
+/// title/browse hits).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArchivedRow {
+pub struct HistoryRow {
     /// Thread id (open key; viewing never un-archives).
     pub id: String,
     /// Owning project id.
@@ -201,6 +228,10 @@ pub struct ArchivedRow {
     pub matched_seq: Option<i64>,
     /// Message id of the matched message, when one matched.
     pub matched_item_id: Option<String>,
+    /// Excerpt around the match (`snippet`), painted as
+    /// the row's second line; only a message hit carries
+    /// one (v1 `matched_seq != null ? snippet : undefined`).
+    pub snippet: Option<String>,
 }
 
 /// One find hit (`ThreadFindHit` subset), transcript order.
@@ -264,8 +295,9 @@ pub struct FindPage {
 /// What a settled search fetch carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchData {
-    /// Archived palette rows, merged + bounded.
-    Archived(Vec<ArchivedRow>),
+    /// History palette rows for one status, merged +
+    /// bounded.
+    History(Vec<HistoryRow>),
     /// One find page.
     Find(FindPage),
 }
@@ -274,28 +306,29 @@ fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-/// `threads.search` result → archived rows, v1
-/// `mergeArchivedPaletteThreads` over one machine:
-/// archived only, no subagent/inbound rows, deduplicated
-/// by thread id, most recently active first, bounded to
-/// [`PALETTE_ARCHIVED_LIMIT`].
-pub fn parse_archived(result: &Value) -> Vec<ArchivedRow> {
+/// `threads.search` result → history rows for one
+/// status, v1 `mergeArchivedPaletteThreads` /
+/// `paletteMessageHits` filtering over one machine:
+/// that status only, no subagent/inbound rows,
+/// deduplicated by thread id, most recently active
+/// first, bounded to [`PALETTE_ARCHIVED_LIMIT`].
+pub fn parse_thread_history(result: &Value, status: HistoryStatus) -> Vec<HistoryRow> {
     let Some(hits) = result.get("threads").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let mut rows: Vec<ArchivedRow> = Vec::new();
+    let mut rows: Vec<HistoryRow> = Vec::new();
     for hit in hits {
         let thread = hit.get("thread").unwrap_or(&Value::Null);
         let id = str_field(thread, "id");
         if id.is_empty()
-            || str_field(thread, "status") != "archived"
+            || (str_field(thread, "status") == "archived") != status.archived()
             || thread.get("subagent").is_some_and(|v| !v.is_null())
             || thread.get("inbound").is_some_and(|v| !v.is_null())
             || rows.iter().any(|row| row.id == id)
         {
             continue;
         }
-        rows.push(ArchivedRow {
+        rows.push(HistoryRow {
             id: id.to_owned(),
             project_id: str_field(thread, "project_id").to_owned(),
             title: str_field(thread, "title").to_owned(),
@@ -304,6 +337,12 @@ pub fn parse_archived(result: &Value) -> Vec<ArchivedRow> {
             matched_item_id: hit
                 .get("matched_item_id")
                 .and_then(Value::as_str)
+                .map(str::to_owned),
+            snippet: hit
+                .get("matched_seq")
+                .and_then(Value::as_i64)
+                .and_then(|_| hit.get("snippet").and_then(Value::as_str))
+                .filter(|snippet| !snippet.is_empty())
                 .map(str::to_owned),
         });
     }
@@ -861,7 +900,7 @@ pub struct SearchJumpTarget {
     pub matched_item_id: String,
 }
 
-impl ArchivedRow {
+impl HistoryRow {
     /// This row's jump target, or `None` for a title/browse
     /// hit (or an older daemon that sent no identity) —
     /// v1 `searchJumpTarget`.
@@ -930,9 +969,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn archived_call_is_v1_shape() {
-        let (method, params) = SearchFetch::Archived {
+    fn history_call_is_v1_shape() {
+        let (method, params) = SearchFetch::History {
             query: String::new(),
+            status: HistoryStatus::Archived,
         }
         .call()
         .unwrap();
@@ -944,12 +984,30 @@ mod tests {
                    "limit": 40}),
             "browsing sends a null query"
         );
-        let (_, params) = SearchFetch::Archived {
-            query: "webhook".into(),
+        // A query searches each status separately (#2325):
+        // the active call excludes archived outright.
+        for status in [HistoryStatus::Active, HistoryStatus::Archived] {
+            let (_, params) = SearchFetch::History {
+                query: "webhook".into(),
+                status,
+            }
+            .call()
+            .unwrap();
+            assert_eq!(params["query"], "webhook");
+            assert_eq!(params["include_archived"], status.archived());
+            assert_eq!(params["archived_only"], status.archived());
         }
-        .call()
-        .unwrap();
-        assert_eq!(params["query"], "webhook");
+        assert!(
+            !SearchFetch::History {
+                query: "x".into(),
+                status: HistoryStatus::Active
+            }
+            .same_kind(&SearchFetch::History {
+                query: "x".into(),
+                status: HistoryStatus::Archived
+            }),
+            "statuses never coalesce"
+        );
     }
 
     #[test]
@@ -1188,28 +1246,52 @@ mod tests {
     }
 
     #[test]
-    fn parse_archived_merges_like_v1() {
+    fn parse_thread_history_merges_like_v1() {
         let row = |id: &str, status: &str, updated: &str| {
             json!({"thread": {"id": id, "project_id": "p1", "title": id,
                               "status": status, "updated_at": updated}})
         };
-        let rows = parse_archived(&json!({"threads": [
-            row("old", "archived", "2026-12-01T00:00:00Z"),
-            row("live", "idle", "2026-12-09T00:00:00Z"),
-            row("new", "archived", "2026-12-08T00:00:00Z"),
-            row("new", "archived", "2026-12-08T00:00:00Z"),
-            {"thread": {"id": "kid", "project_id": "p1", "title": "kid",
-                        "status": "archived", "updated_at": "2026-12-09T00:00:00Z",
-                        "subagent": {"x": 1}}},
-            {"thread": {"id": "hit", "project_id": "p1", "title": "hit",
-                        "status": "archived", "updated_at": "2026-12-07T00:00:00Z"},
-             "matched_seq": 41, "matched_item_id": "m1", "snippet": "swap"},
-        ]}));
+        let rows = parse_thread_history(
+            &json!({"threads": [
+                row("old", "archived", "2026-12-01T00:00:00Z"),
+                row("live", "idle", "2026-12-09T00:00:00Z"),
+                row("new", "archived", "2026-12-08T00:00:00Z"),
+                row("new", "archived", "2026-12-08T00:00:00Z"),
+                {"thread": {"id": "kid", "project_id": "p1", "title": "kid",
+                            "status": "archived", "updated_at": "2026-12-09T00:00:00Z",
+                            "subagent": {"x": 1}}},
+                {"thread": {"id": "hit", "project_id": "p1", "title": "hit",
+                            "status": "archived", "updated_at": "2026-12-07T00:00:00Z"},
+                 "matched_seq": 41, "matched_item_id": "m1", "snippet": "swap"},
+            ]}),
+            HistoryStatus::Archived,
+        );
         let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(ids, ["new", "hit", "old"], "archived only, newest first");
         assert_eq!(rows[1].matched_seq, Some(41));
         assert_eq!(rows[1].matched_item_id.as_deref(), Some("m1"));
-        assert!(parse_archived(&json!({})).is_empty());
+        assert_eq!(rows[1].snippet.as_deref(), Some("swap"));
+        assert_eq!(rows[0].snippet, None, "title hit: no excerpt");
+        assert!(parse_thread_history(&json!({}), HistoryStatus::Archived).is_empty());
+        // The active status keeps message hits and drops
+        // archived rows; a snippet without a matched
+        // message never paints (v1).
+        let rows = parse_thread_history(
+            &json!({"threads": [
+                row("gone", "archived", "2026-12-09T00:00:00Z"),
+                {"thread": {"id": "msg", "project_id": "p1", "title": "msg",
+                            "status": "idle", "updated_at": "2026-12-08T00:00:00Z"},
+                 "matched_seq": 7, "matched_item_id": "m7", "snippet": "backoff here"},
+                {"thread": {"id": "title", "project_id": "p1", "title": "title",
+                            "status": "running", "updated_at": "2026-12-07T00:00:00Z"},
+                 "snippet": "orphan excerpt"},
+            ]}),
+            HistoryStatus::Active,
+        );
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["msg", "title"], "active only, newest first");
+        assert_eq!(rows[0].snippet.as_deref(), Some("backoff here"));
+        assert_eq!(rows[1].snippet, None);
     }
 
     #[test]
@@ -1353,19 +1435,20 @@ mod tests {
 
     #[test]
     fn search_jump_target_and_probing_like_v1() {
-        let row = ArchivedRow {
+        let row = HistoryRow {
             id: "t1".into(),
             project_id: "p1".into(),
             title: "t".into(),
             updated_at: String::new(),
             matched_seq: Some(41),
             matched_item_id: Some("m1".into()),
+            snippet: Some("swap".into()),
         };
         let target = row.jump_target(" swap ").unwrap();
         assert_eq!(target.query, "swap", "trimmed");
         assert_eq!(target.matched_seq, 41);
         assert!(row.jump_target("  ").is_none());
-        let browse = ArchivedRow {
+        let browse = HistoryRow {
             matched_seq: None,
             matched_item_id: None,
             ..row

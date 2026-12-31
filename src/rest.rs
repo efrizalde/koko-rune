@@ -6,7 +6,7 @@
 //! Palette (`nav/Palette.tsx`, b482d8f refs): 672 dialog at
 //! top 156 over a dark scrim, plain search row 46 (no
 //! field shell, no close X), 15px field, placeholder
-//! "Search threads, notes, tasks, projects, and commands";
+//! "Search threads, messages, notes, tasks, projects, and commands";
 //! status segmented Active/Archived/All (`nav/paletteTabs.ts`)
 //! with Ctrl+Tab caps trailing (no All-machines pill);
 //! list max-height 347 pad-x 8, group header 12/500
@@ -136,10 +136,10 @@ use crate::machines_rpc::{
     TailscaleState,
 };
 use crate::search_rpc::{
-    ArchivedRow, FIND_DEBOUNCE, FIND_LIMIT, FIND_RENDER_PAGE, FindCount, FindHit, FindPage,
-    FindStep, FindTarget, MAX_JUMP_PROBES, PALETTE_DEBOUNCE, SearchData, SearchFetch,
-    SearchHitPage, SearchJumpTarget, find_count, find_day, first_index_from, resolve_search_hit,
-    search_hit_page_direction, step_index, target_of,
+    FIND_DEBOUNCE, FIND_LIMIT, FIND_RENDER_PAGE, FindCount, FindHit, FindPage, FindStep,
+    FindTarget, HistoryRow, HistoryStatus, MAX_JUMP_PROBES, PALETTE_DEBOUNCE, SearchData,
+    SearchFetch, SearchHitPage, SearchJumpTarget, find_count, find_day, first_index_from,
+    resolve_search_hit, search_hit_page_direction, step_index, target_of,
 };
 use crate::update_run::{UpdateMachine, UpdatePhase, UpdateRunRow};
 use crate::{
@@ -2009,11 +2009,22 @@ pub struct Rest {
     pub palette_tab: PaletteTab,
     /// Highlighted palette row (v1 ↑↓/Enter target).
     pub palette_highlight: usize,
-    /// Archived rows from `threads.search` (live only;
-    /// seeded scenes never fetch and paint the local fold).
-    archived: Load<Vec<ArchivedRow>>,
-    /// Trimmed query `archived` belongs to / is loading.
+    /// Archived history rows from `threads.search` (live
+    /// only; seeded scenes never fetch and paint the
+    /// local fold).
+    archived: Load<Vec<HistoryRow>>,
+    /// Active history rows for the same query (#2325:
+    /// message hits upgrade/add Active rows); only a
+    /// query fetches them, browsing is archived-only.
+    history_active: Load<Vec<HistoryRow>>,
+    /// Trimmed query the history rows belong to / load.
     archived_key: Option<String>,
+    /// Settled history answers by query, newest last,
+    /// capped at 8 (v1 request cache): retyping a cached
+    /// query paints instantly, no debounce or fetch.
+    /// Each entry is (query, archived rows, active rows);
+    /// failures never cache.
+    history_cache: Vec<(String, Vec<HistoryRow>, Vec<HistoryRow>)>,
     pub machine_menu_open: bool,
     /// Settings select popover type-ahead (v1 kit
     /// Select `typed`): owner tag, prefix typed so
@@ -2571,7 +2582,9 @@ impl Default for Rest {
             palette_tab: PaletteTab::Active,
             palette_highlight: 0,
             archived: Load::Idle,
+            history_active: Load::Idle,
             archived_key: None,
+            history_cache: Vec::new(),
             machine_menu_open: false,
             select_typed: (String::new(), String::new(), 0),
             find_open: false,
@@ -3290,12 +3303,35 @@ impl Rest {
                 });
             }
         }
+        let mut history_changed = false;
         if live && self.archived_wanted() {
             let query = self.palette_query.text.trim().to_owned();
             // A failed search retries on the next tab switch
             // or keystroke (v1 leaves it uncached), never in
             // a frame loop.
-            let retry = tab_changed && self.archived.error().is_some();
+            let retry = tab_changed
+                && (self.archived.error().is_some() || self.history_active.error().is_some());
+            // v1 request cache: a settled query repaints
+            // instantly on retype, skipping the debounce
+            // and both fetches.
+            if !retry
+                && self.archived_key.as_deref() != Some(query.as_str())
+                && let Some(at) = self
+                    .history_cache
+                    .iter()
+                    .position(|(cached, ..)| cached == &query)
+            {
+                let (cached, archived, active) = self.history_cache.remove(at);
+                self.archived = Load::Ready(archived.clone());
+                self.history_active = if cached.is_empty() {
+                    Load::Idle
+                } else {
+                    Load::Ready(active.clone())
+                };
+                self.archived_key = Some(cached.clone());
+                self.history_cache.push((cached, archived, active));
+                history_changed = true;
+            }
             if self.archived_key.as_deref() != Some(query.as_str()) || retry {
                 let wait = if query.is_empty() {
                     0.0
@@ -3303,9 +3339,25 @@ impl Rest {
                     PALETTE_DEBOUNCE
                 };
                 if retry || now - self.palette_query_at >= wait {
-                    self.archived.begin();
+                    // v1 paints no history rows for a key
+                    // whose answer has not landed; previous
+                    // query rows never ride through.
+                    self.archived = Load::Loading(None);
                     self.archived_key = Some(query.clone());
-                    self.queue(SearchFetch::Archived { query });
+                    if !query.is_empty() {
+                        // #2325: each status its own call, so
+                        // a busy archive cannot consume the
+                        // active message hits (or vice versa).
+                        self.history_active = Load::Loading(None);
+                        self.queue(SearchFetch::History {
+                            query: query.clone(),
+                            status: HistoryStatus::Active,
+                        });
+                    }
+                    self.queue(SearchFetch::History {
+                        query,
+                        status: HistoryStatus::Archived,
+                    });
                 }
             }
         }
@@ -3392,6 +3444,7 @@ impl Rest {
         // paint, ticks even offline/seeded-off.
         let blink_changed = self.term.tick_blink(now);
         self.pending.len() != before
+            || history_changed
             || find_closed
             || history_asked
             || find_changed
@@ -3505,20 +3558,48 @@ impl Rest {
             match result {
                 Ok(SearchData::Find(page)) => self.apply_jump_page(*offset, page),
                 Err(reason) => self.fail_jump(Some(reason)),
-                Ok(SearchData::Archived(_)) => {}
+                Ok(SearchData::History(_)) => {}
             }
             return;
         }
         match (fetch, result) {
-            (SearchFetch::Archived { query }, Ok(SearchData::Archived(rows)))
+            (SearchFetch::History { query, status }, Ok(SearchData::History(rows)))
                 if self.archived_key.as_deref() == Some(query.as_str()) =>
             {
-                self.archived = Load::Ready(rows);
+                if status.archived() {
+                    self.archived = Load::Ready(rows);
+                } else {
+                    self.history_active = Load::Ready(rows);
+                }
+                // Both statuses settled (browsing settles on
+                // archived alone): cache for instant retype,
+                // newest last, 8 keys (v1).
+                if let Load::Ready(archived) = &self.archived
+                    && (query.is_empty() || matches!(self.history_active, Load::Ready(_)))
+                {
+                    let active = match &self.history_active {
+                        Load::Ready(rows) => rows.clone(),
+                        _ => Vec::new(),
+                    };
+                    self.history_cache.retain(|(cached, ..)| cached != query);
+                    self.history_cache
+                        .push((query.clone(), archived.clone(), active));
+                    if self.history_cache.len() > 8 {
+                        self.history_cache.remove(0);
+                    }
+                }
             }
-            (SearchFetch::Archived { query }, Err(reason))
+            (SearchFetch::History { query, status }, Err(reason))
                 if self.archived_key.as_deref() == Some(query.as_str()) =>
             {
-                self.archived.fail(reason);
+                // v1 publishes the other status and marks
+                // this one done-empty; the failure retries
+                // on the next keystroke/tab switch.
+                if status.archived() {
+                    self.archived.fail(reason);
+                } else {
+                    self.history_active.fail(reason);
+                }
             }
             (
                 SearchFetch::Find {
@@ -5889,6 +5970,9 @@ struct PaletteItem {
     /// `useThreadPalAvatar` in `Palette.tsx`); empty
     /// for every other row.
     thread_id: String,
+    /// Message excerpt second line (#2325 `snippet`,
+    /// whitespace-collapsed at paint); empty = one line.
+    snippet: String,
     action: PaletteAction,
 }
 
@@ -5924,11 +6008,11 @@ enum PaletteAction {
     ReplayWelcome,
     MigrateThread,
     Thread(usize),
-    /// Archived thread by daemon id (viewing it never
-    /// un-archives it, v1); a message-matched hit carries
-    /// its jump target (v1 `searchJumpTarget`), a title
-    /// hit opens plainly.
-    ArchivedThread(String, Option<SearchJumpTarget>),
+    /// History thread by daemon id (viewing an archived
+    /// one never un-archives it, v1); a message-matched
+    /// hit carries its jump target (v1
+    /// `searchJumpTarget`), a title hit opens plainly.
+    HistoryThread(String, Option<SearchJumpTarget>),
     Project(usize),
     Task(usize),
     NewNote,
@@ -5999,6 +6083,33 @@ fn fold_palette(text: &str) -> String {
     folded
 }
 
+/// Collapse a whitespace run to one space, as rendered
+/// text shows it (v1 `searchText.ts` 2862d29, past
+/// fa16153); a paragraph break (2+ line breaks) stays,
+/// so no phrase crosses it.
+fn collapse_palette_ws(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if !ch.is_whitespace() {
+            out.push(ch);
+            continue;
+        }
+        let mut run = String::from(ch);
+        while chars.peek().is_some_and(|next| next.is_whitespace()) {
+            run.push(chars.next().unwrap_or_default());
+        }
+        let breaks = run.chars().filter(|ch| *ch == '\n' || *ch == '\r').count()
+            - run.matches("\r\n").count();
+        if breaks >= 2 {
+            out.push_str(&run);
+        } else {
+            out.push(' ');
+        }
+    }
+    out
+}
+
 /// The prepared palette query: exact-accent (lowercase
 /// only) and accent-folded forms, both trimmed.
 struct PaletteQuery {
@@ -6010,8 +6121,8 @@ impl PaletteQuery {
     fn new(raw: &str) -> Self {
         let raw = raw.trim();
         Self {
-            exact: raw.to_lowercase(),
-            folded: fold_palette(raw),
+            exact: collapse_palette_ws(&raw.to_lowercase()),
+            folded: collapse_palette_ws(&fold_palette(raw)),
         }
     }
 
@@ -6031,22 +6142,22 @@ impl PaletteQuery {
         if self.is_empty() {
             return Some(0);
         }
-        let label_exact = label.to_lowercase().contains(&self.exact);
-        let keywords_exact = keywords.to_lowercase().contains(&self.exact);
+        let label_exact = collapse_palette_ws(&label.to_lowercase()).contains(&self.exact);
+        let keywords_exact = collapse_palette_ws(&keywords.to_lowercase()).contains(&self.exact);
         if group != "Threads" {
             return (label_exact
                 || keywords_exact
-                || fold_palette(label).contains(&self.folded)
-                || fold_palette(keywords).contains(&self.folded))
+                || collapse_palette_ws(&fold_palette(label)).contains(&self.folded)
+                || collapse_palette_ws(&fold_palette(keywords)).contains(&self.folded))
             .then_some(0);
         }
         if label_exact {
             Some(0)
         } else if keywords_exact {
             Some(1)
-        } else if fold_palette(label).contains(&self.folded) {
+        } else if collapse_palette_ws(&fold_palette(label)).contains(&self.folded) {
             Some(2)
-        } else if fold_palette(keywords).contains(&self.folded) {
+        } else if collapse_palette_ws(&fold_palette(keywords)).contains(&self.folded) {
             Some(3)
         } else {
             None
@@ -6128,6 +6239,43 @@ fn palette_ranges(label: &str, needle: &str, form: PaletteForm) -> Vec<(usize, u
             map.push((start, haystack.len(), at, at + ch.len_utf8()));
         }
     }
+    // Collapse whitespace runs to one space mapping to
+    // the whole original run (v1 2862d29); paragraph
+    // breaks keep their chars, so no phrase crosses.
+    {
+        let chars: Vec<char> = haystack.chars().collect();
+        let mut collapsed = String::new();
+        let mut remap: Vec<(usize, usize, usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            if !chars[i].is_whitespace() {
+                let start = collapsed.len();
+                collapsed.push(chars[i]);
+                remap.push((start, collapsed.len(), map[i].2, map[i].3));
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let run: String = chars[i..j].iter().collect();
+            if collapse_palette_ws(&run) == run && run.chars().count() > 1 {
+                for k in i..j {
+                    let start = collapsed.len();
+                    collapsed.push(chars[k]);
+                    remap.push((start, collapsed.len(), map[k].2, map[k].3));
+                }
+            } else {
+                let start = collapsed.len();
+                collapsed.push(' ');
+                remap.push((start, collapsed.len(), map[i].2, map[j - 1].3));
+            }
+            i = j;
+        }
+        haystack = collapsed;
+        map = remap;
+    }
     let mut ranges = Vec::new();
     let mut from = 0;
     while let Some(rel) = haystack[from..].find(needle) {
@@ -6154,6 +6302,14 @@ fn palette_ranked(query: &PaletteQuery, item: PaletteItem) -> Option<(u8, Palett
 }
 
 fn palette_items(s: &State) -> Vec<PaletteItem> {
+    palette_items_counted(s).0
+}
+
+/// Palette rows plus the per-status thread counts the
+/// tabs promise with a query (v1 `paletteStatusCounts`:
+/// exactly the rows each tab lists, message hits
+/// included, whichever tab is showing).
+fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
     let query = PaletteQuery::new(&s.rest.palette_query.text);
     let mut items = Vec::new();
     // v1 Suggested order (b482d8f ref): the first ten rows
@@ -6370,6 +6526,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             glyph,
             color,
             thread_id: String::new(),
+            snippet: String::new(),
             action,
         };
         if !archived_tab && let Some((_, item)) = palette_ranked(&query, item) {
@@ -6388,12 +6545,14 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
     // status alone; other groups keep v1 order
     // Suggested / Threads / Notes / Tasks / Projects /
     // Themes and ride Active + All only.
-    let mut thread_rows: Vec<PaletteItem> = Vec::new();
-    if s.rest.palette_tab != PaletteTab::Archived {
+    let mut thread_rows: Vec<PaletteItem>;
+    let mut local_ids: Vec<String> = Vec::new();
+    {
         let mut active: Vec<PaletteItem> = Vec::new();
         let mut idx = 0;
         for p in &s.projects {
             for th in &p.threads {
+                local_ids.push(th.id.clone());
                 // Another space's threads stay out (v1
                 // palette `inSpace`); the flat index still
                 // advances past them.
@@ -6409,6 +6568,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                         glyph: &MARK,
                         color: 0x00D9_7757,
                         thread_id: th.id.clone(),
+                        snippet: String::new(),
                         action: PaletteAction::Thread(idx),
                     });
                 }
@@ -6416,6 +6576,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             }
         }
         for th in &s.recents {
+            local_ids.push(th.id.clone());
             // Recents are free chats: no project name, so
             // keywords are the title alone (meta "Recents"
             // is a section label, not a project).
@@ -6430,6 +6591,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 glyph: &MARK,
                 color: 0x00D9_7757,
                 thread_id: th.id.clone(),
+                snippet: String::new(),
                 action: PaletteAction::Thread(idx),
             });
             idx += 1;
@@ -6441,16 +6603,112 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
         if query.is_empty() && s.rest.palette_tab == PaletteTab::Active {
             active.truncate(PALETTE_THREAD_BROWSE_LIMIT);
         }
-        let mut ranked: Vec<(u8, PaletteItem)> = active
-            .into_iter()
-            .filter_map(|item| palette_ranked(&query, item))
-            .collect();
+        let mut ranked: Vec<(u8, PaletteItem)> = Vec::new();
+        let mut unranked: Vec<PaletteItem> = Vec::new();
+        for item in active {
+            match query.tier(&item.label, &item.keywords, item.group) {
+                Some(tier) => ranked.push((tier, item)),
+                None => unranked.push(item),
+            }
+        }
         // Stable sort: newest-first holds inside a tier.
         ranked.sort_by_key(|(tier, _)| *tier);
+        // Rank tier per row, `None` for message-hit rows
+        // appended after the title matches (v1 upgrade
+        // loop pushes those last within Threads).
+        let mut tiers: Vec<Option<u8>> = ranked.iter().map(|(tier, _)| Some(*tier)).collect();
         thread_rows = ranked.into_iter().map(|(_, item)| item).collect();
+        // #2325 message hits (v1 `paletteMessageHits` +
+        // `activePaletteThreads`): a listed row upgrades
+        // in place with its excerpt and jump, keeping
+        // local title ranking; an unlisted in-space hit
+        // appends, so conversations outside the loaded
+        // list still open at the matched message. A
+        // title-only unlisted hit stays out, as v1.
+        let loaded = s.rest.archived_key.as_deref() == Some(s.rest.palette_query.text.trim());
+        if loaded
+            && !query.is_empty()
+            && let Some(rows) = s.rest.history_active.data()
+        {
+            for row in rows.iter().filter(|row| row.matched_seq.is_some()) {
+                if !s.project_id_in_space(&row.project_id) {
+                    continue;
+                }
+                let jump = row.jump_target(&s.rest.palette_query.text);
+                if let Some(item) = thread_rows.iter_mut().find(|item| item.thread_id == row.id) {
+                    item.snippet = row.snippet.clone().unwrap_or_default();
+                    item.action = PaletteAction::HistoryThread(row.id.clone(), jump);
+                } else if let Some(at) = unranked.iter().position(|item| item.thread_id == row.id) {
+                    // Known locally, title missed: v1
+                    // still lists it for its message hit,
+                    // appended after the title matches.
+                    let mut item = unranked.remove(at);
+                    item.snippet = row.snippet.clone().unwrap_or_default();
+                    item.action = PaletteAction::HistoryThread(row.id.clone(), jump);
+                    thread_rows.push(item);
+                    tiers.push(None);
+                } else if !local_ids.iter().any(|id| id == &row.id) {
+                    let meta = if row.project_id == crate::daemon::FREE_CHAT_PROJECT_ID {
+                        "Free chat".to_owned()
+                    } else {
+                        s.projects
+                            .iter()
+                            .find(|p| p.id == row.project_id)
+                            .map_or_else(String::new, |p| p.name.clone())
+                    };
+                    let label = if row.title.is_empty() {
+                        "Untitled".to_owned()
+                    } else {
+                        row.title.clone()
+                    };
+                    let item = PaletteItem {
+                        group: "Threads",
+                        highlights: query.label_ranges(&label),
+                        keywords: format!("{label} {meta}"),
+                        label,
+                        meta,
+                        updated_at: row.updated_at.clone(),
+                        keys: &[],
+                        glyph: &MARK,
+                        color: 0x00D9_7757,
+                        thread_id: row.id.clone(),
+                        snippet: row.snippet.clone().unwrap_or_default(),
+                        action: PaletteAction::HistoryThread(row.id.clone(), jump),
+                    };
+                    // v1 `activePaletteThreads` puts the hit
+                    // in the thread list before ranking, so
+                    // a title-matching hit ranks in place
+                    // (newest-first inside its tier); a
+                    // message-only hit appends after the
+                    // title matches.
+                    match query.tier(&item.label, &item.keywords, item.group) {
+                        Some(tier) => {
+                            let at = tiers
+                                .iter()
+                                .enumerate()
+                                .position(|(i, held)| match held {
+                                    None => true,
+                                    Some(held) => {
+                                        *held > tier
+                                            || (*held == tier
+                                                && thread_rows[i].updated_at < item.updated_at)
+                                    }
+                                })
+                                .unwrap_or(tiers.len());
+                            thread_rows.insert(at, item);
+                            tiers.insert(at, Some(tier));
+                        }
+                        None => {
+                            thread_rows.push(item);
+                            tiers.push(None);
+                        }
+                    }
+                }
+            }
+        }
     }
     let mut archived_rows: Vec<PaletteItem> = Vec::new();
-    if s.rest.palette_tab != PaletteTab::Active {
+    {
         // Daemon-matched rows skip the label filter (v1:
         // titles and messages matched daemon-side); rows
         // for another query never paint (stale-drop).
@@ -6488,7 +6746,8 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                     glyph: &ARCHIVE,
                     color: 0x0083_BEEE,
                     thread_id: row.id.clone(),
-                    action: PaletteAction::ArchivedThread(
+                    snippet: row.snippet.clone().unwrap_or_default(),
+                    action: PaletteAction::HistoryThread(
                         row.id.clone(),
                         row.jump_target(&s.rest.palette_query.text),
                     ),
@@ -6496,6 +6755,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             }
         }
     }
+    let counts = (thread_rows.len(), archived_rows.len());
     match s.rest.palette_tab {
         PaletteTab::Active => items.extend(thread_rows),
         PaletteTab::Archived => items.extend(archived_rows),
@@ -6557,6 +6817,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 glyph,
                 color: 0x00FF_C740,
                 thread_id: String::new(),
+                snippet: String::new(),
                 action,
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -6589,6 +6850,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                     glyph: &NOTE,
                     color: 0x00FF_C740,
                     thread_id: String::new(),
+                    snippet: String::new(),
                     action: PaletteAction::Note {
                         id: note.id.clone(),
                         title: note.title.clone(),
@@ -6631,6 +6893,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 glyph: &TASKS,
                 color: 0x0069_AFEC,
                 thread_id: String::new(),
+                snippet: String::new(),
                 action: PaletteAction::Task(i),
             })
             .collect();
@@ -6658,6 +6921,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 glyph: &FOLDER,
                 color: 0x00FE_C844,
                 thread_id: String::new(),
+                snippet: String::new(),
                 action: PaletteAction::Project(i),
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -6685,6 +6949,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                     glyph: &PLUS,
                     color: space_swatch(&space.color).0,
                     thread_id: String::new(),
+                    snippet: String::new(),
                     action: PaletteAction::SwitchSpace(space.id.clone()),
                 };
                 if let Some((_, item)) = palette_ranked(&query, item) {
@@ -6709,6 +6974,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 glyph: &PENCIL,
                 color: space_swatch(&active.color).0,
                 thread_id: String::new(),
+                snippet: String::new(),
                 action: PaletteAction::RenameSpace,
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -6743,6 +7009,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             glyph: if dark { &SUN } else { &MOON },
             color: 0x00FA_CE63,
             thread_id: String::new(),
+            snippet: String::new(),
             action: PaletteAction::ToggleTheme,
         };
         if let Some((_, item)) = palette_ranked(&query, item) {
@@ -6771,6 +7038,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 glyph: &SWATCH,
                 color: def.accent,
                 thread_id: String::new(),
+                snippet: String::new(),
                 action: PaletteAction::SelectTheme(def.id),
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -6789,6 +7057,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 glyph: &SWATCH,
                 color: 0x009A_9AA0,
                 thread_id: String::new(),
+                snippet: String::new(),
                 action: PaletteAction::ClearBackground,
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -6796,7 +7065,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             }
         }
     }
-    items
+    (items, counts)
 }
 
 /// Fold one settled palette daemon call. `Ok` carries the
@@ -8893,7 +9162,7 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             s.features.migrate_query = TextEdit::default();
         }
         PaletteAction::Thread(idx) => s.select_thread(idx),
-        PaletteAction::ArchivedThread(id, jump) => {
+        PaletteAction::HistoryThread(id, jump) => {
             // Viewing an archived thread never un-archives
             // it (v1); it is not in the sidebar lists, so
             // open it by id directly. A message hit opens
@@ -8995,7 +9264,7 @@ fn run_palette_tx(s: &mut State, action: PaletteAction, tx: &mut rune::Tx) {
     // query/title already selected whole by the action.
     let focus_terminal = matches!(action, PaletteAction::OpenTerminal);
     let focus_find = matches!(action, PaletteAction::FindInThread)
-        || matches!(&action, PaletteAction::ArchivedThread(_, Some(_)));
+        || matches!(&action, PaletteAction::HistoryThread(_, Some(_)));
     let focus_rename = matches!(action, PaletteAction::RenameThread);
     let focus_tags = matches!(action, PaletteAction::TagThread);
     if let Some(text) = run_palette(s, action) {
@@ -10398,14 +10667,13 @@ fn palette_tab_labels(s: &State) -> Vec<String> {
     if s.rest.palette_query.text.trim().is_empty() {
         return labels.iter().map(|label| (*label).to_owned()).collect();
     }
-    let items = palette_items(s);
-    let active = items
-        .iter()
-        .filter(|item| item.group == "Threads" && matches!(item.action, PaletteAction::Thread(_)))
-        .count();
+    let (_, (active, archived_rows)) = palette_items_counted(s);
+    let settled = |load: &Load<Vec<HistoryRow>>| {
+        !load.loading() && (load.data().is_some() || load.error().is_some())
+    };
     let loaded = s.rest.archived_key.as_deref() == Some(s.rest.palette_query.text.trim())
-        && s.rest.archived.data().is_some()
-        && !s.rest.archived.loading();
+        && settled(&s.rest.archived)
+        && settled(&s.rest.history_active);
     if !loaded {
         return vec![
             format!("Active {active}"),
@@ -10413,7 +10681,7 @@ fn palette_tab_labels(s: &State) -> Vec<String> {
             "All".to_owned(),
         ];
     }
-    let archived = s.rest.archived.data().map_or(0, Vec::len);
+    let archived = archived_rows;
     vec![
         format!("Active {active}"),
         format!("Archived {archived}"),
@@ -10553,7 +10821,11 @@ fn palette_spoken(
     empty_text: &str,
 ) -> String {
     if loading_archived == ArchivedLoad::Loading {
-        "Loading archived threads.".to_owned()
+        if query.trim().is_empty() {
+            "Loading archived threads.".to_owned()
+        } else {
+            "Searching messages.".to_owned()
+        }
     } else if results == 0 {
         empty_text.to_owned()
     } else if query.trim().is_empty() {
@@ -10587,17 +10859,23 @@ fn palette(s: &State, t: Tokens) -> El {
     {
         "No archived threads."
     } else {
-        "No matches. Try a thread title or a project name."
+        "No matches. Try a title, a message, or a project name."
     };
     // Archived rows still loading for this query read as
     // loading, never as empty (v1); a failed search
     // settles to the empty copy and retries on the next
     // keystroke/tab switch.
+    let term = s.rest.palette_query.text.trim();
+    let settled = |load: &Load<Vec<HistoryRow>>| {
+        !load.loading() && (load.data().is_some() || load.error().is_some())
+    };
+    let history_loaded = s.rest.archived_key.as_deref() == Some(term)
+        && settled(&s.rest.archived)
+        && (term.is_empty() || settled(&s.rest.history_active));
     let archived_loading = items.is_empty()
         && s.client.is_some()
-        && s.rest.palette_tab != PaletteTab::Active
-        && (s.rest.archived_key.as_deref() != Some(s.rest.palette_query.text.trim())
-            || s.rest.archived.loading());
+        && (!term.is_empty() || s.rest.palette_tab != PaletteTab::Active)
+        && !history_loaded;
     let spoken = palette_spoken(
         &s.rest.palette_query.text,
         items.len(),
@@ -10612,7 +10890,11 @@ fn palette(s: &State, t: Tokens) -> El {
     if items.is_empty() {
         list = list.child(col().items_center().py(40.0).child(label(
             if archived_loading {
-                "Loading archived threads\u{2026}"
+                if term.is_empty() {
+                    "Loading archived threads\u{2026}"
+                } else {
+                    "Searching messages\u{2026}"
+                }
             } else {
                 empty_text
             },
@@ -10643,7 +10925,10 @@ fn palette(s: &State, t: Tokens) -> El {
                 .role("option")
                 .label(item.label.clone())
                 .a11y_selected(highlighted)
-                .h(32.0)
+                // A message excerpt adds its line (v1
+                // Threads rows pad 8/8 around label +
+                // snippet); plain rows keep the refs' 32.
+                .h(if item.snippet.is_empty() { 32.0 } else { 52.0 })
                 .items_center()
                 .gap(9.0)
                 .px(8.0)
@@ -10672,7 +10957,28 @@ fn palette(s: &State, t: Tokens) -> El {
                             .unwrap_or_else(|| icon(item.glyph, 15.0).color(t.pack(item.color))),
                     ),
                 )
-                .child(palette_label(item, t))
+                .child(if item.snippet.is_empty() {
+                    palette_label(item, t)
+                } else {
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .child(palette_label(item, t))
+                        .child(
+                            label(
+                                // v1 collapses excerpt whitespace.
+                                &item
+                                    .snippet
+                                    .split_whitespace()
+                                    .collect::<Vec<_>>()
+                                    .join(" "),
+                                12.0,
+                                400.0,
+                                t.muted(0.79),
+                            )
+                            .truncate(),
+                        )
+                })
                 .child(if item.keys.is_empty() {
                     label(&item.meta, 12.0, 400.0, t.dim(0.55)).truncate()
                 } else {
@@ -10717,7 +11023,7 @@ fn palette(s: &State, t: Tokens) -> El {
                         .label("Search the palette")
                         .color(t.text)
                         .placeholder(
-                            "Search threads, notes, tasks, projects, and commands",
+                            "Search threads, messages, notes, tasks, projects, and commands",
                             t.dim(0.42),
                         )
                         .on_edit(|s: &mut State| &mut s.rest.palette_query)
@@ -21351,19 +21657,20 @@ mod tests {
         );
     }
 
-    fn archived_row(id: &str) -> ArchivedRow {
-        ArchivedRow {
+    fn archived_row(id: &str) -> HistoryRow {
+        HistoryRow {
             id: id.to_owned(),
             project_id: "p1".to_owned(),
             title: id.to_owned(),
             updated_at: "2026-12-09T00:00:00Z".to_owned(),
             matched_seq: None,
             matched_item_id: None,
+            snippet: None,
         }
     }
 
     #[test]
-    fn palette_archived_debounces_and_drops_stale() {
+    fn palette_history_debounces_and_drops_stale() {
         let mut rest = Rest::default();
         rest.open_palette();
         rest.palette_tab = PaletteTab::Archived;
@@ -21371,8 +21678,9 @@ mod tests {
         assert!(rest.tick(0.0, Link::Online, ""));
         assert_eq!(
             rest.take_pending(),
-            [SearchFetch::Archived {
-                query: String::new()
+            [SearchFetch::History {
+                query: String::new(),
+                status: HistoryStatus::Archived
             }]
         );
         assert!(!rest.tick(0.1, Link::Online, ""), "in flight, no requeue");
@@ -21383,25 +21691,50 @@ mod tests {
         assert!(!rest.tick(1.1, Link::Online, ""));
         assert!(rest.tick(1.2, Link::Online, ""));
         let pending = rest.take_pending();
+        // A query searches both statuses (#2325).
         assert_eq!(
             pending,
-            [SearchFetch::Archived {
-                query: "webhook".to_owned()
-            }]
+            [
+                SearchFetch::History {
+                    query: "webhook".to_owned(),
+                    status: HistoryStatus::Active
+                },
+                SearchFetch::History {
+                    query: "webhook".to_owned(),
+                    status: HistoryStatus::Archived
+                }
+            ]
         );
         // The browsing answer is stale now and drops.
         rest.apply(
-            &SearchFetch::Archived {
+            &SearchFetch::History {
                 query: String::new(),
+                status: HistoryStatus::Archived,
             },
-            Ok(SearchData::Archived(vec![archived_row("stale")])),
+            Ok(SearchData::History(vec![archived_row("stale")])),
         );
         assert!(rest.archived.data().is_none(), "stale answer dropped");
         rest.apply(
-            &pending[0],
-            Ok(SearchData::Archived(vec![archived_row("hit")])),
+            &pending[1],
+            Ok(SearchData::History(vec![archived_row("hit")])),
         );
         assert_eq!(rest.archived.data().unwrap()[0].id, "hit");
+        rest.apply(
+            &pending[0],
+            Ok(SearchData::History(vec![archived_row("live")])),
+        );
+        assert_eq!(rest.history_active.data().unwrap()[0].id, "live");
+        // Retyping a settled query hits the 8-key cache:
+        // instant repaint, no debounce, no fetch (v1).
+        rest.palette_query = TextEdit::new("other");
+        assert!(!rest.tick(2.0, Link::Online, ""));
+        assert!(rest.tick(2.2, Link::Online, ""));
+        assert_eq!(rest.take_pending().len(), 2);
+        rest.palette_query = TextEdit::new("webhook");
+        assert!(rest.tick(2.3, Link::Online, ""), "cache paints at once");
+        assert!(rest.take_pending().is_empty(), "cached, no fetch");
+        assert_eq!(rest.archived.data().unwrap()[0].id, "hit");
+        assert_eq!(rest.history_active.data().unwrap()[0].id, "live");
         // Active without a query never fetches (v1).
         let mut rest = Rest::default();
         rest.open_palette();
@@ -22528,7 +22861,7 @@ mod tests {
     #[test]
     fn palette_spoken_mirrors_v1_cases() {
         // v1 paletteSpoken.test.ts, case for case.
-        let empty = "No matches. Try a thread title or a project name.";
+        let empty = "No matches. Try a title, a message, or a project name.";
         let settled = ArchivedLoad::Settled;
         assert_eq!(palette_spoken("fix", 1, settled, empty), "1 result.");
         assert_eq!(palette_spoken("fix", 12, settled, empty), "12 results.");
@@ -22540,6 +22873,10 @@ mod tests {
         assert_eq!(
             palette_spoken("", 0, ArchivedLoad::Loading, empty),
             "Loading archived threads."
+        );
+        assert_eq!(
+            palette_spoken("fix", 0, ArchivedLoad::Loading, empty),
+            "Searching messages."
         );
         assert_eq!(palette_spoken("", 40, settled, empty), "");
         assert_eq!(palette_spoken("  ", 40, settled, empty), "");
@@ -25033,13 +25370,14 @@ mod tests {
         state.rest.palette_query.text.clear();
         state.rest.palette_tab = PaletteTab::All;
         state.rest.archived_key = Some(String::new());
-        state.rest.archived = Load::Ready(vec![ArchivedRow {
+        state.rest.archived = Load::Ready(vec![HistoryRow {
             id: "arch-1".to_owned(),
             project_id: String::new(),
             title: "archived between".to_owned(),
             updated_at: "2026-12-02T12:00:00Z".to_owned(),
             matched_seq: None,
             matched_item_id: None,
+            snippet: None,
         }]);
         assert_eq!(
             labels(&state, "Threads"),
@@ -25056,6 +25394,62 @@ mod tests {
         let items = palette_items(&state);
         assert!(items.iter().all(|i| i.group == "Threads"));
         assert_eq!(labels(&state, "Threads"), ["archived between"]);
+    }
+
+    #[test]
+    fn palette_message_hits_upgrade_and_append() {
+        // #2325: an active message hit upgrades its listed
+        // row (excerpt + jump, title ranking kept), an
+        // unlisted hit appends, a title-only unlisted hit
+        // stays out; tab counts name both statuses.
+        let mut state = State::default();
+        state.rest.open_palette();
+        state.projects.truncate(1);
+        state.projects[0].threads.truncate(1);
+        state.projects[0].threads[0].id = "listed".to_owned();
+        state.projects[0].threads[0].title = "Deploy notes".to_owned();
+        state.recents.clear();
+        state.rest.tasks.clear();
+        state.rest.palette_query.text = "backoff".to_owned();
+        let hit = |id: &str, title: &str, seq: Option<i64>| HistoryRow {
+            id: id.to_owned(),
+            project_id: String::new(),
+            title: title.to_owned(),
+            updated_at: "2026-12-08T00:00:00Z".to_owned(),
+            matched_seq: seq,
+            matched_item_id: seq.map(|_| "m1".to_owned()),
+            snippet: seq.map(|_| "retry backoff here".to_owned()),
+        };
+        state.rest.archived_key = Some("backoff".to_owned());
+        state.rest.history_active = Load::Ready(vec![
+            hit("listed", "Deploy notes", Some(3)),
+            hit("outside", "Old thread", Some(9)),
+            hit("title-only", "backoff title", None),
+            hit("ranked", "backoff plan", Some(11)),
+        ]);
+        state.rest.archived = Load::Ready(vec![hit("gone", "Archived hit", Some(5))]);
+        let (items, counts) = palette_items_counted(&state);
+        let threads: Vec<&PaletteItem> = items.iter().filter(|i| i.group == "Threads").collect();
+        let labels: Vec<&str> = threads.iter().map(|i| i.label.as_str()).collect();
+        // The unlisted title-matching hit ranks in place,
+        // ahead of the appended message-only rows (v1).
+        assert_eq!(labels, ["backoff plan", "Deploy notes", "Old thread"]);
+        assert_eq!(threads[1].snippet, "retry backoff here");
+        assert!(matches!(
+            &threads[1].action,
+            PaletteAction::HistoryThread(id, Some(jump))
+                if id == "listed" && jump.matched_seq == 3
+        ));
+        assert_eq!(counts, (3, 1));
+        assert_eq!(
+            palette_tab_labels(&state),
+            ["Active 3", "Archived 1", "All 4"]
+        );
+        // Archived tab paints its excerpt row only.
+        state.rest.palette_tab = PaletteTab::Archived;
+        let items = palette_items(&state);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].snippet, "retry backoff here");
     }
 
     #[test]
@@ -25294,6 +25688,30 @@ mod tests {
         assert!(
             PaletteQuery::new("cafe").label_ranges("plain").is_empty(),
             "no label match, no ranges (keywords never consulted)"
+        );
+        // v1 2862d29: a phrase matches across a collapsed
+        // whitespace run, highlight covering the whole
+        // gap; a paragraph break blocks the phrase.
+        for text in [
+            "the quick  brown fox",
+            "the quick\tbrown fox",
+            "the quick\nbrown fox",
+        ] {
+            assert_eq!(
+                PaletteQuery::new("quick   brown").label_ranges(text),
+                [(4, text.len() - 4)],
+                "{text:?}"
+            );
+            assert_eq!(
+                PaletteQuery::new("quick brown").tier(text, text, "Threads"),
+                Some(0)
+            );
+        }
+        assert!(
+            PaletteQuery::new("quick brown")
+                .label_ranges("quick\r\n\r\nbrown")
+                .is_empty(),
+            "no phrase across a paragraph break"
         );
         // Non-thread groups keep one tier: a folded-only
         // task ahead of an exact one stays ahead.
