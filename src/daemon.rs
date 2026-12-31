@@ -1261,6 +1261,9 @@ pub enum Command {
         decision: String,
         /// Submit payload (password value stays out of logs).
         response: Option<Value>,
+        /// Decline note on a `deny` (v1
+        /// `{decision: 'deny', reason}`).
+        reason: Option<String>,
     },
     /// Run one search fetch (`crate::search_rpc`).
     Search(Box<SearchFetch>),
@@ -3883,9 +3886,20 @@ impl Client<'_> {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        // The asking thread's harness names the agent in
+        // decline copy and decides note forwarding (v1
+        // `threadProvider`).
+        let provider = result
+            .pointer("/thread/provider/kind")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let requests = pending
             .iter()
-            .map(|row| crate::settings::request_from_approval(row, &chip))
+            .map(|row| {
+                let mut request = crate::settings::request_from_approval(row, &chip);
+                crate::settings::name_request_agent(&mut request, provider);
+                request
+            })
             .collect();
         let approvals = crate::pals_detail::approvals_from(&pending, &entries);
         let pins = crate::pals_detail::parse_pins(&result);
@@ -4534,10 +4548,12 @@ impl Client<'_> {
                 id,
                 decision,
                 response,
+                reason,
             } => {
-                let decision = match response {
-                    Some(response) => json!({"decision": decision, "response": response}),
-                    None => json!(decision),
+                let decision = match (response, reason) {
+                    (Some(response), _) => json!({"decision": decision, "response": response}),
+                    (None, Some(reason)) => json!({"decision": decision, "reason": reason}),
+                    (None, None) => json!(decision),
                 };
                 drop(self.call_rpc(
                     "approvals.respond",
@@ -9053,6 +9069,7 @@ mod tests {
                 id: "a1".to_owned(),
                 decision: "allow_once".to_owned(),
                 response: None,
+                reason: None,
             })
             .unwrap();
         handle

@@ -24052,11 +24052,45 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     id,
                     decision,
                     response,
+                    reason,
                 } => Some(daemon::Command::RespondApproval {
                     id,
                     decision,
                     response,
+                    reason,
                 }),
+                // Decline note for a harness that drops a
+                // deny's reason: queued as the next
+                // message on its thread (v1 `sendDecline`
+                // follow-up, `queue.add`).
+                settings::Out::DeclineNote { thread_id, text } => {
+                    s.send_seq += 1;
+                    Some(daemon::Command::Send(Box::new(daemon::SendRequest {
+                        thread_id: Some(thread_id),
+                        project_id: None,
+                        provider_kind: String::new(),
+                        provider_instance: String::new(),
+                        model: None,
+                        effort: None,
+                        permission_mode: None,
+                        interaction_mode: None,
+                        text,
+                        structured_parts: Vec::new(),
+                        pal_mentions: Vec::new(),
+                        attachments: Vec::new(),
+                        delivery: daemon::Delivery::Queue,
+                        message_id: format!(
+                            "{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}",
+                            u32::try_from(daemon::now_unix()).unwrap_or(0),
+                            u16::try_from(s.send_seq >> 16).unwrap_or(0),
+                            u16::try_from(s.send_seq & 0xfff).unwrap_or(0),
+                            u16::try_from(s.events_seen & 0xfff).unwrap_or(0),
+                            (u64::try_from(daemon::now_unix()).unwrap_or(0) << 16)
+                                | (s.send_seq & 0xffff),
+                        ),
+                        expected_turn_id: None,
+                    })))
+                }
                 settings::Out::Interrupt { thread_id } => {
                     // Cancel turn settles through the same
                     // InterruptSettled arm as silence Stop.

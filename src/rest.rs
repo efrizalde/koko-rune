@@ -10267,6 +10267,15 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     // arrows / engaged Return / Esc / cmd-ctrl-E, guarded
     // inside against overlays and a typed composer.
     if crate::settings::request_key(s, ev) {
+        // A digit/Return that opened the decline note
+        // focuses its field (v1 NoteField autoFocus).
+        if s.settings
+            .requests
+            .first()
+            .is_some_and(|front| !front.id.is_empty() && s.settings.request_note_for == front.id)
+        {
+            tx.focus_when_shown("request-note-input", false);
+        }
         return true;
     }
     if ev.is_command('n') && ev.mods.shift && !ev.mods.alt {
