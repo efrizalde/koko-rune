@@ -16058,8 +16058,31 @@ fn link_detail_pane(
                     ));
                 }
                 body = body.child(chips);
+                // Opening row (v1 Timeline): synthesized
+                // from the detail, leads the history, and
+                // matches only the All filter; chip counts
+                // above stay loaded-only, as in v1.
+                let opened = fetched
+                    .and_then(|fetched| fetched.opened_event(detail.number))
+                    .filter(|_| dock.pr_timeline_filter == TimelineFilter::All);
+                if let Some(opened) = &opened {
+                    let author = if opened.author.is_empty() {
+                        "Someone"
+                    } else {
+                        &opened.author
+                    };
+                    body = body.child(
+                        label(
+                            &format!("{author} {}", opened.headline()),
+                            12.0,
+                            500.0,
+                            t.text,
+                        )
+                        .wrap(),
+                    );
+                }
                 let items = timeline_items(&timeline.events, dock.pr_timeline_filter);
-                if items.is_empty() && !dock.pr_timeline.loading() {
+                if items.is_empty() && opened.is_none() && !dock.pr_timeline.loading() {
                     // v1 `emptyText`, per filter.
                     let filter = dock.pr_timeline_filter;
                     let text = if filter == TimelineFilter::All {
