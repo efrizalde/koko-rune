@@ -14020,8 +14020,15 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
                                 move |s: &mut State| {
                                     // v1: turning on makes it the
                                     // default; turning the default
-                                    // off does nothing.
+                                    // off does nothing. The saved
+                                    // default projects onto cached
+                                    // accounts at once (#2442
+                                    // pending highlight), before
+                                    // the daemon answers.
                                     s.settings.account_make_default(kinds[sel]);
+                                    if let Some(doc) = s.settings.doc.clone() {
+                                        s.features.apply_local_defaults(&doc);
+                                    }
                                 },
                             ),
                             t,
