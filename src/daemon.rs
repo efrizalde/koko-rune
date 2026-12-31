@@ -43,7 +43,7 @@ use crate::rest::{
     PaletteCall, PaletteOutcome, SecretTarget, Space, Task, TaskBatchSettle, TaskCall, TaskFailure,
     TaskProblem, TaskRun, TaskStatus, relative_when, split_criteria,
 };
-use crate::search_rpc::{SearchData, SearchFetch, parse_archived, parse_find};
+use crate::search_rpc::{SearchData, SearchFetch, parse_find, parse_thread_history};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::stream::MaybeTlsStream;
@@ -4980,7 +4980,9 @@ impl Client<'_> {
         self.search_in_flight = Some(fetch.clone());
         let result = match fetch.call() {
             Some((method, params)) => self.call_rpc(method, params)?.map(|value| match &fetch {
-                SearchFetch::Archived { .. } => SearchData::Archived(parse_archived(&value)),
+                SearchFetch::History { status, .. } => {
+                    SearchData::History(parse_thread_history(&value, *status))
+                }
                 SearchFetch::Find { .. } => SearchData::Find(parse_find(&value)),
             }),
             None => Err("Check the dates".to_owned()),
@@ -9775,17 +9777,19 @@ mod tests {
         };
         let archived = search(
             &handle,
-            SearchFetch::Archived {
+            SearchFetch::History {
                 query: "webhook".into(),
+                status: crate::search_rpc::HistoryStatus::Archived,
             },
         )
         .unwrap();
-        let SearchData::Archived(rows) = archived else {
+        let SearchData::History(rows) = archived else {
             unreachable!("expected archived rows");
         };
         assert_eq!(rows.len(), 1, "archived only");
         assert_eq!(rows[0].id, "t-old");
         assert_eq!(rows[0].matched_seq, Some(41));
+        assert_eq!(rows[0].snippet.as_deref(), Some("webhook"));
         let find = search(
             &handle,
             SearchFetch::Find {
