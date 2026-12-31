@@ -27,10 +27,9 @@
 //! the children map is fed from `threads.list` rows), and
 //! a summoned card (visual/pick/login/prompt/permission/
 //! secret/provision) says what it waits for in v1
-//! `waitingLine`'s words, under that same name. Named
-//! gap: idle compactions are not distinguished (their
-//! turns are quiet in v1 terms only via `quiet`, which
-//! is honoured).
+//! `waitingLine`'s words, under that same name. Koko's
+//! own idle compactions stay silent (v1
+//! `IdleCompactionTurns`): their notice row says it.
 
 use std::collections::HashMap;
 
@@ -154,6 +153,15 @@ pub enum Raw {
     Resolved {
         thread_id: String,
         approval_id: String,
+    },
+    /// Koko's idle compaction of a thread (v1
+    /// `IdleCompactionTurns`): `started` remembers the
+    /// turn so its end announces nothing; a completion
+    /// that never becomes a notice (quiet, interrupted)
+    /// still forgets it, exactly as v1 `silent` does.
+    IdleCompaction {
+        turn_id: String,
+        started: bool,
     },
 }
 
@@ -355,10 +363,10 @@ fn blocked_body(event: &Value, agent: &str) -> String {
         } else {
             format!("{agent} is waiting for your answer: {text}")
         }
-    } else if summary.trim().is_empty() {
-        format!("Needs approval: {tool}")
     } else {
-        format!("Needs approval: {}", summary.trim())
+        // v1 prints the summary verbatim, untrimmed, and
+        // never substitutes the tool name for an empty one.
+        format!("Needs approval: {summary}")
     }
 }
 
@@ -431,6 +439,10 @@ pub fn parse(event: &Value, agent: &str, provider_kind: &str) -> Option<Raw> {
             thread_id,
             approval_id: s(event, "approval_id"),
         }),
+        "idle_compaction_started" => Some(Raw::IdleCompaction {
+            turn_id: s(event, "turn_id"),
+            started: true,
+        }),
         "turn_failed"
         | "approval_requested"
         | "user_input_requested"
@@ -444,7 +456,10 @@ pub fn parse(event: &Value, agent: &str, provider_kind: &str) -> Option<Raw> {
                     if s(event, "stop_reason") != "completed"
                         || event.get("quiet").and_then(Value::as_bool) == Some(true)
                     {
-                        return None;
+                        return Some(Raw::IdleCompaction {
+                            turn_id: s(event, "turn_id"),
+                            started: false,
+                        });
                     }
                     (Kind::Done, DONE_GENERIC_BODY.to_owned())
                 }
@@ -752,6 +767,9 @@ pub struct Toasts {
     last_reply: HashMap<String, (String, String, i64)>,
     turn_start_seq: HashMap<String, i64>,
     pending: Vec<PendingDone>,
+    /// Idle-compaction turns awaiting their end, oldest
+    /// first (v1 `IdleCompactionTurns`, capped at 64).
+    idle_turns: Vec<String>,
     pub visible: Vec<Toast>,
     /// Pointer over a painted card (v1 `hovered`): the
     /// whole stack's timers pause, remaining preserved.
@@ -811,6 +829,19 @@ impl Toasts {
                 self.clear_hover_if_empty();
                 Vec::new()
             }
+            Raw::IdleCompaction { turn_id, started } => {
+                if started {
+                    if !turn_id.is_empty() && !self.idle_turns.contains(&turn_id) {
+                        self.idle_turns.push(turn_id);
+                        if self.idle_turns.len() > 64 {
+                            self.idle_turns.remove(0);
+                        }
+                    }
+                } else {
+                    self.idle_turns.retain(|t| t != &turn_id);
+                }
+                Vec::new()
+            }
             Raw::Notice {
                 kind,
                 thread_id,
@@ -821,6 +852,15 @@ impl Toasts {
                 approval_id,
                 body,
             } => {
+                // An idle compaction's end is not news (v1
+                // `silent`, before every other gate): no
+                // toast, and the turn is forgotten either way.
+                if matches!(kind, Kind::Done | Kind::Failed)
+                    && let Some(at) = self.idle_turns.iter().position(|t| t == &turn_id)
+                {
+                    self.idle_turns.remove(at);
+                    return Vec::new();
+                }
                 if !gate.known || !gate.allowed {
                     return Vec::new();
                 }
@@ -1439,15 +1479,18 @@ mod tests {
         assert!(matches!(question, Raw::Notice { ref body, .. }
             if body == "Claude is waiting for your answer: Which port?"));
         // Quiet / non-completed / cancelled never announce.
-        assert!(parse(&json!({"kind":"turn_completed","thread_id":"t1","stop_reason":"completed","quiet":true}), "Claude", "claude-code").is_none());
-        assert!(
-            parse(
-                &json!({"kind":"turn_completed","thread_id":"t1","stop_reason":"interrupted"}),
-                "Claude",
-                "claude-code"
-            )
-            .is_none()
-        );
+        // A quiet/interrupted completion is no notice, but
+        // still folds so an idle-compaction turn is
+        // forgotten (v1 `silent`).
+        for event in [
+            json!({"kind":"turn_completed","thread_id":"t1","turn_id":"x","stop_reason":"completed","quiet":true}),
+            json!({"kind":"turn_completed","thread_id":"t1","turn_id":"x","stop_reason":"interrupted"}),
+        ] {
+            assert!(matches!(
+                parse(&event, "Claude", "claude-code"),
+                Some(Raw::IdleCompaction { started: false, .. })
+            ));
+        }
         assert!(
             parse(
                 &json!({"kind":"account_wait_ended","thread_id":"t1","cancelled":true,"text":"x"}),
@@ -1582,6 +1625,71 @@ mod tests {
             body("request_user_input", json!({}), "Claude"),
             "Claude is waiting for your answer: summary"
         );
+    }
+
+    #[test]
+    fn idle_compaction_turns_stay_silent() {
+        let gate = Gate {
+            known: true,
+            allowed: true,
+        };
+        let mut toasts = Toasts {
+            started_unix: 1_000,
+            ..Toasts::default()
+        };
+        let started = parse(
+            &json!({"kind":"idle_compaction_started","thread_id":"t1","seq":1,"turn_id":"turn1"}),
+            "Claude",
+            "claude-code",
+        )
+        .unwrap();
+        assert!(toasts.apply(started, gate).is_empty());
+        // Its completion announces nothing — no done wait
+        // either — even though the turn is not `quiet`.
+        assert!(toasts.apply(notice(Kind::Done, 2), gate).is_empty());
+        assert!(!toasts.needs_tick());
+        // Forgotten once ended: a later turn reusing the id
+        // announces as usual (here, its failure).
+        assert_eq!(toasts.apply(notice(Kind::Failed, 3), gate).len(), 1);
+        // A failed idle compaction is silent too, and the
+        // silence lands before the prefs/known gates, so
+        // the turn is still forgotten.
+        let mut toasts = Toasts {
+            started_unix: 1_000,
+            ..Toasts::default()
+        };
+        toasts.apply(
+            Raw::IdleCompaction {
+                turn_id: "turn1".into(),
+                started: true,
+            },
+            gate,
+        );
+        assert!(
+            toasts
+                .apply(
+                    notice(Kind::Failed, 2),
+                    Gate {
+                        known: false,
+                        allowed: false
+                    }
+                )
+                .is_empty()
+        );
+        assert_eq!(toasts.apply(notice(Kind::Failed, 3), gate).len(), 1);
+        // The plain-approval line is the summary verbatim:
+        // untrimmed, and empty stays empty (no tool name).
+        for summary in ["  Run cargo test  ", ""] {
+            let approval = parse(
+                &json!({"kind":"approval_requested","thread_id":"t1","seq":2,
+                        "approval":{"id":"a1","tool_name":"Bash","summary":summary}}),
+                "Claude",
+                "claude-code",
+            )
+            .unwrap();
+            assert!(matches!(approval, Raw::Notice { ref body, .. }
+                if body == &format!("Needs approval: {summary}")));
+        }
     }
 
     #[test]
