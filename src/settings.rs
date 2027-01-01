@@ -6123,6 +6123,11 @@ pub struct Settings {
     /// fade in v1; the port clears at the same end).
     pub lit_title: Option<&'static str>,
     pub lit_until: f64,
+    /// Whether Settings was open at the last poll:
+    /// the back row's v1 `autoFocus` fires on the
+    /// closed-to-open edge only, never on tab picks
+    /// while it stays open. Session-only.
+    pub was_open: bool,
     // General
     pub default_provider: usize,
     pub default_permission: usize,
@@ -6757,6 +6762,7 @@ impl Default for Settings {
             landing_focused: false,
             lit_title: None,
             lit_until: 0.0,
+            was_open: false,
             default_provider: 1, // Claude Code, v1 fresh-install default
             default_permission: 0,
             select_menu: None,
@@ -11193,12 +11199,32 @@ impl Settings {
         self.landing_tries = 0;
     }
 
+    /// Closed-to-open edge for the back row's v1
+    /// `autoFocus` (`SettingsScreen.tsx` at `4dcaca7`:
+    /// `settings-back` mounts focused, so Enter/Space
+    /// close and Tab starts from the nav top). True
+    /// once per opening; closing re-arms it. A search
+    /// or deep-link landing still wins the keyboard
+    /// afterwards: v1 focuses the aimed heading
+    /// ~80ms after mount, over the back row.
+    fn take_back_autofocus(&mut self) -> bool {
+        let edge = self.open && !self.was_open;
+        self.was_open = self.open;
+        edge
+    }
+
     /// One poll of the landing anchor: scroll the aimed
     /// header into view (retried while the pane mounts),
     /// focus it once the scroll has had its beat, light
     /// the tint, and clear the tint when it expires.
     /// Returns true while polling must continue.
     pub fn tick_landing(&mut self, now: f64, reduced_motion: bool, tx: &mut rune::Tx) -> bool {
+        if self.take_back_autofocus() {
+            // Mount focus, no ring (v1 rows paint none);
+            // when-shown so a poll ahead of the first
+            // settings frame cannot drop it.
+            tx.focus_when_shown("settings-back", false);
+        }
         let mut changed = false;
         if self.lit_title.is_some() && now >= self.lit_until {
             self.lit_title = None;
@@ -13538,8 +13564,9 @@ fn nav(s: &State, t: Tokens) -> El {
                 .key("settings-back")
                 .role("button")
                 .label("Back to workspace")
-                // v1 `tabIndex={0}` + Enter/Space close;
-                // no arrow leg on the back row.
+                // v1 `tabIndex={0}` + `autoFocus` (the
+                // closed-to-open edge in `tick_landing`)
+                // + Enter/Space close; no arrow leg.
                 .focusable(true)
                 .tab_always(true)
                 .press_on_return()
@@ -36142,6 +36169,23 @@ mod tests {
         // Unknown ids aim at nothing.
         st.aim_landing("no-such-entry", true);
         assert_eq!(st.landing_title, None);
+    }
+
+    #[test]
+    fn back_row_autofocus_fires_once_per_opening() {
+        // v1 `settings-back` `autoFocus`: mount takes
+        // focus, staying open never re-takes it (tab
+        // picks keep the keyboard where it is), and
+        // closing re-arms the next opening.
+        let mut st = Settings::default();
+        assert!(!st.take_back_autofocus());
+        st.open = true;
+        assert!(st.take_back_autofocus());
+        assert!(!st.take_back_autofocus());
+        st.open = false;
+        assert!(!st.take_back_autofocus());
+        st.open = true;
+        assert!(st.take_back_autofocus());
     }
 
     #[test]
