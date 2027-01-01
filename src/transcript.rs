@@ -1889,11 +1889,14 @@ fn code_ghost_button(
         .press_fill(t.wash(0.09))
         .on_press(on_press)
         .child(label(&text, 12.0, 500.0, t.dim(0.68)));
-    if width == CodeGhostWidth::Stretch {
+    let button = if width == CodeGhostWidth::Stretch {
         button.w_full()
     } else {
         button
-    }
+    };
+    // v1 kit Button keyboard stop: Tab reaches it,
+    // Enter/Space press, focusVisible ring.
+    crate::kit_keyboard_stop(button, t, true, false)
 }
 
 /// Whether a code header icon button is toggled on
@@ -1976,12 +1979,17 @@ fn code_block(
         "Wrap lines"
     })
     .child(icon(&WRAP_ICON, 13.0).color(if wrap { t.accent_fg() } else { t.dim(0.58) }));
-    if wrap_state.is_some() {
+    let wrap_enabled = wrap_state.is_some();
+    if wrap_enabled {
         let wrap_key = key.clone();
         wrap_button = wrap_button.on_press(move |s: &mut State| {
             s.code_wrap.insert(wrap_key.clone(), !wrap);
         });
     }
+    // v1 kit IconButton keyboard stop; preview
+    // surfaces carry no press, so no Tab stop there
+    // (kit `tabIndex={-1}` without onClick).
+    let wrap_button = crate::kit_keyboard_stop(wrap_button, t, wrap_enabled, false);
     // v1 kit.tsx `codeBar` (4dcaca7): min-height
     // 38, pl12 pr8 py5, gap6, borderLight rule
     // under; language 12/18 weight 500
@@ -2012,7 +2020,7 @@ fn code_block(
             },
         ));
     }
-    let header = header.child(wrap_button).child(
+    let header = header.child(wrap_button).child(crate::kit_keyboard_stop(
         code_icon_button(t, CodeIconState::Rest)
             .label("Copy code")
             .on_press({
@@ -2020,7 +2028,10 @@ fn code_block(
                 move |_: &mut State, tx: &mut rune::Tx| tx.copy(body.clone())
             })
             .child(icon(&COPY, 13.5).color(t.dim(0.58))),
-    );
+        t,
+        true,
+        false,
+    ));
     let mut lines: Vec<El> = Vec::new();
     for line in shown.lines() {
         let (plain, spans) = highlight(line, t);
@@ -2138,7 +2149,7 @@ fn suggestion_block(
                 .truncate(),
         )
         .child(el().grow(1.0))
-        .child(
+        .child(crate::kit_keyboard_stop(
             code_icon_button(t, CodeIconState::Rest)
                 .label("Copy code")
                 .on_press({
@@ -2146,7 +2157,10 @@ fn suggestion_block(
                     move |_: &mut State, tx: &mut rune::Tx| tx.copy(body.clone())
                 })
                 .child(icon(&COPY, 13.5).color(t.dim(0.58))),
-        );
+            t,
+            true,
+            false,
+        ));
     let mut body_el = col()
         .key("suggestion-body")
         .px(9.6)
@@ -2722,12 +2736,14 @@ fn diff_block(
                 .shrink(),
         );
     }
-    if collapsed_state.is_some() {
+    let toggle_enabled = collapsed_state.is_some();
+    if toggle_enabled {
         let collapse_key = key.clone();
         toggle = toggle.on_press(move |s: &mut State| {
             s.diff_collapsed.insert(collapse_key.clone(), !collapsed);
         });
     }
+    let toggle = crate::kit_keyboard_stop(toggle, t, toggle_enabled, false);
     let mut header = row()
         .key("code-header")
         .h(38.0)
@@ -2774,15 +2790,21 @@ fn diff_block(
         } else {
             t.dim(0.58)
         }));
-        if wrap_state.is_some() {
+        let wrap_enabled = wrap_state.is_some();
+        if wrap_enabled {
             let wrap_key = key.clone();
             wrap_button = wrap_button.on_press(move |s: &mut State| {
                 s.code_wrap.insert(wrap_key.clone(), !wrap);
             });
         }
-        header = header.child(wrap_button);
+        header = header.child(crate::kit_keyboard_stop(
+            wrap_button,
+            t,
+            wrap_enabled,
+            false,
+        ));
     }
-    let header = header.child(
+    let header = header.child(crate::kit_keyboard_stop(
         code_icon_button(t, CodeIconState::Rest)
             .label("Copy diff")
             .on_press({
@@ -2790,7 +2812,10 @@ fn diff_block(
                 move |_: &mut State, tx: &mut rune::Tx| tx.copy(body.clone())
             })
             .child(icon(&COPY, 13.5).color(t.dim(0.58))),
-    );
+        t,
+        true,
+        false,
+    ));
     // Unified shell (feac857): radius 12, 1px
     // borderLight rim, codeSurface well (was r8, no rim).
     let mut block = col()
@@ -3185,11 +3210,16 @@ fn details_block(
                 .grow(1.0)
                 .shrink(),
         );
-    if details.is_some() {
+    let toggle_enabled = details.is_some();
+    if toggle_enabled {
         toggle = toggle.on_press(move |s: &mut State| {
             s.details_open.insert(key.clone(), !expanded);
         });
     }
+    // v1 disclosure is a native keyboard stop:
+    // Tab reaches it, Enter/Space flip it, ring on
+    // keyboard focus; previews stay out of Tab order.
+    let toggle = crate::kit_keyboard_stop(toggle, t, toggle_enabled, false);
     let mut shell = col()
         .key("details-block")
         .w_full()
