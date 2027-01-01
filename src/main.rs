@@ -10668,9 +10668,19 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
             th.coordinator(),
         )
     };
-    // The coordinator is exempt from Settled too (v1
-    // `inOlder` branch skips it), even with `older_at`.
-    let settled_grouped = |th: &Thread| th.settled && !th.coordinator();
+    // Settled grouping is v1 `inOlder` whole
+    // (`projects::settled_grouped`): the coordinator,
+    // pinned, never-auto-settle, mentioned, unread and
+    // freshly failed rows stay in the plain list even
+    // with `older_at` on the wire.
+    let settled_grouped = |th: &Thread| {
+        projects::settled_grouped(
+            th,
+            projects::newest_mention(&s.projects_ui, &th.id).is_some(),
+            s.projects_ui.dismissals.get(&th.id).copied(),
+            daemon::now_unix(),
+        )
+    };
     let settled_count = p
         .threads
         .iter()
