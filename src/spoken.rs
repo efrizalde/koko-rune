@@ -16,7 +16,9 @@
 //! The palette announcer already rides it, and settings
 //! search is wired here (`settings-announcer`), the
 //! notes pane announcer in `dock.rs` (v1 `a29d4c6`
-//! notesPaneSpoken + fixPopoverSpoken send store), and
+//! notesPaneSpoken + fixPopoverSpoken send store), the
+//! artifacts pane announcer in `dock.rs`
+//! (`artifacts-announcer`, r87), and
 //! the Pals announcers below (v1 `a29d4c6`: AvatarPicker,
 //! CreatePal, DeletePal, CreateGroup/DeleteGroup,
 //! DescribePal). The rest
