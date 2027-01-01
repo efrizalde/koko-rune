@@ -11663,6 +11663,14 @@ mod tests {
                         assert_eq!(req["params"]["pinned"], false);
                         json!([])
                     }
+                    // Opening t1 with two machines known
+                    // reads its remote delegation records
+                    // (v1 `loadSelectedChildren`); t1 has
+                    // no children elsewhere.
+                    "delegations.remote_list" => {
+                        assert_eq!(req["params"], json!({"parent_thread_id": "t1"}));
+                        json!({"children": []})
+                    }
                     "spaces.list" => json!({"spaces": []}),
                     other => {
                         assert_eq!(other, "<known method>", "unexpected method");
