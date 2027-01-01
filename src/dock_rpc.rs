@@ -291,6 +291,10 @@ pub enum DockFetch {
         project_id: String,
         /// File relative to the project root.
         path: String,
+        /// Reopen-as override (v1 `readFile` encoding):
+        /// decode as this encoding instead of detecting.
+        /// `None` omits the param, like v1 `undefined`.
+        encoding: Option<String>,
     },
     /// Editor save (`files.write`, v1 `saveBuffer`): atomic
     /// replace; `expected_version` makes a newer file on disk

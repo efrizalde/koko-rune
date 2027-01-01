@@ -5697,16 +5697,25 @@ impl Client<'_> {
                     .map(|result| DockData::Search(parse_search(&result)))
                 }
             }
-            DockFetch::File { project_id, path } => self
-                .call_rpc(
-                    "files.read",
-                    json!({
-                        "project_id": project_id,
-                        "path": path,
-                        "max_bytes": EDITABLE_BYTES,
-                    }),
-                )?
-                .map(|result| DockData::File(parse_file(&result))),
+            DockFetch::File {
+                project_id,
+                path,
+                encoding,
+            } => {
+                // v1 `readFile` params: the reopen-as
+                // encoding rides only when chosen
+                // (`undefined` omits it).
+                let mut params = json!({
+                    "project_id": project_id,
+                    "path": path,
+                    "max_bytes": EDITABLE_BYTES,
+                });
+                if let Some(encoding) = encoding {
+                    params["encoding"] = json!(encoding);
+                }
+                self.call_rpc("files.read", params)?
+                    .map(|result| DockData::File(parse_file(&result)))
+            }
             DockFetch::FileSave {
                 project_id,
                 path,
@@ -8502,6 +8511,8 @@ mod tests {
                         assert_eq!(params["project_id"], "p1");
                         assert_eq!(params["path"], "src/lib.rs");
                         assert_eq!(params["max_bytes"], 2 * 1024 * 1024);
+                        // Reopen-as rides as v1 `encoding`.
+                        assert_eq!(params["encoding"], "GBK");
                         json!({"content": "fn main() {}\n", "truncated": false,
                                "binary": false, "size": 12, "version": "v1"})
                     }
@@ -8732,6 +8743,7 @@ mod tests {
             DockFetch::File {
                 project_id: "p1".into(),
                 path: "src/lib.rs".into(),
+                encoding: Some("GBK".into()),
             },
         )
         .unwrap();
