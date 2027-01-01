@@ -44,6 +44,128 @@ fn bounded(text: &str, start: usize, end: usize) -> bool {
     !before.is_some_and(word_char) && !after.is_some_and(word_char)
 }
 
+/// The JS `\s` set (WhiteSpace + LineTerminator), as
+/// character-class content. Rust's `\s` is Unicode
+/// White_Space instead: it adds U+0085 and drops U+FEFF.
+const JS_SPACE: &str = "\\t\\n\\x0B\\x0C\\r \\u{a0}\\u{1680}\\u{2000}-\\u{200a}\\u{2028}\\u{2029}\\u{202f}\\u{205f}\\u{3000}\\u{feff}";
+
+/// Rewrite a user pattern from JS RegExp (v1
+/// `new RegExp(source, "gu…")`) to the Rust `regex`
+/// dialect, where the two disagree on match semantics:
+/// `\d`/`\w` are ASCII in JS, Unicode in Rust; `\s` is
+/// the JS set above; `\b`/`\B` are ASCII boundaries;
+/// `.` excludes every JS line terminator, not just
+/// `\n`; `$` (no `m` flag in v1) is end-of-text only,
+/// where Rust also matches before a trailing `\n`;
+/// `[]` is JS's empty class and `[^]` its any-char
+/// class; `\cX` is a control escape. `None` is a
+/// pattern JS rejects (a range touching a class
+/// escape, under the `u` flag) that the rewrite would
+/// otherwise accept. Lookaround, backreferences, and
+/// other JS-only syntax still fail to compile here and
+/// surface as `Bad pattern`, as before.
+fn js_pattern(query: &str) -> Option<String> {
+    let mut out = String::with_capacity(query.len());
+    let mut chars = query.chars().peekable();
+    let mut in_class = false;
+    // Just after `[` or `[^`: a `-` there is a literal.
+    let mut class_first = false;
+    // The last class item was a rewritten `\d`-style
+    // escape, or a non-leading `-`: a range touching
+    // either side of a class escape is a JS error.
+    let mut prev_class_escape = false;
+    let mut prev_range_dash = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                let Some(esc) = chars.next() else {
+                    out.push('\\');
+                    break;
+                };
+                let class_escape = matches!(esc, 'd' | 'D' | 'w' | 'W' | 's' | 'S');
+                if in_class && class_escape && prev_range_dash {
+                    return None;
+                }
+                match (esc, in_class) {
+                    ('d', false) => out.push_str("[0-9]"),
+                    ('D', false) => out.push_str("[^0-9]"),
+                    ('w', false) => out.push_str("[A-Za-z0-9_]"),
+                    ('W', false) => out.push_str("[^A-Za-z0-9_]"),
+                    ('s', false) => out.push_str(&format!("[{JS_SPACE}]")),
+                    ('S', false) => out.push_str(&format!("[^{JS_SPACE}]")),
+                    ('d', true) => out.push_str("0-9"),
+                    ('D', true) => out.push_str("[^0-9]"),
+                    ('w', true) => out.push_str("A-Za-z0-9_"),
+                    ('W', true) => out.push_str("[^A-Za-z0-9_]"),
+                    ('s', true) => out.push_str(JS_SPACE),
+                    ('S', true) => out.push_str(&format!("[^{JS_SPACE}]")),
+                    ('b', false) => out.push_str("(?-u:\\b)"),
+                    ('B', false) => out.push_str("(?-u:\\B)"),
+                    ('c', _) if chars.peek().is_some_and(char::is_ascii_alphabetic) => {
+                        let letter = chars.next().unwrap_or('A');
+                        out.push_str(&format!("\\x{:02X}", u32::from(letter) % 32));
+                    }
+                    _ => {
+                        out.push('\\');
+                        out.push(esc);
+                    }
+                }
+                prev_class_escape = in_class && class_escape;
+                prev_range_dash = false;
+                class_first = false;
+            }
+            '[' if !in_class => {
+                // `[]` / `[^]`: JS closes the class at
+                // once; Rust would read on for a `]`.
+                let mut look = chars.clone();
+                match (look.next(), look.next()) {
+                    (Some(']'), _) => {
+                        chars.next();
+                        out.push_str("[^\\x00-\\u{10ffff}]");
+                    }
+                    (Some('^'), Some(']')) => {
+                        chars.next();
+                        chars.next();
+                        out.push_str("[\\x00-\\u{10ffff}]");
+                    }
+                    _ => {
+                        out.push('[');
+                        in_class = true;
+                        class_first = true;
+                        prev_class_escape = false;
+                        prev_range_dash = false;
+                    }
+                }
+            }
+            ']' if in_class => {
+                out.push(']');
+                in_class = false;
+            }
+            '-' if in_class => {
+                if prev_class_escape && chars.peek() != Some(&']') {
+                    return None;
+                }
+                prev_range_dash = !class_first && chars.peek() != Some(&']');
+                prev_class_escape = false;
+                class_first = false;
+                out.push('-');
+            }
+            '.' if !in_class => out.push_str("[^\\n\\r\\u{2028}\\u{2029}]"),
+            '$' if !in_class => out.push_str("\\z"),
+            _ => {
+                // `[^` keeps the leading-`-` position.
+                if !(in_class && class_first && ch == '^') {
+                    class_first = false;
+                }
+                prev_class_escape = false;
+                prev_range_dash = false;
+                out.push(ch);
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Every match of `query` in `text`, capped at `cap`. An
 /// invalid pattern returns no matches and a short error to
 /// show, never a silent empty result. Zero-width matches
@@ -58,7 +180,10 @@ pub fn find_matches(
         return (Vec::new(), None);
     }
     let source = if options.regex {
-        query.to_owned()
+        match js_pattern(query) {
+            Some(source) => source,
+            None => return (Vec::new(), Some("Bad pattern")),
+        }
     } else {
         regex::escape(query)
     };
@@ -341,6 +466,45 @@ mod tests {
             find_matches("abc", "", PLAIN, MAX_MATCHES),
             (Vec::new(), None)
         );
+    }
+
+    #[test]
+    fn regex_mode_speaks_js_not_rust_regex() {
+        let regex = FindOptions {
+            regex: true,
+            ..PLAIN
+        };
+        let count = |text: &str, query: &str| find_matches(text, query, regex, MAX_MATCHES).0.len();
+        // JS \d and \w are ASCII; Rust's are Unicode.
+        assert_eq!(count("a1 \u{663}", r"\d"), 1);
+        assert_eq!(count("a_ \u{e9}", r"\w"), 2);
+        assert_eq!(count("a1", r"[\d]"), 1);
+        assert_eq!(count("a1", r"[^\D]"), 1);
+        // JS \s takes U+FEFF, not U+0085 (Rust White_Space).
+        assert_eq!(count("\u{feff}\u{85} ", r"\s"), 2);
+        // JS \b is an ASCII boundary: é is a non-word
+        // char, so foo after it starts at a boundary.
+        assert_eq!(count("\u{e9}foo", r"\bfoo\b"), 1);
+        // JS . excludes every line terminator.
+        assert_eq!(count("a\rb", "a.b"), 0);
+        assert_eq!(count("a\u{2028}b", "a.b"), 0);
+        assert_eq!(count("axb", "a.b"), 1);
+        // JS $ without m is end-of-text only.
+        assert_eq!(count("foo\n", "foo$"), 0);
+        assert_eq!(count("foo", "foo$"), 1);
+        // JS [] never matches; [^] matches any char.
+        assert_eq!(count("a]b", "[]"), 0);
+        assert_eq!(count("a\nb", "[^]"), 3);
+        // JS \cX control escape.
+        assert_eq!(count("a\u{1}b", r"\cA"), 1);
+        // A range touching a class escape is a JS error
+        // under the u flag, not digits-through-z.
+        assert_eq!(
+            find_matches("5", r"[\d-z]", regex, MAX_MATCHES),
+            (Vec::new(), Some("Bad pattern"))
+        );
+        // Plain mode is untouched: the query is literal.
+        assert_eq!(find_matches(r"a\d", r"\d", PLAIN, MAX_MATCHES).0.len(), 1);
     }
 
     #[test]
