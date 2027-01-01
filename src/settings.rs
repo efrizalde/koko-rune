@@ -29177,6 +29177,10 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 }),
         );
     }
+    let is_prompt = front
+        .card
+        .as_ref()
+        .is_some_and(|card| !card.placeholder.is_empty());
     // A multi-select says so above its rows (v1
     // QuestionCard body: "Select all that apply.").
     let multi = front.multiple && is_question_tool(&front.tool);
@@ -29190,10 +29194,6 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
     // Numbered rows, bled 8 into the gutter (v1
     // OptionList gap 2, OptionRow minHeight 32 for
     // every row; ref highlight fill y597..629).
-    let is_prompt = front
-        .card
-        .as_ref()
-        .is_some_and(|card| !card.placeholder.is_empty());
     // Option previews (v1 Question.tsx): any preview
     // on the question turns the cursor row's preview
     // on — beside the rows when the card is at least
