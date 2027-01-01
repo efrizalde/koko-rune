@@ -2478,9 +2478,12 @@ pub fn project_nested_rows(
 }
 
 /// The painted rows of the Recents list (v1
-/// `buildRows` free-chat branch at 4dcaca7): the
-/// first [`MAX_PROJECT_THREADS`] shown roots in
-/// list order, each followed depth-first by its
+/// `buildRows` free-chat branch at 4dcaca7): shown
+/// roots sorted most-recent-first (v1
+/// `byRecentLiveDesktop`, whose persisted half is
+/// `updated_at` descending, ties keeping list
+/// order) and capped at [`MAX_PROJECT_THREADS`]
+/// before nesting, each followed depth-first by its
 /// nested descendants. Unlike a project list, a
 /// child whose root is not among those capped
 /// roots paints nowhere (v1 keeps only
@@ -2507,16 +2510,22 @@ pub fn recents_nested_rows(
             is_nested_child(th) && !child_dismissed(th, dismissed, selected == Some(*idx))
         })
         .collect();
+    // v1 sorts the shown roots by
+    // `byRecentLiveDesktop` before the cap, so the
+    // cap keeps the newest, not the first listed.
+    // The live run anchor that can raise a running
+    // thread above its persisted time is not
+    // tracked locally yet; this is the persisted
+    // half (`updated_at` descending, stable).
+    let mut roots: Vec<(usize, &crate::Thread)> = rows
+        .iter()
+        .filter(|(_, th, shown)| *shown && !is_nested_child(th))
+        .map(|&(idx, th, _)| (idx, th))
+        .collect();
+    roots.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at));
+    roots.truncate(MAX_PROJECT_THREADS);
     let mut painted = Vec::new();
-    let mut roots = 0;
-    for &(idx, th, shown) in rows {
-        if !shown || is_nested_child(th) {
-            continue;
-        }
-        if roots >= MAX_PROJECT_THREADS {
-            break;
-        }
-        roots += 1;
+    for (idx, th) in roots {
         if th.id.is_empty() {
             painted.push(NestedRow {
                 idx,
@@ -3399,7 +3408,11 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
                 })
                 .fill(t.wash(if dim { 0.02 } else { 0.04 }))
                 .hover(t.wash(0.075))
-                .border_sides([1.0, 1.0, 1.0, if open { 0.0 } else { 1.0 }], t.wash(0.12))
+                // v1 `cardHeader` (rows.tsx at
+                // 4dcaca7): left/right/top always 1;
+                // only the bottom drops while open
+                // (CSS order top/right/bottom/left).
+                .border_sides([1.0, 1.0, if open { 0.0 } else { 1.0 }, 1.0], t.wash(0.12))
                 .on_press(move |s: &mut State| {
                     if section == "settled" {
                         s.projects_ui.activity_settled_open = !s.projects_ui.activity_settled_open;
@@ -4080,6 +4093,9 @@ mod tests {
             th.id = format!("t{at}");
             th.parent_thread_id = None;
             th.machine_id = None;
+            // List order is recency order here, so
+            // the sort below changes nothing yet.
+            th.updated_at = format!("2026-01-{:02}T00:00:00Z", 28 - at);
         }
         for (at, parent) in [(1, "t0"), (2, "elsewhere"), (11, "t10"), (12, "t1")] {
             let th = &mut s.projects[0].threads[at];
@@ -4119,6 +4135,21 @@ mod tests {
         let painted = recents_nested_rows(&rows, &expanded, &dismissed, None);
         assert_eq!(painted[0].child_count, 0);
         assert_eq!(painted[1].idx, 3, "dismissed child leaves whole");
+        // v1 sorts roots by `byRecentLiveDesktop`
+        // before the cap: making the capped-out 9th
+        // root the newest paints it (and its child)
+        // first and caps the previously-last root.
+        s.projects[0].threads[10].updated_at = "2026-02-01T00:00:00Z".to_owned();
+        let rows: Vec<(usize, &crate::Thread, bool)> = (0..14)
+            .map(|i| (i, &s.projects[0].threads[i], i != 1 && i != 13))
+            .collect();
+        let painted =
+            recents_nested_rows(&rows, &expanded, &std::collections::BTreeSet::new(), None);
+        assert_eq!(
+            painted.iter().map(|row| row.idx).collect::<Vec<_>>(),
+            [10, 11, 0, 1, 12, 3, 4, 5, 6, 7, 8],
+            "newest root first, its child under it, oldest shown root capped"
+        );
     }
 
     #[test]
