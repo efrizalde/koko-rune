@@ -14286,7 +14286,13 @@ fn tab_edit(
     unit: &str,
 ) -> Option<(usize, usize, String, usize, usize)> {
     if !shift && !(start != end && text[start..end].contains('\n')) {
-        return Some((start, end, unit.to_owned(), start + unit.len(), start + unit.len()));
+        return Some((
+            start,
+            end,
+            unit.to_owned(),
+            start + unit.len(),
+            start + unit.len(),
+        ));
     }
     let line_start = |at: usize| text[..at].rfind('\n').map_or(0, |i| i + 1);
     let from = line_start(start);
