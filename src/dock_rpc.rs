@@ -986,8 +986,9 @@ pub struct IssueRow {
     pub repo: Option<String>,
     /// Author login (search).
     pub author: String,
-    /// Label names (first two paint).
-    pub labels: Vec<String>,
+    /// Labels with dot colours (first two paint in
+    /// the list, all in the detail).
+    pub labels: Vec<PrLabel>,
     /// PR numbers that close it.
     pub linked: Vec<u64>,
 }
@@ -1492,7 +1493,8 @@ impl ReviewerRow {
     }
 }
 
-/// One detail label (v1 `pull_request.labels[]`).
+/// One label (v1 `labels[]` on a pull request or an
+/// issue).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrLabel {
     /// Label name.
@@ -1509,6 +1511,26 @@ pub fn label_color(color: &str) -> Option<u32> {
     (color.len() == 6 && color.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| u32::from_str_radix(color, 16).ok())
         .flatten()
+}
+
+/// Parses a v1 `labels[]` array (pull request detail,
+/// issue list): nameless rows drop, colours read
+/// through `label_color`.
+fn parse_labels(value: Option<&Value>) -> Vec<PrLabel> {
+    value
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let name = str_field(row, "name");
+                    (!name.is_empty()).then(|| PrLabel {
+                        name: name.to_owned(),
+                        color: label_color(str_field(row, "color")),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Armed auto-merge (v1 `PrAutoMerge`).
@@ -4415,7 +4437,7 @@ pub fn issue_matches(issue: &IssueRow, query: &str) -> bool {
         || issue
             .labels
             .iter()
-            .any(|label| label.to_lowercase().contains(query))
+            .any(|label| label.name.to_lowercase().contains(query))
 }
 
 /// v1 `/^[#!]\d+$/` exact-reference query.
@@ -4488,17 +4510,7 @@ pub fn parse_issues(result: &Value) -> LinksData {
             rows.iter()
                 .filter_map(|row| {
                     let number = row.get("number").and_then(Value::as_u64)?;
-                    let labels = row
-                        .get("labels")
-                        .and_then(Value::as_array)
-                        .map(|labels| {
-                            labels
-                                .iter()
-                                .map(|label| str_field(label, "name").to_owned())
-                                .filter(|name| !name.is_empty())
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let labels = parse_labels(row.get("labels"));
                     let linked = row
                         .get("linked_pull_requests")
                         .and_then(Value::as_array)
@@ -4632,21 +4644,7 @@ pub fn parse_pr_detail(result: &Value) -> Option<PrDetail> {
                     .collect()
             })
             .unwrap_or_default(),
-        labels: pr
-            .get("labels")
-            .and_then(Value::as_array)
-            .map(|rows| {
-                rows.iter()
-                    .filter_map(|row| {
-                        let name = str_field(row, "name");
-                        (!name.is_empty()).then(|| PrLabel {
-                            name: name.to_owned(),
-                            color: label_color(str_field(row, "color")),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
+        labels: parse_labels(pr.get("labels")),
         auto_merge: pr
             .get("auto_merge")
             .filter(|auto| auto.is_object())
@@ -6062,9 +6060,26 @@ mod tests {
         assert!(!pull_matches(pull, "feat/12"));
         let issues = parse_issues(&json!({"issues": [
             {"number": 7, "repo": "api", "title": "Login hangs",
-             "author": "ada", "labels": [{"name": "bug"}]},
+             "author": "ada",
+             "labels": [{"name": "bug", "color": "d73a4a"},
+                 {"name": "odd", "color": "#00ff00"}, {"name": ""}]},
         ]}))
         .issues;
+        // Issue labels keep their dot colours, read as
+        // the detail arm reads them (v1 `labelColor`).
+        assert_eq!(
+            issues[0].labels,
+            [
+                PrLabel {
+                    name: "bug".to_owned(),
+                    color: Some(0x00d7_3a4a),
+                },
+                PrLabel {
+                    name: "odd".to_owned(),
+                    color: None,
+                },
+            ]
+        );
         assert!(issue_matches(&issues[0], "!7"));
         assert!(issue_matches(&issues[0], "bug"));
         assert!(!issue_matches(&issues[0], "#8"));
