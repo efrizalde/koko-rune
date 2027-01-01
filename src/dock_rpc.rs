@@ -1563,6 +1563,9 @@ pub struct TimelineEvent {
     pub kind: String,
     /// Author login; empty when the account is gone.
     pub author: String,
+    /// RFC 3339 creation time (v1 `created_at`); the
+    /// row's relative-time label reads it.
+    pub created_at: String,
     /// Comment/review text, or a commit's first line.
     pub body: String,
     /// Review state word, for `review` events.
@@ -1819,6 +1822,7 @@ impl PrDetail {
             id: format!("opened:{number}"),
             kind: "ready_for_review".to_owned(),
             author: self.author.clone(),
+            created_at: self.created_at.clone(),
             ..TimelineEvent::default()
         })
     }
@@ -4518,6 +4522,7 @@ pub fn parse_pr_timeline(result: &Value) -> PrTimeline {
                     id: str_field(event, "id").to_owned(),
                     kind: str_field(event, "kind").to_owned(),
                     author: str_field(event, "author").to_owned(),
+                    created_at: str_field(event, "created_at").to_owned(),
                     body: str_field(event, "body").to_owned(),
                     state: str_field(event, "state").to_owned(),
                     sha: str_field(event, "sha").to_owned(),
@@ -4989,12 +4994,11 @@ pub fn commit_date(iso: &str, now_days: i64) -> String {
     }
 }
 
-/// Note row relative time, compact ("2w" in the seeded refs):
-/// minutes/hours/days/weeks/months/years, "now" under a minute.
-pub fn relative_time(iso: &str, now_secs: i64) -> String {
-    let Some(days) = iso_days(iso) else {
-        return String::new();
-    };
+/// Epoch seconds for an ISO timestamp's date + `HH:MM:SS`
+/// prefix (UTC, as the daemon reports); `None` if the date
+/// is unparsable.
+fn iso_secs(iso: &str) -> Option<i64> {
+    let days = iso_days(iso)?;
     let time = iso.get(11..19).unwrap_or("");
     let mut parts = time.split(':');
     let secs_of_day: i64 = [3600, 60, 1]
@@ -5007,7 +5011,55 @@ pub fn relative_time(iso: &str, now_secs: i64) -> String {
                 * unit
         })
         .sum();
-    let delta = now_secs - (days * 86_400 + secs_of_day);
+    Some(days * 86_400 + secs_of_day)
+}
+
+/// Timeline row relative time (v1 `relativeTime`,
+/// `shared/lib/format.ts`): rounded at each step, "now"
+/// under 45s, then m/h/d/w, and a "Dec 9" date once the
+/// rounded weeks reach five; unparsable paints empty and
+/// a future stamp reads "now" (v1 clamps at zero).
+pub fn pr_relative_time(iso: &str, now_secs: i64) -> String {
+    let Some(then) = iso_secs(iso) else {
+        return String::new();
+    };
+    // v1 Math.round on non-negative values: half up.
+    let round_div = |value: i64, unit: i64| (value + unit / 2) / unit;
+    let secs = (now_secs - then).max(0);
+    if secs < 45 {
+        return "now".into();
+    }
+    let minutes = round_div(secs, 60);
+    if minutes < 60 {
+        return format!("{minutes}m");
+    }
+    let hours = round_div(minutes, 60);
+    if hours < 24 {
+        return format!("{hours}h");
+    }
+    let days = round_div(hours, 24);
+    if days < 7 {
+        return format!("{days}d");
+    }
+    let weeks = round_div(days, 7);
+    if weeks < 5 {
+        return format!("{weeks}w");
+    }
+    let (_, month, day) = civil(then.div_euclid(86_400));
+    let name = MONTHS
+        .get(usize::try_from(month).unwrap_or(1).saturating_sub(1))
+        .copied()
+        .unwrap_or("");
+    format!("{name} {day}")
+}
+
+/// Note row relative time, compact ("2w" in the seeded refs):
+/// minutes/hours/days/weeks/months/years, "now" under a minute.
+pub fn relative_time(iso: &str, now_secs: i64) -> String {
+    let Some(then) = iso_secs(iso) else {
+        return String::new();
+    };
+    let delta = now_secs - then;
     if delta < 60 {
         return "now".into();
     }
@@ -5490,6 +5542,7 @@ mod tests {
         assert_eq!(opened.id, "opened:7");
         assert_eq!(opened.author, "ana");
         assert_eq!(opened.headline(), "opened this pull request");
+        assert_eq!(opened.created_at, "2026-12-20T00:00:00Z");
         assert!(partial.opened_event(7).is_none());
         assert_eq!(detail.checks.len(), 3);
         assert_eq!(detail.failing_checks(), 1);
@@ -5598,6 +5651,29 @@ mod tests {
         }));
         assert_eq!(first.events.len(), 3, "id-less event dropped");
         assert!(first.has_more && first.page == 1);
+        // Relative-time labels read `created_at` (v1
+        // TimelineRow); rounding is v1 `relativeTime`'s:
+        // "now" under 45s, half-up m/h/d/w, a date once
+        // rounded weeks reach five, empty when unparsable.
+        assert_eq!(first.events[0].created_at, "2026-12-28T00:00:00Z");
+        let then = iso_secs("2026-12-28T00:00:00Z").unwrap();
+        let at = |secs: i64| pr_relative_time("2026-12-28T00:00:00Z", then + secs);
+        assert_eq!(at(-60), "now", "future clamps to now");
+        assert_eq!(at(44), "now");
+        assert_eq!(at(45), "1m");
+        assert_eq!(at(90), "2m", "half rounds up");
+        assert_eq!(at(59 * 60 + 30), "1h", "60m rolls into hours");
+        assert_eq!(at(23 * 3600 + 1800), "1d");
+        assert_eq!(at(6 * 86_400), "6d");
+        assert_eq!(at(7 * 86_400), "1w");
+        assert_eq!(at(31 * 86_400), "4w");
+        assert_eq!(
+            at(32 * 86_400),
+            "Dec 28",
+            "five rounded weeks read as a date"
+        );
+        assert_eq!(pr_relative_time("", then), "");
+        assert_eq!(pr_relative_time("not a date", then), "");
         assert_eq!(first.events[0].headline(), "commented");
         assert_eq!(first.events[1].headline(), "requested changes");
         assert_eq!(first.events[1].inline_count, Some(3));
