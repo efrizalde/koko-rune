@@ -52,8 +52,8 @@ use crate::front_matter::{self, EntryKind as FmKind};
 use crate::markdown_preview::{self, Expected, MoveKey, Segment};
 use crate::notes_tabs::NotesTabs;
 use crate::spoken::{
-    BranchSearch, NotesPane, NotesPaneGroup, announcer, branch_spoken, notes_pane_spoken,
-    notes_pane_spoken_key, notes_pane_spoken_sections,
+    ArtifactsPane, BranchSearch, NotesPane, NotesPaneGroup, announcer, artifacts_spoken,
+    branch_spoken, notes_pane_spoken, notes_pane_spoken_key, notes_pane_spoken_sections,
 };
 use crate::{ALERT, ARCHIVE, CHECK, SPINNER, State, Tokens, font, glyph, hue, label};
 
@@ -19930,12 +19930,55 @@ fn artifact_card(
         .child(actions)
 }
 
+/// Empty-list line, painted and spoken (v1 `emptyText`
+/// for a claude-code thread; the dock holds no provider,
+/// so the painted line is this one for every thread).
+const ARTIFACTS_EMPTY_TEXT: &str =
+    "Preview a local file or check whether Claude has a publishing tool available.";
+
+/// Spoken summary for the artifacts announcer (v1
+/// `artifactsSpoken(loaded, listBusy, entries.length,
+/// before !== null, !!error, emptyText)`): silent until
+/// the first list settles, "Loading artifacts." while a
+/// refresh or Load-earlier runs over shown rows, then
+/// the shown count. Seeded scenes speak their two
+/// painted cards (notes-pane precedent).
+fn artifacts_announcer_line(dock: &Dock) -> String {
+    if dock.seeded {
+        return artifacts_spoken(ArtifactsPane {
+            loaded: true,
+            loading: false,
+            shown: 2,
+            earlier: false,
+            failed: false,
+            empty_text: ARTIFACTS_EMPTY_TEXT,
+        });
+    }
+    artifacts_spoken(ArtifactsPane {
+        // v1 `loaded` settles on failure too.
+        loaded: dock.artifacts.data().is_some() || dock.artifacts.error().is_some(),
+        // v1 `listBusy`: list fetch or Load earlier, never
+        // a publish.
+        loading: dock.artifacts.loading() || dock.artifacts_busy,
+        shown: dock.artifacts.data().map_or(0, Vec::len),
+        earlier: dock.artifacts_next.is_some(),
+        failed: dock.artifacts.error().is_some() || dock.artifacts_error.is_some(),
+        empty_text: ARTIFACTS_EMPTY_TEXT,
+    })
+}
+
 fn artifacts_pane(dock: &Dock, t: Tokens) -> El {
     let mut pane = col()
         .key("dock-artifacts")
         .grow(1.0)
         .w_full()
         .min_h(0.0)
+        // Polite announcer (v1 `artifacts-announcer`, role
+        // status, aria-live polite, zero-size absolute).
+        .child(announcer(
+            "artifacts-announcer",
+            artifacts_announcer_line(dock),
+        ))
         .child(
             row()
                 .items_center()
@@ -20133,7 +20176,7 @@ fn artifacts_pane(dock: &Dock, t: Tokens) -> El {
                     let text = if dock.artifacts.loading() {
                         "Loading artifacts\u{2026}"
                     } else {
-                        "Preview a local file or check whether Claude has a publishing tool available."
+                        ARTIFACTS_EMPTY_TEXT
                     };
                     list = list.child(
                         label(text, 12.0, 400.0, t.dim(0.62))
@@ -22785,6 +22828,44 @@ mod tests {
             Some("file:///tmp/a.html")
         );
         assert_eq!(artifact_browser_url("", "artifacts/a.html"), None);
+    }
+
+    #[test]
+    fn artifacts_announcer_line_follows_v1_states() {
+        // v1 ArtifactsPane: silent until the first list
+        // settles; a failed first load stays silent (the
+        // error line speaks); refresh / Load-earlier over
+        // rows says Loading; then the count, with the
+        // earlier-available tail while a cursor remains.
+        let row = |seq| ArtifactRow {
+            seq,
+            title: format!("Artifact {seq}"),
+            path: None,
+            url: None,
+            status: ArtifactStatus::Completed,
+        };
+        let mut dock = Dock::default();
+        assert_eq!(artifacts_announcer_line(&dock), "");
+        dock.artifacts = Load::Failed("offline".into(), None);
+        assert_eq!(artifacts_announcer_line(&dock), "");
+        dock.artifacts = Load::Ready(Vec::new());
+        assert_eq!(artifacts_announcer_line(&dock), ARTIFACTS_EMPTY_TEXT);
+        dock.artifacts = Load::Ready(vec![row(1)]);
+        dock.artifacts_next = Some(1);
+        assert_eq!(
+            artifacts_announcer_line(&dock),
+            "1 artifact shown. Earlier artifacts are available."
+        );
+        dock.artifacts_busy = true;
+        assert_eq!(artifacts_announcer_line(&dock), "Loading artifacts.");
+        dock.artifacts_busy = false;
+        dock.artifacts = Load::Loading(Some(vec![row(1), row(2)]));
+        assert_eq!(artifacts_announcer_line(&dock), "Loading artifacts.");
+        // Seeded scenes speak the two painted cards.
+        assert_eq!(
+            artifacts_announcer_line(&Dock::seeded("previews")),
+            "2 artifacts shown."
+        );
     }
 
     const COMMENT_PATCH: &str = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,4 +1,4 @@\n const a = 1\n-const b = 2\n+const b = 3\n const c = 4\n const d = 5\n";
