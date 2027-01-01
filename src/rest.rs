@@ -20765,7 +20765,7 @@ fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
             // The menu does not record which view opened
             // it, so an Activity-opened menu reads the
             // Projects stamp.
-            match menu_settle_stamp(s, idx, th) {
+            match idx.and_then(|at| menu_settle_stamp(s, at, th)) {
                 Some(false) => {
                     rows.push(menu_row("thread-menu-settlement", "Reopen thread", &UNDO));
                 }
