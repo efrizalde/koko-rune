@@ -529,14 +529,19 @@ impl Tokens {
 /// resting fill is the caller's: kit `field.bg` is
 /// ink 0.04 light / 0.06 dark, but surfaces over a
 /// popover or measured off refs paint their own rest
-/// tone, and focus replaces it either way. The
-/// invalid 3px halo is an outline, which Rune has no
-/// primitive for yet (docs/find-r70.md).
+/// tone, and focus replaces it either way. Invalid
+/// also paints the 3px `field.invalidRing` halo
+/// (rgba(224,46,42,0.18)) as an outline at offset 0,
+/// so a shadow behind the translucent fill never
+/// tints it; callers that can be invalid apply
+/// `.outline(3.0, 0.0, shell.halo)`, transparent
+/// while valid.
 pub(crate) struct FieldShell {
     pub(crate) fill: Color,
     pub(crate) edge_width: f32,
     pub(crate) edge: Color,
     pub(crate) hover_edge: Color,
+    pub(crate) halo: Color,
 }
 
 #[expect(
@@ -568,6 +573,11 @@ pub(crate) fn field_shell(
             edge
         } else {
             t.wash(0.10)
+        },
+        halo: if invalid {
+            hue(0x00E0_2E2A).alpha(0.18)
+        } else {
+            Color::TRANSPARENT
         },
     }
 }

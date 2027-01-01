@@ -12964,6 +12964,8 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
         .fill(shell.fill)
         .border(shell.edge_width, shell.edge)
         .hover_border(shell.hover_edge)
+        // v1 invalid halo: 3px outline, offset 0.
+        .outline(3.0, 0.0, shell.halo)
         .child(icon(&SEARCH, 14.0).color(t.dim(if t.dark { 0.28 } else { 0.34 })))
         .child(
             // v1 kit field `aria-invalid` while the
@@ -13291,6 +13293,7 @@ fn file_goto_bar(goto: &FileGoto, t: Tokens) -> El {
                 .fill(shell.fill)
                 .border(shell.edge_width, shell.edge)
                 .hover_border(shell.hover_edge)
+                .outline(3.0, 0.0, shell.halo)
                 .child(
                     // v1 kit field `aria-invalid` while
                     // the range error stands.
@@ -21382,6 +21385,11 @@ mod tests {
             assert_eq!(invalid.fill, accent(t).alpha(0.07));
             assert_eq!((invalid.edge_width, invalid.edge), (1.0, hue(0x00E0_2E2A)));
             assert_eq!(invalid.hover_edge, invalid.edge);
+            // The 3px halo is field.invalidRing
+            // rgba(224,46,42,0.18), invalid only.
+            assert_eq!(invalid.halo, hue(0x00E0_2E2A).alpha(0.18));
+            assert_eq!(rest.halo, Color::TRANSPARENT);
+            assert_eq!(focused.halo, Color::TRANSPARENT);
             let invalid_rest = crate::field_shell(t, field_fill(t), false, true);
             assert_eq!(invalid_rest.fill, field_fill(t));
             assert_eq!(invalid_rest.edge, hue(0x00E0_2E2A));
