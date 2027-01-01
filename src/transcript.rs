@@ -2397,6 +2397,14 @@ fn code_copy_button(
     )
 }
 
+/// A fence's stored reader toggle (v1 `useRowState`):
+/// `None` when the reader never pressed it (or no
+/// state is carried), so the caller paints its
+/// surface default.
+fn stored_toggle(state: Option<&CodeWrap>, key: &str) -> Option<bool> {
+    state.and_then(|state| state.get(key)).copied()
+}
+
 fn code_block(
     lang: &str,
     body: &str,
@@ -2409,26 +2417,18 @@ fn code_block(
     // v1 Transcript.tsx at 4dcaca7: desktop code
     // starts unwrapped; the header toggle flips the
     // fence's row state and the body soft-wraps
-    // (`CodeChunk` `softWrap`). Preview surfaces
-    // carry no row state, so there the fence paints
-    // unwrapped and the toggle has no press.
+    // (`CodeChunk` `softWrap`), in preview surfaces
+    // too (shared reader state, r86).
     let key = code_key(lang, body);
-    let wrap = wrap_state
-        .and_then(|state| state.get(&key))
-        .copied()
-        .unwrap_or(false);
+    let wrap = stored_toggle(wrap_state, &key).unwrap_or(false);
     // v1 Transcript.tsx at 4dcaca7: a fence longer
     // than one `lineChunks` piece paints only the
     // first piece until the reader expands it (header
-    // Show more/less, footer `CodeMore`). Preview
-    // surfaces carry no row state, so there the whole
-    // fence paints, as with wrap above.
+    // Show more/less, footer `CodeMore`), in preview
+    // surfaces too (shared reader state, r86).
     let chunks = line_chunks(body);
     let chunked = chunks.len() > 1 && expanded_state.is_some();
-    let stored_expanded = expanded_state
-        .and_then(|state| state.get(&key))
-        .copied()
-        .unwrap_or(false);
+    let stored_expanded = stored_toggle(expanded_state, &key).unwrap_or(false);
     // v1 `expandCode`: a find jump whose active match
     // sits past the first chunk opens the fence, so
     // the match paints (keyed for the reveal) instead
@@ -2474,9 +2474,9 @@ fn code_block(
             s.code_wrap.insert(wrap_key.clone(), !wrap);
         });
     }
-    // v1 kit IconButton keyboard stop; preview
-    // surfaces carry no press, so no Tab stop there
-    // (kit `tabIndex={-1}` without onClick).
+    // v1 kit IconButton keyboard stop; no press
+    // means no Tab stop (kit `tabIndex={-1}`
+    // without onClick).
     let wrap_button = crate::kit_keyboard_stop(wrap_button, t, wrap_enabled, false);
     // v1 kit.tsx `codeBar` (4dcaca7): min-height
     // 38, pl12 pr8 py5, gap6, borderLight rule
@@ -3133,9 +3133,8 @@ fn numbered_tool_rows<'a>(lines: &[&'a str]) -> Option<Vec<DiffRow<'a>>> {
 /// header Show less once expanded), and collapsing
 /// leaves the header alone. Reader state is keyed
 /// by content in the shared wrap/expanded maps plus
-/// the collapse map; preview surfaces carry none,
-/// so there the fence paints whole, wrapped, and
-/// open, its toggles inert. The body is v1
+//// the collapse map, shared with preview surfaces
+/// (r86). The body is v1
 /// `DiffChunk` (DiffChunk.tsx): 13/21.125 mono rows
 /// at pl9.6/pr9.6, added/removed rows on the
 /// green/red tint (0.16 dark / 0.12 light) with
@@ -3173,20 +3172,11 @@ fn diff_block(
     let key = code_key(lang, diff);
     // v1 DiffFence: wrap starts on, expanded and
     // collapsed start off.
-    let wrap = wrap_state
-        .and_then(|state| state.get(&key))
-        .copied()
-        .unwrap_or(true);
+    let wrap = stored_toggle(wrap_state, &key).unwrap_or(true);
     let chunks = line_chunks(diff);
     let chunked = chunks.len() > 1 && expanded_state.is_some();
-    let stored_expanded = expanded_state
-        .and_then(|state| state.get(&key))
-        .copied()
-        .unwrap_or(false);
-    let stored_collapsed = collapsed_state
-        .and_then(|state| state.get(&key))
-        .copied()
-        .unwrap_or(false);
+    let stored_expanded = stored_toggle(expanded_state, &key).unwrap_or(false);
+    let stored_collapsed = stored_toggle(collapsed_state, &key).unwrap_or(false);
     // v1 `expandCode`, as on a code fence: a find
     // jump into the hidden chunk — or anywhere in a
     // collapsed diff, whose header row is all that
@@ -3531,33 +3521,27 @@ fn table(
 /// Markdown document body for the dock file preview
 /// (v1 `MarkdownPreview` rows, GAP 10): same block subset
 /// as transcript prose, no find painting.
-pub(crate) fn markdown_el(
-    key: &str,
-    src: &str,
-    t: Tokens,
-    details: &DetailsOpen,
-    copied: &CopiedAt,
-) -> El {
+pub(crate) fn markdown_el(key: &str, src: &str, t: Tokens, reader: &ReaderState<'_>) -> El {
     let mut body = col().key(key.to_owned()).gap(10.0).w_full();
     let mut find = None;
     for block in parse_blocks(src) {
         // v1 renders the same `DetailsBlock` and code
         // fences in preview surfaces (dock file/PR
         // markdown, Pal consult) as in the transcript,
-        // so the details toggle presses there too and
-        // a code copy flashes its check there, both on
-        // the shared reader state. Code wrap/expand
-        // still carry no preview state (owed,
-        // docs/transcript-r85.md).
+        // so every reader toggle presses there too —
+        // details, code wrap, chunk expand, diff
+        // collapse — and a code copy flashes its check
+        // there, all on the shared reader state keyed
+        // by content (docs/transcript-r86.md).
         body = body.child(block_el(
             &block,
             t,
             &mut find,
-            Some(details),
-            None,
-            None,
-            None,
-            Some(copied),
+            Some(reader.details),
+            Some(reader.wrap),
+            Some(reader.expanded),
+            Some(reader.diff_collapsed),
+            Some(reader.copied),
         ));
     }
     body
@@ -3572,6 +3556,18 @@ pub(crate) type DetailsOpen = std::collections::HashMap<String, bool>;
 /// content (v1 `useRowState` `${key}:wrap`): absent
 /// means unwrapped, the desktop default.
 pub(crate) type CodeWrap = std::collections::HashMap<String, bool>;
+
+/// The shared reader state every markdown surface
+/// paints from (v1 `useRowState` maps plus the copy
+/// flash stamps), bundled so preview surfaces thread
+/// it whole instead of map by map.
+pub(crate) struct ReaderState<'a> {
+    pub(crate) details: &'a DetailsOpen,
+    pub(crate) wrap: &'a CodeWrap,
+    pub(crate) expanded: &'a CodeWrap,
+    pub(crate) diff_collapsed: &'a CodeWrap,
+    pub(crate) copied: &'a CopiedAt,
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -11053,10 +11049,37 @@ mod tests {
         // The preview entry point builds with that state
         // (closed, open-default, and reader-opened).
         let t = Tokens::of(crate::Mode::Light);
-        let copied = CopiedAt::new();
-        let _ = markdown_el("preview", src, t, &state, &copied);
+        let (wrap, expanded, collapsed, copied) = (
+            CodeWrap::new(),
+            CodeWrap::new(),
+            CodeWrap::new(),
+            CopiedAt::new(),
+        );
+        let _ = markdown_el(
+            "preview",
+            src,
+            t,
+            &ReaderState {
+                details: &state,
+                wrap: &wrap,
+                expanded: &expanded,
+                diff_collapsed: &collapsed,
+                copied: &copied,
+            },
+        );
         state.insert(details_key("More", "Hidden body."), true);
-        let _ = markdown_el("preview", src, t, &state, &copied);
+        let _ = markdown_el(
+            "preview",
+            src,
+            t,
+            &ReaderState {
+                details: &state,
+                wrap: &wrap,
+                expanded: &expanded,
+                diff_collapsed: &collapsed,
+                copied: &copied,
+            },
+        );
     }
 
     #[test]
@@ -11078,14 +11101,106 @@ mod tests {
         // The preview entry point builds flashed and
         // at rest; an expired stamp reads unflashed.
         let t = Tokens::of(crate::Mode::Light);
-        let details = DetailsOpen::new();
-        let _ = markdown_el("preview", src, t, &details, &copied);
+        let (details, wrap, expanded, collapsed) = (
+            DetailsOpen::new(),
+            CodeWrap::new(),
+            CodeWrap::new(),
+            CodeWrap::new(),
+        );
+        let reader = |copied: &CopiedAt| ReaderState {
+            details: &details,
+            wrap: &wrap,
+            expanded: &expanded,
+            diff_collapsed: &collapsed,
+            copied,
+        };
+        let _ = markdown_el("preview", src, t, &reader(&copied));
         copied.insert(
             key.clone(),
             (epoch_now_ms() - COPIED_FLASH_MS, COPIED_FLASH_MS),
         );
         assert!(!is_copied(Some(&copied), &key));
-        let _ = markdown_el("preview", src, t, &details, &copied);
+        let _ = markdown_el("preview", src, t, &reader(&copied));
+    }
+
+    #[test]
+    fn preview_code_wrap_expand_shares_reader_state() {
+        // Preview surfaces render through `markdown_el`
+        // with the shared wrap/expanded/collapse maps,
+        // so a long fence chunks there (Show more/less,
+        // footer `CodeMore`) and its wrap + diff
+        // collapse toggles press, on the same content
+        // key as the transcript (v1 same code fence).
+        // Before r86 preview carried no such state:
+        // the whole fence painted, toggles inert.
+        let body: String = (1..=40)
+            .map(|n| format!("let x{n} = {n};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(line_chunks(&body).len() > 1);
+        let key = code_key("rust", &body);
+        let (mut wrap, mut expanded, mut collapsed) =
+            (CodeWrap::new(), CodeWrap::new(), CodeWrap::new());
+        // At rest: code unwrapped + unexpanded, diff
+        // wrapped + open (the surface defaults).
+        assert_eq!(stored_toggle(Some(&wrap), &key), None);
+        assert_eq!(stored_toggle(Some(&expanded), &key), None);
+        assert!(stored_toggle(Some(&wrap), &key).unwrap_or(true));
+        assert_eq!(stored_toggle(Some(&collapsed), &key), None);
+        assert_eq!(stored_toggle(None, &key), None);
+        wrap.insert(key.clone(), true);
+        expanded.insert(key.clone(), true);
+        collapsed.insert(key.clone(), true);
+        assert_eq!(stored_toggle(Some(&wrap), &key), Some(true));
+        assert_eq!(stored_toggle(Some(&expanded), &key), Some(true));
+        assert_eq!(stored_toggle(Some(&collapsed), &key), Some(true));
+        assert_eq!(stored_toggle(Some(&wrap), "code:other"), None);
+        // The preview entry point builds chunked at
+        // rest, wrapped + expanded once stored, and
+        // with a collapsed diff fence.
+        let t = Tokens::of(crate::Mode::Light);
+        let (details, copied) = (DetailsOpen::new(), CopiedAt::new());
+        let (empty_wrap, empty_expanded, empty_collapsed) =
+            (CodeWrap::new(), CodeWrap::new(), CodeWrap::new());
+        let src = format!("```rust\n{body}\n```");
+        let _ = markdown_el(
+            "preview",
+            &src,
+            t,
+            &ReaderState {
+                details: &details,
+                wrap: &empty_wrap,
+                expanded: &empty_expanded,
+                diff_collapsed: &empty_collapsed,
+                copied: &copied,
+            },
+        );
+        let _ = markdown_el(
+            "preview",
+            &src,
+            t,
+            &ReaderState {
+                details: &details,
+                wrap: &wrap,
+                expanded: &expanded,
+                diff_collapsed: &collapsed,
+                copied: &copied,
+            },
+        );
+        collapsed.insert(code_key("diff", &body), true);
+        let diff = format!("```diff\n{body}\n```");
+        let _ = markdown_el(
+            "preview",
+            &diff,
+            t,
+            &ReaderState {
+                details: &details,
+                wrap: &wrap,
+                expanded: &expanded,
+                diff_collapsed: &collapsed,
+                copied: &copied,
+            },
+        );
     }
 
     #[test]

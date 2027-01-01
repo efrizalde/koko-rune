@@ -766,8 +766,13 @@ pub fn row_el(s: &State, consultation: &Consultation, t: Tokens) -> El {
                 &format!("pal-consultation-body:{}", consultation.id),
                 &consultation.text,
                 t,
-                &s.details_open,
-                &s.copied_at,
+                &crate::transcript::ReaderState {
+                    details: &s.details_open,
+                    wrap: &s.code_wrap,
+                    expanded: &s.code_expanded,
+                    diff_collapsed: &s.diff_collapsed,
+                    copied: &s.copied_at,
+                },
             )
             .w_full(),
         );
