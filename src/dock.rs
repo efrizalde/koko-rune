@@ -17817,15 +17817,7 @@ fn avatar_letter(login: &str) -> String {
 fn timeline_headline(login: &str, text: &str, ink: Color, created_at: &str, t: Tokens) -> El {
     let mut head = row()
         .gap(6.0)
-        .child(
-            el().size(16.0, 16.0)
-                .radius(8.0)
-                .fill(crate::pals_ui::oklch_disc(crate::pals_ui::pal_hue(
-                    login, None,
-                )))
-                .center()
-                .child(label(&avatar_letter(login), 8.0, 600.0, Color::WHITE)),
-        )
+        .child(avatar_disc(login))
         .child(label(text, 12.0, 500.0, ink).wrap().grow(1.0));
     let when = pr_relative_time(created_at, now_secs());
     if !when.is_empty() {
@@ -18206,6 +18198,89 @@ fn check_group_row(group: &CheckGroup, t: Tokens) -> El {
             });
     }
     row_el
+}
+
+/// 16px avatar disc (v1 `Avatar` letter arm, shared by
+/// timeline rows and inspector `Person` rows).
+fn avatar_disc(login: &str) -> El {
+    el().size(16.0, 16.0)
+        .radius(8.0)
+        .fill(crate::pals_ui::oklch_disc(crate::pals_ui::pal_hue(
+            login, None,
+        )))
+        .center()
+        .child(label(&avatar_letter(login), 8.0, 600.0, Color::WHITE))
+}
+
+/// Inspector person (v1 Sidebar `Person`): avatar disc,
+/// then the login at 13px in full ink (no `@`).
+fn pr_person(login: &str, t: Tokens) -> El {
+    row()
+        .items_center()
+        .gap(6.0)
+        .child(avatar_disc(login))
+        .child(label(login, 13.0, 400.0, t.text))
+}
+
+/// Status chip (v1 `StatusChip`): 22px, radius 6, the
+/// tone at ~11% behind a 14px tone glyph (or a 7px
+/// colour dot for labels) and the words at 12/500 in
+/// full ink; neutral fills with the quiet wash.
+fn pr_status_chip(
+    text: &str,
+    tone: Option<Color>,
+    glyph: Option<&'static Icon>,
+    dot: Option<Color>,
+    t: Tokens,
+) -> El {
+    let fill = match tone {
+        Some(color) => color.alpha(if t.dark { 0.11 } else { 0.12 }),
+        None => t.wash(if t.dark { 0.06 } else { 0.05 }),
+    };
+    let mut chip = row()
+        .items_center()
+        .gap(5.0)
+        .h(22.0)
+        .pl(if glyph.is_some() { 5.0 } else { 7.0 })
+        .pr(7.0)
+        .radius(6.0)
+        .fill(fill);
+    if let Some(glyph) = glyph {
+        chip = chip.child(icon(glyph, 14.0).color(tone.unwrap_or_else(|| t.dim(0.58))));
+    }
+    if let Some(dot) = dot {
+        chip = chip.child(el().size(7.0, 7.0).radius(3.5).fill(dot));
+    }
+    chip.child(label(text, 12.0, 500.0, t.text))
+}
+
+/// Reviewer state chip (v1 `REVIEWER_CHIP`): changes
+/// requested danger, approved success, the rest
+/// neutral, each with its glyph.
+fn pr_reviewer_chip(state: &str, word: &str, t: Tokens) -> El {
+    let (tone, glyph): (Option<Color>, &'static Icon) = match state {
+        "changes_requested" => (Some(t.red), &X_CIRCLE),
+        "approved" => (Some(t.green), &CHECK_CIRCLE),
+        "dismissed" => (None, &SKIP),
+        "commented" => (None, &NOTE_ADD),
+        _ => (None, &CLOCK),
+    };
+    pr_status_chip(word, tone, Some(glyph), None, t)
+}
+
+/// Inspector row (v1 `InspectorRow`): 76px secondary
+/// label column, values wrapping beside it, min 32px.
+fn pr_inspector_row(name: &str, values: El, t: Tokens) -> El {
+    row()
+        .min_h(32.0)
+        .py(5.0)
+        .child(
+            col()
+                .w(76.0)
+                .pt(2.0)
+                .child(label(name, 12.0, 400.0, t.dim(0.72))),
+        )
+        .child(values.grow(1.0).min_w(0.0))
 }
 
 /// Checks section (v1 `ChecksSection`): summary header,
@@ -18605,89 +18680,105 @@ fn link_detail_pane(
             if let Some(section) = pr_reports_section(dock, t) {
                 body = body.child(section);
             }
-            // Inspector rows in v1 Sidebar `Details` order:
-            // reviewers, assignees, labels, queue,
-            // auto-merge, head, comments.
-            let reviewers = if fetched.reviewer_rows.is_empty() {
-                "None yet".to_owned()
-            } else {
-                fetched
-                    .reviewer_rows
-                    .iter()
-                    .map(|row| format!("@{} \u{b7} {}", row.login, row.word()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            body = body
-                .child(label(&format!("Reviewers: {reviewers}"), 12.0, 400.0, t.dim(0.62)).wrap());
+            // Inspector rows (v1 Sidebar `Details`):
+            // 76px label column, Person rows with avatar
+            // discs, reviewer/label/queue/auto-merge
+            // status chips, head with its copy button.
+            {
+                let mut people = col().gap(6.0);
+                if fetched.reviewer_rows.is_empty() {
+                    people = people.child(label("None yet", 13.0, 400.0, t.dim(0.72)));
+                }
+                for reviewer in &fetched.reviewer_rows {
+                    people = people.child(
+                        row()
+                            .items_center()
+                            .gap(6.0)
+                            .child(pr_person(&reviewer.login, t))
+                            .child(pr_reviewer_chip(&reviewer.state, reviewer.word(), t)),
+                    );
+                }
+                body = body.child(pr_inspector_row("Reviewers", people, t));
+            }
             if !fetched.assignees.is_empty() {
-                let assignees: Vec<String> = fetched
-                    .assignees
-                    .iter()
-                    .map(|login| format!("@{login}"))
-                    .collect();
-                body = body.child(
-                    label(
-                        &format!("Assignees: {}", assignees.join(", ")),
-                        12.0,
-                        400.0,
-                        t.dim(0.62),
-                    )
-                    .wrap(),
-                );
+                let mut people = row().flex_wrap().items_center().gap(6.0);
+                for login in &fetched.assignees {
+                    people = people.child(pr_person(login, t));
+                }
+                body = body.child(pr_inspector_row("Assignees", people, t));
             }
             if detail.labels.is_empty() && !fetched.labels.is_empty() {
-                body = body.child(
-                    label(
-                        &format!("Labels: {}", fetched.labels.join(" \u{b7} ")),
-                        12.0,
-                        400.0,
-                        t.dim(0.62),
-                    )
-                    .wrap(),
-                );
+                let mut chips = row().flex_wrap().items_center().gap(6.0);
+                for label_row in &fetched.labels {
+                    chips = chips.child(pr_status_chip(
+                        &label_row.name,
+                        None,
+                        None,
+                        Some(label_row.color.map_or_else(|| t.dim(0.72), Color::srgb)),
+                        t,
+                    ));
+                }
+                body = body.child(pr_inspector_row("Labels", chips, t));
             }
             if let Some(queue) = &fetched.merge_queue {
-                let mut text = format!("Queue: #{}", queue.position);
+                let mut text = format!("#{}", queue.position);
                 if let Some(by) = &queue.enqueued_by {
                     text.push_str(&format!(" \u{b7} {by}"));
                 }
-                body = body.child(label(&text, 12.0, 400.0, t.dim(0.62)).wrap());
+                body = body.child(pr_inspector_row(
+                    "Queue",
+                    row().child(pr_status_chip(
+                        &text,
+                        Some(t.accent()),
+                        Some(&CLOCK),
+                        None,
+                        t,
+                    )),
+                    t,
+                ));
             } else if fetched.merge_queue_required && !fetched.base.is_empty() {
-                body = body.child(label(
-                    &format!("Queue: Required for {}", fetched.base),
-                    12.0,
-                    400.0,
-                    t.dim(0.62),
+                body = body.child(pr_inspector_row(
+                    "Queue",
+                    row().child(label(
+                        &format!("Required for {}", fetched.base),
+                        13.0,
+                        400.0,
+                        t.dim(0.72),
+                    )),
+                    t,
                 ));
             }
-            let auto = match &fetched.auto_merge {
-                Some(auto) => {
-                    let mut text = format!("On \u{b7} {}", auto.method_word());
-                    if let Some(by) = &auto.enabled_by {
-                        text.push_str(&format!(" \u{b7} {by}"));
+            {
+                let value = match &fetched.auto_merge {
+                    Some(auto) => {
+                        let mut text = format!("On \u{b7} {}", auto.method_word());
+                        if let Some(by) = &auto.enabled_by {
+                            text.push_str(&format!(" \u{b7} {by}"));
+                        }
+                        row().child(pr_status_chip(
+                            &text,
+                            Some(t.accent()),
+                            Some(&REFRESH),
+                            None,
+                            t,
+                        ))
                     }
-                    text
-                }
-                None => "Off".to_owned(),
-            };
-            body = body.child(label(
-                &format!("Auto-merge: {auto}"),
-                12.0,
-                400.0,
-                t.dim(0.62),
-            ));
+                    None => row().child(label("Off", 13.0, 400.0, t.dim(0.72))),
+                };
+                body = body.child(pr_inspector_row("Auto-merge", value, t));
+            }
             if !fetched.head_sha.is_empty() {
                 let short: String = fetched.head_sha.chars().take(7).collect();
                 let copied = dock.pr_head_copied;
                 let head_sha = fetched.head_sha.clone();
-                body = body.child(
+                body = body.child(pr_inspector_row(
+                    "Head",
                     row()
                         .items_center()
                         .gap(6.0)
                         .child(
-                            label(&format!("Head {short}"), 12.0, 400.0, t.dim(0.62))
-                                .font(font(12.0, 400.0).mono().lh(16.0)),
+                            label(&short, 12.0, 400.0, t.text)
+                                .font(font(12.0, 400.0).mono().lh(20.0)),
                         )
                         .child(
                             row()
@@ -18716,18 +18807,27 @@ fn link_detail_pane(
                                     t.dim(0.62),
                                 )),
                         ),
-                );
+                    t,
+                ));
             }
             if let Some(comments) = fetched.comment_count {
-                body = body.child(label(
-                    &match comments {
-                        0 => "Comments: None yet".to_owned(),
-                        1 => "Comments: 1 comment".to_owned(),
-                        n => format!("Comments: {n} comments"),
-                    },
-                    12.0,
-                    400.0,
-                    t.dim(0.62),
+                body = body.child(pr_inspector_row(
+                    "Comments",
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(label(
+                            &match comments {
+                                0 => "None yet".to_owned(),
+                                1 => "1 comment".to_owned(),
+                                n => format!("{n} comments"),
+                            },
+                            13.0,
+                            400.0,
+                            if comments == 0 { t.dim(0.72) } else { t.text },
+                        ))
+                        .child(icon(&CHEV_R, 12.0).color(t.dim(0.62))),
+                    t,
                 ));
             }
             if let Some(files) = fetched.changed_files {
