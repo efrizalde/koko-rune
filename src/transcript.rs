@@ -234,6 +234,33 @@ fn account_fix(provider_kind: &str) -> Option<ProblemFix> {
     known_agent(provider_kind).then_some(ProblemFix::AnotherAccount)
 }
 
+/// Whether v1's generic fold (`describeProblem`) reaches
+/// its `internal` arm for this problem: kind `internal`
+/// and no daemon-worded subject arm ahead of the switch
+/// (`login_borrow`, `group_member`, `login_request`,
+/// `file_not_responding`, the Antigravity sign-in and
+/// agent-update subjects keep the daemon's words and
+/// their own actions). The turn view then overrides the
+/// copy with the stopped line and paints `retry`.
+fn generic_internal(problem: &TurnProblem) -> bool {
+    problem.kind == "internal"
+        && !matches!(
+            problem.subject.as_deref(),
+            Some(
+                "login_borrow"
+                    | "group_member"
+                    | "login_request"
+                    | "file_not_responding"
+                    | "antigravity_login"
+                    | "antigravity_shared_login"
+                    | "agent_update_failed"
+                    | "agent_update_timed_out"
+                    | "agent_update_running"
+                    | "agent_update_disabled"
+            )
+        )
+}
+
 impl TurnFailure {
     /// Decode `error`/`problem` off one transcript entry;
     /// `error_key` is `error` on a summary, `text` on a
@@ -343,19 +370,27 @@ impl TurnFailure {
             // Primary is Update agent (no sheet here);
             // the Check again resend leads in its place.
             (None, Some(ProblemFix::CheckAgain))
+        } else if generic_internal(problem) && can_resend {
+            // v1 generic fold: `internal` paints `retry`
+            // primary; its `copy_detail` secondary is
+            // filtered beside the details disclosure.
+            (Some(ProblemFix::TryAgain), None)
         } else {
             (None, None)
         }
     }
 
-    /// Button words for one fix of this failure: the
-    /// ACP arm's daemon-named `retry` keeps its own
+    /// Button words for one fix of this failure: only
+    /// the ACP arm's daemon-named `retry` keeps its own
     /// label (v1 passes `problem.action.label`
-    /// through); every other fix wears its v1 label.
+    /// through there); every other fix, the generic
+    /// `internal` retry included, wears its v1 label.
     #[must_use]
-    pub fn fix_label(&self, fix: ProblemFix) -> &str {
+    pub fn fix_label(&self, fix: ProblemFix, provider_kind: &str) -> &str {
         if fix == ProblemFix::TryAgain
+            && tool_of(provider_kind) == "acp"
             && let Some(problem) = &self.problem
+            && problem.title.is_some()
             && let Some((id, label)) = &problem.action
             && id == "retry"
             && !label.is_empty()
@@ -454,6 +489,15 @@ impl TurnFailure {
             ("not_found", Some(subject)) if subject == tool => (
                 format!("{label} couldn't use this model"),
                 "Choose another model, then send your message again.".to_owned(),
+            ),
+            // v1 generic fold, `internal` arm: the
+            // daemon's title/hint never paint; the
+            // stopped line and resend body override
+            // them (the error stays in Details).
+            _ if generic_internal(problem) => (
+                format!("{label} stopped before it could answer"),
+                "Send your message again. If it keeps happening, copy the details and report them."
+                    .to_owned(),
             ),
             // v1 falls to `describeProblem` here; until that
             // fold lands the daemon's own words paint, else
@@ -5149,7 +5193,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
                 actions = actions.child(problem_fix_button(
                     idx,
                     fix,
-                    failure.fix_label(fix),
+                    failure.fix_label(fix, &target.provider),
                     FixVariant::Primary,
                     target.clone(),
                     t,
@@ -5159,7 +5203,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
                 actions = actions.child(problem_fix_button(
                     idx,
                     fix,
-                    failure.fix_label(fix),
+                    failure.fix_label(fix, &target.provider),
                     FixVariant::Secondary,
                     target,
                     t,
@@ -13379,6 +13423,47 @@ mod tests {
             failure("update_needed", "claude").fixes("codex", false, true),
             (None, None)
         );
+        // Generic fold `internal` arm: Try again primary
+        // when the parts are stored, none without them;
+        // a daemon-worded subject ahead of v1's switch
+        // keeps its own arm, so no generic retry paints.
+        assert_eq!(
+            failure("internal", "codex").fixes("codex", false, true),
+            (Some(ProblemFix::TryAgain), None)
+        );
+        assert_eq!(
+            failure("internal", "codex").fixes("codex", false, false),
+            (None, None)
+        );
+        assert_eq!(
+            failure("internal", "antigravity_login").fixes("antigravity", false, true),
+            (None, None)
+        );
+        // Its copy overrides the daemon's title/hint, and
+        // its retry wears the fixed v1 label even when
+        // the daemon named one (only ACP keeps its own).
+        let internal = TurnFailure {
+            error: "boom".to_owned(),
+            problem: Some(TurnProblem {
+                kind: "internal".to_owned(),
+                title: Some("Daemon words".to_owned()),
+                hint: Some("Daemon hint.".to_owned()),
+                action: Some(("retry".to_owned(), "Run it again".to_owned())),
+                ..TurnProblem::default()
+            }),
+        };
+        assert_eq!(
+            internal.view("codex"),
+            (
+                "Codex stopped before it could answer".to_owned(),
+                "Send your message again. If it keeps happening, copy the details and report them."
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            internal.fix_label(ProblemFix::TryAgain, "codex"),
+            "Try again"
+        );
         assert_eq!(
             TurnFailure::default().fixes("codex", false, true),
             (None, None)
@@ -13410,7 +13495,7 @@ mod tests {
             named.fixes("acp", false, true),
             (Some(ProblemFix::TryAgain), None)
         );
-        assert_eq!(named.fix_label(ProblemFix::TryAgain), "Run it again");
+        assert_eq!(named.fix_label(ProblemFix::TryAgain, "acp"), "Run it again");
         assert_eq!(
             acp(Some(("sign_in".to_owned(), "Sign in".to_owned()))).fixes("acp", false, true),
             (None, None)
