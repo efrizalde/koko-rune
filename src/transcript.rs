@@ -3878,15 +3878,23 @@ fn work_fold(turn: &Turn, idx: usize, t: Tokens, find: &mut Option<FindPaint>) -
     fold.child(el().h(1.0).w_full().fill(t.border_light()).mt(6.0))
 }
 
+/// Whether the edited-files card paints its header band or
+/// is the previous turn's card with the header scrolled off
+/// (the 4dcaca7 refs keep all four file rows either way).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditedHead {
+    Full,
+    ScrolledOff,
+}
+
 /// Edited-files card (v1 turn diff card): header + one row per
 /// file in the seeded thread diff. `rows` selects a slice for
-/// the scrolled-off previous card; `header` is false there
-/// even when the slice starts at row 0 (the 4dcaca7 refs
-/// scroll the header off but keep all four file rows).
+/// the scrolled-off previous card.
 /// The full column (rich-bottom/palette refs) paints full
 /// file names with the diff stats trailing; the dock column
 /// truncates. Glyphs are muted ink (8e4c057 refs).
-fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice, header: bool) -> El {
+fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice, head: EditedHead) -> El {
+    let header = head == EditedHead::Full;
     let wide = matches!(slice, Slice::Palette | Slice::Tail);
     // (wide name, dock-truncated name, adds, dels, generated)
     // Narrow (dock column) name: v1 truncates the
@@ -4322,7 +4330,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
         let gap = 8.0;
         col_el = col_el
             .child(el().h(gap))
-            .child(edited_card(t, 0..4, s.slice, true));
+            .child(edited_card(t, 0..4, s.slice, EditedHead::Full));
     }
     if !turn.at.is_empty() {
         col_el = col_el
@@ -4797,7 +4805,7 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
             // rows 1..4 here sat the whole backdrop one
             // edited-file row high against the refs.
             column = column
-                .child(edited_card(t, 0..4, Slice::Tail, false).mt(-13.0))
+                .child(edited_card(t, 0..4, Slice::Tail, EditedHead::ScrolledOff).mt(-13.0))
                 .child(el().h(8.0))
                 .child(footer(
                     "9:15 AM",
@@ -4823,7 +4831,7 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
             // narrower body wraps one line taller, so the
             // tail card still lands at top 402 like Tail.
             column = column
-                .child(edited_card(t, 1..4, Slice::Dock, false).mt(-14.0))
+                .child(edited_card(t, 1..4, Slice::Dock, EditedHead::ScrolledOff).mt(-14.0))
                 .child(el().h(10.0))
                 .child(footer(
                     "9:15 AM",
@@ -4844,7 +4852,7 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
             // Palette/find/projects refs: same background
             // as rich-bottom (4dcaca7), Tail framing.
             column = column
-                .child(edited_card(t, 0..4, Slice::Palette, false).mt(-13.0))
+                .child(edited_card(t, 0..4, Slice::Palette, EditedHead::ScrolledOff).mt(-13.0))
                 .child(el().h(8.0))
                 .child(footer(
                     "9:15 AM",

@@ -24,7 +24,7 @@ top 402).
 
 Ported in `src/transcript.rs` only:
 
-- `edited_card` takes an explicit `header` flag, so a
+- `edited_card` takes an explicit `EditedHead`, so a
   headerless slice can start at row 0; the last turn's
   card keeps its header.
 - Tail/Palette paint rows 0..4 headerless at
