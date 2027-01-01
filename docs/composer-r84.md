@@ -65,7 +65,27 @@ surface, not this slice.
 
 ## Verification
 
-Pending at first push; updated below.
+`src/stray_typing.rs` tests are v1's
+`strayTyping.test.ts` cases adapted to Rune's key
+report (plain/composed typing, navigation/space
+never stray, chords never text, Option/AltGr
+compositions travel, control/multi-char reports
+rejected, every guard stands the redirect down,
+selection blocks typing not paste);
+`stray_typing_and_shift_paste_land_in_the_composer`
+(`src/main.rs`) covers the wiring (insert, space
+and palette/terminal/settings guards, Shift-paste
+claimed with inline remembered, plain paste clears
+it). `ohmyrust audit` 0 errors;
+`rustfmt --check src/stray_typing.rs` clean, and
+the two `main.rs` fmt diffs CI run 53149043866
+named are fixed in the follow-up commit. Local
+`cargo test --bin koko-rune stray`
+(CARGO_BUILD_JOBS=2) was still compiling
+dependencies under the r84 swarm at lane end, and
+the rerun CI was queued — clippy/test verdict owed
+from that run. Parity vs `4dcaca7` refs not
+measured in this lane, no parity number claimed.
 
 ## Remaining (exact)
 
