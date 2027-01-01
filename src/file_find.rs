@@ -38,10 +38,21 @@ pub struct FileMatch {
 pub const MAX_MATCHES: usize = 10_000;
 
 /// A word char for whole-word boundaries (v1
-/// `[\p{L}\p{N}_]`; `is_alphanumeric` is the same union
-/// plus letter numbers, close enough at a boundary).
+/// `[\p{L}\p{N}_]`).
 fn word_char(ch: char) -> bool {
-    ch == '_' || ch.is_alphanumeric()
+    use rune_unicode::GeneralCategory as GC;
+    ch == '_'
+        || matches!(
+            rune_unicode::general_category(ch),
+            GC::UppercaseLetter
+                | GC::LowercaseLetter
+                | GC::TitlecaseLetter
+                | GC::ModifierLetter
+                | GC::OtherLetter
+                | GC::DecimalNumber
+                | GC::LetterNumber
+                | GC::OtherNumber
+        )
 }
 
 fn bounded(text: &str, start: usize, end: usize) -> bool {
@@ -55,48 +66,9 @@ fn bounded(text: &str, start: usize, end: usize) -> bool {
 /// White_Space instead: it adds U+0085 and drops U+FEFF.
 const JS_SPACE: &str = "\\t\\n\\x0B\\x0C\\r \\u{a0}\\u{1680}\\u{2000}-\\u{200a}\\u{2028}\\u{2029}\\u{202f}\\u{205f}\\u{3000}\\u{feff}";
 
-/// JS `\p{…}` general-category values (long, short, and
-/// the `cntrl`/`digit`/`punct`/`Combining_Mark` aliases
-/// JS accepts), and its binary property names with their
-/// aliases. A lone name must be one of these: a script
-/// alone (`\p{Greek}`) is Rust, not JS.
-const JS_GENERAL_CATEGORIES: &str = "C Other Cc Control cntrl Cf Format Cn Unassigned Co Private_Use Cs \
-    Surrogate L Letter LC Cased_Letter Ll Lowercase_Letter Lm \
-    Modifier_Letter Lo Other_Letter Lt Titlecase_Letter Lu \
-    Uppercase_Letter M Mark Combining_Mark Mc Spacing_Mark Me \
-    Enclosing_Mark Mn Nonspacing_Mark N Number Nd Decimal_Number digit \
-    Nl Letter_Number No Other_Number P Punctuation punct Pc \
-    Connector_Punctuation Pd Dash_Punctuation Pe Close_Punctuation Pf \
-    Final_Punctuation Pi Initial_Punctuation Po Other_Punctuation Ps \
-    Open_Punctuation S Symbol Sc Currency_Symbol Sk Modifier_Symbol Sm \
-    Math_Symbol So Other_Symbol Z Separator Zl Line_Separator Zp \
-    Paragraph_Separator Zs Space_Separator";
-const JS_BINARY_PROPERTIES: &str = "ASCII Alphabetic Alpha Any Assigned Bidi_Control Bidi_C \
-    Bidi_Mirrored Bidi_M Case_Ignorable CI Cased Changes_When_Casefolded \
-    CWCF Changes_When_Lowercased CWL Changes_When_NFKC_Casefolded CWKCF \
-    Changes_When_Titlecased CWT Changes_When_Uppercased CWU Dash \
-    Default_Ignorable_Code_Point DI Deprecated Dep Diacritic Dia Emoji \
-    Emoji_Component EComp Emoji_Modifier EMod Emoji_Modifier_Base EBase \
-    Emoji_Presentation EPres Extended_Pictographic ExtPict Extender Ext \
-    Grapheme_Base Gr_Base Grapheme_Extend Gr_Ext Hex_Digit Hex \
-    ASCII_Hex_Digit AHex ID_Continue IDC ID_Start IDS XID_Continue XIDC \
-    XID_Start XIDS Ideographic Ideo IDS_Binary_Operator IDSB \
-    IDS_Trinary_Operator IDST Join_Control Join_C \
-    Logical_Order_Exception LOE Lowercase Lower Math \
-    Noncharacter_Code_Point NChar Pattern_Syntax Pat_Syn \
-    Pattern_White_Space Pat_WS Quotation_Mark QMark Radical \
-    Regional_Indicator RI Sentence_Terminal STerm Soft_Dotted SD \
-    Terminal_Punctuation Term Unified_Ideograph UIdeo Uppercase Upper \
-    Variation_Selector VS White_Space WSpace";
-
-fn listed(list: &str, name: &str) -> bool {
-    list.split_whitespace().any(|item| item == name)
-}
-
 /// A script value in JS's exact spelling: `Latn`,
 /// `Old_Italic`, `SignWriting`. Rust's loose matching
-/// also takes `greek`/`GREEK`; JS throws. A well-formed
-/// name neither side knows still fails to compile.
+/// also takes `greek`/`GREEK`; JS throws.
 fn js_script_value(value: &str) -> bool {
     value.chars().any(|ch| ch.is_ascii_lowercase())
         && value.split('_').all(|segment| {
@@ -105,67 +77,288 @@ fn js_script_value(value: &str) -> bool {
         })
 }
 
+/// The `rune-unicode` script a JS script value names, by
+/// long name (`Old_Italic`) or ISO 15924 tag (`Latn`,
+/// `Zzzz` for `Unknown`): the enum's variant names are
+/// the JS long names without underscores. `None` for a
+/// spelling JS rejects or a name neither side knows.
+fn js_script(value: &str) -> Option<rune_unicode::Script> {
+    if !js_script_value(value) {
+        return None;
+    }
+    let long = value.replace('_', "").to_ascii_lowercase();
+    (0..rune_unicode::Script::COUNT)
+        .filter_map(|raw| u8::try_from(raw).ok())
+        .map(rune_unicode::Script::from_u8)
+        .find(|script| {
+            value.as_bytes() == script.iso15924_tag().as_slice()
+                || format!("{script:?}").to_ascii_lowercase() == long
+        })
+}
+
+/// The general categories a JS category value names (long,
+/// short, and the `cntrl`/`digit`/`punct`/`Combining_Mark`
+/// aliases JS accepts), as a bitmask over
+/// `GeneralCategory` discriminants. A lone name that is
+/// not a category (a script alone, `\p{Greek}`) is Rust,
+/// not JS, and returns `None` here.
+fn category_mask(name: &str) -> Option<u32> {
+    use rune_unicode::GeneralCategory as GC;
+    let bit = |category: GC| 1u32 << u32::from(category as u8);
+    Some(match name {
+        "C" | "Other" => {
+            bit(GC::Control)
+                | bit(GC::Format)
+                | bit(GC::Unassigned)
+                | bit(GC::PrivateUse)
+                | bit(GC::Surrogate)
+        }
+        "Cc" | "Control" | "cntrl" => bit(GC::Control),
+        "Cf" | "Format" => bit(GC::Format),
+        "Cn" | "Unassigned" => bit(GC::Unassigned),
+        "Co" | "Private_Use" => bit(GC::PrivateUse),
+        "Cs" | "Surrogate" => bit(GC::Surrogate),
+        "L" | "Letter" => {
+            bit(GC::UppercaseLetter)
+                | bit(GC::LowercaseLetter)
+                | bit(GC::TitlecaseLetter)
+                | bit(GC::ModifierLetter)
+                | bit(GC::OtherLetter)
+        }
+        "LC" | "Cased_Letter" => {
+            bit(GC::UppercaseLetter) | bit(GC::LowercaseLetter) | bit(GC::TitlecaseLetter)
+        }
+        "Ll" | "Lowercase_Letter" => bit(GC::LowercaseLetter),
+        "Lm" | "Modifier_Letter" => bit(GC::ModifierLetter),
+        "Lo" | "Other_Letter" => bit(GC::OtherLetter),
+        "Lt" | "Titlecase_Letter" => bit(GC::TitlecaseLetter),
+        "Lu" | "Uppercase_Letter" => bit(GC::UppercaseLetter),
+        "M" | "Mark" | "Combining_Mark" => {
+            bit(GC::NonspacingMark) | bit(GC::SpacingMark) | bit(GC::EnclosingMark)
+        }
+        "Mc" | "Spacing_Mark" => bit(GC::SpacingMark),
+        "Me" | "Enclosing_Mark" => bit(GC::EnclosingMark),
+        "Mn" | "Nonspacing_Mark" => bit(GC::NonspacingMark),
+        "N" | "Number" => bit(GC::DecimalNumber) | bit(GC::LetterNumber) | bit(GC::OtherNumber),
+        "Nd" | "Decimal_Number" | "digit" => bit(GC::DecimalNumber),
+        "Nl" | "Letter_Number" => bit(GC::LetterNumber),
+        "No" | "Other_Number" => bit(GC::OtherNumber),
+        "P" | "Punctuation" | "punct" => {
+            bit(GC::ConnectorPunctuation)
+                | bit(GC::DashPunctuation)
+                | bit(GC::OpenPunctuation)
+                | bit(GC::ClosePunctuation)
+                | bit(GC::InitialPunctuation)
+                | bit(GC::FinalPunctuation)
+                | bit(GC::OtherPunctuation)
+        }
+        "Pc" | "Connector_Punctuation" => bit(GC::ConnectorPunctuation),
+        "Pd" | "Dash_Punctuation" => bit(GC::DashPunctuation),
+        "Pe" | "Close_Punctuation" => bit(GC::ClosePunctuation),
+        "Pf" | "Final_Punctuation" => bit(GC::FinalPunctuation),
+        "Pi" | "Initial_Punctuation" => bit(GC::InitialPunctuation),
+        "Po" | "Other_Punctuation" => bit(GC::OtherPunctuation),
+        "Ps" | "Open_Punctuation" => bit(GC::OpenPunctuation),
+        "S" | "Symbol" => {
+            bit(GC::MathSymbol)
+                | bit(GC::CurrencySymbol)
+                | bit(GC::ModifierSymbol)
+                | bit(GC::OtherSymbol)
+        }
+        "Sc" | "Currency_Symbol" => bit(GC::CurrencySymbol),
+        "Sk" | "Modifier_Symbol" => bit(GC::ModifierSymbol),
+        "Sm" | "Math_Symbol" => bit(GC::MathSymbol),
+        "So" | "Other_Symbol" => bit(GC::OtherSymbol),
+        "Z" | "Separator" => {
+            bit(GC::SpaceSeparator) | bit(GC::LineSeparator) | bit(GC::ParagraphSeparator)
+        }
+        "Zl" | "Line_Separator" => bit(GC::LineSeparator),
+        "Zp" | "Paragraph_Separator" => bit(GC::ParagraphSeparator),
+        "Zs" | "Space_Separator" => bit(GC::SpaceSeparator),
+        _ => return None,
+    })
+}
+
+/// The exact predicate for a JS binary property name (or
+/// its alias) that `rune-unicode` or `std` can answer.
+/// `None` for a name JS rejects (loose spelling,
+/// `\p{IsAlphabetic}`) and for the JS names with no exact
+/// predicate here (`Case_Ignorable`, `Dash`, `Math`,
+/// `Changes_When_NFKC_Casefolded`, …), which stay
+/// `Bad pattern` rather than matching approximately.
+fn binary_predicate(name: &str) -> Option<fn(char) -> bool> {
+    Some(match name {
+        "ASCII" => |ch: char| ch.is_ascii(),
+        "Alphabetic" | "Alpha" => char::is_alphabetic,
+        "Any" => |_| true,
+        "Assigned" => {
+            |ch| rune_unicode::general_category(ch) != rune_unicode::GeneralCategory::Unassigned
+        }
+        "Bidi_Control" | "Bidi_C" => |ch| {
+            matches!(
+                ch,
+                '\u{61c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        },
+        "Bidi_Mirrored" | "Bidi_M" => rune_unicode::is_bidi_mirrored,
+        "Cased" => |ch: char| {
+            ch.is_lowercase()
+                || ch.is_uppercase()
+                || rune_unicode::general_category(ch)
+                    == rune_unicode::GeneralCategory::TitlecaseLetter
+        },
+        "Changes_When_Lowercased" | "CWL" => |ch: char| !ch.to_lowercase().eq(std::iter::once(ch)),
+        "Changes_When_Uppercased" | "CWU" => |ch: char| !ch.to_uppercase().eq(std::iter::once(ch)),
+        "Emoji" => rune_unicode::is_emoji,
+        "Emoji_Modifier" | "EMod" => rune_unicode::is_emoji_modifier,
+        "Emoji_Modifier_Base" | "EBase" => rune_unicode::is_emoji_modifier_base,
+        "Emoji_Presentation" | "EPres" => rune_unicode::is_emoji_presentation,
+        "Extended_Pictographic" | "ExtPict" => rune_unicode::is_extended_pictographic,
+        "Hex_Digit" | "Hex" => |ch| {
+            matches!(
+                ch,
+                '0'..='9'
+                    | 'a'..='f'
+                    | 'A'..='F'
+                    | '\u{ff10}'..='\u{ff19}'
+                    | '\u{ff21}'..='\u{ff26}'
+                    | '\u{ff41}'..='\u{ff46}'
+            )
+        },
+        "ASCII_Hex_Digit" | "AHex" => |ch: char| ch.is_ascii_hexdigit(),
+        "ID_Continue" | "IDC" => rune_unicode::is_id_continue,
+        "ID_Start" | "IDS" => rune_unicode::is_id_start,
+        "Join_Control" | "Join_C" => |ch| matches!(ch, '\u{200c}' | '\u{200d}'),
+        "Lowercase" | "Lower" => char::is_lowercase,
+        "Noncharacter_Code_Point" | "NChar" => |ch: char| {
+            let cp = u32::from(ch);
+            (0xfdd0..=0xfdef).contains(&cp) || cp & 0xfffe == 0xfffe
+        },
+        "Pattern_White_Space" | "Pat_WS" => |ch| {
+            matches!(
+                ch,
+                '\u{9}'
+                    ..='\u{d}'
+                        | '\u{20}'
+                        | '\u{85}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+            )
+        },
+        "Regional_Indicator" | "RI" => rune_unicode::is_regional_indicator,
+        "Uppercase" | "Upper" => char::is_uppercase,
+        "Variation_Selector" | "VS" => rune_unicode::is_variation_selector,
+        "White_Space" | "WSpace" => char::is_whitespace,
+        "XID_Continue" | "XIDC" => rune_unicode::is_xid_continue,
+        "XID_Start" | "XIDS" => rune_unicode::is_xid_start,
+        _ => return None,
+    })
+}
+
+/// A character class matching exactly the chars
+/// `contains` accepts (or, when `negated`, rejects),
+/// as explicit ranges. This `regex` build has no
+/// `unicode-gencat`/`unicode-bool`/`unicode-script`
+/// tables (only `unicode-perl`/`unicode-case`), so a
+/// verbatim `\p{…}` never compiles; expanding the
+/// property from `rune-unicode`'s tables (already a
+/// dependency) is what makes JS property escapes match
+/// at all. Surrogate code points are never included:
+/// no `char` is one, so `Cs` expands to the empty
+/// class and `\P{Cs}` to every char.
+fn property_class(negated: bool, contains: impl Fn(char) -> bool) -> String {
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    let mut start: Option<u32> = None;
+    let mut prev = 0;
+    for cp in 0..=0x10_ffff_u32 {
+        if char::from_u32(cp).is_some_and(|ch| contains(ch) != negated) {
+            if start.is_none() {
+                start = Some(cp);
+            }
+            prev = cp;
+        } else if let Some(first) = start.take() {
+            ranges.push((first, prev));
+        }
+    }
+    if let Some(first) = start {
+        ranges.push((first, prev));
+    }
+    if ranges.is_empty() {
+        return "[^\\x00-\\u{10ffff}]".to_owned();
+    }
+    // Ranges touching both sides of the surrogate gap
+    // merge into one range spanning it: written as two
+    // ranges ending at U+D7FF and starting at U+E000,
+    // this `regex` build's class negation (a user
+    // `[^\p{…}]`) drops U+E000 from the excluded set.
+    let mut out = String::from("[");
+    let mut index = 0;
+    while index < ranges.len() {
+        let (first, mut last) = ranges[index];
+        if last == 0xd7ff
+            && let Some(&(next_first, next_last)) = ranges.get(index + 1)
+            && next_first == 0xe000
+        {
+            last = next_last;
+            index += 1;
+        }
+        if first == last {
+            out.push_str(&format!("\\u{{{first:x}}}"));
+        } else {
+            out.push_str(&format!("\\u{{{first:x}}}-\\u{{{last:x}}}"));
+        }
+        index += 1;
+    }
+    out.push(']');
+    out
+}
+
+/// The whole-word trailing-boundary class (`[^\p{L}\p{N}_]`
+/// in v1), expanded once per process: whole-word search
+/// is common and the expansion scans every code point.
+fn boundary_class() -> &'static str {
+    static CLASS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CLASS.get_or_init(|| property_class(false, |ch| !word_char(ch)))
+}
+
 /// One JS property escape (`\p{content}`, or `\P{…}`
 /// when `negated`) as Rust source, or `None` for a name
 /// JS rejects that Rust would accept: loose spelling
 /// (`\p{ascii}`, `\p{Letter }`, `\p{gc = L}`), a
 /// script alone, `\p{Age=3.0}`, `\p{IsAlphabetic}`, a
-/// non-JS key. Two JS names Rust lacks rewrite exactly:
-/// `Cs`/`Surrogate` never matches a Rust `char` (and
-/// `\P{Cs}` matches any), and `sc`/`scx` `Unknown`
-/// (`Zzzz`) is unassigned plus private use, written
-/// with class intersection (`C` minus `Cc`/`Cf`, and
-/// the complement as `\P{Cn}&&\P{Co}`) because this
-/// `regex` build drops U+E000 from a negated
-/// `Cn`/`Co` union. `Changes_When_NFKC_Casefolded`
-/// still
-/// fails to compile here, as before.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "v1-shaped flag parameter; an enum would only rename it"
-)]
+/// non-JS key, an unknown script value. The class is
+/// expanded to explicit ranges (see `property_class`),
+/// which also covers the JS names Rust lacks: `Cs`
+/// never matches a `char`, and `sc`/`scx` `Unknown`
+/// (`Zzzz`) is the unassigned-plus-private-use script
+/// `rune-unicode` reports for those code points.
 fn js_property(content: &str, negated: bool) -> Option<String> {
-    let verbatim = || format!("\\{}{{{content}}}", if negated { 'P' } else { 'p' });
-    let surrogate = || {
-        if negated {
-            "[\\x00-\\u{10ffff}]".to_owned()
-        } else {
-            "[^\\x00-\\u{10ffff}]".to_owned()
-        }
+    let category = |mask: u32| {
+        property_class(negated, |ch| {
+            mask & (1u32 << u32::from(rune_unicode::general_category(ch) as u8)) != 0
+        })
     };
     if let Some((key, value)) = content.split_once('=') {
         return match key {
-            "gc" | "General_Category" if listed(JS_GENERAL_CATEGORIES, value) => {
-                Some(if matches!(value, "Cs" | "Surrogate") {
-                    surrogate()
-                } else {
-                    verbatim()
-                })
-            }
-            "sc" | "Script" | "scx" | "Script_Extensions" if js_script_value(value) => {
-                Some(if matches!(value, "Unknown" | "Zzzz") {
-                    if negated {
-                        "[\\P{Cn}&&\\P{Co}]".to_owned()
-                    } else {
-                        "[\\p{C}&&\\P{Cc}&&\\P{Cf}]".to_owned()
-                    }
-                } else {
-                    verbatim()
-                })
-            }
+            "gc" | "General_Category" => category_mask(value).map(category),
+            "sc" | "Script" => js_script(value)
+                .map(|script| property_class(negated, |ch| rune_unicode::script(ch) == script)),
+            "scx" | "Script_Extensions" => js_script(value).map(|script| {
+                property_class(negated, |ch| rune_unicode::has_script_extension(ch, script))
+            }),
             _ => None,
         };
     }
-    if listed(JS_GENERAL_CATEGORIES, content) {
-        Some(if matches!(content, "Cs" | "Surrogate") {
-            surrogate()
-        } else {
-            verbatim()
-        })
-    } else if listed(JS_BINARY_PROPERTIES, content) {
-        Some(verbatim())
+    if let Some(mask) = category_mask(content) {
+        Some(category(mask))
     } else {
-        None
+        binary_predicate(content).map(|predicate| property_class(negated, predicate))
     }
 }
 
@@ -452,7 +645,7 @@ pub fn find_matches(
             let before = text[..start].chars().next_back();
             if !before.is_some_and(word_char) {
                 let bounded_pattern = bounded_pattern.get_or_insert_with(|| {
-                    regex::RegexBuilder::new(&format!(r"(?:{source})([^\p{{L}}\p{{N}}_]|\z)"))
+                    regex::RegexBuilder::new(&format!(r"(?:{source})({}|\z)", boundary_class()))
                         .case_insensitive(!options.case_sensitive)
                         .build()
                         .ok()
