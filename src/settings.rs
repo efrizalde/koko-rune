@@ -6152,6 +6152,10 @@ pub struct Settings {
     /// fade in v1; the port clears at the same end).
     pub lit_title: Option<&'static str>,
     pub lit_until: f64,
+    /// Landing tint strength 0..=1 at the last poll
+    /// (v1 Section `lit` transition: 0.2s in, full
+    /// through the 700ms hold, 0.4s out). Session-only.
+    pub lit_alpha: f32,
     /// Whether Settings was open at the last poll:
     /// the back row's v1 `autoFocus` fires on the
     /// closed-to-open edge only, never on tab picks
@@ -6791,6 +6795,7 @@ impl Default for Settings {
             landing_focused: false,
             lit_title: None,
             lit_until: 0.0,
+            lit_alpha: 0.0,
             was_open: false,
             default_provider: 1, // Claude Code, v1 fresh-install default
             default_permission: 0,
@@ -11257,7 +11262,13 @@ impl Settings {
         let mut changed = false;
         if self.lit_title.is_some() && now >= self.lit_until {
             self.lit_title = None;
+            self.lit_alpha = 0.0;
             changed = true;
+        }
+        if self.lit_title.is_some() {
+            // Fade curve off the same clock that set
+            // `lit_until` (hold + fade-out = 1.1s).
+            self.lit_alpha = landing_tint_alpha(now - (self.lit_until - LANDING_TINT_SECS));
         }
         let Some(title) = self.landing_title else {
             // Keep polling while the tint is up so it
@@ -11273,7 +11284,8 @@ impl Settings {
         if self.landing_tint && !reduced_motion && self.lit_title != Some(title) {
             self.lit_title = Some(title);
             // LANDING_HOLD_MS 700 + 0.4s fade-out.
-            self.lit_until = now + 1.1;
+            self.lit_until = now + LANDING_TINT_SECS;
+            self.lit_alpha = 0.0;
             changed = true;
         }
         self.landing_tries = self.landing_tries.saturating_sub(1);
@@ -11288,6 +11300,26 @@ impl Settings {
         }
         true
     }
+}
+
+/// Landing tint lifetime: v1 `LANDING_HOLD_MS` 700
+/// (the 0.2s fade-in runs inside it) + 0.4s fade-out.
+const LANDING_TINT_SECS: f64 = 1.1;
+
+/// Tint strength `elapsed` seconds after lighting
+/// (v1 Section `lit` background transition): linear
+/// 0.2s in, full to the 700ms hold end, linear
+/// 0.4s out, gone at 1.1s.
+fn landing_tint_alpha(elapsed: f64) -> f32 {
+    #[expect(clippy::cast_possible_truncation, reason = "alpha is 0..=1")]
+    let alpha = if elapsed < 0.2 {
+        elapsed / 0.2
+    } else if elapsed < 0.7 {
+        1.0
+    } else {
+        (LANDING_TINT_SECS - elapsed) / 0.4
+    };
+    alpha.clamp(0.0, 1.0) as f32
 }
 
 /// Header key for a settings section title: the landing
@@ -13238,9 +13270,23 @@ fn section_inner(
     // over the card while the anchor's tint is up; the
     // selected-rail fill is that token in the port.
     let lit = t.landing_lit == Some(title);
+    let base = card_fill(t);
+    let fill = if lit {
+        // Fade between the card surface and the lit
+        // fill; at alpha 1 this is the old solid tint.
+        let a = t.landing_alpha.clamp(0.0, 1.0);
+        Color {
+            r: base.r + (t.rail_selected.r - base.r) * a,
+            g: base.g + (t.rail_selected.g - base.g) * a,
+            b: base.b + (t.rail_selected.b - base.b) * a,
+            a: 1.0,
+        }
+    } else {
+        base
+    };
     let mut card = col()
         .radius(12.0)
-        .fill(if lit { t.rail_selected } else { card_fill(t) })
+        .fill(fill)
         .border(1.0, hairline)
         .clip_rounded(12.0);
     if shift_divider {
@@ -23750,6 +23796,7 @@ fn agent_pages(s: &State, t: Tokens) -> El {
 pub fn view(s: &State, mut t: Tokens) -> El {
     let tab = &TABS[s.settings.tab.min(TABS.len() - 1)];
     t.landing_lit = s.settings.lit_title;
+    t.landing_alpha = s.settings.lit_alpha;
     // ml-2: centred 680 column rounds 1px right of the
     // 49fe014 refs (card border x451 vs ref x450).
     let mut column = col().key("settings-scroll").w(680.0).pt(27.0).ml(-2.0);
@@ -36293,6 +36340,20 @@ mod tests {
         assert!(!st.take_back_autofocus());
         st.open = true;
         assert!(st.take_back_autofocus());
+    }
+
+    #[test]
+    fn landing_tint_fades_in_holds_and_out() {
+        // v1 Section `lit`: 0.2s in, full through the
+        // 700ms hold, 0.4s out, gone at 1.1s.
+        assert_eq!(landing_tint_alpha(-0.1), 0.0);
+        assert_eq!(landing_tint_alpha(0.0), 0.0);
+        assert!((landing_tint_alpha(0.1) - 0.5).abs() < 1e-6);
+        assert_eq!(landing_tint_alpha(0.2), 1.0);
+        assert_eq!(landing_tint_alpha(0.69), 1.0);
+        assert!((landing_tint_alpha(0.9) - 0.5).abs() < 1e-6);
+        assert_eq!(landing_tint_alpha(1.1), 0.0);
+        assert_eq!(landing_tint_alpha(2.0), 0.0);
     }
 
     #[test]

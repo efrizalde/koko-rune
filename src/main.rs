@@ -203,6 +203,10 @@ pub(crate) struct Tokens {
     /// Settings section title whose landing tint is
     /// up (v1 anchor.ts `lit`); set by settings::view.
     pub(crate) landing_lit: Option<&'static str>,
+    /// Landing tint strength 0..=1 (fade curve in
+    /// settings::landing_tint_alpha); set by
+    /// settings::view alongside `landing_lit`.
+    pub(crate) landing_alpha: f32,
     /// Theme syntax slots + ANSI palette (v1 theme/syntax.ts);
     /// `None` on the default Koko theme.
     pub(crate) syntax: Option<syntax_palette::Syntax>,
@@ -238,6 +242,7 @@ impl Tokens {
                 page_edge_c: Color::srgb(0x00C7_C6C1),
                 settings_card: Color::srgb(0x00EB_EAE4),
                 landing_lit: None,
+                landing_alpha: 0.0,
                 syntax: None,
                 term: None,
             },
@@ -267,6 +272,7 @@ impl Tokens {
                 page_edge_c: Color::srgb(0x003B_3B3B),
                 settings_card: Color::srgb(0x0020_2020),
                 landing_lit: None,
+                landing_alpha: 0.0,
                 syntax: None,
                 term: None,
             },
@@ -334,6 +340,7 @@ impl Tokens {
             page_edge_c: hue(mix(surface, def.ink, 0.16)),
             settings_card: hue(mix(surface, step, if dark { 0.048 } else { 0.025 })),
             landing_lit: None,
+            landing_alpha: 0.0,
             syntax: syntax_palette::syntax_slots(def),
             term: syntax_palette::terminal_palette(def),
         }
