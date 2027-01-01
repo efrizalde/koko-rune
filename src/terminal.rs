@@ -3979,7 +3979,8 @@ impl Grid {
                         self.pen.underline_style = if style == 1 { None } else { Some(style) };
                     }
                 }
-                5 | 6 => self.pen.blink = true,
+                // v1 sets blink on 5 only; 6 is inert.
+                5 => self.pen.blink = true,
                 7 => self.pen.inverse = true,
                 8 => self.pen.hidden = true,
                 9 => self.pen.strike = true,
@@ -4004,11 +4005,15 @@ impl Grid {
                     self.pen.fg = Some(TermColor::Indexed(u8::try_from(code - 30).unwrap_or(0)));
                 }
                 38 | 48 | 58 => {
+                    // `None` = invalid mode: v1 leaves
+                    // the current colour standing.
                     let (color, used) = extended_color(&params[i + 1..]);
-                    match code {
-                        38 => self.pen.fg = color,
-                        48 => self.pen.bg = color,
-                        _ => self.pen.underline_color = color,
+                    if let Some(color) = color {
+                        match code {
+                            38 => self.pen.fg = Some(color),
+                            48 => self.pen.bg = Some(color),
+                            _ => self.pen.underline_color = Some(color),
+                        }
                     }
                     i += used;
                 }
@@ -4261,14 +4266,35 @@ impl Grid {
 }
 
 /// SGR extended colour tail: `5;n` or `2;r;g;b`.
+/// Extended colour after SGR 38/48/58, v1
+/// `extractColor`/`color`: modes 2 and 5 always
+/// produce a colour (missing components read 0,
+/// the palette index wraps `& 0xff`, RGB clamps at
+/// 255); any other mode leaves the pen untouched
+/// (`None`) but still consumes its tail — up to
+/// five following params, six when the mode is 0
+/// (v1's colour-space slot never opens). `-1` is
+/// `sgr_params`' marker for a colon form whose
+/// mode was already consumed there.
 fn extended_color(params: &[i64]) -> (Option<TermColor>, usize) {
     let byte = |v: i64| u8::try_from(v.clamp(0, 255)).unwrap_or(0);
     match params {
-        [5, n, ..] => (Some(TermColor::Indexed(byte(*n))), 2),
-        [2, r, g, b, ..] => (Some(TermColor::Rgb(byte(*r), byte(*g), byte(*b))), 4),
-        [5] => (None, 1),
-        [2, ..] => (None, params.len().min(4)),
-        _ => (None, 0),
+        [-1, ..] => (None, 1),
+        [5, n, ..] => (
+            Some(TermColor::Indexed(u8::try_from(n & 0xff).unwrap_or(0))),
+            2,
+        ),
+        [5] => (Some(TermColor::Indexed(0)), 2),
+        [2, rest @ ..] => {
+            let at = |i: usize| byte(rest.get(i).copied().unwrap_or(0));
+            (
+                Some(TermColor::Rgb(at(0), at(1), at(2))),
+                if rest.len() >= 3 { 4 } else { params.len() + 1 },
+            )
+        }
+        [0, ..] => (None, (params.len() + 1).min(6)),
+        [_, ..] => (None, (params.len() + 1).min(5)),
+        [] => (None, 1),
     }
 }
 
@@ -4330,7 +4356,11 @@ fn sgr_params(raw: &str) -> Vec<i64> {
                         out.push(rgb.get(at).copied().unwrap_or(0));
                     }
                 }
-                _ => {}
+                // Invalid colon mode: v1 consumes the
+                // subparams and leaves the pen; `-1`
+                // marks that for `extended_color` so
+                // following `;` params still run.
+                _ => out.push(-1),
             }
         } else {
             out.push(head);
@@ -9355,5 +9385,51 @@ mod tests {
         });
         dsr.push_bytes(b"\x1b[2;4r\x1b[?6h\x1b[2;3H\x1b[6n");
         assert_eq!(dsr.pending_reply, b"\x1b[3;3R");
+    }
+    #[test]
+    fn sgr_blink_and_extended_colour_match_v1() {
+        // v1 `sgr`/`extractColor`/`color` at 4dcaca7:
+        // blink on 5 only, invalid colour modes leave
+        // the pen and eat their tail, missing colour
+        // components read 0, index wraps `& 0xff`.
+        let pen = |bytes: &[u8]| {
+            let mut session = Session::new(info("term-1"));
+            session.push_bytes(bytes);
+            session.grid.pen.clone()
+        };
+        assert!(!pen(b"\x1b[6m").blink, "SGR 6 inert");
+        assert!(pen(b"\x1b[5m").blink);
+        // Invalid mode keeps fg and consumes the 1.
+        let kept = pen(b"\x1b[31m\x1b[38;7;1m");
+        assert_eq!(kept.fg, Some(TermColor::Indexed(1)));
+        assert!(!kept.bold);
+        // Long invalid tail: five params eaten, the
+        // sixth (bold) still runs; mode 0 eats six.
+        let tail = pen(b"\x1b[38;7;1;3;4;9;1m");
+        assert!(tail.bold && !tail.italic && !tail.strike);
+        let zero = pen(b"\x1b[38;0;1;3;4;9;7;1m");
+        assert!(zero.bold && !zero.inverse);
+        // Bare 38 and colon-invalid leave fg; the
+        // param after a colon form still runs.
+        assert_eq!(pen(b"\x1b[31m\x1b[38m").fg, Some(TermColor::Indexed(1)));
+        let colon = pen(b"\x1b[31m\x1b[38:7:1;3m");
+        assert_eq!(colon.fg, Some(TermColor::Indexed(1)));
+        assert!(colon.italic && !colon.bold);
+        // Missing components default 0, index wraps,
+        // RGB clamps; bg/underline share the rules.
+        assert_eq!(pen(b"\x1b[38;5m").fg, Some(TermColor::Indexed(0)));
+        assert_eq!(pen(b"\x1b[38;5;300m").fg, Some(TermColor::Indexed(44)));
+        assert_eq!(pen(b"\x1b[38:5:256m").fg, Some(TermColor::Indexed(0)));
+        assert_eq!(pen(b"\x1b[38;2m").fg, Some(TermColor::Rgb(0, 0, 0)));
+        assert_eq!(pen(b"\x1b[38;2;10;20m").fg, Some(TermColor::Rgb(10, 20, 0)));
+        assert_eq!(
+            pen(b"\x1b[38;2;300;0;0m").fg,
+            Some(TermColor::Rgb(255, 0, 0))
+        );
+        assert_eq!(pen(b"\x1b[42m\x1b[48;7m").bg, Some(TermColor::Indexed(2)));
+        assert_eq!(
+            pen(b"\x1b[58;5;9m\x1b[58;7m").underline_color,
+            Some(TermColor::Indexed(9))
+        );
     }
 }
