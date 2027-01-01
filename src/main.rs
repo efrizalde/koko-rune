@@ -32757,8 +32757,6 @@ mod tests {
             projects,
             threads,
             signals: Vec::new(),
-            omitted: Vec::new(),
-            cursor: false,
             offline: false,
             last_seen_at: None,
         };
