@@ -2262,12 +2262,18 @@ pub fn status_glyph(th: &crate::Thread) -> Option<StatusGlyph> {
 /// The glyph itself, 15px box, same artwork/ink as
 /// the Projects rows so both views agree. Words
 /// ride the tooltip (v1: never icon-only).
-fn status_glyph_el(glyph: StatusGlyph, t: Tokens) -> El {
-    let amber = if t.dark {
+/// v1 `amberText` (rows.tsx): amber-600, dark
+/// amber-300 at 0.9 — the Pending word's ink.
+fn amber_text(t: Tokens) -> Color {
+    if t.dark {
         hue(0x00FF_D230).alpha(0.9)
     } else {
         hue(0x00E1_7100)
-    };
+    }
+}
+
+fn status_glyph_el(glyph: StatusGlyph, t: Tokens) -> El {
+    let amber = amber_text(t);
     let (art, words) = match glyph {
         StatusGlyph::Pending => (icon(&HOURGLASS, 13.0).color(amber), "Pending approval"),
         StatusGlyph::Working => (working_mark_el(working_mark(false), t), "Working"),
@@ -2417,6 +2423,19 @@ pub fn child_dismissed(
 )]
 pub fn can_dismiss_child(th: &crate::Thread, selected: bool, child_count: usize) -> bool {
     !child_working(th) && !selected && child_count == 0
+}
+
+/// A nested child's pending badge (v1 `ChildRow`
+/// `pendingBadge` at 4dcaca7): an awaiting-approval
+/// child names its wait beside the title — "Pending"
+/// while no own-request kind is recorded locally
+/// (the same approximation as the root cue; v1's
+/// "Needs input"/"Pending approval" and the
+/// pending-child leg need that signal). A waiting
+/// child is working (`rowPhase` waiting), so it also
+/// paints no result glyph: the check is for done.
+pub fn child_pending_badge(th: &crate::Thread) -> Option<&'static str> {
+    (th.status == Status::Pending).then_some("Pending")
 }
 
 /// The root a nested child attaches under (v1
@@ -2889,7 +2908,10 @@ fn provider_mark_el(th: &crate::Thread, size: f32, t: Tokens) -> El {
 /// it is not working — failed octagon, else the
 /// check. A child with children of its own wears the
 /// expand chevron in the indent before its mark (v1
-/// `ChildToggle` on the parent stem). No pin/settle
+/// `ChildToggle` on the parent stem). A waiting child
+/// names the wait with the amber pending badge beside
+/// its title and paints no result glyph (v1
+/// `pendingBadge` + working phase). No pin/settle
 /// reveal: v1's child reveal is Dismiss alone, shown
 /// on hover only while the row may leave
 /// ([`can_dismiss_child`]), swapping the result
@@ -2938,7 +2960,10 @@ fn child_row(
         .key(format!("thread-{idx}"))
         .opacity(if th.machine_offline { 0.5 } else { 1.0 })
         .role("button")
-        .label(title.to_owned())
+        .label(match child_pending_badge(th) {
+            Some(badge) => format!("{title}, {badge}"),
+            None => title.to_owned(),
+        })
         .a11y_selected(selected)
         .h(28.0)
         .w_full()
@@ -2989,6 +3014,12 @@ fn child_row(
                 .child(provider_mark_el(th, 12.0, t)),
         )
         .child(label(title, 14.0, 400.0, ink).grow(1.0).shrink().truncate());
+    // v1: one trailing label, never squeezed out by a
+    // long title — the title truncates first (10px
+    // 500 amber, shrink 0).
+    if let Some(badge) = child_pending_badge(th) {
+        row_ = row_.child(label(badge, 10.0, 500.0, amber_text(t)).truncate());
+    }
     if reveal {
         // v1 `dismissChild`: record once, select
         // nothing; the row leaves on the next paint.
@@ -3002,7 +3033,10 @@ fn child_row(
                 s.projects_ui.dismissed_children.insert(id.clone());
             },
         ));
-    } else if th.status != Status::Running {
+    } else if !child_working(th) {
+        // No glyph while it works or waits: its
+        // presence says so, and the parent shows the
+        // loader (v1 `!working`).
         row_ = row_.child(el().size(15.0, 15.0).center().child(
             if th.status == Status::Failed || th.problem.is_some() {
                 icon(&ALERT, 12.0).color(t.red)
@@ -4734,6 +4768,21 @@ mod tests {
                 !child_dismissed(&th, &dismissed, false),
                 "working again returns"
             );
+        }
+        // v1 `pendingBadge` on the child row: only the
+        // waiting child names its wait; a running or
+        // finished one carries no badge (and the
+        // waiting one paints no done check, since
+        // `child_working` gates the result glyph).
+        assert_eq!(child_pending_badge(th), None, "idle");
+        for (status, badge) in [
+            (Status::Pending, Some("Pending")),
+            (Status::Running, None),
+            (Status::Failed, None),
+        ] {
+            let mut th = th.clone();
+            th.status = status;
+            assert_eq!(child_pending_badge(&th), badge, "{status:?}");
         }
     }
 
