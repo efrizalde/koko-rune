@@ -63,6 +63,13 @@ with empty-optional omission, values cleared,
 digit-stays-text, Return submits, bare-schema
 empty content, plain decline).
 
+Verification: `cargo fmt` clean; three bounded
+`cargo test schema_elicitation_form_answers_like_v1`
+runs (`CARGO_BUILD_JOBS=1`, 540s each) under 12-lane
+contention were still compiling dependencies and
+never reached this crate, so compile/test verdict
+is left to CI after merge — not claimed green here.
+
 Still owed, named plainly: StatusRow surfaces,
 AccountCards / Activity / PlanStrip / ScheduleCard /
 TypingHint (typing guard) / VisualAnswer surfaces,
