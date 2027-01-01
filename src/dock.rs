@@ -17432,6 +17432,7 @@ fn pull_row(
 fn issue_row(
     number: u64,
     title: &str,
+    author: &str,
     labels: &[PrLabel],
     linked: &[u64],
     project: &str,
@@ -17478,6 +17479,10 @@ fn issue_row(
             t.dim(0.45),
         ));
     }
+    // v1 `IssueRow`: the labels block grows, so the
+    // linked pull requests and the author's 16px
+    // avatar sit at the meta row's right end.
+    meta = meta.child(el().grow(1.0));
     if let Some(first) = linked.first() {
         let text = if linked.len() > 1 {
             format!("#{first} +{}", linked.len() - 1)
@@ -17492,6 +17497,7 @@ fn issue_row(
                 .child(label(&text, 11.5, 400.0, t.dim(0.62))),
         );
     }
+    meta = meta.child(avatar_disc(author));
     row()
         .key(format!("issue-row-{number}"))
         .role("button")
@@ -19620,6 +19626,7 @@ fn links_pane(
                         list = list.child(issue_row(
                             issue.number,
                             &issue.title,
+                            &issue.author,
                             &issue.labels,
                             &issue.linked,
                             project,
