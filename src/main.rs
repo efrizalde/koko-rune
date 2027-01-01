@@ -16429,7 +16429,7 @@ fn handoff_overlay(s: &State, t: Tokens) -> Option<El> {
         .filter(|p| {
             p.available
                 && p.kind != kind
-                && (p.kind != "cursor" || grok.is_none() || !grok.is_some_and(|g| g.available))
+                && (p.kind != "cursor" || grok.is_none_or(|g| !g.available))
         })
         .collect();
     let mut body = col()
