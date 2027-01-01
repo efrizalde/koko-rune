@@ -2779,7 +2779,8 @@ impl ThreadListState {
             return;
         }
         match request {
-            ListRequest::Full => unreachable!("full list handled above"),
+            // Full lists returned above.
+            ListRequest::Full => {}
             // An older page of one project: add its
             // rows; the cursor stays (rows outside
             // the page may have changed).

@@ -1467,6 +1467,10 @@ pub fn capped_rows(top_level: &[bool], show_all: bool) -> (Vec<usize>, usize) {
 /// daemon). Opened with rows still on the daemon,
 /// the row offers those next instead of Show less.
 /// Plain-list only; a filter/bell paints no row.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn more_counts(
     top_rows: usize,
     show_all: bool,
@@ -1492,6 +1496,10 @@ pub fn more_counts(
 /// small button at the row inset. One paint for
 /// the plain list, the Settled group, and the
 /// Activity Settled section; the press differs.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn more_row(
     key: String,
     text: String,
