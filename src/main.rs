@@ -24310,6 +24310,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     s.dock.autosave = s.settings.autosave;
     s.dock.autosave_delay_ms = s.settings.autosave_delay_ms;
+    s.dock.wrap_lines = s.settings.wrap_lines;
     changed |= s.dock.tick(now);
     if let Some(notice) = s.dock.take_note_notice() {
         s.rest.notice = Some(notice);
