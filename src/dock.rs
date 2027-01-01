@@ -562,6 +562,11 @@ struct FileBuffer {
     /// Reload clicked once: discarding edits needs the
     /// second, explicit click (v1 #296).
     confirm_reload: bool,
+    /// The edits came back from the kept local copy after
+    /// a crash or kill, not from typing in this session
+    /// (v1 `restored`): the header reads "Restored draft"
+    /// instead of "Unsaved" until a save settles clean.
+    restored: bool,
 }
 
 impl FileBuffer {
@@ -576,6 +581,7 @@ impl FileBuffer {
             saving: false,
             error: None,
             confirm_reload: false,
+            restored: false,
         }
     }
 
@@ -597,8 +603,124 @@ impl FileBuffer {
             saving: false,
             error: None,
             confirm_reload: false,
+            restored: false,
         }
     }
+}
+
+/// One kept copy of unsaved edits (v1 `KeptDraft` in
+/// `fileBuffers.ts`): the unsaved text, the disk version
+/// it was based on, and when it was written (epoch ms).
+/// Kept locally so a crash or kill does not lose edits;
+/// never sent anywhere.
+#[derive(Clone, PartialEq)]
+struct KeptDraft {
+    text: String,
+    base_version: Option<String>,
+    at: u64,
+}
+
+/// Kept-draft bounds (v1): at most 20 copies and 8 MiB
+/// of text (UTF-16 units, as v1 counts), oldest dropped
+/// first; copies older than 30 days prune on first read.
+const DRAFT_KEEP: usize = 20;
+const DRAFT_TOTAL_UNITS: usize = 8 * 1024 * 1024;
+const DRAFT_MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+/// Typing pauses this long before the copy is written
+/// (v1 `DRAFT_WRITE_MS`), so a large file is not
+/// serialized per keystroke.
+const DRAFT_WRITE_SECS: f64 = 0.3;
+
+/// Kept-draft key (v1 `bufferKey`): owner, NUL, path.
+/// The port's editor reads project files only, so the
+/// owner is always the project leg (`p:<id>`).
+fn draft_key(project_id: &str, path: &str) -> String {
+    format!("p:{project_id}\0{path}")
+}
+
+/// Parse the stored record (v1 `readDrafts`): entries
+/// without a string text and numeric `at` drop, never
+/// trusted. Returns the drafts and whether an entry
+/// older than the max age was pruned.
+fn parse_kept_drafts(
+    value: &serde_json::Value,
+    now_ms: u64,
+) -> (std::collections::BTreeMap<String, KeptDraft>, bool) {
+    let mut drafts = std::collections::BTreeMap::new();
+    let mut pruned = false;
+    if let Some(record) = value.as_object() {
+        for (key, draft) in record {
+            let (Some(text), Some(at)) = (
+                draft.get("text").and_then(serde_json::Value::as_str),
+                draft.get("at").and_then(serde_json::Value::as_u64),
+            ) else {
+                continue;
+            };
+            if at < now_ms.saturating_sub(DRAFT_MAX_AGE_MS) {
+                pruned = true;
+                continue;
+            }
+            drafts.insert(
+                key.clone(),
+                KeptDraft {
+                    text: text.to_owned(),
+                    base_version: draft
+                        .get("baseVersion")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    at,
+                },
+            );
+        }
+    }
+    (drafts, pruned)
+}
+
+/// The record to store (v1 `writeDrafts`): newest first,
+/// capped at `DRAFT_KEEP` copies and `DRAFT_TOTAL_UNITS`
+/// of text; the newest copy always survives the size
+/// cap, as in v1.
+fn capped_kept_drafts(
+    drafts: &std::collections::BTreeMap<String, KeptDraft>,
+) -> std::collections::BTreeMap<String, KeptDraft> {
+    let mut entries: Vec<(&String, &KeptDraft)> = drafts.iter().collect();
+    entries.sort_by(|a, b| b.1.at.cmp(&a.1.at).then_with(|| a.0.cmp(b.0)));
+    let mut kept = std::collections::BTreeMap::new();
+    let mut units = 0usize;
+    for (key, draft) in entries {
+        if kept.len() >= DRAFT_KEEP {
+            break;
+        }
+        units += draft.text.encode_utf16().count();
+        if units > DRAFT_TOTAL_UNITS && !kept.is_empty() {
+            break;
+        }
+        kept.insert(key.clone(), draft.clone());
+    }
+    kept
+}
+
+fn kept_drafts_json(drafts: &std::collections::BTreeMap<String, KeptDraft>) -> serde_json::Value {
+    let mut record = serde_json::Map::new();
+    for (key, draft) in drafts {
+        record.insert(
+            key.clone(),
+            serde_json::json!({
+                "text": draft.text,
+                "baseVersion": draft.base_version,
+                "at": draft.at,
+            }),
+        );
+    }
+    serde_json::Value::Object(record)
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// Whether the properties table edits or only reads
@@ -1527,6 +1649,19 @@ pub struct Dock {
     /// Dirty buffers of files switched away from, by path:
     /// unsaved edits are never dropped by navigation.
     stash: HashMap<String, FileBuffer>,
+    /// Kept copies of unsaved edits (v1 `koko.fileDrafts`),
+    /// by buffer key; restored on the next open after a
+    /// crash or kill. Loaded live only.
+    kept_drafts: std::collections::BTreeMap<String, KeptDraft>,
+    /// Where the kept copies persist (`file-drafts.json`
+    /// beside the other app-root prefs); `None` seeded/
+    /// tests, so nothing persists or restores.
+    kept_drafts_path: Option<std::path::PathBuf>,
+    /// Serialized desired copies for the current project
+    /// and when they last moved: the 300ms write debounce
+    /// (v1 `scheduleDraft`).
+    kept_drafts_seen: String,
+    kept_drafts_at: f64,
     /// Find/replace bar over the editable buffer (v1
     /// FileEditor find); `None` closed. A file switch
     /// closes it (the v1 editor remounts per file).
@@ -1858,6 +1993,10 @@ impl Default for Dock {
             file: Load::Idle,
             buffer: None,
             stash: HashMap::new(),
+            kept_drafts: std::collections::BTreeMap::new(),
+            kept_drafts_path: None,
+            kept_drafts_seen: String::new(),
+            kept_drafts_at: 0.0,
             file_find: None,
             file_replace_open: false,
             file_goto: None,
@@ -2785,12 +2924,14 @@ impl Dock {
             // edits (stashed on close/switch); a clean close
             // dropped the buffer, so rebuild it from the
             // read still painted instead of loading forever.
-            self.buffer = self.stash.remove(&self.file_path).or_else(|| {
-                self.file
-                    .data()
-                    .filter(|data| data.editable())
-                    .map(FileBuffer::from_read)
-            });
+            let stashed = self.stash.remove(&self.file_path);
+            let read = self.file.data().filter(|data| data.editable()).cloned();
+            if let Some(buffer) = stashed {
+                self.buffer = Some(buffer);
+            } else if let Some(data) = read {
+                let buffer = self.buffer_from_read(&data);
+                self.buffer = Some(buffer);
+            }
         }
         self.fetch_pane(tab, Refresh::Cached);
     }
@@ -2804,6 +2945,178 @@ impl Dock {
         {
             self.stash.insert(self.file_path.clone(), buffer);
         }
+    }
+
+    /// Saved kept copies from `file-drafts.json` beside
+    /// the other app-root prefs (v1 `koko.fileDrafts` in
+    /// the saved UI state), read once live; copies older
+    /// than 30 days prune on this first read (v1).
+    fn load_kept_drafts(&mut self) {
+        if self.kept_drafts_path.is_some() {
+            return;
+        }
+        let path = crate::bundle::app_root().join("file-drafts.json");
+        self.load_kept_drafts_from(path);
+    }
+
+    fn load_kept_drafts_from(&mut self, path: std::path::PathBuf) {
+        self.kept_drafts_path = Some(path.clone());
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            let (drafts, pruned) = parse_kept_drafts(&value, now_epoch_ms());
+            self.kept_drafts = drafts;
+            if pruned {
+                self.write_kept_drafts();
+            }
+        }
+    }
+
+    /// Persist the kept copies (v1 `writeDrafts`, capped);
+    /// an empty record drops the file. Atomic via a tmp
+    /// sibling, as the strip save.
+    fn write_kept_drafts(&mut self) {
+        let Some(path) = self.kept_drafts_path.clone() else {
+            return;
+        };
+        self.kept_drafts = capped_kept_drafts(&self.kept_drafts);
+        if self.kept_drafts.is_empty() {
+            drop(std::fs::remove_file(&path));
+            return;
+        }
+        if let Some(root) = path.parent()
+            && std::fs::create_dir_all(root).is_ok()
+        {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, kept_drafts_json(&self.kept_drafts).to_string()).is_ok() {
+                drop(std::fs::rename(&tmp, &path));
+            }
+        }
+    }
+
+    /// The kept copy one dirty buffer wants stored (v1
+    /// `keepDraft`): clean buffers and text over the
+    /// editor cap keep nothing. A conflicted buffer keeps
+    /// the version its edits were based on, so reopening
+    /// after a crash raises the same conflict; a restored
+    /// conflict already carries the disk version, so its
+    /// stored base is the one to keep.
+    fn wanted_draft(&self, path: &str, buffer: &FileBuffer) -> Option<(String, KeptDraft)> {
+        if !buffer.dirty()
+            || u64::try_from(buffer.edit.text.encode_utf16().count()).unwrap_or(u64::MAX)
+                > crate::dock_rpc::EDITABLE_BYTES
+        {
+            return None;
+        }
+        let key = draft_key(&self.project_id, path);
+        let base_version = match &buffer.conflict {
+            Some(conflict) if conflict.version == buffer.version => self
+                .kept_drafts
+                .get(&key)
+                .and_then(|draft| draft.base_version.clone())
+                .or_else(|| buffer.version.clone()),
+            _ => buffer.version.clone(),
+        };
+        Some((
+            key,
+            KeptDraft {
+                text: buffer.edit.text.clone(),
+                base_version,
+                at: 0,
+            },
+        ))
+    }
+
+    /// Fold the current project's dirty buffers (open +
+    /// stashed) into the kept copies (v1 `scheduleDraft`
+    /// + `keepDraft`): other projects' copies stand.
+    /// Writes debounce 300ms behind typing; a change
+    /// that only drops copies (saved, discarded, typed
+    /// back to base) writes at once, so a crash right
+    /// after cannot bring the edits back (v1
+    /// `clearDraft` flush). `force` writes now (context
+    /// switch, discard).
+    fn sync_kept_drafts(&mut self, now: f64, force: On) {
+        if self.seeded || self.kept_drafts_path.is_none() || self.project_id.is_empty() {
+            return;
+        }
+        let prefix = format!("p:{}\0", self.project_id);
+        let mut wanted: std::collections::BTreeMap<String, KeptDraft> =
+            std::collections::BTreeMap::new();
+        if let Some(buffer) = &self.buffer
+            && let Some((key, draft)) = self.wanted_draft(&self.file_path, buffer)
+        {
+            wanted.insert(key, draft);
+        }
+        for (path, buffer) in &self.stash {
+            if let Some((key, draft)) = self.wanted_draft(path, buffer) {
+                wanted.insert(key, draft);
+            }
+        }
+        let seen = kept_drafts_json(&wanted).to_string();
+        if seen != self.kept_drafts_seen {
+            self.kept_drafts_seen = seen;
+            self.kept_drafts_at = now;
+        }
+        let stored = self
+            .kept_drafts
+            .keys()
+            .filter(|key| key.starts_with(&prefix))
+            .count();
+        let unchanged = stored == wanted.len()
+            && wanted.iter().all(|(key, draft)| {
+                self.kept_drafts.get(key).is_some_and(|held| {
+                    held.text == draft.text && held.base_version == draft.base_version
+                })
+            });
+        if unchanged {
+            return;
+        }
+        let only_drops = wanted.iter().all(|(key, draft)| {
+            self.kept_drafts.get(key).is_some_and(|held| {
+                held.text == draft.text && held.base_version == draft.base_version
+            })
+        });
+        if force != On::Yes && !only_drops && now - self.kept_drafts_at < DRAFT_WRITE_SECS {
+            return;
+        }
+        let at = now_epoch_ms();
+        self.kept_drafts.retain(|key, _| !key.starts_with(&prefix));
+        for (key, mut draft) in wanted {
+            draft.at = at;
+            self.kept_drafts.insert(key, draft);
+        }
+        self.write_kept_drafts();
+    }
+
+    /// A fresh buffer for a landed read (v1 `openBuffer`):
+    /// a kept copy of unsaved edits from an earlier
+    /// session comes back here — identical text restores
+    /// nothing (and clears the copy), a disk version the
+    /// edits were based on restores them as unsaved, and
+    /// a disk version that moved on raises the usual
+    /// conflict, so neither version is overwritten before
+    /// the reader picks Overwrite or Reload.
+    fn buffer_from_read(&mut self, data: &FileData) -> FileBuffer {
+        let mut buffer = FileBuffer::from_read(data);
+        if self.seeded || self.kept_drafts_path.is_none() || self.project_id.is_empty() {
+            return buffer;
+        }
+        let key = draft_key(&self.project_id, &self.file_path);
+        let Some(draft) = self.kept_drafts.get(&key).cloned() else {
+            return buffer;
+        };
+        if draft.text == data.content {
+            self.kept_drafts.remove(&key);
+            self.write_kept_drafts();
+            return buffer;
+        }
+        buffer.edit = TextEdit::new(&draft.text);
+        buffer.restored = true;
+        if draft.base_version != data.version {
+            buffer.conflict = Some(data.clone());
+        }
+        buffer
     }
 
     /// The buffer a save settle belongs to: the open one,
@@ -2917,6 +3230,10 @@ impl Dock {
             Some(index) => self.remove_file_tab(index),
             None => self.close_tab(Tab::File),
         }
+        // Discarding is final: the kept copy goes now, so
+        // a crash right after cannot bring the edits back
+        // (v1 `discardBuffer`).
+        self.sync_kept_drafts(0.0, On::Yes);
     }
 
     /// Open the find bar (v1 FileEditor `find`): a short
@@ -3612,9 +3929,15 @@ impl Dock {
         self.load_diff_settings();
         #[cfg(not(test))]
         self.load_note_tabs();
+        #[cfg(not(test))]
+        self.load_kept_drafts();
         let mut changed = false;
         let switched = thread_id != self.thread_id || project_id != self.project_id;
         if switched {
+            // Kept copies flush before the old project's
+            // buffers drop, so unsaved edits survive the
+            // switch (and a crash right after it).
+            self.sync_kept_drafts(0.0, On::Yes);
             self.reset_live();
             self.thread_id = thread_id.to_owned();
             self.project_id = project_id.to_owned();
@@ -5096,6 +5419,7 @@ impl Dock {
             return false;
         }
         self.save_dock_state();
+        self.sync_kept_drafts(now, On::No);
         self.sync_fm();
         self.sync_md_outline();
         // Find field typing re-selects from the caret
@@ -5799,6 +6123,12 @@ impl Dock {
                     buffer.version = Some(version.clone());
                     buffer.convert = None;
                     buffer.error = None;
+                    // Still dirty (typed during the save)
+                    // keeps the restored mark; clean drops
+                    // it (v1 writeBuffer settle).
+                    if !buffer.dirty() {
+                        buffer.restored = false;
+                    }
                     if *convert_to_utf8 {
                         buffer.encoding = None;
                     }
@@ -7470,8 +7800,12 @@ impl Dock {
     /// dirty one keeps its edits and records a conflict,
     /// unless the disk still holds its base text.
     fn adopt_read(&mut self, data: &FileData) {
+        if self.buffer.is_none() {
+            let buffer = self.buffer_from_read(data);
+            self.buffer = Some(buffer);
+            return;
+        }
         let Some(buffer) = &mut self.buffer else {
-            self.buffer = Some(FileBuffer::from_read(data));
             return;
         };
         // A read landing mid-save describes the disk before
@@ -7492,6 +7826,7 @@ impl Dock {
             buffer.conflict = None;
             buffer.convert = None;
             buffer.confirm_reload = false;
+            buffer.restored = false;
         } else if buffer.conflict.as_ref().and_then(|c| c.version.as_ref()) != data.version.as_ref()
         {
             buffer.conflict = Some(data.clone());
@@ -7558,6 +7893,9 @@ impl Dock {
         buffer.error = None;
         buffer.confirm_reload = false;
         self.save_file(On::No);
+        // The kept copy follows the edits onto the newer
+        // disk version at once (v1 `keepMine`).
+        self.sync_kept_drafts(0.0, On::Yes);
     }
 
     /// Conflict bar Reload, second click (v1
@@ -7577,6 +7915,7 @@ impl Dock {
         buffer.convert = None;
         buffer.error = None;
         buffer.confirm_reload = false;
+        buffer.restored = false;
         if let Some(data) = self.file.data().cloned() {
             self.file = Load::Ready(FileData {
                 content: conflict.content,
@@ -7586,6 +7925,9 @@ impl Dock {
                 ..data
             });
         }
+        // Reload discards for good: the kept copy goes
+        // now (v1 `reloadBuffer` clearDraft flush).
+        self.sync_kept_drafts(0.0, On::Yes);
     }
 
     fn tree_press(&mut self, path: String, is_dir: On) {
@@ -15117,6 +15459,8 @@ fn editor_pane(dock: &Dock, reader: &crate::transcript::ReaderState<'_>, t: Toke
         header = header.child(label(
             if buffer.saving {
                 "Saving\u{2026}"
+            } else if buffer.restored {
+                "Restored draft"
             } else {
                 "Unsaved"
             },
@@ -24326,6 +24670,124 @@ mod tests {
         // Typing back to base is clean again.
         dock.buffer.as_mut().unwrap().edit = TextEdit::new("fn main() { hi(); }\n");
         assert!(!dock.file_dirty());
+    }
+
+    #[test]
+    fn kept_draft_survives_restart_and_restores() {
+        // v1 fileBuffers.ts kept copies at 4dcaca7: dirty
+        // edits write after the 300ms pause, come back as
+        // a restored draft on the next open, raise the
+        // conflict when the disk moved on, clear when the
+        // text already matches disk, and go for good on
+        // save/reload/discard.
+        let path =
+            std::env::temp_dir().join(format!("koko-rune-kept-drafts-{}.json", std::process::id()));
+        drop(std::fs::remove_file(&path));
+        let mut dock = live_dock();
+        dock.load_kept_drafts_from(path.clone());
+        open_live_file(&mut dock, "src/lib.rs", "base\n", "v1");
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine\n");
+        dock.tick(10.0);
+        assert!(!path.exists(), "write debounces behind typing");
+        dock.tick(10.31);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let draft = &stored["p:p1\0src/lib.rs"];
+        assert_eq!(draft["text"], "mine\n");
+        assert_eq!(draft["baseVersion"], "v1");
+
+        // Restart: same disk version restores as unsaved.
+        let mut dock = live_dock();
+        dock.load_kept_drafts_from(path.clone());
+        open_live_file(&mut dock, "src/lib.rs", "base\n", "v1");
+        let buffer = dock.buffer.as_ref().unwrap();
+        assert_eq!(buffer.edit.text, "mine\n");
+        assert!(buffer.dirty() && buffer.restored && buffer.conflict.is_none());
+        // Saving clean drops the mark and the copy.
+        dock.save_file(On::No);
+        let pending = dock.take_pending();
+        dock.apply(
+            &pending[0],
+            Ok(DockData::FileSaved {
+                version: "v2".into(),
+                size: 5,
+            }),
+        );
+        assert!(!dock.buffer.as_ref().unwrap().restored);
+        dock.tick(20.0);
+        assert!(!path.exists(), "saved copy clears at once");
+
+        // Disk moved on since the edits: restored into
+        // the conflict bar, Reload clears the copy.
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "p:p1\0src/lib.rs": {
+                    "text": "mine\n",
+                    "baseVersion": "v0",
+                    "at": now_epoch_ms(),
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut dock = live_dock();
+        dock.load_kept_drafts_from(path.clone());
+        open_live_file(&mut dock, "src/lib.rs", "newer\n", "v1");
+        let buffer = dock.buffer.as_ref().unwrap();
+        assert!(buffer.restored && buffer.conflict.is_some());
+        dock.reload_file();
+        assert!(!dock.buffer.as_ref().unwrap().dirty());
+        assert!(!path.exists(), "reload clears the copy");
+
+        // Identical text restores nothing and clears.
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "p:p1\0src/lib.rs": {
+                    "text": "base\n",
+                    "baseVersion": "v0",
+                    "at": now_epoch_ms(),
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut dock = live_dock();
+        dock.load_kept_drafts_from(path.clone());
+        open_live_file(&mut dock, "src/lib.rs", "base\n", "v1");
+        let buffer = dock.buffer.as_ref().unwrap();
+        assert!(!buffer.dirty() && !buffer.restored);
+        assert!(!path.exists(), "identical copy clears");
+
+        // Bounds: stale copies prune on read, the store
+        // caps at the newest 20.
+        let now = now_epoch_ms();
+        let (drafts, pruned) = parse_kept_drafts(
+            &serde_json::json!({
+                "old": { "text": "x", "baseVersion": null, "at": now - DRAFT_MAX_AGE_MS - 1 },
+                "fresh": { "text": "y", "baseVersion": "v1", "at": now },
+                "junk": { "text": 3 },
+            }),
+            now,
+        );
+        assert!(pruned && drafts.len() == 1 && drafts.contains_key("fresh"));
+        let many: std::collections::BTreeMap<String, KeptDraft> = (0..25)
+            .map(|i| {
+                (
+                    format!("k{i}"),
+                    KeptDraft {
+                        text: "x".into(),
+                        base_version: None,
+                        at: i,
+                    },
+                )
+            })
+            .collect();
+        let capped = capped_kept_drafts(&many);
+        assert_eq!(capped.len(), DRAFT_KEEP);
+        assert!(capped.contains_key("k24") && !capped.contains_key("k4"));
+        drop(std::fs::remove_file(&path));
     }
 
     #[test]
