@@ -12812,6 +12812,30 @@ fn save_chord(ev: &KeyEvent) -> bool {
     ev.is_command('s') && !ev.mods.shift && !ev.mods.alt
 }
 
+/// The open-in chord (v1 FileViewer keys: \u{2318}\u{21e7}O
+/// opens the file in the default editor; Ctrl+Shift+O
+/// off macOS, as `is_command` reports both).
+fn open_in_chord(ev: &KeyEvent) -> bool {
+    ev.is_command('o') && ev.mods.shift && !ev.mods.alt
+}
+
+/// Open the dock file in `editor` at the caret line
+/// (v1 `openIn` + `openInEditor`): the pick becomes
+/// the remembered default, and a failure lands in the
+/// notice pill like v1's toastProblem.
+fn open_dock_file_in(s: &mut State, editor: &crate::editors::Editor, absolute: &str) {
+    let line = s.dock.buffer.as_ref().map_or(1, |buffer| {
+        crate::file_find::line_of(
+            &buffer.edit.text,
+            buffer.edit.focus.min(buffer.edit.text.len()),
+        )
+    });
+    crate::onboarding::save_editor_pref(editor.id);
+    if let Err(reason) = crate::editors::open_in_editor(editor, absolute, line) {
+        s.rest.notice = Some(reason);
+    }
+}
+
 /// A poll read says the file is no longer there. The
 /// daemon's words are the only signal (no typed code
 /// reaches here, same seam as `save_conflicted`).
@@ -13182,19 +13206,7 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
                 (Some(editor.id) == preferred).then_some("\u{2318}\u{21e7}O"),
                 true,
                 Box::new(move |s: &mut State| {
-                    // Caret line at press time (v1
-                    // `caretLine() ?? line ?? 1`); the
-                    // pick becomes the default.
-                    let line = s.dock.buffer.as_ref().map_or(1, |buffer| {
-                        crate::file_find::line_of(
-                            &buffer.edit.text,
-                            buffer.edit.focus.min(buffer.edit.text.len()),
-                        )
-                    });
-                    crate::onboarding::save_editor_pref(editor.id);
-                    if let Err(reason) = crate::editors::open_in_editor(editor, &absolute, line) {
-                        s.rest.notice = Some(reason);
-                    }
+                    open_dock_file_in(s, editor, &absolute);
                 }),
             ));
         }
@@ -14045,6 +14057,28 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                 } else {
                     false
                 }
+            } else if open_in_chord(ev) {
+                // v1 FileViewer keys: \u{2318}\u{21e7}O opens
+                // in the default editor (saved pick, else
+                // first installed), PDFs included; no
+                // editor or no absolute path is a quiet
+                // no-op, and the chord is consumed either
+                // way. Live only, like the menu group:
+                // detection probes this machine.
+                if !s.dock.seeded
+                    && let Some(absolute) =
+                        crate::copy_file::absolute_file(&s.dock.project_path, &s.dock.file_path)
+                {
+                    let saved = crate::onboarding::load_editor_pref();
+                    if let Some(editor) = crate::editors::default_editor(
+                        crate::editors::installed_editors(),
+                        saved.as_deref(),
+                    ) {
+                        let editor = editor.clone();
+                        open_dock_file_in(s, &editor, &absolute);
+                    }
+                }
+                true
             } else {
                 false
             }
@@ -22176,7 +22210,7 @@ mod tests {
     }
 
     #[test]
-    fn editor_save_chord_and_gone_reason() {
+    fn editor_save_and_open_in_chords_and_gone_reason() {
         use rune::Mods;
         let ev = |key: Key, mods: Mods| KeyEvent { key, mods };
         let cmd = Mods {
@@ -22190,6 +22224,28 @@ mod tests {
             Mods { shift: true, ..cmd }
         )));
         assert!(!save_chord(&ev(Key::Text("s".into()), Mods::default())));
+        // ⌘⇧O needs Shift and no Alt; plain ⌘O and a
+        // typed o never open an editor.
+        assert!(open_in_chord(&ev(
+            Key::Command('o'),
+            Mods { shift: true, ..cmd }
+        )));
+        assert!(!open_in_chord(&ev(Key::Command('o'), cmd)));
+        assert!(!open_in_chord(&ev(
+            Key::Command('o'),
+            Mods {
+                shift: true,
+                alt: true,
+                ..cmd
+            }
+        )));
+        assert!(!open_in_chord(&ev(
+            Key::Text("O".into()),
+            Mods {
+                shift: true,
+                ..Mods::default()
+            }
+        )));
         assert!(file_gone_reason("src/lib.rs: No such file or directory"));
         assert!(file_gone_reason("file not found"));
         assert!(!file_gone_reason("permission denied"));
