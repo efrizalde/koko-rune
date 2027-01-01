@@ -12396,10 +12396,13 @@ fn take_paste_conversion(s: &mut State, key: u64) -> Option<String> {
 /// and puts the text back inline, refusal named,
 /// so nothing is lost. Returns whether it fully
 /// handled the settle. A chip parked in another
-/// thread's draft keeps its tracking (restoring
-/// into this draft would misplace the text); a
-/// chip already gone was cancelled, so its
-/// failure restores nothing.
+/// draft settles there, never in the open one:
+/// success lands the parked chip ready, failure
+/// drops it and restores the text into that
+/// draft (v1's `setText` closure writes its own
+/// composer's draft even after a switch); a chip
+/// already gone was cancelled, so its failure
+/// restores nothing.
 fn settle_paste_conversion(
     s: &mut State,
     key: u64,
@@ -12418,13 +12421,13 @@ fn settle_paste_conversion(
         .attachments
         .iter()
         .find(|att| att.key == key)
-        .map(|att| (paste_spoken_identity(s), att.name.clone()))
+        .map(|att| (paste_spoken_identity(s), att.name.clone(), false))
         .or_else(|| {
             s.draft_attachments.iter().find_map(|(draft, chips)| {
                 chips
                     .iter()
                     .find(|att| att.key == key)
-                    .map(|att| (draft.clone(), att.name.clone()))
+                    .map(|att| (draft.clone(), att.name.clone(), true))
             })
         });
     let kept = s.paste_kept.contains(&key);
@@ -12432,19 +12435,62 @@ fn settle_paste_conversion(
     let Err(reason) = result else {
         let bytes = take_paste_conversion(s, key)
             .map_or(0, |text| u64::try_from(text.len()).unwrap_or(u64::MAX));
-        if let Some((identity, name)) = chip
-            && let Some(event) =
-                pasted_text::paste_upload_settled_spoken(pasted_text::PasteUploadSettled {
-                    ok: true,
-                    cancelled: false,
-                    kept,
-                    name: &name,
-                    bytes,
-                })
+        let Some((identity, name, parked)) = chip else {
+            return false;
+        };
+        if let Some(event) =
+            pasted_text::paste_upload_settled_spoken(pasted_text::PasteUploadSettled {
+                ok: true,
+                cancelled: false,
+                kept,
+                name: &name,
+                bytes,
+            })
         {
             s.paste_spoken.offer(&identity, &event);
         }
-        return false;
+        if !parked {
+            // The generic settle marks the live chip.
+            return false;
+        }
+        // The generic settle only reaches live chips,
+        // so land the parked one ready here, stored
+        // copy included, or it rides uploading (then
+        // failed, across a restart) forever.
+        let asset = match result {
+            Ok(asset) => asset,
+            Err(_) => return true,
+        };
+        let media_type = if asset.media_type.is_empty() {
+            media_type_for(&name).to_owned()
+        } else {
+            asset.media_type.clone()
+        };
+        for (draft, chips) in &mut s.draft_attachments {
+            if *draft == identity
+                && let Some(att) = chips.iter_mut().find(|att| att.key == key)
+            {
+                att.state = AttachState::Ready {
+                    asset_id: asset.id.clone(),
+                    media_type: media_type.clone(),
+                    size: asset.size,
+                };
+            }
+        }
+        if let Some(stored) = s
+            .stored_drafts
+            .iter_mut()
+            .find(|draft| draft.key == identity)
+            && let Some(chip) = stored
+                .attachments
+                .iter_mut()
+                .find(|chip| chip.name == name && chip.asset_id.is_empty())
+        {
+            chip.asset_id.clone_from(&asset.id);
+            chip.media_type = media_type;
+            chip.size = asset.size;
+        }
+        return true;
     };
     if s.attachments.iter().any(|att| att.key == key) {
         let reason = reason.clone();
@@ -12452,14 +12498,85 @@ fn settle_paste_conversion(
         s.rest.notice = Some(reason);
         offer_paste_spoken(s, &pasted_text::PasteSpoken::Restored);
         true
+    } else if let Some((identity, name, true)) = chip {
+        // Parked failure: the chip and its notice go,
+        // the text returns to that draft (appended —
+        // no caret there; the token position is the
+        // owed `@pastedN` chip), and the restored
+        // line queues for that composer. The refusal
+        // itself has no per-draft surface to land on,
+        // so it is not shown in the open draft.
+        let _ = reason;
+        s.paste_notices.retain(|k| *k != key);
+        for (draft, chips) in &mut s.draft_attachments {
+            if *draft == identity {
+                chips.retain(|att| att.key != key);
+            }
+        }
+        s.draft_attachments.retain(|(_, chips)| !chips.is_empty());
+        if let Some(stored) = s
+            .stored_drafts
+            .iter_mut()
+            .find(|draft| draft.key == identity)
+            && let Some(at) = stored
+                .attachments
+                .iter()
+                .position(|chip| chip.name == name && chip.asset_id.is_empty())
+        {
+            stored.attachments.remove(at);
+        }
+        if let Some(text) = take_paste_conversion(s, key) {
+            restore_into_parked_draft(s, &identity, &text);
+        }
+        s.paste_spoken
+            .offer(&identity, &pasted_text::PasteSpoken::Restored);
+        true
     } else {
-        // Parked: no restore into the wrong draft,
-        // so no restored line either; the parked
-        // chip's settle is the pre-existing limit.
         if chip.is_none() {
             take_paste_conversion(s, key);
         }
         false
+    }
+}
+
+/// Append restored paste text to a parked draft,
+/// in every copy that draft's text lives in, so
+/// the poll sync cannot overwrite it with a stale
+/// one: the free draft, the thread rows, a Pal's
+/// held draft, and the stored draft itself (the
+/// copy a return reads, and the only one a
+/// delegated child has).
+fn restore_into_parked_draft(s: &mut State, identity: &str, text: &str) {
+    if identity == drafts::FREE_KEY {
+        if s.new_chat {
+            s.draft.insert(text);
+        } else {
+            s.free_draft.push_str(text);
+        }
+    } else if let Some(thread_id) = identity.strip_prefix("thread:") {
+        for th in s
+            .projects
+            .iter_mut()
+            .flat_map(|p| p.threads.iter_mut())
+            .chain(s.recents.iter_mut())
+        {
+            if th.id == thread_id {
+                th.draft.push_str(text);
+            }
+        }
+        for pal in &mut s.pals_ui.pals {
+            if pal.owns_thread(thread_id) {
+                pal.draft.push_str(text);
+            }
+        }
+    }
+    match s
+        .stored_drafts
+        .iter_mut()
+        .find(|draft| draft.key == identity)
+    {
+        Some(stored) => stored.text.push_str(text),
+        None => drafts::keep(&mut s.stored_drafts, identity, text, &[], None),
     }
 }
 
@@ -29750,6 +29867,101 @@ mod tests {
         ));
         assert_eq!(s.attachments.len(), chips);
         assert_eq!(s.rest.notice.as_deref(), Some("Not connected to kokod."));
+        assert!(s.paste_conversions.is_empty());
+    }
+
+    #[test]
+    fn parked_paste_upload_settle_lands_in_its_own_draft() {
+        // A converted paste parked in another draft
+        // when its upload settles: failure drops the
+        // parked chip and restores the text into
+        // that draft (never the open one) with its
+        // restored line queued there; success lands
+        // the parked chip ready instead of leaving
+        // it uploading forever.
+        let mut s = State::default();
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        let large = "a".repeat(LARGE_PASTE_BYTES);
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new(large.clone())
+        ));
+        let key = s.attachments.last().unwrap().key;
+        let _ = commands_rx.try_recv().unwrap();
+        // Switch away: chips park under the free
+        // draft, another draft opens.
+        s.free_draft = "keep ".to_owned();
+        drafts::keep(
+            &mut s.stored_drafts,
+            drafts::FREE_KEY,
+            "keep ",
+            &stored_attachments(&s),
+            None,
+        );
+        stash_draft_attachments(&mut s, drafts::FREE_KEY);
+        s.draft = TextEdit::new("open draft");
+        s.apply(daemon::Event::UploadSettled {
+            key,
+            result: Err("Upload failed (413)".to_owned()),
+        });
+        assert_eq!(s.draft.text, "open draft", "open draft untouched");
+        assert_eq!(s.free_draft, format!("keep {large}"));
+        assert_eq!(
+            drafts::text_for(&s.stored_drafts, drafts::FREE_KEY),
+            Some(format!("keep {large}").as_str())
+        );
+        assert!(s.draft_attachments.is_empty(), "parked chip dropped");
+        assert!(
+            drafts::attachments_for(&s.stored_drafts, drafts::FREE_KEY).is_empty(),
+            "stored chip dropped, no failed resurrection"
+        );
+        assert!(s.paste_notices.is_empty());
+        assert!(s.paste_conversions.is_empty());
+        assert!(s.paste_spoken.pending(), "restored line queued");
+        assert!(s.paste_spoken.tick(0.0, drafts::FREE_KEY));
+        assert!(s.paste_spoken.tick(0.05, drafts::FREE_KEY));
+        assert_eq!(
+            s.paste_spoken.shown(drafts::FREE_KEY),
+            "Pasted text is back inline."
+        );
+        // Parked success lands ready, stored too.
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new("b".repeat(LARGE_PASTE_BYTES))
+        ));
+        let key = s.attachments.last().unwrap().key;
+        let _ = commands_rx.try_recv().unwrap();
+        drafts::keep(
+            &mut s.stored_drafts,
+            drafts::FREE_KEY,
+            "keep ",
+            &stored_attachments(&s),
+            None,
+        );
+        stash_draft_attachments(&mut s, drafts::FREE_KEY);
+        s.apply(daemon::Event::UploadSettled {
+            key,
+            result: Ok(daemon::AssetRow {
+                id: "asset-parked".to_owned(),
+                name: "pasted-text.txt".to_owned(),
+                media_type: "text/plain".to_owned(),
+                size: LARGE_PASTE_BYTES as u64,
+            }),
+        });
+        let parked = &s.draft_attachments[0].1[0];
+        assert!(matches!(
+            &parked.state,
+            AttachState::Ready { asset_id, .. } if asset_id == "asset-parked"
+        ));
+        assert_eq!(
+            drafts::attachments_for(&s.stored_drafts, drafts::FREE_KEY)[0].asset_id,
+            "asset-parked"
+        );
         assert!(s.paste_conversions.is_empty());
     }
 
