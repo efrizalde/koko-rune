@@ -855,6 +855,21 @@ pub enum Event {
         /// Steered text (matches the bubble before ids fold).
         text: String,
     },
+    /// A `thread_created`/`thread_updated` event whose
+    /// thread carries a `snooze_woke_at` deadline-wake
+    /// marker (v1 `upsertThread` notes it at once, and
+    /// a remote machine's event patches the merged
+    /// lists the same way, `remoteLive.ts`).
+    SnoozeWake {
+        /// Thread that woke.
+        thread_id: String,
+        /// Thread title for the reminder.
+        title: String,
+        /// Owning machine; `None` = this machine.
+        machine_id: Option<String>,
+        /// Wake stamp (wire `snooze_woke_at`).
+        woke_at: String,
+    },
     /// The daemon itself changed a thread's interaction
     /// mode (`interaction_mode_changed`, #111); only the
     /// daemon issues it (reason `plan_approved` today).
@@ -2552,6 +2567,37 @@ fn refreshes_lists(kind: &str) -> bool {
     )
 }
 
+/// The deadline wake one live thread event carries
+/// (v1 `upsertThread` → `noteSnoozeWake`): only
+/// `thread_created`/`thread_updated` name a whole
+/// thread, and an inbound record or a child
+/// (subagent/delegated, v1 `isChildThread`) returns
+/// before the wake is noted, so neither reminds here.
+/// Returns `(thread_id, title, woke_at)`.
+fn snooze_wake_of(event: &Value) -> Option<(String, String, String)> {
+    if !matches!(
+        str_field(event, "kind"),
+        "thread_created" | "thread_updated"
+    ) {
+        return None;
+    }
+    let thread = event.get("thread")?;
+    let present = |key: &str| thread.get(key).is_some_and(|v| !v.is_null());
+    if present("inbound") || present("subagent") || present("delegation") {
+        return None;
+    }
+    let id = str_field(thread, "id").trim();
+    let woke = str_field(thread, "snooze_woke_at").trim();
+    if id.is_empty() || woke.is_empty() {
+        return None;
+    }
+    Some((
+        id.to_owned(),
+        str_field(thread, "title").to_owned(),
+        woke.to_owned(),
+    ))
+}
+
 fn str_list(value: &Value, key: &str) -> Vec<String> {
     value
         .get(key)
@@ -3202,6 +3248,18 @@ impl Client<'_> {
                 if refreshes_lists(&kind) {
                     self.lists_dirty = true;
                 }
+                // A wake marker on the event itself reminds
+                // now (v1 `upsertThread`), not one list
+                // refresh later; the refresh then sees the
+                // same marker and stays silent.
+                if let Some((thread_id, title, woke_at)) = snooze_wake_of(event) {
+                    self.post(Event::SnoozeWake {
+                        thread_id,
+                        title,
+                        machine_id: None,
+                        woke_at,
+                    })?;
+                }
                 if self.open_thread.as_deref() == event.get("thread_id").and_then(Value::as_str) {
                     self.transcript_dirty = true;
                 }
@@ -3570,12 +3628,23 @@ impl Client<'_> {
                 self.post(Event::Terminal(crate::terminal::In::Lagged { terminal_id }))
             }
             "event" => {
-                let kind = params
-                    .get("event")
+                let event = params.get("event");
+                let kind = event
                     .map(|event| str_field(event, "kind"))
                     .unwrap_or_default();
                 if refreshes_lists(kind) {
                     self.remote_dirty.insert(machine.to_owned());
+                }
+                // v1 `remoteLive.ts` patches the merged
+                // lists from this event, so its wake
+                // marker reminds at once too.
+                if let Some((thread_id, title, woke_at)) = event.and_then(snooze_wake_of) {
+                    return self.post(Event::SnoozeWake {
+                        thread_id,
+                        title,
+                        machine_id: Some(machine.to_owned()),
+                        woke_at,
+                    });
                 }
                 Ok(())
             }
@@ -7685,6 +7754,37 @@ mod tests {
     fn list_refresh_kinds_are_the_sidebar_ones() {
         assert!(refreshes_lists("thread_updated"));
         assert!(!refreshes_lists("message_delta"));
+    }
+
+    #[test]
+    fn snooze_wake_event_names_only_listed_threads() {
+        // v1 `upsertThread`: the wake notes from the
+        // event's thread, but inbound records and
+        // children return before it.
+        let wake =
+            |kind: &str, thread: Value| snooze_wake_of(&json!({"kind": kind, "thread": thread}));
+        let thread = json!({"id": "t1", "title": "Nap", "snooze_woke_at": "2027-01-01T09:00:00Z"});
+        assert_eq!(
+            wake("thread_updated", thread.clone()),
+            Some((
+                "t1".to_owned(),
+                "Nap".to_owned(),
+                "2027-01-01T09:00:00Z".to_owned()
+            ))
+        );
+        assert!(wake("thread_created", thread.clone()).is_some());
+        assert!(wake("turn_completed", thread.clone()).is_none());
+        for key in ["inbound", "subagent", "delegation"] {
+            let mut child = thread.clone();
+            child[key] = json!({});
+            assert!(
+                wake("thread_updated", child).is_none(),
+                "{key} stays silent"
+            );
+        }
+        let mut blank = thread;
+        blank["snooze_woke_at"] = json!("  ");
+        assert!(wake("thread_updated", blank).is_none());
     }
 
     #[test]
