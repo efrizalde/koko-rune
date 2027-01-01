@@ -32522,6 +32522,10 @@ mod tests {
         // Local row: the remote-only cards drop out.
         rt.state.features.migrate_busy = None;
         rt.state.features.open_migrate(Some("t-local".to_owned()));
+        // Mutated outside a handler: mark it, or the
+        // frame keeps the remote row's painted tree
+        // (Rune re-runs the view only on a change).
+        rt.invalidate();
         rt.frame(2.0 / 60.0);
         assert!(rt.find("migrate-p-home").is_some(), "local target");
         for key in ["migrate-p-only", "migrate-p-only2", "migrate-p-far"] {
