@@ -1492,6 +1492,25 @@ impl ReviewerRow {
     }
 }
 
+/// One detail label (v1 `pull_request.labels[]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrLabel {
+    /// Label name.
+    pub name: String,
+    /// Dot colour `0xRRGGBB` (v1 `labelColor`); `None`
+    /// when the wire colour is not six hex digits.
+    pub color: Option<u32>,
+}
+
+/// v1 `labelColor`: six hex digits read as a colour,
+/// anything else (a leading `#`, short hex, words)
+/// reads as no colour and the chip dot stays neutral.
+pub fn label_color(color: &str) -> Option<u32> {
+    (color.len() == 6 && color.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| u32::from_str_radix(color, 16).ok())
+        .flatten()
+}
+
 /// Armed auto-merge (v1 `PrAutoMerge`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoMerge {
@@ -1568,8 +1587,9 @@ pub struct PrDetail {
     pub reviewer_rows: Vec<ReviewerRow>,
     /// Assignee logins (v1 `assignees[]`), when any.
     pub assignees: Vec<String>,
-    /// Label names (v1 `pull_request.labels[]`).
-    pub labels: Vec<String>,
+    /// Labels (v1 `pull_request.labels[]`): name plus
+    /// the chip dot colour when GitHub sent one.
+    pub labels: Vec<PrLabel>,
     /// Armed auto-merge (v1 `pull_request.auto_merge`).
     pub auto_merge: Option<AutoMerge>,
     /// Merge-queue entry (v1 `pull_request.merge_queue`).
@@ -4617,8 +4637,13 @@ pub fn parse_pr_detail(result: &Value) -> Option<PrDetail> {
             .and_then(Value::as_array)
             .map(|rows| {
                 rows.iter()
-                    .map(|row| str_field(row, "name").to_owned())
-                    .filter(|name| !name.is_empty())
+                    .filter_map(|row| {
+                        let name = str_field(row, "name");
+                        (!name.is_empty()).then(|| PrLabel {
+                            name: name.to_owned(),
+                            color: label_color(str_field(row, "color")),
+                        })
+                    })
                     .collect()
             })
             .unwrap_or_default(),
@@ -5661,7 +5686,8 @@ mod tests {
                 "author": "ana", "created_at": "2026-12-20T00:00:00Z",
                 "review_decision": "CHANGES_REQUESTED",
                 "mergeable": "CONFLICTING",
-                "labels": [{"name": "bug", "color": "ff0000"}, {"name": ""}],
+                "labels": [{"name": "bug", "color": "ff0000"},
+                    {"name": "odd", "color": "#00ff00"}, {"name": ""}],
                 "auto_merge": {"merge_method": "merge", "enabled_by": "bo"},
                 "merge_queue": {"position": 2, "state": "QUEUED",
                     "enqueued_by": "cy"},
@@ -5711,7 +5737,24 @@ mod tests {
         );
         assert_eq!(detail.base, "main");
         assert_eq!(detail.assignees, ["ed"]);
-        assert_eq!(detail.labels, ["bug"]);
+        // v1 labelColor: six hex digits colour the dot,
+        // a `#`-prefixed colour reads neutral.
+        assert_eq!(
+            detail.labels,
+            [
+                PrLabel {
+                    name: "bug".to_owned(),
+                    color: Some(0x00ff_0000),
+                },
+                PrLabel {
+                    name: "odd".to_owned(),
+                    color: None,
+                },
+            ]
+        );
+        assert_eq!(label_color("FF8A83"), Some(0x00ff_8a83));
+        assert_eq!(label_color("fff"), None);
+        assert_eq!(label_color(""), None);
         let auto = detail.auto_merge.as_ref().expect("auto-merge armed");
         assert_eq!(auto.method_word(), "Merge commit");
         assert_eq!(auto.enabled_by.as_deref(), Some("bo"));
