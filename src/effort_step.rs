@@ -30,15 +30,18 @@ pub fn step_effort(
             steps.iter().rev().find(|step| !is_refused(step)).cloned()
         };
     };
-    let mut next = at as i64 + i64::from(direction);
-    while next >= 0 && next < steps.len() as i64 {
-        let step = &steps[next as usize];
-        if !is_refused(step) {
-            return Some(step.clone());
-        }
-        next += i64::from(direction);
+    if direction > 0 {
+        steps[at + 1..]
+            .iter()
+            .find(|step| !is_refused(step))
+            .cloned()
+    } else {
+        steps[..at]
+            .iter()
+            .rev()
+            .find(|step| !is_refused(step))
+            .cloned()
     }
-    None
 }
 
 #[cfg(test)]
