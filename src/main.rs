@@ -7041,6 +7041,15 @@ impl State {
     fn nav_entry(&self) -> rest::NavEntry {
         rest::NavEntry {
             selected: self.selected,
+            // v1 entry kinds: a thread only on the home
+            // thread surface; pages and drafts name no
+            // thread, so validity never drops them for
+            // a thread deleted behind them.
+            thread_id: if self.rest.page == rest::Page::Home && !self.new_chat {
+                self.thread_at(self.selected).map(|th| th.id.clone())
+            } else {
+                None
+            },
             page: self.rest.page,
             new_chat: self.new_chat,
             settings_open: self.settings.open,
@@ -28055,6 +28064,7 @@ fn seed_rest(s: &mut State, mode: Mode, which: u8) {
             // the previous thread as that entry.
             s.rest.nav_back.push(rest::NavEntry {
                 selected: SELECTED - 1,
+                thread_id: s.thread_at(SELECTED - 1).map(|th| th.id.clone()),
                 page: rest::Page::Home,
                 new_chat: false,
                 settings_open: false,
