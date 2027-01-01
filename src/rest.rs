@@ -10768,6 +10768,15 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         {
             tx.focus_when_shown("request-note-input", false);
         }
+        // A digit/Return/typing that opened the free
+        // row focuses its field (v1 field `autoFocus`).
+        if s.settings
+            .requests
+            .first()
+            .is_some_and(|front| !front.id.is_empty() && s.settings.request_field_for == front.id)
+        {
+            tx.focus_when_shown("request-custom-input", false);
+        }
         return true;
     }
     if ev.is_command('n') && ev.mods.shift && !ev.mods.alt {

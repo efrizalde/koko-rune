@@ -4637,6 +4637,46 @@ fn request_note_open(st: &Settings, front: &Request) -> bool {
     !front.id.is_empty() && st.request_note_for == front.id && decline_opens_note(front)
 }
 
+/// The free-answer row's visual index on a question
+/// card (v1 QuestionCard `fieldRow`): after the option
+/// rows, before this card's Decline row. `None` when
+/// the question takes no written answer (`hasField` is
+/// `custom && !secret` there).
+fn request_free_row(front: &Request) -> Option<usize> {
+    (is_question_tool(&front.tool) && front.custom && !front.secret).then(|| {
+        front
+            .options
+            .iter()
+            .filter(|(_, kind)| kind == "submit_answer")
+            .count()
+    })
+}
+
+/// Whether the free row stands open as its field (v1
+/// `editing`): chosen open, or open from the start on
+/// a question with no options, where it is the card.
+fn request_field_open(st: &Settings, front: &Request) -> bool {
+    request_free_row(front).is_some_and(|at| at == 0 || st.request_field_for == front.id)
+}
+
+/// Visual row count: the option rows plus the free
+/// row where one stands. Highlight, digits and arrows
+/// count visual rows; answering maps back through
+/// `request_option_at`.
+fn request_row_count(front: &Request) -> usize {
+    front.options.len() + usize::from(request_free_row(front).is_some())
+}
+
+/// The option index a visual row answers, `None` on
+/// the free row itself.
+fn request_option_at(front: &Request, visual: usize) -> Option<usize> {
+    match request_free_row(front) {
+        Some(at) if visual == at => None,
+        Some(at) if visual > at => Some(visual - 1),
+        _ => Some(visual),
+    }
+}
+
 /// Whether the front card is locked by a turn cancel
 /// in flight or landed (v1 CardUi `cancelling ||
 /// cancelled`): no row, note or key starts over it.
@@ -6921,6 +6961,11 @@ pub struct Settings {
     /// Front card id whose decline note field is open
     /// (v1 CardUi `note`, keyed by request id).
     pub request_note_for: String,
+    /// Front card id whose free-answer row is open as
+    /// its field (v1 QuestionCard `editing`, keyed by
+    /// request id; a question with no options is open
+    /// from the start without this).
+    pub request_field_for: String,
     /// The decline note as typed (v1 CardUi
     /// `noteText`); kept when Esc goes back.
     pub request_note: TextEdit,
@@ -7204,6 +7249,7 @@ impl Default for Settings {
             request_highlight_for: String::new(),
             request_keys_for: String::new(),
             request_note_for: String::new(),
+            request_field_for: String::new(),
             request_note: TextEdit::default(),
             request_note_text_for: String::new(),
             request_cancelling_for: String::new(),
@@ -11501,6 +11547,7 @@ impl Settings {
             self.request_sending_row = i;
             self.request_send_error_for = String::new();
             self.request_note_for = String::new();
+            self.request_field_for = String::new();
             self.pending_send = Some(PendingSend {
                 id: front.id.clone(),
                 kind,
@@ -11526,6 +11573,7 @@ impl Settings {
             }
         }
         self.request_note_for = String::new();
+        self.request_field_for = String::new();
         self.request_note = TextEdit::default();
         self.request_note_text_for = String::new();
         self.answered.push(kind.clone());
@@ -28166,8 +28214,11 @@ fn tools_sheet(s: &State, t: Tokens) -> Option<El> {
 /// Highlighted row of the front card (v1 CardUi
 /// `highlight` starts 0, keyed by approval id).
 fn request_highlight(st: &Settings, front: &Request) -> usize {
-    if st.request_highlight_for == front.id && !front.options.is_empty() {
-        st.request_highlight.min(front.options.len() - 1)
+    // Visual rows: a question's free row counts, so the
+    // cursor can stand on it (v1 `fieldRow`).
+    let count = request_row_count(front);
+    if st.request_highlight_for == front.id && count > 0 {
+        st.request_highlight.min(count - 1)
     } else {
         0
     }
@@ -28243,6 +28294,8 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
         multiple,
         multi_answered,
         highlight_kind,
+        free_at,
+        field_open,
     ) = {
         let st = &s.settings;
         if !st.requests_open
@@ -28268,7 +28321,7 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
         }
         (
             front.id.clone(),
-            front.options.len(),
+            request_row_count(front),
             front.custom,
             front.custom && is_question_tool(&front.tool),
             request_well_expandable(st, front),
@@ -28277,9 +28330,8 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
             // past six lines (v1 PreviewWell
             // `useExpandShortcut`); the pane layout
             // never clamps, so toggling there is inert.
-            front
-                .option_previews
-                .get(request_highlight(st, front))
+            request_option_at(front, request_highlight(st, front))
+                .and_then(|at| front.option_previews.get(at))
                 .is_some_and(|preview| {
                     !preview.is_empty() && read_preview(preview).lines.len() > 6
                 }),
@@ -28306,11 +28358,12 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
                     && !front.secret
                     && st.request_custom_for == front.id
                     && !st.request_custom.text.trim().is_empty()),
-            front
-                .options
-                .get(request_highlight(st, front))
+            request_option_at(front, request_highlight(st, front))
+                .and_then(|at| front.options.get(at))
                 .map(|(_, kind)| kind.clone())
                 .unwrap_or_default(),
+            request_free_row(front),
+            request_field_open(st, front),
         )
     };
     // Expand shortcut (v1 ExpandLink "or press cmd-E";
@@ -28363,6 +28416,14 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
         }
         return false;
     }
+    // Esc in the open free field goes back to the
+    // rows keeping the typed answer (v1 `closeField`);
+    // a question with no options keeps its field, so
+    // Esc there still cancels as before.
+    if ev.key == Key::Escape && field_open && free_at.is_some_and(|at| at > 0) {
+        s.settings.request_field_for = String::new();
+        return true;
+    }
     if ev.key == Key::Escape {
         return s.settings.cancel_turn();
     }
@@ -28379,10 +28440,14 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
     // `choose(cursor)`); the Decline row is no toggle.
     if multiple
         && engaged
-        && highlight_kind == "submit_answer"
+        && (highlight_kind == "submit_answer" || Some(highlight) == free_at)
         && matches!(&ev.key, Key::Text(text) if text == " ")
     {
-        crate::answer_request(s, highlight);
+        if Some(highlight) == free_at {
+            s.settings.request_field_for = id;
+        } else {
+            crate::answer_request(s, highlight);
+        }
         return true;
     }
     // Typing on an engaged question hands the keys back
@@ -28395,6 +28460,17 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
         && engaged
         && matches!(&ev.key, Key::Text(text) if !text.bytes().all(|b| b.is_ascii_digit()))
     {
+        // On the free row the typed key starts the
+        // answer there (v1 `onKey` free-row typing).
+        if Some(highlight) == free_at
+            && let Key::Text(text) = &ev.key
+        {
+            let text = text.clone();
+            s.settings.sync_request_custom();
+            s.settings.request_custom.text.push_str(&text);
+            s.settings.request_field_for = id;
+            return true;
+        }
         s.settings.request_keys_for = String::new();
         s.settings.request_highlight = 0;
         s.settings.request_highlight_for = String::new();
@@ -28449,6 +28525,21 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
             if !engaged {
                 return false;
             }
+            // Return on the closed free row opens it
+            // with nothing typed, else sends the typed
+            // answer (v1 `enter`: `cursor === fieldRow
+            // && !draft ? openField() : next()`).
+            if Some(highlight) == free_at {
+                s.settings.sync_request_custom();
+                if s.settings.request_custom.text.trim().is_empty() {
+                    s.settings.request_field_for = id;
+                } else if multiple {
+                    s.settings.answer_selected();
+                } else {
+                    s.settings.answer_typed();
+                }
+                return true;
+            }
             // Multi-select Return sends once answered,
             // else toggles the cursor row (v1 `enter`:
             // `canContinue ? next() : choose(cursor)`);
@@ -28461,7 +28552,14 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
                 }
                 return true;
             }
-            crate::answer_request(s, highlight);
+            // Past the free row the visual cursor maps
+            // back to its option (Decline).
+            let at = if free_at.is_some_and(|free| highlight > free) {
+                highlight - 1
+            } else {
+                highlight
+            };
+            crate::answer_request(s, at);
             true
         }
         Key::Text(text) => {
@@ -28488,8 +28586,20 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
                 return false;
             }
             s.settings.request_highlight = at;
-            s.settings.request_highlight_for = id;
-            crate::answer_request(s, at);
+            s.settings.request_highlight_for = id.clone();
+            // The free row's digit opens its field
+            // (v1 `choose(fieldRow)`); past it, Decline
+            // maps back to its option.
+            if Some(at) == free_at {
+                s.settings.request_field_for = id;
+            } else {
+                let option = if free_at.is_some_and(|free| at > free) {
+                    at - 1
+                } else {
+                    at
+                };
+                crate::answer_request(s, option);
+            }
             true
         }
         _ => false,
@@ -28652,6 +28762,181 @@ fn option_preview_well(preview: &str, pane: bool, expanded: bool, front_id: &str
             well.child(text_col)
         }
     }
+}
+
+/// The free-answer row (v1 Question.tsx `fieldRow`
+/// OptionRow): closed it reads "Something else…" — or
+/// the typed draft once one stands — muted under its
+/// digit tile (`+` on a multi-select, checked while a
+/// draft stands); open it becomes the answer field in
+/// place. Esc goes back to the rows keeping the text,
+/// unless the question has no options and the field
+/// is the card.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameters; an enum would only rename them"
+)]
+fn request_free_row_el(
+    st: &Settings,
+    front: &Request,
+    at: usize,
+    multi: bool,
+    cursor: bool,
+    locked: bool,
+    t: Tokens,
+) -> El {
+    let open = request_field_open(st, front);
+    let draft = if st.request_custom_for == front.id {
+        st.request_custom.text.trim().to_owned()
+    } else {
+        String::new()
+    };
+    let checked = multi && !draft.is_empty();
+    // v1 `highlighted`: a standing draft highlights the
+    // closed row beside the keyboard cursor.
+    let highlighted = cursor || (!multi && !open && !draft.is_empty());
+    let fg = if highlighted { accent_fg(t) } else { t.text };
+    let lead = el().w(24.0).h(18.0).center().child(
+        el().size(18.0, 18.0)
+            .radius(5.0)
+            .center()
+            .border(
+                1.0,
+                if highlighted || open {
+                    accent(t).alpha(0.6)
+                } else {
+                    t.wash(0.12)
+                },
+            )
+            .child(label(
+                &if multi {
+                    "+".to_owned()
+                } else {
+                    format!("{}", at + 1)
+                },
+                11.0,
+                600.0,
+                if highlighted || open { fg } else { t.dim(0.62) },
+            )),
+    );
+    let body = if open {
+        row()
+            .key("request-custom")
+            .h(30.0)
+            .items_center()
+            .px(10.0)
+            .radius(8.0)
+            .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+            .border(1.0, t.wash(0.08))
+            .child(
+                text_input(&st.request_custom, font(13.5, 400.0))
+                    .key("request-custom-input")
+                    .label("Your answer".to_owned())
+                    .color(t.text)
+                    .single_line()
+                    .placeholder("Type your answer".to_owned(), t.dim(0.5))
+                    .on_edit(|s: &mut State| &mut s.settings.request_custom)
+                    .on_submit(|s: &mut State, _: &mut rune::Tx| {
+                        // Return sends the typed answer,
+                        // with any multi-select picks
+                        // (v1 field Enter -> `next`).
+                        s.settings.answer_typed();
+                    })
+                    .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+                        // Esc goes back to the options
+                        // (v1 `closeField`); with no
+                        // options the field stays, and a
+                        // locked card claims the key.
+                        if ev.key != rune::Key::Escape {
+                            return false;
+                        }
+                        let bare = s.settings.requests.first().is_some_and(|front| {
+                            request_free_row(front) == Some(0)
+                                || request_cancel_locked(&s.settings, front)
+                                || request_send_locked(&s.settings, front)
+                        });
+                        if !bare {
+                            s.settings.request_field_for = String::new();
+                        }
+                        true
+                    })
+                    .grow(1.0)
+                    .shrink(),
+            )
+            .grow(1.0)
+            .shrink()
+    } else {
+        row()
+            .items_center()
+            .gap(10.0)
+            .child(
+                label(
+                    if draft.is_empty() {
+                        "Something else\u{2026}"
+                    } else {
+                        &draft
+                    },
+                    13.0,
+                    if highlighted || checked { 600.0 } else { 500.0 },
+                    if draft.is_empty() && !highlighted {
+                        t.dim(0.62)
+                    } else {
+                        fg
+                    },
+                )
+                .truncate()
+                .grow(1.0)
+                .shrink(),
+            )
+            .child(if cursor && !locked {
+                label("\u{21b5}", 13.0, 400.0, fg)
+            } else {
+                el().size(13.0, 13.0)
+            })
+            .grow(1.0)
+            .shrink()
+    };
+    col()
+        .key("question-row-custom")
+        .role(if multi { "checkbox" } else { "button" })
+        .label(if draft.is_empty() {
+            "Something else".to_owned()
+        } else {
+            draft.clone()
+        })
+        .a11y_selected(checked)
+        .min_h(32.0)
+        .px(8.0)
+        .py(7.0)
+        .radius(8.0)
+        .fill(if highlighted {
+            accent(t).alpha(if t.dark { 0.17 } else { 0.09 })
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(t.wash(0.045))
+        .opacity(if locked { 0.38 } else { 1.0 })
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            // Rows are disabled while cancelling or
+            // sending (v1 OptionRow `disabled`); an open
+            // field keeps its own click.
+            let Some(front) = s.settings.requests.first() else {
+                return;
+            };
+            if request_cancel_locked(&s.settings, front)
+                || request_send_locked(&s.settings, front)
+                || request_field_open(&s.settings, front)
+            {
+                return;
+            }
+            let id = front.id.clone();
+            s.settings.sync_request_custom();
+            s.settings.request_highlight = at;
+            s.settings.request_highlight_for = id.clone();
+            s.settings.request_field_for = id;
+            tx.focus_when_shown("request-custom-input", false);
+        })
+        .child(row().items_center().gap(10.0).child(lead).child(body))
 }
 
 /// Requests surface: queue slivers + the front card over the
@@ -29258,9 +29543,12 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             );
         }
     }
-    // Typed answer (v1 QuestionCard custom field /
-    // ui_input form): declining returns it to the composer.
-    if front.custom {
+    // Typed answer field above the rows: a form's or
+    // prompt's (ui_input / koko_askpass). A question's
+    // written answer is its free row among the options
+    // instead (v1 QuestionCard `fieldRow`, below);
+    // declining returns either to the composer.
+    if front.custom && !is_question_tool(&front.tool) {
         let prompt_card = front
             .card
             .as_ref()
@@ -29591,7 +29879,27 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
     } else {
         request_agent_name(&front.provider).to_owned()
     };
+    let free_at = request_free_row(front);
     for (i, (name, kind)) in front.options.iter().enumerate() {
+        // The free row stands after the options, before
+        // Decline (v1 `fieldRow`); rows past it paint
+        // and count one visual row later.
+        if free_at == Some(i) {
+            rows = rows.child(request_free_row_el(
+                st,
+                front,
+                i,
+                multi,
+                highlight == i,
+                cancelling || sending,
+                t,
+            ));
+        }
+        let vi = if free_at.is_some_and(|at| i >= at) {
+            i + 1
+        } else {
+            i
+        };
         // A select form's standing value paints its row
         // highlighted beside the keyboard cursor (v1
         // OptionRow `highlighted={value === option}`).
@@ -29600,7 +29908,7 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             && !name.is_empty()
             && st.request_custom_for == front.id
             && st.request_custom.text == *name;
-        let highlighted = i == highlight || selected;
+        let highlighted = vi == highlight || selected;
         // A toggled multi-select row (v1 OptionRow
         // `checked`, role checkbox): the checkbox lead
         // replaces the digit tile, cursor stays apart.
@@ -29656,7 +29964,7 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                         },
                     )
                     .child(label(
-                        &format!("{}", i + 1),
+                        &format!("{}", vi + 1),
                         11.0,
                         600.0,
                         if highlighted { fg } else { t.dim(0.62) },
@@ -29705,7 +30013,7 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                     return;
                 }
                 if let Some(id) = s.settings.requests.first().map(|front| front.id.clone()) {
-                    s.settings.request_highlight = i;
+                    s.settings.request_highlight = vi;
                     s.settings.request_highlight_for = id;
                 }
                 // Clicking the open decline row does
@@ -29745,7 +30053,7 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                         // v1 OptionRow sending spinner
                         // (14) in place of the ↵ glyph.
                         crate::spinner(s, t, 14.0)
-                    } else if i == highlight && !open && !cancelling && !sending {
+                    } else if vi == highlight && !open && !cancelling && !sending {
                         label("↵", 13.0, 400.0, fg)
                     } else {
                         el().size(13.0, 13.0)
@@ -29816,7 +30124,7 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
         rows = rows.child(option);
         if has_previews
             && !wide_preview
-            && i == highlight
+            && vi == highlight
             && let Some(preview) = front
                 .option_previews
                 .get(i)
@@ -29831,15 +30139,25 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             ));
         }
     }
+    if let Some(at) = free_at.filter(|at| *at >= front.options.len()) {
+        rows = rows.child(request_free_row_el(
+            st,
+            front,
+            at,
+            multi,
+            highlight == at,
+            cancelling || sending,
+            t,
+        ));
+    }
     if !is_prompt {
         if wide_preview {
             // v1 `question-split`: rows and preview
             // pane side by side, gap 12, 10 above; a
             // cursor row with no preview says so in
             // the pane instead of collapsing it.
-            let pane = match front
-                .option_previews
-                .get(highlight)
+            let pane = match request_option_at(front, highlight)
+                .and_then(|at| front.option_previews.get(at))
                 .filter(|preview| !preview.is_empty())
             {
                 Some(preview) => option_preview_well(preview, true, preview_expanded, &front.id, t),
@@ -29855,7 +30173,16 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                     .min_h(4.0 * 17.0 + 16.0)
                     .max_h(12.0 * 17.0 + 16.0)
                     .center()
-                    .child(label("No preview", 12.0, 400.0, t.dim(0.45))),
+                    .child(label(
+                        if free_at == Some(highlight) {
+                            "Your own answer has no preview"
+                        } else {
+                            "No preview"
+                        },
+                        12.0,
+                        400.0,
+                        t.dim(0.45),
+                    )),
             };
             body = body.child(row().mt(10.0).gap(12.0).child(rows).child(pane));
         } else {
@@ -30019,7 +30346,7 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 .child(hint("·"))
                 .child(kbd("1"))
                 .child(hint("–"))
-                .child(kbd(&front.options.len().to_string()))
+                .child(kbd(&request_row_count(front).to_string()))
                 .child(hint("or"))
                 .child(kbd("Enter"))
                 .child(hint("to choose"))
@@ -34559,13 +34886,15 @@ mod tests {
         assert!(s.settings.answered.is_empty());
         // Arrows engage and clamp at both ends (v1
         // QuestionCard cursor), unlike row-card wrap:
-        // options are A, B, Decline as painted.
+        // rows are A, B, the free row, Decline.
         assert!(request_key(&mut s, &key(Key::Up)));
         assert_eq!(s.settings.request_highlight, 0, "clamped, no wrap");
         assert!(request_key(&mut s, &key(Key::Down)));
         assert!(request_key(&mut s, &key(Key::Down)));
+        assert_eq!(s.settings.request_highlight, 2, "the free row");
         assert!(request_key(&mut s, &key(Key::Down)));
-        assert_eq!(s.settings.request_highlight, 2, "clamped at Decline");
+        assert!(request_key(&mut s, &key(Key::Down)));
+        assert_eq!(s.settings.request_highlight, 3, "clamped at Decline");
         // Typing a letter disengages: the field takes
         // the keys back, digits type again.
         assert!(!request_key(&mut s, &key(Key::Text("x".to_owned()))));
@@ -34588,7 +34917,23 @@ mod tests {
         s.settings.requests = vec![question("q2")];
         s.settings.requests_open = true;
         assert!(request_key(&mut s, &key(Key::Down)));
+        // The free row's digit opens its field in place
+        // (v1 `choose(fieldRow)`), answering nothing;
+        // Esc goes back keeping the typed text, and
+        // typing on the row reopens it with the key.
         assert!(request_key(&mut s, &key(Key::Text("3".to_owned()))));
+        assert_eq!(s.settings.request_field_for, "q2");
+        assert!(request_field_open(&s.settings, &s.settings.requests[0]));
+        assert_eq!(s.settings.answered, vec!["submit_answer".to_owned()]);
+        assert!(request_key(&mut s, &key(Key::Escape)));
+        assert!(s.settings.request_field_for.is_empty());
+        assert!(request_key(&mut s, &key(Key::Text("x".to_owned()))));
+        assert_eq!(s.settings.request_field_for, "q2");
+        assert_eq!(s.settings.request_custom.text, "x");
+        assert!(request_key(&mut s, &key(Key::Escape)));
+        assert_eq!(s.settings.request_custom.text, "x", "Esc keeps the text");
+        // Decline's digit stands past the free row.
+        assert!(request_key(&mut s, &key(Key::Text("4".to_owned()))));
         assert!(
             s.settings
                 .settle_request_send("q2", SendSettled::Landed)
