@@ -9759,12 +9759,15 @@ mod tests {
         assert!(phrases("browsing").contains(
             &activity_phrase(Mark::Working, "mcp__koko__koko_browser_read", "riri", 0).unwrap()
         ));
-        assert!(phrases("searching").contains(
-            &activity_phrase(Mark::Working, "xkoko_browser_read", "riri", 0).unwrap()
-        ));
-        assert!(phrases("compacting").contains(
-            &activity_phrase(Mark::Working, "summarize_thread", "riri", 0).unwrap()
-        ));
+        assert!(
+            phrases("searching").contains(
+                &activity_phrase(Mark::Working, "xkoko_browser_read", "riri", 0).unwrap()
+            )
+        );
+        assert!(
+            phrases("compacting")
+                .contains(&activity_phrase(Mark::Working, "summarize_thread", "riri", 0).unwrap())
+        );
         let mut ui = PalsUi::seeded_chat();
         let pal = &mut ui.pals[0];
         pal.attention_message = "Needs a key".into();
