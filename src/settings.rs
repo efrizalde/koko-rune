@@ -28221,7 +28221,19 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             .pr(12.0)
             .py(8.0)
             .radius(8.0)
-            .fill(t.code_bg)
+            // v1 `codeSurface` is not an opaque slab: it
+            // is the ink at 4% light / 2.6% dark
+            // (`buttonSecondaryBackground`, contrast
+            // curve at the default seed), composited
+            // over whatever sits under it. `t.code_bg`
+            // is that wash flattened over the content
+            // surface (#1b1b1a dark), so on the popover
+            // card it painted ~25 levels too dark — the
+            // whole well flat area, the requests-dark
+            // drag at r81 (92.94 vs 95.49 light). The
+            // alpha wash over the card lands on the
+            // ref well (#343433 dark / #eae9e4 light).
+            .fill(t.wash(if t.dark { 0.026 } else { 0.04 }))
             .border(1.0, t.border_light())
             .child(well_text);
         if let Some(total) = well_total {
