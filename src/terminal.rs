@@ -1516,9 +1516,14 @@ pub struct Session {
     /// Focus reporting (`CSI ?1004h`): focus in/out sends
     /// `ESC[I`/`ESC[O` (v1 `model.focusReporting`).
     pub focus_reporting: bool,
-    /// OSC 0/2 title the program set (v1 `titleChanged`,
-    /// shortened for the tab); wins over the daemon title.
+    /// OSC 0/2 title the program set (v1 model `title`);
+    /// the push/pop stack records this raw form.
     title_override: Option<String>,
+    /// Shortened OSC title the tab paints (v1
+    /// `titles[id]`): set only when `shortTitle` yields
+    /// text, so an empty OSC title keeps the old tab
+    /// label instead of falling back to the daemon's.
+    tab_title: Option<String>,
     /// The VT grid: screen, history, cursor, modes.
     grid: Grid,
     /// PTY byte decoder (v1 `Utf8ToUtf32`): invalid
@@ -1577,72 +1582,164 @@ struct HeldFrame {
     since: std::time::Instant,
 }
 
-/// Friendly shell name when `raw` is just a shell
-/// executable's path (v1 `shellExecutableLabel`, title.ts:
-/// `Administrator: ` prefix and quotes allowed, Windows
-/// consoles announce `C:\WINDOWS\system32\cmd.exe`).
-fn shell_executable_label(raw: &str) -> Option<String> {
-    let mut title = raw.trim();
-    if title.len() > 14 && title[..14].eq_ignore_ascii_case("administrator:") {
-        title = title[14..].trim_start();
-    }
-    if title.len() >= 2 && title.starts_with('"') && title.ends_with('"') {
-        title = &title[1..title.len() - 1];
-    }
-    let lower = title.to_lowercase();
-    let exe = lower.find(".exe")?;
-    let after = &title[exe + 4..];
-    if !after.is_empty() && !after.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let stem = &title[..exe];
-    let name = stem.rsplit(['/', '\\']).next().unwrap_or_default();
-    // The stem before the basename must be a path (or a
-    // drive, or nothing), never words: `foo cmd.exe` is a
-    // title, not an executable announcement.
-    let prefix = &stem[..stem.len() - name.len()];
-    let drive = prefix.len() == 2
-        && prefix.as_bytes()[0].is_ascii_alphabetic()
-        && prefix.as_bytes()[1] == b':';
-    if name.is_empty()
-        || name.chars().any(char::is_whitespace)
-        || !(prefix.is_empty() || drive || prefix.ends_with(['/', '\\']))
-    {
-        return None;
-    }
-    Some(
-        match name.to_lowercase().as_str() {
-            "cmd" => "cmd",
-            "powershell" | "pwsh" => "PowerShell",
-            "wsl" => "WSL",
-            "bash" => "bash",
-            _ => name,
-        }
-        .to_owned(),
+/// JS `\s` / `String.trim` whitespace: White_Space plus
+/// line terminators and U+FEFF, but not U+0085 (NEL),
+/// which Rust's `char::is_whitespace` would trim.
+fn js_space(ch: char) -> bool {
+    matches!(
+        ch,
+        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
     )
 }
 
-/// Tab title as v1 `shortTitle` paints it: shell executable
-/// paths become the shell's name, `user@host:path` becomes
-/// the path, anything else stands trimmed.
+/// JS regex `.`: anything but a line terminator.
+fn js_line_terminator(ch: char) -> bool {
+    matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+/// Friendly shell name when `raw` is just a shell
+/// executable's path (v1 `shellExecutableLabel`, title.ts:
+/// `Administrator: ` prefix and quotes allowed, Windows
+/// consoles announce `C:\\WINDOWS\\system32\\cmd.exe`).
+/// Ports the v1 regex
+/// `^(?:[A-Za-z]:)?(?:.*[\\/])?([^\\/\s]+)\.exe(?:\s.*)?$`
+/// with its backtracking order: drive first, then the
+/// last slash, then the longest name before `.exe`
+/// (`a.exe.exe` is the program `a.exe`, `CC:cmd.exe`
+/// keeps its colon, a suffix must start with space).
+fn shell_executable_label(raw: &str) -> Option<String> {
+    let mut title = raw.trim_matches(js_space);
+    if title
+        .get(..14)
+        .is_some_and(|head| head.eq_ignore_ascii_case("administrator:"))
+    {
+        title = title[14..].trim_start_matches(js_space);
+    }
+    if title.len() >= 2
+        && title.starts_with('"')
+        && title.ends_with('"')
+        && !title[1..title.len() - 1].chars().any(js_line_terminator)
+    {
+        title = &title[1..title.len() - 1];
+    }
+    let bytes = title.as_bytes();
+    let drives: &[usize] = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    {
+        &[2, 0]
+    } else {
+        &[0]
+    };
+    for &drive_end in drives {
+        let mut starts: Vec<usize> = title[drive_end..]
+            .char_indices()
+            .filter(|(_, ch)| matches!(ch, '/' | '\\'))
+            .map(|(at, ch)| drive_end + at + ch.len_utf8())
+            .filter(|&start| !title[drive_end..start - 1].chars().any(js_line_terminator))
+            .collect();
+        starts.reverse();
+        starts.push(drive_end);
+        for start in starts {
+            let mut exes: Vec<usize> = title[start..]
+                .char_indices()
+                .map(|(at, _)| start + at)
+                .filter(|&at| {
+                    title
+                        .get(at..at + 4)
+                        .is_some_and(|tail| tail.eq_ignore_ascii_case(".exe"))
+                })
+                .collect();
+            exes.reverse();
+            for exe in exes {
+                let name = &title[start..exe];
+                if name.is_empty()
+                    || name
+                        .chars()
+                        .any(|ch| matches!(ch, '/' | '\\') || js_space(ch))
+                {
+                    continue;
+                }
+                let after = &title[exe + 4..];
+                let mut chars = after.chars();
+                let suffix_ok = match chars.next() {
+                    None => true,
+                    Some(first) => js_space(first) && !chars.any(js_line_terminator),
+                };
+                if !suffix_ok {
+                    continue;
+                }
+                return Some(
+                    match name.to_lowercase().as_str() {
+                        "cmd" => "cmd",
+                        "powershell" | "pwsh" => "PowerShell",
+                        "wsl" => "WSL",
+                        "bash" => "bash",
+                        _ => name,
+                    }
+                    .to_owned(),
+                );
+            }
+        }
+    }
+    None
+}
+
+/// Tab title as v1 `shortTitle` (Terminal.tsx) paints an
+/// OSC title: shell executable paths become the shell's
+/// name, `user@host:path` keeps only the path, and either
+/// way only the last `/` segment stands, cut at 32 UTF-16
+/// units with an ellipsis (`~/projects/koko` is `koko`).
 fn short_title(raw: &str) -> String {
-    let title = raw.trim();
+    let title = raw.trim_matches(js_space);
     if title.is_empty() {
         return String::new();
     }
     if let Some(shell) = shell_executable_label(title) {
         return shell;
     }
-    if let Some((user_host, path)) = title.split_once(':')
-        && let Some((user, host)) = user_host.split_once('@')
-        && !user.is_empty()
-        && !user.chars().any(char::is_whitespace)
-        && !host.is_empty()
-        && !host.chars().any(char::is_whitespace)
-    {
-        return path.to_owned();
+    let path = title
+        .split_once('@')
+        .filter(|(user, _)| !user.is_empty() && !user.chars().any(js_space))
+        .and_then(|(_, rest)| rest.split_once(':'))
+        .filter(|(host, path)| {
+            !host.is_empty() && !path.is_empty() && !path.chars().any(js_line_terminator)
+        })
+        .map_or(title, |(_, path)| path);
+    let segment = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    let name = if segment.is_empty() { path } else { segment };
+    let units: Vec<u16> = name.encode_utf16().collect();
+    if units.len() > 32 {
+        format!("{}…", String::from_utf16_lossy(&units[..31]))
+    } else {
+        name.to_owned()
     }
-    title.to_owned()
+}
+
+/// What a notice calls the terminal (v1
+/// `terminalTabLabel` without a machine name, title.ts):
+/// the daemon title trimmed, shell executables shortened,
+/// empty reading `Terminal`. The OSC tab title and the
+/// cwd never name a notice in v1.
+fn terminal_tab_label(raw: &str) -> String {
+    let title = raw.trim_matches(js_space);
+    if let Some(shell) = shell_executable_label(title) {
+        return shell;
+    }
+    if title.is_empty() {
+        "Terminal".to_owned()
+    } else {
+        title.to_owned()
+    }
 }
 
 fn sel_row(row: &GridRow) -> SelRow {
@@ -2060,6 +2157,7 @@ impl Session {
             bracketed_paste: false,
             focus_reporting: false,
             title_override: None,
+            tab_title: None,
             grid,
             decoder: Utf8Decoder::default(),
             pending_escape: String::new(),
@@ -2078,31 +2176,73 @@ impl Session {
         }
     }
 
-    /// Tab label: OSC title, else daemon title (both
-    /// shortened as v1 `shortTitle`), else cwd basename.
-    pub fn label(&self) -> String {
-        let raw = self
-            .title_override
-            .as_deref()
-            .filter(|title| !title.trim().is_empty())
-            .unwrap_or(&self.info.title);
-        let title = short_title(raw);
-        if !title.is_empty() {
-            return title;
+    /// Tab label at `index` (v1 TerminalPane `label`):
+    /// the shortened OSC title when one stands; else a
+    /// daemon title that is just a shell name reads as
+    /// the cwd's last segment, a shell executable path
+    /// as its friendly name, any other daemon title as
+    /// it stands, and an empty one as `Terminal` (the
+    /// second tab onward numbered).
+    fn label_at(&self, index: usize) -> String {
+        if let Some(title) = &self.tab_title {
+            return title.clone();
         }
-        let base = self
-            .info
-            .cwd
-            .trim_end_matches(['/', '\\'])
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or_default()
-            .trim();
-        if base.is_empty() {
-            "Terminal".to_owned()
+        let title = &self.info.title;
+        if matches!(title.as_str(), "zsh" | "bash" | "sh" | "fish") {
+            return self
+                .info
+                .cwd
+                .split('/')
+                .rfind(|segment| !segment.is_empty())
+                .unwrap_or("Terminal")
+                .to_owned();
+        }
+        if let Some(shell) = shell_executable_label(title) {
+            return shell;
+        }
+        if title.is_empty() {
+            if index == 0 {
+                "Terminal".to_owned()
+            } else {
+                format!("Terminal {}", index + 1)
+            }
         } else {
-            base.to_owned()
+            title.clone()
         }
+    }
+
+    /// Tab label of the first tab; see `Session::label_at`.
+    pub fn label(&self) -> String {
+        self.label_at(0)
+    }
+
+    /// What a notice calls this terminal (v1 notify
+    /// `nameOf`): an agent-CLI tab keeps its daemon
+    /// title, a shell reads through `terminalTabLabel`.
+    /// Rune sessions carry no machine name, so the
+    /// `shell · machine` form cannot paint yet.
+    fn notice_name(&self) -> String {
+        if self.cli.is_some() {
+            if self.info.title.is_empty() {
+                "Terminal".to_owned()
+            } else {
+                self.info.title.clone()
+            }
+        } else {
+            terminal_tab_label(&self.info.title)
+        }
+    }
+
+    /// Record a program-set title (v1 model `title` +
+    /// `titleChanged`): the raw form stands for the
+    /// push/pop stack, the tab keeps the last shortened
+    /// form that had text.
+    fn set_title(&mut self, title: String) {
+        let short = short_title(&title);
+        if !short.is_empty() {
+            self.tab_title = Some(short);
+        }
+        self.title_override = Some(title);
     }
 
     /// Folds raw PTY bytes into lines through the v1
@@ -5239,7 +5379,7 @@ impl Session {
                         }
                         23 => {
                             if let Some(title) = self.grid.title_stack.pop() {
-                                self.title_override = Some(title);
+                                self.set_title(title);
                             }
                         }
                         _ => {}
@@ -5259,7 +5399,7 @@ impl Session {
         };
         match code {
             "0" | "2" => {
-                self.title_override = Some(arg.chars().take(200).collect());
+                self.set_title(arg.chars().take(200).collect());
             }
             // OSC 4 carries index;spec pairs, all of
             // them (v1 oscCommand loop), not just one.
@@ -5725,6 +5865,8 @@ impl Terminals {
             bracketed_paste: false,
             focus_reporting: false,
             title_override: None,
+            // The recorded scene's tab reads `zsh`.
+            tab_title: Some("zsh".to_owned()),
             grid: Grid::new(COLS, ROWS),
             decoder: Utf8Decoder::default(),
             pending_escape: String::new(),
@@ -5858,8 +6000,8 @@ impl Terminals {
 
     /// Tab label at `index`: an agent-CLI tab reads
     /// `{display} {n}` among its kind (v1
-    /// TerminalPane `label`); shells keep
-    /// [`Session::label`].
+    /// TerminalPane `label`); shells read through
+    /// `Session::label_at`.
     pub fn tab_label(&self, index: usize) -> String {
         let Some(session) = self.sessions.get(index) else {
             return String::new();
@@ -5872,7 +6014,7 @@ impl Terminals {
                     .count();
                 format!("{display} {n}")
             }
-            None => session.label(),
+            None => session.label_at(index),
         }
     }
 
@@ -6091,7 +6233,7 @@ impl Terminals {
         let notice = Notice {
             terminal_id: terminal_id.to_owned(),
             thread_id: session.info.thread_id.clone(),
-            title: session.label(),
+            title: session.notice_name(),
             body,
         };
         if self.viewing && self.active.as_deref() == Some(terminal_id) {
@@ -8431,7 +8573,7 @@ mod tests {
         let session = term.active_session().unwrap();
         assert!(!session.bracketed_paste);
         assert_eq!(session.partial, "$ ");
-        assert_eq!(session.label(), "~/koko");
+        assert_eq!(session.label(), "koko");
         // DCS payload and charset sequences print nothing.
         out(&mut term, b"\x1bPz$rg\x1b\\\x1b(Bok");
         assert_eq!(term.active_session().unwrap().partial, "$ ok");
@@ -8446,13 +8588,99 @@ mod tests {
         assert!(!session.focus_reporting);
         // v1 `fullReset` leaves the title standing
         // (r70, c90d53b); only modes/grid reset.
-        assert_eq!(session.label(), "~/koko", "title stands across RIS");
+        assert_eq!(session.label(), "koko", "title stands across RIS");
         // Shell-executable titles shorten (v1 title.ts).
         assert_eq!(short_title(r"C:\WINDOWS\system32\cmd.exe"), "cmd");
         assert_eq!(short_title("Administrator: pwsh.exe"), "PowerShell");
         assert_eq!(short_title("foo cmd.exe"), "foo cmd.exe");
         assert_eq!(short_title("vim"), "vim");
     }
+
+    #[test]
+    fn terminal_tab_titles_match_v1() {
+        // v1 `shortTitle`: only the last `/` segment of an
+        // OSC title stands, `user@host:` dropped first,
+        // cut at 32 UTF-16 units.
+        assert_eq!(short_title("grope@host:~/koko"), "koko");
+        assert_eq!(short_title("~/projects/koko/"), "koko");
+        assert_eq!(short_title("a/b/c"), "c");
+        assert_eq!(short_title("/"), "/");
+        assert_eq!(short_title("//"), "//");
+        assert_eq!(short_title("title I set"), "title I set");
+        assert_eq!(short_title("foo cmd.exe"), "foo cmd.exe");
+        assert_eq!(short_title("user@host:"), "user@host:");
+        assert_eq!(short_title(&"a".repeat(32)), "a".repeat(32));
+        assert_eq!(short_title(&"a".repeat(33)), format!("{}…", "a".repeat(31)));
+        // v1 `shellExecutableLabel` regex, backtracking
+        // included.
+        assert_eq!(
+            shell_executable_label(r"C:\WINDOWS\system32\cmd.exe").as_deref(),
+            Some("cmd")
+        );
+        assert_eq!(
+            shell_executable_label(
+                r"Administrator: C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+            )
+            .as_deref(),
+            Some("PowerShell")
+        );
+        assert_eq!(
+            shell_executable_label(r#""C:\Program Files\PowerShell\7\pwsh.exe""#).as_deref(),
+            Some("PowerShell")
+        );
+        assert_eq!(
+            shell_executable_label(r"C:\tools\ssh.exe").as_deref(),
+            Some("ssh")
+        );
+        assert_eq!(
+            shell_executable_label("a.exe.exe").as_deref(),
+            Some("a.exe")
+        );
+        assert_eq!(
+            shell_executable_label("CC:cmd.exe").as_deref(),
+            Some("CC:cmd")
+        );
+        assert_eq!(shell_executable_label("C:cmd.exe").as_deref(), Some("cmd"));
+        assert_eq!(
+            shell_executable_label("cmd.exe /c dir").as_deref(),
+            Some("cmd")
+        );
+        assert_eq!(shell_executable_label("cmd.exee"), None);
+        assert_eq!(shell_executable_label("foo cmd.exe"), None);
+        assert_eq!(shell_executable_label("~/projects/koko"), None);
+        assert_eq!(shell_executable_label("mac@host:/srv"), None);
+        // Daemon-title fallback (v1 TerminalPane `label`):
+        // a bare shell name reads as the cwd segment, any
+        // other title stands whole, empty tabs number.
+        let mut term = Terminals::default();
+        term.apply(In::Listed(Ok(vec![info("term-1"), info("term-2")])));
+        term.sessions[0].info.title = "zsh".to_owned();
+        term.sessions[0].info.cwd = "/work/alpha-service/".to_owned();
+        assert_eq!(term.tab_label(0), "alpha-service");
+        term.sessions[0].info.title = "~/projects/koko".to_owned();
+        assert_eq!(term.tab_label(0), "~/projects/koko");
+        term.sessions[0].info.title = r"C:\WINDOWS\system32\cmd.exe".to_owned();
+        assert_eq!(term.tab_label(0), "cmd");
+        assert_eq!(term.tab_label(1), "Terminal 2");
+        // A notice names the daemon title only (v1
+        // `terminalTabLabel`), never the cwd.
+        assert_eq!(term.sessions[1].notice_name(), "Terminal");
+        assert_eq!(term.sessions[0].notice_name(), "cmd");
+        // An empty OSC title keeps the standing tab label
+        // (v1 `titleChanged` only records non-empty).
+        let out = |term: &mut Terminals, bytes: &[u8]| {
+            term.apply(In::Output {
+                terminal_id: "term-1".into(),
+                bytes: bytes.to_vec(),
+                replay: false,
+            });
+        };
+        out(&mut term, b"\x1b]2;~/projects/koko\x07");
+        assert_eq!(term.tab_label(0), "koko");
+        out(&mut term, b"\x1b]2;\x07");
+        assert_eq!(term.tab_label(0), "koko");
+    }
+
     #[test]
     fn vt_grid_cursor_sgr_scroll_alt_mouse() {
         let mut term = Terminals::default();
