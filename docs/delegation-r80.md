@@ -37,10 +37,20 @@ unreachable here.
 
 ## Verification
 
-- Recorded in the lane return; CI on the pushed branch
-  is the full gate. No parity number claimed; no seeded
-  scene covers a failed turn. Not release-ready:
-  unsigned, no device test.
+- `rustfmt --edition 2024` on the touched file. CI on
+  the pushed branch (run 53111587715, linux):
+  `cargo fmt --check` and `cargo clippy --workspace
+  --all-targets -- -D warnings` green (first push failed
+  clippy's redundant-clone on the toggle key; fixed),
+  the extended fold test passes, 1097 passed / 18
+  failed — the identical 18 failures as base
+  `16f9f75`'s own CI (run 53108328392, 1097/18,
+  dock/terminal/settings/paste/projects/rest, other
+  lanes' surfaces), so this lane adds no failure.
+  Local targeted test compile was killed under 12-lane
+  load; CI is the gate. No parity number claimed; no
+  seeded scene covers a failed turn. Not
+  release-ready: unsigned, no device test.
 
 ## Owed
 
