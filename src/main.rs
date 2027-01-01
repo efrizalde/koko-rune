@@ -32061,6 +32061,7 @@ mod tests {
             model: String::new(),
             archived: false,
             child: false,
+            child_started_at: String::new(),
             parent_thread_id: None,
             delegation: false,
             subagent: false,
