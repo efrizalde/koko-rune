@@ -986,6 +986,10 @@ pub struct IssueRow {
     pub repo: Option<String>,
     /// Author login (search).
     pub author: String,
+    /// OPEN | CLOSED, as the daemon lists it.
+    pub state: String,
+    /// COMPLETED | NOT_PLANNED | REOPENED, when said.
+    pub state_reason: String,
     /// Labels with dot colours (first two paint in
     /// the list, all in the detail).
     pub labels: Vec<PrLabel>,
@@ -4522,6 +4526,8 @@ pub fn parse_issues(result: &Value) -> LinksData {
                         url: str_field(row, "url").to_owned(),
                         repo: opt_str(row, "repo"),
                         author: str_field(row, "author").to_owned(),
+                        state: str_field(row, "state").to_owned(),
+                        state_reason: str_field(row, "state_reason").to_owned(),
                         labels,
                         linked,
                     })
@@ -5809,7 +5815,8 @@ mod tests {
             parse_issues(&json!({
                 "issues": numbers.iter().map(|n| json!({
                     "number": n, "title": format!("i{n}"),
-                    "url": format!("https://x/issues/{n}")})).collect::<Vec<_>>(),
+                    "url": format!("https://x/issues/{n}"),
+                    "state": "CLOSED", "state_reason": "NOT_PLANNED"})).collect::<Vec<_>>(),
                 "has_more": has_more
             }))
         };
@@ -5820,6 +5827,10 @@ mod tests {
         );
         assert!(!loaded.has_more);
         assert_eq!(loaded.issues[0].url, "https://x/issues/1");
+        // The detail pill reads state + reason off the
+        // row snapshot (v1 `stateWord`).
+        assert_eq!(loaded.issues[0].state, "CLOSED");
+        assert_eq!(loaded.issues[0].state_reason, "NOT_PLANNED");
     }
 
     #[test]

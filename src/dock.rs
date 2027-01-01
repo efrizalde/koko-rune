@@ -178,6 +178,8 @@ glyphs! {
     REFRESH = r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
     PENCIL = r##"<path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1 1-4Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"##;
     CLOCK = r##"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 7v5l3.5 2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##;
+    // Concentric target (v1 issue open `target-01`).
+    TARGET = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="12" cy="12" r="4.5" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/>"#;
     CHECK_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m8.5 12.5 2.5 2.5 4.5-5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     X_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m9.5 9.5 5 5m0-5-5 5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     // Lucide circle-slash (v1 check `skip` glyph) and
@@ -1254,6 +1256,12 @@ struct LinkDetail {
     deletions: Option<u64>,
     labels: Vec<PrLabel>,
     linked: Vec<u64>,
+    /// Issue OPEN | CLOSED from the row snapshot;
+    /// empty for pull requests and seeded rows.
+    state: String,
+    /// Issue close reason (NOT_PLANNED paints its
+    /// own pill word, v1 `stateWord`).
+    state_reason: String,
 }
 
 /// Title rename being typed (v1 `Title`): the draft,
@@ -18397,6 +18405,51 @@ fn pr_state_pill(fetched: &PrDetail, t: Tokens) -> Option<El> {
     )
 }
 
+/// Issue state pill word/tone (v1 `stateWord`,
+/// issues/model.ts): anything but CLOSED reads Open
+/// green, CLOSED as NOT_PLANNED reads Not planned
+/// secondary, any other close reads Closed in the
+/// link tone. `None` until a state loads.
+fn issue_state_word(state: &str, reason: &str) -> Option<(&'static str, u8)> {
+    if state.is_empty() {
+        return None;
+    }
+    // 0 green, 1 link, 2 secondary.
+    Some(if !state.eq_ignore_ascii_case("CLOSED") {
+        ("Open", 0)
+    } else if reason.eq_ignore_ascii_case("NOT_PLANNED") {
+        ("Not planned", 2)
+    } else {
+        ("Closed", 1)
+    })
+}
+
+/// The issue state pill itself (v1 issue `StatePill`):
+/// same h20 radius6 geometry as the pull request
+/// pill, target / check / cancel glyph by tone, the
+/// tone at 12% behind (secondary: ink 7%).
+fn issue_state_pill(detail: &LinkDetail, t: Tokens) -> Option<El> {
+    let (word, tone) = issue_state_word(&detail.state, &detail.state_reason)?;
+    let (ink, fill, glyph) = match tone {
+        0 => (t.green, t.green.alpha(0.12), &TARGET),
+        1 => (t.accent_fg(), t.accent_fg().alpha(0.12), &CHECK_CIRCLE),
+        _ => (t.dim(0.72), t.wash(0.07), &X_CIRCLE),
+    };
+    Some(
+        row()
+            .key("dock-link-detail-state")
+            .items_center()
+            .gap(4.0)
+            .h(20.0)
+            .pl(5.0)
+            .pr(7.0)
+            .radius(6.0)
+            .fill(fill)
+            .child(icon(glyph, 13.0).color(ink))
+            .child(label(word, 12.0, 500.0, ink)),
+    )
+}
+
 /// Inspector person (v1 Sidebar `Person`): avatar disc,
 /// then the login at 13px in full ink (no `@`).
 fn pr_person(login: &str, t: Tokens) -> El {
@@ -18596,7 +18649,13 @@ fn link_detail_pane(
         .to_owned();
     let mut meta: Vec<String> = Vec::new();
     if detail.issue {
-        meta.push(format!("Issue #{}", detail.number));
+        // The state pill below carries the word (v1
+        // issue `StatePill`); no state, no pill.
+        if detail.state.is_empty() {
+            meta.push(format!("Issue #{}", detail.number));
+        } else {
+            meta.push(format!("#{}", detail.number));
+        }
     } else if let Some(fetched) = fetched {
         if fetched.state.is_empty() {
             meta.push(format!("Pull request #{}", detail.number));
@@ -18754,8 +18813,11 @@ fn link_detail_pane(
             |s: &mut State| s.dock.close_link_detail(),
         )))
         .child(title_block);
-    if !detail.issue
-        && let Some(fetched) = fetched
+    if detail.issue {
+        if let Some(pill) = issue_state_pill(detail, t) {
+            body = body.child(pill);
+        }
+    } else if let Some(fetched) = fetched
         && let Some(pill) = pr_state_pill(fetched, t)
     {
         body = body.child(pill);
@@ -19422,6 +19484,8 @@ fn links_pane(
                     deletions: Some(u64::from(pull.deletions)),
                     labels: Vec::new(),
                     linked: Vec::new(),
+                    state: String::new(),
+                    state_reason: String::new(),
                 },
                 t,
             ));
@@ -19545,6 +19609,8 @@ fn links_pane(
                                 deletions: pull.deletions,
                                 labels: Vec::new(),
                                 linked: Vec::new(),
+                                state: String::new(),
+                                state_reason: String::new(),
                             },
                             t,
                         ));
@@ -19571,6 +19637,8 @@ fn links_pane(
                                 deletions: None,
                                 labels: issue.labels.clone(),
                                 linked: issue.linked.clone(),
+                                state: issue.state.clone(),
+                                state_reason: issue.state_reason.clone(),
                             },
                             t,
                         ));
@@ -21671,6 +21739,8 @@ mod tests {
             deletions: Some(1),
             labels: Vec::new(),
             linked: Vec::new(),
+            state: String::new(),
+            state_reason: String::new(),
         };
         dock.open_link_detail(snapshot.clone());
         let fetch = DockFetch::PullDetail {
@@ -21736,6 +21806,8 @@ mod tests {
             author: String::new(),
             labels: Vec::new(),
             linked: Vec::new(),
+            state: String::new(),
+            state_reason: String::new(),
         };
         dock.links = Load::Ready(LinksData {
             issues: vec![issue(1), issue(2)],
@@ -21786,6 +21858,8 @@ mod tests {
             deletions: None,
             labels: Vec::new(),
             linked: Vec::new(),
+            state: String::new(),
+            state_reason: String::new(),
         });
         dock.take_pending();
         let detail_fetch = DockFetch::PullDetail {
@@ -21919,6 +21993,8 @@ mod tests {
             deletions: None,
             labels: Vec::new(),
             linked: Vec::new(),
+            state: String::new(),
+            state_reason: String::new(),
         };
         dock.open_link_detail(detail.clone());
         dock.take_pending();
@@ -22024,6 +22100,8 @@ mod tests {
             deletions: None,
             labels: Vec::new(),
             linked: Vec::new(),
+            state: String::new(),
+            state_reason: String::new(),
         });
         dock.take_pending();
         let detail_fetch = DockFetch::PullDetail {
@@ -22323,6 +22401,16 @@ mod tests {
         assert_eq!(pr_state_word(&state("MERGED", false)), Some(("Merged", 1)));
         assert_eq!(pr_state_word(&state("CLOSED", false)), Some(("Closed", 2)));
         assert_eq!(pr_state_word(&state("", false)), None);
+        // Issue pill (v1 `stateWord`): not closed is
+        // Open, NOT_PLANNED its own muted word, any
+        // other close Closed in the link tone.
+        assert_eq!(issue_state_word("OPEN", ""), Some(("Open", 0)));
+        assert_eq!(issue_state_word("CLOSED", "COMPLETED"), Some(("Closed", 1)));
+        assert_eq!(
+            issue_state_word("CLOSED", "NOT_PLANNED"),
+            Some(("Not planned", 2))
+        );
+        assert_eq!(issue_state_word("", ""), None);
         // Expanded state toggles per event and resets
         // with the detail (v1 `Body` local state).
         let mut dock = live_dock();
@@ -22355,6 +22443,8 @@ mod tests {
             deletions: None,
             labels: Vec::new(),
             linked: Vec::new(),
+            state: String::new(),
+            state_reason: String::new(),
         };
         let mut dock = live_dock();
         dock.load_pr_views_from(path.clone());
@@ -22425,6 +22515,8 @@ mod tests {
             deletions: None,
             labels: Vec::new(),
             linked: Vec::new(),
+            state: String::new(),
+            state_reason: String::new(),
         });
         dock.take_pending();
         let event = |id: &str| TimelineEvent {
@@ -22526,6 +22618,8 @@ mod tests {
             deletions: None,
             labels: Vec::new(),
             linked: Vec::new(),
+            state: String::new(),
+            state_reason: String::new(),
         };
         let fetch = |page: u64, cursor: Option<&str>| DockFetch::PullTimeline {
             project_id: "p1".into(),
@@ -22609,6 +22703,8 @@ mod tests {
             deletions: None,
             labels: Vec::new(),
             linked: Vec::new(),
+            state: String::new(),
+            state_reason: String::new(),
         };
         let fetch = |page: u64, cursor: Option<&str>| DockFetch::PullTimeline {
             project_id: "p1".into(),
