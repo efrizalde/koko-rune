@@ -13685,13 +13685,7 @@ pub(crate) fn setting_row(title: &str, desc: &str, control: El, t: Tokens) -> El
 /// `setting_row` with v1 Row's `status` line: a third
 /// secondary line under the description (controls.tsx
 /// `status`, 14, paddingTop 4 over the column gap).
-fn setting_row_status(
-    title: &str,
-    desc: &str,
-    status: Option<&str>,
-    control: El,
-    t: Tokens,
-) -> El {
+fn setting_row_status(title: &str, desc: &str, status: Option<&str>, control: El, t: Tokens) -> El {
     let mut text_col = col().grow(1.0).shrink().gap(4.0);
     if !title.is_empty() {
         text_col = text_col.child(
@@ -33480,7 +33474,10 @@ mod tests {
         st.choose_update_track(true);
         assert_eq!(st.patches.len(), 1);
         st.choose_update_track(false);
-        assert_eq!(st.patches.last().map(String::as_str), Some("update_track=stable"));
+        assert_eq!(
+            st.patches.last().map(String::as_str),
+            Some("update_track=stable")
+        );
         // Status: Dev always; Stable only on a
         // prerelease build (v1 isDevBuild).
         assert_eq!(
