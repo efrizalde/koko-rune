@@ -2047,11 +2047,37 @@ pub fn hover_second(th: &crate::Thread, form: RowForm) -> HoverSecond {
 /// undefined before the reopen check, so even a
 /// settled coordinator falls through to Archive);
 /// Activity's `canSettle` has no coordinator check.
+#[cfg(test)]
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "v1-shaped flag parameter; an enum would only rename it"
 )]
 pub fn hover_second_busy(th: &crate::Thread, form: RowForm, busy: bool) -> HoverSecond {
+    hover_second_mentioned(th, form, busy, false)
+}
+
+/// `hover_second_busy` with v1 `activityRows`
+/// `canSettle`'s mention leg at 4dcaca7: an unseen
+/// personal mention blocks the settle stamp in
+/// Activity alone (`buildRows` `settleOf` and the
+/// Recents stamp have no mention check, so Projects
+/// still settles/reopens), and a mentioned row never
+/// lands in Settled, so no Reopen either — the pin
+/// stands alone. Snoozed still wakes first, as in
+/// v1 `rows.tsx`.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameters; an enum would only rename them"
+)]
+pub fn hover_second_mentioned(
+    th: &crate::Thread,
+    form: RowForm,
+    busy: bool,
+    mentioned: bool,
+) -> HoverSecond {
+    if mentioned && form == RowForm::Activity && !th.snoozed {
+        return HoverSecond::None;
+    }
     if busy && !th.snoozed && !th.settled {
         return match form {
             RowForm::Activity => HoverSecond::None,
@@ -2115,14 +2141,21 @@ fn hover_button(
     reason = "v1-shaped flag parameter; an enum would only rename it"
 )]
 pub fn hover_actions(idx: usize, th: &crate::Thread, form: RowForm, busy: bool, t: Tokens) -> El {
-    hover_actions_busy(idx, th, form, busy, t)
+    hover_actions_busy(idx, th, form, busy, false, t)
 }
 
 #[expect(
     clippy::fn_params_excessive_bools,
-    reason = "v1-shaped flag parameter; an enum would only rename it"
+    reason = "v1-shaped flag parameters; an enum would only rename them"
 )]
-fn hover_actions_busy(idx: usize, th: &crate::Thread, form: RowForm, busy: bool, t: Tokens) -> El {
+fn hover_actions_busy(
+    idx: usize,
+    th: &crate::Thread,
+    form: RowForm,
+    busy: bool,
+    mentioned: bool,
+    t: Tokens,
+) -> El {
     let id = if th.id.is_empty() {
         idx.to_string()
     } else {
@@ -2135,7 +2168,7 @@ fn hover_actions_busy(idx: usize, th: &crate::Thread, form: RowForm, busy: bool,
         t,
         move |s: &mut State| crate::rest::toggle_pin_at(s, idx),
     ));
-    cluster = match hover_second_busy(th, form, busy) {
+    cluster = match hover_second_mentioned(th, form, busy, mentioned) {
         HoverSecond::Wake => cluster.child(hover_button(
             format!("wake-{id}"),
             &crate::rest::ALARM,
@@ -2998,22 +3031,35 @@ pub fn recents_child_row(
 
 #[expect(
     clippy::fn_params_excessive_bools,
-    reason = "v1-shaped flag parameter; an enum would only rename it"
+    reason = "v1-shaped flag parameters; an enum would only rename them"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "v1 row parts; a struct would only rename them"
 )]
 fn activity_row(
     idx: usize,
     th: &crate::Thread,
     project: &str,
     busy: bool,
+    settled_section: bool,
     nested: &NestedRow,
     s: &State,
     t: Tokens,
 ) -> El {
     let selected = idx == s.selected && !s.new_chat;
-    // v1 settled dim: title + secondary ink drop to
-    // `settledInk` (0.64 light / 0.57 dark) at rest;
-    // selection and hover undim.
-    let dim = th.settled && !selected && s.projects_ui.hover_thread != Some(idx);
+    // v1 settled dim (`rows.tsx` `dim`): only a row
+    // carrying the reopen stamp — the Settled
+    // section's rows — drops title + secondary ink
+    // to `settledInk` (0.64 light / 0.57 dark) at
+    // rest; a settled row held in Pinned/Active/
+    // Working by a pin, mention, or working child
+    // paints full ink. Selection, hover, and rename
+    // undim.
+    let dim = settled_section
+        && !selected
+        && s.projects_ui.hover_thread != Some(idx)
+        && s.rest.rename_thread != Some(idx);
     let settled_ink = t.dim(if t.dark { 0.57 } else { 0.64 });
     let when = crate::rest::relative_when(&th.updated_at, now_secs());
     let machine_name = crate::remote_machine_name(s, th);
@@ -3169,10 +3215,10 @@ fn activity_row(
     // row's own pr(8) is part of the reserve.
     let reserve = activity_trailing_reserve(
         status_glyph(th).is_some() || is_pinned(th),
-        hover_second_busy(th, RowForm::Activity, busy) != HoverSecond::None,
+        hover_second_mentioned(th, RowForm::Activity, busy, mentions > 0) != HoverSecond::None,
     ) - 8.0;
     let trailing = if hovered && !renaming {
-        hover_actions_busy(idx, th, RowForm::Activity, busy, t)
+        hover_actions_busy(idx, th, RowForm::Activity, busy, mentions > 0, t)
     } else {
         let mut resting = row().items_center().gap(5.0);
         if !when.is_empty() {
@@ -3615,7 +3661,16 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
                 activity_children(at, &th.id, &children, &s.projects_ui.children_expanded)
             };
             list = list
-                .child(activity_row(at, th, project, busy, &nested, s, t))
+                .child(activity_row(
+                    at,
+                    th,
+                    project,
+                    busy,
+                    section == "settled",
+                    &nested,
+                    s,
+                    t,
+                ))
                 .child(el().h(2.0).key(format!("activity-gap-{at}")));
             for row in &descendants {
                 let child = children
@@ -4019,6 +4074,39 @@ mod tests {
         th.settled = true;
         assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Archive);
         assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Reopen);
+        // Unseen personal mention: v1 `activityRows`
+        // `canSettle` drops the stamp in Activity
+        // (settled or not, busy or not — the row is
+        // held out of Settled), while Projects'
+        // `settleOf` has no mention leg. Snoozed
+        // still wakes first in both views.
+        th.coordinator_project_id = None;
+        assert_eq!(
+            hover_second_mentioned(th, RowForm::Activity, false, true),
+            HoverSecond::None
+        );
+        assert_eq!(
+            hover_second_mentioned(th, RowForm::Activity, true, true),
+            HoverSecond::None
+        );
+        assert_eq!(
+            hover_second_mentioned(th, RowForm::Projects, false, true),
+            HoverSecond::Reopen
+        );
+        th.settled = false;
+        assert_eq!(
+            hover_second_mentioned(th, RowForm::Activity, false, true),
+            HoverSecond::None
+        );
+        assert_eq!(
+            hover_second_mentioned(th, RowForm::Projects, false, true),
+            HoverSecond::Settle
+        );
+        th.snoozed = true;
+        assert_eq!(
+            hover_second_mentioned(th, RowForm::Activity, false, true),
+            HoverSecond::Wake
+        );
     }
 
     #[test]
