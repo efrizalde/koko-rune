@@ -794,7 +794,7 @@ fn render_item(item: &Node, depth: usize, marker: &str, links: &mut usize) -> Ve
     let indent = "   ".repeat(depth);
     let mut lines: Vec<Line> = Vec::new();
     let mut started = false;
-    let mut push_inline =
+    let push_inline =
         |nodes: &[&Node], lines: &mut Vec<Line>, started: &mut bool, links: &mut usize| {
             let (md, plain) = inline(nodes, links);
             for (md, plain) in split_lines(&md, &plain) {
