@@ -3728,6 +3728,21 @@ impl Client<'_> {
         }
     }
 
+    /// One RPC on `machine`'s relay, or the local
+    /// daemon when `None` (v1 `rpc({thread})` routing
+    /// for sequenced calls).
+    fn call_on(
+        &mut self,
+        machine: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Result<Value, String>, End> {
+        match machine {
+            Some(machine) => self.remote_call(machine, method, params),
+            None => self.call_rpc(method, params),
+        }
+    }
+
     /// One RPC on a machine's relay socket. Transport
     /// failure drops that socket and settles named
     /// ("could not reach …"); only local-session loss
@@ -4876,7 +4891,14 @@ impl Client<'_> {
     /// via `feature_in_flight`.
     fn run_feature(&mut self, call: crate::features::Call) -> Result<(), End> {
         use crate::features::Call;
-        if let Some(machine) = call.machine().map(str::to_owned) {
+        // HandOff is sequenced (get then create), so it
+        // never takes this single-call remote path; its
+        // arm below routes both legs to its machine.
+        if let Some(machine) = call
+            .machine()
+            .filter(|_| !matches!(call, Call::HandOff { .. }))
+            .map(str::to_owned)
+        {
             let (method, params) = call.rpc();
             self.feature_in_flight = Some(call.clone());
             let answered = self.remote_call(&machine, method, params);
@@ -4977,12 +4999,22 @@ impl Client<'_> {
                     other => other,
                 }
             }
-            Call::HandOff { thread_id, .. } => {
+            Call::HandOff {
+                thread_id, machine, ..
+            } => {
                 // v1 handOff reads the thread itself
                 // (project/permission + transcript), so a
                 // menu pick on an unselected row seeds its
                 // own conversation on the picked agent.
-                let fetched = self.call_rpc("threads.get", json!({ "thread_id": thread_id }));
+                // Both legs route to the thread's machine
+                // (v1 `rpc({thread})`); the create's
+                // project_id comes off that machine's own
+                // `threads.get` row.
+                let fetched = self.call_on(
+                    machine.as_deref(),
+                    "threads.get",
+                    json!({ "thread_id": thread_id }),
+                );
                 let created = match fetched {
                     Ok(Ok(value)) => {
                         let thread = value.get("thread").cloned().unwrap_or(Value::Null);
@@ -4995,7 +5027,11 @@ impl Client<'_> {
                             crate::features::handoff_seed(&crate::features::transcript_text(
                                 &crate::transcript::fold_entries(&entries),
                             ));
-                        self.call_rpc("threads.create", call.handoff_create_params(&thread, &seed))
+                        self.call_on(
+                            machine.as_deref(),
+                            "threads.create",
+                            call.handoff_create_params(&thread, &seed),
+                        )
                     }
                     other => other,
                 };
@@ -5041,6 +5077,21 @@ impl Client<'_> {
         };
         self.feature_in_flight = None;
         let result = answered?;
+        if result.is_ok()
+            && let Call::HandOff {
+                machine: Some(machine),
+                ..
+            } = &call
+        {
+            // v1 inserts the created thread before
+            // selecting it; here the row arrives with
+            // that machine's lists, so sync them before
+            // the settle posts and selection finds it
+            // listed instead of waiting on a local
+            // refresh that cannot name it.
+            let only: HashSet<String> = [machine.clone()].into_iter().collect();
+            self.sync_remote_lists(Some(&only))?;
+        }
         if matches!(call, Call::WtMerge { .. }) && result.is_ok() {
             // v1 refreshLists after a merge: branch state
             // in the lists paints the new head.
@@ -11396,6 +11447,7 @@ mod tests {
             &handle,
             crate::features::Call::HandOff {
                 thread_id: "t1".into(),
+                machine: None,
                 kind: "claude-code".into(),
                 model: Some("opus".into()),
             },

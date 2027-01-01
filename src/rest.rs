@@ -20643,17 +20643,15 @@ fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
                 rows.push(menu_row("thread-menu-export", "Export thread…", &DOWNLOAD));
                 // v1 Hand off to another agent, between
                 // Export and Migrate, for every row kind
-                // (coordinator/child included). A remote
-                // row stays owed until the sequenced
-                // get/create routes to its machine (v1
-                // `rpc({thread})`), as with Migrate.
-                if th.machine_id.is_none() {
-                    rows.push(menu_row(
-                        "thread-menu-handoff",
-                        "Hand off to another agent",
-                        &HANDOFF,
-                    ));
-                }
+                // (coordinator/child included, remote
+                // rows too: the sequenced get/create
+                // routes to the row's machine, v1
+                // `rpc({thread})`).
+                rows.push(menu_row(
+                    "thread-menu-handoff",
+                    "Hand off to another agent",
+                    &HANDOFF,
+                ));
                 // v1 Migrate to project…, after Hand off:
                 // never
                 // the coordinator or a child thread
@@ -26074,6 +26072,27 @@ mod tests {
         );
         if let Some(th) = s.thread_at_mut(1) {
             th.parent_thread_id = None;
+            // A remote row still offers Hand off (its
+            // get/create routes to that machine) but
+            // never Migrate (no target project id on
+            // that machine yet).
+            th.machine_id = Some("m-studio".to_owned());
+        }
+        open_thread_menu(&mut s, 1, 40.0, 40.0);
+        assert!(
+            sidebar_menu_rows(&s)
+                .iter()
+                .any(|row| row.label == "Hand off to another agent"),
+            "remote row hands off"
+        );
+        assert!(
+            !sidebar_menu_rows(&s)
+                .iter()
+                .any(|row| row.label == "Migrate to project…"),
+            "remote row never migrates"
+        );
+        if let Some(th) = s.thread_at_mut(1) {
+            th.machine_id = None;
         }
         // Coordinator menu exclusions (v1 settleOf +
         // rows.tsx): no settle/reopen, no Never
