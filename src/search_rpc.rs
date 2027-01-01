@@ -269,6 +269,13 @@ pub struct HistoryRow {
     pub title: String,
     /// Last activity, ISO; merge order + relative meta.
     pub updated_at: String,
+    /// Provider kind (`thread.provider.kind`); an
+    /// unlisted active hit paints its `ProviderMark`
+    /// (v1 `threadItems` over `activePaletteThreads`).
+    pub provider_kind: String,
+    /// `thread.status == "running"`; such a hit paints
+    /// the `WorkingGlyph` instead (v1).
+    pub running: bool,
     /// Event seq of the matched message, when one matched.
     pub matched_seq: Option<i64>,
     /// Message id of the matched message, when one matched.
@@ -378,6 +385,11 @@ pub fn parse_thread_history(result: &Value, status: HistoryStatus) -> Vec<Histor
             project_id: str_field(thread, "project_id").to_owned(),
             title: str_field(thread, "title").to_owned(),
             updated_at: str_field(thread, "updated_at").to_owned(),
+            provider_kind: thread
+                .get("provider")
+                .map_or("", |provider| str_field(provider, "kind"))
+                .to_owned(),
+            running: str_field(thread, "status") == "running",
             matched_seq: hit.get("matched_seq").and_then(Value::as_i64),
             matched_item_id: hit
                 .get("matched_item_id")
@@ -1377,9 +1389,11 @@ mod tests {
             &json!({"threads": [
                 row("gone", "archived", "2026-12-09T00:00:00Z"),
                 {"thread": {"id": "msg", "project_id": "p1", "title": "msg",
+                            "provider": {"kind": "codex", "instance": "default"},
                             "status": "idle", "updated_at": "2026-12-08T00:00:00Z"},
                  "matched_seq": 7, "matched_item_id": "m7", "snippet": "backoff here"},
                 {"thread": {"id": "title", "project_id": "p1", "title": "title",
+                            "provider": {"kind": "claude-code", "instance": "default"},
                             "status": "running", "updated_at": "2026-12-07T00:00:00Z"},
                  "snippet": "orphan excerpt"},
             ]}),
@@ -1389,6 +1403,12 @@ mod tests {
         assert_eq!(ids, ["msg", "title"], "active only, newest first");
         assert_eq!(rows[0].snippet.as_deref(), Some("backoff here"));
         assert_eq!(rows[1].snippet, None);
+        // Provider kind + running ride along for the
+        // row's leading icon (v1 threadItems).
+        assert_eq!(rows[0].provider_kind, "codex");
+        assert!(!rows[0].running);
+        assert_eq!(rows[1].provider_kind, "claude-code");
+        assert!(rows[1].running);
     }
 
     #[test]
@@ -1537,6 +1557,8 @@ mod tests {
             project_id: "p1".into(),
             title: "t".into(),
             updated_at: String::new(),
+            provider_kind: "codex".to_owned(),
+            running: false,
             matched_seq: Some(41),
             matched_item_id: Some("m1".into()),
             snippet: Some("swap".into()),
