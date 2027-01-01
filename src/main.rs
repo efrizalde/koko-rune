@@ -13413,23 +13413,6 @@ fn attachments_row(s: &State, t: Tokens) -> El {
     row_
 }
 
-/// The real composer: v1 b482d8f attached shape. Editor pill
-/// (add, TextEdit editor, send) over the footer strip; the
-/// right tab carries permission / effort / model chips.
-/// Queued follow-ups tray above the composer (v1
-/// ComposerTray queued section at a29d4c6). Header
-/// summary toggles the body; rows are 28px with a 16px
-/// glyph column. Row actions stay hidden at rest
-/// across single, attached and multi-row queues
-/// (0bd4050, superseding the 8f381e6 at-rest Steer
-/// and the lone-row pin): resting rows show metadata
-/// only, and hover or keyboard focus reveals edit,
-/// move, merge, pause and remove as icon buttons
-/// beside a labelled Steer pill on the right edge
-/// while the running turn can take a steer. A paused
-/// row, or a turn that cannot steer, omits Steer and
-/// keeps the same reveal for its remaining actions.
-/// Subagent/task/helper sections are owed elsewhere.
 /// v1 `ActivityToggle` (composer/ActivitySlot.tsx at
 /// 4dcaca7): the tray's toggle rides in the composer
 /// footer (or the single row), one queue glyph + count
@@ -13442,6 +13425,8 @@ fn activity_toggle(s: &State, t: Tokens) -> Option<El> {
     if f.queued.is_empty() || f.queued_thread != current_thread_id(s) {
         return None;
     }
+    let paused = f.queued.iter().filter(|q| q.paused).count();
+    let summary = features::queued_summary(f.queued.len(), paused, f.queued_hold.as_ref());
     let open = f.tray_open.unwrap_or(f.queued.len() <= 7);
     Some(
         row()
@@ -13476,14 +13461,20 @@ fn activity_toggle(s: &State, t: Tokens) -> Option<El> {
     )
 }
 
+/// Queued follow-ups tray above the composer (v1
+/// ComposerTray queued section). Rows are 28px with
+/// a 16px glyph column; actions stay hidden at rest
+/// (0bd4050) and hover or keyboard focus reveals
+/// edit, move, merge, pause and remove beside a
+/// labelled Steer pill while the running turn can
+/// take a steer. Subagent/task/helper sections are
+/// owed elsewhere.
 fn queued_tray(s: &State, t: Tokens) -> El {
     let f = &s.features;
     if f.queued.is_empty() || f.queued_thread != current_thread_id(s) {
         return el().size(0.0, 0.0);
     }
     let thread_id = f.queued_thread.clone();
-    let paused = f.queued.iter().filter(|q| q.paused).count();
-    let summary = features::queued_summary(f.queued.len(), paused, f.queued_hold.as_ref());
     let open = f.tray_open.unwrap_or(f.queued.len() <= 7);
     let running = s
         .thread_at(s.selected)
@@ -15298,7 +15289,8 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         .child(
             // v1 ComposerFooter left cluster: interaction,
             // FooterActivity, stash. Absent cancels gap.
-            activity_toggle(s, t).unwrap_or_else(|| el().size(0.0, 0.0).ml(-14.0)),
+            activity_toggle(s, t)
+                .unwrap_or_else(|| el().size(0.0, 0.0).ml(if legacy { -4.0 } else { -14.0 })),
         )
         .child({
             // Goal chip (v1): flag + goal text only
@@ -16368,8 +16360,18 @@ fn skill_menu_el(s: &State, t: Tokens) -> Option<El> {
                     .key(format!("completion-attached-{i}")),
             );
         }
-        if active || attached {
-            row_el = row_el.fill(t.wash(if active { 0.08 } else { 0.05 }));
+        // v1 row fills: attached carries the selected
+        // tint (controls optionSelected, accent 0.12;
+        // primary.hover 0.16/0.21 while active), the
+        // plain active row is buttonSecondary.
+        if attached {
+            row_el = row_el.fill(t.accent().alpha(if active {
+                if t.dark { 0.21 } else { 0.16 }
+            } else {
+                0.12
+            }));
+        } else if active {
+            row_el = row_el.fill(t.wash(if t.dark { 0.075 } else { 0.05 }));
         }
         menu = menu.child(row_el);
     }
