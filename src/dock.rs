@@ -1464,6 +1464,10 @@ pub struct Dock {
     /// Timeline `inline`, default on, restored with
     /// the filter).
     pr_timeline_inline: bool,
+    /// Timeline pages to rebuild on open (v1
+    /// `restorePages` from `timelinePages`, 1..300);
+    /// pages past it load only by Load more.
+    pr_timeline_pages_wanted: u64,
     /// Saved per-PR views (v1 `pulls.views`, LRU 80);
     /// boxed, Dock rides inside State on the stack.
     pr_views: Box<serde_json::Map<String, serde_json::Value>>,
@@ -1695,6 +1699,7 @@ impl Default for Dock {
             pr_timeline: Load::Idle,
             pr_timeline_filter: TimelineFilter::All,
             pr_timeline_inline: true,
+            pr_timeline_pages_wanted: 1,
             pr_views: Box::default(),
             pr_views_path: None,
             pr_view_key: None,
@@ -3470,6 +3475,7 @@ impl Dock {
         self.pr_timeline = Load::Idle;
         self.pr_timeline_filter = TimelineFilter::All;
         self.pr_timeline_inline = true;
+        self.pr_timeline_pages_wanted = 1;
         self.pr_view_key = None;
         self.pr_checks_expanded = false;
         self.pr_head_copied = false;
@@ -4181,6 +4187,7 @@ impl Dock {
         self.pr_timeline = Load::Idle;
         self.pr_timeline_filter = TimelineFilter::All;
         self.pr_timeline_inline = true;
+        self.pr_timeline_pages_wanted = 1;
         self.pr_view_key = None;
         self.pr_checks_expanded = false;
         self.pr_head_copied = false;
@@ -4237,12 +4244,14 @@ impl Dock {
     }
 
     /// Restore the open detail's saved view (v1 dock
-    /// `viewKey` + `readView`): filter and inline
-    /// toggle; an unknown filter reads All, as in v1
-    /// Timeline. Issues save no view.
+    /// `viewKey` + `readView`): filter, inline toggle
+    /// and timeline page extent; an unknown filter
+    /// reads All, as in v1 Timeline. Issues save no
+    /// view.
     fn restore_pr_view(&mut self, detail: &LinkDetail) {
         self.pr_timeline_filter = TimelineFilter::All;
         self.pr_timeline_inline = true;
+        self.pr_timeline_pages_wanted = 1;
         self.pr_view_key = (!detail.issue).then(|| {
             let thread = if self.thread_id.is_empty() {
                 "home"
@@ -4272,6 +4281,9 @@ impl Dock {
         }
         if let Some(inline) = view.get("inline").and_then(|v| v.as_bool()) {
             self.pr_timeline_inline = inline;
+        }
+        if let Some(pages) = view.get("timelinePages").and_then(|v| v.as_u64()) {
+            self.pr_timeline_pages_wanted = pages.clamp(1, 300);
         }
     }
 
@@ -5072,7 +5084,27 @@ impl Dock {
                 } else {
                     timeline
                 };
+                let page = timeline.page;
                 self.pr_timeline = Load::Ready(timeline);
+                // v1 Timeline save effect: a page extent
+                // past the saved one persists (never
+                // shrinks); restoring stops at the wanted
+                // extent, on error (the Err arm queues
+                // nothing), at `has_more`'s end, or at
+                // the held-events cap (`queue_.._more`).
+                let saved = self
+                    .pr_view_key
+                    .as_ref()
+                    .and_then(|key| self.pr_views.get(key))
+                    .map(|view| pr_view_normalized(Some(view)))
+                    .and_then(|view| view.get("timelinePages").and_then(|v| v.as_u64()))
+                    .unwrap_or(1);
+                if page > saved {
+                    self.save_pr_view_field("timelinePages", page.into());
+                }
+                if page < self.pr_timeline_pages_wanted {
+                    self.queue_pr_timeline_more();
+                }
             }
             (
                 DockFetch::PullTimeline {
@@ -19621,6 +19653,89 @@ mod tests {
         assert!(dock.take_pending().is_empty());
         dock.close_link_detail();
         assert!(dock.pr_timeline.data().is_none());
+    }
+
+    #[test]
+    fn pr_timeline_pages_restore_save_and_stop_on_error() {
+        // v1 Timeline + useTimeline: the saved page
+        // extent rebuilds itself page by page on open,
+        // a deeper manual extent saves, an error stops
+        // the rebuild until Retry, another PR wants 1.
+        let mut dock = live_dock();
+        dock.pr_views.insert(
+            "koko.dock.links.t1.p1.member:7".into(),
+            serde_json::json!({ "timelinePages": 3 }),
+        );
+        let detail = |number: u64| LinkDetail {
+            issue: false,
+            number,
+            title: "Retry".into(),
+            url: String::new(),
+            repo: Some("member".into()),
+            author: "ana".into(),
+            head: String::new(),
+            base: String::new(),
+            reason: String::new(),
+            additions: None,
+            deletions: None,
+            labels: Vec::new(),
+            linked: Vec::new(),
+        };
+        let fetch = |page: u64, cursor: Option<&str>| DockFetch::PullTimeline {
+            project_id: "p1".into(),
+            number: 7,
+            repo: Some("member".into()),
+            page,
+            cursor: cursor.map(str::to_owned),
+        };
+        let settle = |dock: &mut Dock, page: u64, has_more: bool| {
+            dock.apply(
+                &fetch(page, (page > 1).then_some("next")),
+                Ok(DockData::PullTimeline(PrTimeline {
+                    events: Vec::new(),
+                    next_cursor: has_more.then(|| "next".to_owned()),
+                    has_more,
+                    page,
+                })),
+            );
+        };
+        dock.open_link_detail(detail(7));
+        assert_eq!(dock.pr_timeline_pages_wanted, 3);
+        dock.take_pending();
+        settle(&mut dock, 1, true);
+        assert_eq!(dock.take_pending(), vec![fetch(2, Some("next"))]);
+        settle(&mut dock, 2, true);
+        assert_eq!(dock.take_pending(), vec![fetch(3, Some("next"))]);
+        // Wanted extent reached: no fourth page queues,
+        // and the saved extent has not shrunk or grown.
+        settle(&mut dock, 3, true);
+        assert!(dock.take_pending().is_empty());
+        let saved =
+            |dock: &Dock| dock.pr_views["koko.dock.links.t1.p1.member:7"]["timelinePages"].clone();
+        assert_eq!(saved(&dock), 3);
+        // Manual Load more past it saves the new extent.
+        dock.queue_pr_timeline_more();
+        assert_eq!(dock.take_pending(), vec![fetch(4, Some("next"))]);
+        settle(&mut dock, 4, true);
+        assert_eq!(saved(&dock), 4);
+        // Reopen wants 4; an error mid-rebuild stops it,
+        // Retry resumes at the cursor and it continues.
+        dock.close_link_detail();
+        assert_eq!(dock.pr_timeline_pages_wanted, 1);
+        dock.open_link_detail(detail(7));
+        assert_eq!(dock.pr_timeline_pages_wanted, 4);
+        dock.take_pending();
+        settle(&mut dock, 1, true);
+        assert_eq!(dock.take_pending(), vec![fetch(2, Some("next"))]);
+        dock.apply(&fetch(2, Some("next")), Err("offline".into()));
+        assert!(dock.take_pending().is_empty());
+        dock.retry(Retry::PullTimeline);
+        assert_eq!(dock.take_pending(), vec![fetch(2, Some("next"))]);
+        settle(&mut dock, 2, false);
+        assert!(dock.take_pending().is_empty());
+        // Another PR never inherits the extent.
+        dock.open_link_detail(detail(8));
+        assert_eq!(dock.pr_timeline_pages_wanted, 1);
     }
 
     #[test]
