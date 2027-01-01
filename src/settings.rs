@@ -5225,7 +5225,11 @@ const SCHEDULE_THREAD: [(&str, &str, &str); 3] = [
     ),
 ];
 const SCHEDULE_DELIVERY: [(&str, &str, &str); 2] = [
-    ("queue", "Queue", "Wait behind the turn in progress, then run."),
+    (
+        "queue",
+        "Queue",
+        "Wait behind the turn in progress, then run.",
+    ),
     (
         "steer_or_start",
         "Steer or start",
@@ -7504,12 +7508,8 @@ impl Settings {
                 .pair
                 .as_ref()
                 .map_or(0, |pair| pair.expiry.min(PAIR_EXPIRY.len() - 1)),
-            SelectMenu::ScheduleThread => {
-                self.schedule_choice("thread_policy", &SCHEDULE_THREAD)
-            }
-            SelectMenu::ScheduleDelivery => {
-                self.schedule_choice("delivery", &SCHEDULE_DELIVERY)
-            }
+            SelectMenu::ScheduleThread => self.schedule_choice("thread_policy", &SCHEDULE_THREAD),
+            SelectMenu::ScheduleDelivery => self.schedule_choice("delivery", &SCHEDULE_DELIVERY),
             SelectMenu::ScheduleMissed => self.schedule_choice("missed", &SCHEDULE_MISSED),
             // Dynamic menus open through
             // `toggle_dynamic_select_menu` only.
@@ -7560,16 +7560,18 @@ impl Settings {
                 "Separate per environment".to_owned(),
             ],
             SelectMenu::PairExpiry => PAIR_EXPIRY.iter().map(|(_, l)| (*l).to_owned()).collect(),
-            SelectMenu::ScheduleThread => {
-                SCHEDULE_THREAD.iter().map(|(_, l, _)| (*l).to_owned()).collect()
-            }
+            SelectMenu::ScheduleThread => SCHEDULE_THREAD
+                .iter()
+                .map(|(_, l, _)| (*l).to_owned())
+                .collect(),
             SelectMenu::ScheduleDelivery => SCHEDULE_DELIVERY
                 .iter()
                 .map(|(_, l, _)| (*l).to_owned())
                 .collect(),
-            SelectMenu::ScheduleMissed => {
-                SCHEDULE_MISSED.iter().map(|(_, l, _)| (*l).to_owned()).collect()
-            }
+            SelectMenu::ScheduleMissed => SCHEDULE_MISSED
+                .iter()
+                .map(|(_, l, _)| (*l).to_owned())
+                .collect(),
             _ => Vec::new(),
         }
     }
