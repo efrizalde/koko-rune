@@ -985,7 +985,14 @@ enum TableAlign {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Block {
     Para(String),
-    Heading(String),
+    /// ATX heading: level 1-6 and its inline source.
+    /// v1 sizes h1..h6 off the 14px chat text
+    /// (`HEADING_SCALE` in `transcript/markdown.tsx`,
+    /// `headingSizes` in `native/markdown.ts`).
+    Heading {
+        level: u8,
+        text: String,
+    },
     /// Items; `start` is the first ordered number, `None`
     /// for a bullet list. Later source numbers are dropped:
     /// v1's native renderer renumbers from the start.
@@ -1032,6 +1039,42 @@ fn list_item(line: &str) -> Option<(Option<u32>, &str)> {
         }
     }
     None
+}
+
+/// One ATX heading line (CommonMark, as v1's native GFM
+/// reads it): 1-6 `#`, then a space/tab or end of line,
+/// with an optional closing run of `#`s stripped.
+/// `#5 bolt` and `####### x` stay prose.
+fn atx_heading(line: &str) -> Option<(u8, &str)> {
+    let level = line.bytes().take_while(|b| *b == b'#').count();
+    if !(1..=6).contains(&level) {
+        return None;
+    }
+    let rest = &line[level..];
+    if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let mut text = rest.trim();
+    // Closing sequence: a trailing `#` run preceded by a
+    // space (or the whole text) is not part of the words.
+    let closing = text.bytes().rev().take_while(|b| *b == b'#').count();
+    if closing > 0 {
+        let before = &text[..text.len() - closing];
+        if before.is_empty() || before.ends_with([' ', '\t']) {
+            text = before.trim_end();
+        }
+    }
+    // 1-6 always fits a u8.
+    u8::try_from(level).ok().map(|level| (level, text))
+}
+
+/// Heading font size for a level: v1 `HEADING_SCALE`
+/// (`.chat-markdown h1..h6`, in em) over the 14px chat
+/// text; line height is the size at 1.25
+/// (`headingLineHeights` in `native/markdown.ts`).
+fn heading_size(level: u8) -> f32 {
+    const SCALE: [f32; 6] = [1.75, 1.55, 1.35, 1.2, 1.1, 1.0];
+    SCALE[usize::from(level.clamp(1, 6) - 1)] * 14.0
 }
 
 /// Block-level markdown subset v1 transcripts use. Unknown
@@ -1156,9 +1199,12 @@ fn parse_blocks(md: &str) -> Vec<Block> {
             i = close_line + 1;
         } else if trimmed.is_empty() {
             flush(&mut para, &mut blocks);
-        } else if let Some(head) = trimmed.strip_prefix("## ").or(trimmed.strip_prefix("# ")) {
+        } else if let Some((level, head)) = atx_heading(trimmed) {
             flush(&mut para, &mut blocks);
-            blocks.push(Block::Heading(head.trim().to_owned()));
+            blocks.push(Block::Heading {
+                level,
+                text: head.to_owned(),
+            });
         } else if trimmed == "---" || trimmed == "***" {
             flush(&mut para, &mut blocks);
             blocks.push(Block::Rule);
@@ -3651,11 +3697,12 @@ fn block_el(
 ) -> El {
     match block {
         Block::Para(src) => prose(src, t, 14.0, t.text, find),
-        Block::Heading(src) => {
+        Block::Heading { level, text: src } => {
             let (plain, spans, _) = parse_inline(src, t);
+            let size = heading_size(*level);
             paint_find(
                 rich(plain.clone(), spans)
-                    .font(font(22.0, 700.0).lh(28.0))
+                    .font(font(size, 700.0).lh(size * 1.25))
                     .color(t.text)
                     .wrap(),
                 &plain,
@@ -11015,10 +11062,42 @@ mod tests {
             "## Head\n\npara\n\n- one\n- two\n\n> quoted\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nfn main() {}\n```",
         );
         assert_eq!(blocks.len(), 6);
-        assert!(matches!(blocks[0], Block::Heading(_)));
+        assert!(matches!(
+            blocks[0],
+            Block::Heading { level: 2, ref text } if text == "Head"
+        ));
         assert!(matches!(blocks[2], Block::List { start: None, ref items } if items.len() == 2));
         assert!(matches!(blocks[4], Block::Table { ref rows, .. } if rows.len() == 2));
         assert!(matches!(blocks[5], Block::Code { ref lang, .. } if lang == "rust"));
+    }
+
+    #[test]
+    fn heading_levels_size_like_v1() {
+        // Every ATX level lifts (### used to paint its
+        // hashes as prose), closing hashes strip, and
+        // non-headings stay prose.
+        let blocks = parse_blocks(
+            "# One\n\n### Three ##\n\n###### Six\n\n#5 bolt\n\n####### seven\n\nC# notes",
+        );
+        assert!(matches!(
+            blocks[..],
+            [
+                Block::Heading { level: 1, ref text },
+                Block::Heading { level: 3, .. },
+                Block::Heading { level: 6, .. },
+                Block::Para(_),
+                Block::Para(_),
+                Block::Para(_),
+            ] if text == "One"
+        ));
+        assert_eq!(atx_heading("### Three ##"), Some((3, "Three")));
+        assert_eq!(atx_heading("#"), Some((1, "")));
+        assert_eq!(atx_heading("## C#"), Some((2, "C#")));
+        // v1 HEADING_SCALE over the 14px chat text.
+        for (level, want) in [24.5, 21.7, 18.9, 16.8, 15.4, 14.0].into_iter().enumerate() {
+            let level = u8::try_from(level + 1).expect("1-6 fits");
+            assert!((heading_size(level) - want).abs() < 0.01, "h{level}");
+        }
     }
 
     #[test]
