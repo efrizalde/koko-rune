@@ -66,9 +66,23 @@ from the snapshot.
 
 ## Verification
 
-Pending in this lane; results in the lane report and
-branch CI. Parity vs `4dcaca7` refs not measured in
-this lane (seeded scenes paint no live issues).
+`rustfmt --edition 2024` applied to both touched
+files; `ohmyrust audit` 0 errors (229 pre-existing
+warnings). Branch CI run 53175164970: linux
+`cargo fmt --check` and `cargo clippy --workspace
+--all-targets -- -D warnings` passed, `cargo test
+--workspace` failed — the same step also failed on
+the docs-only run 53174794040 off base `5829d3a`,
+so that failure predates this slice (failing test
+not named; job logs were unavailable while the
+windows job ran). Targeted local
+`CARGO_BUILD_JOBS=2 cargo test --bin koko-rune --
+linked_sort_and_search_match_v1
+pr_detail_parse_and_issues_paging` was stopped at
+35m still compiling dependencies on the shared box
+— no local pass claimed. Parity vs `4dcaca7` refs
+not measured in this lane (seeded scenes paint no
+live issues).
 
 ## Owed still
 
