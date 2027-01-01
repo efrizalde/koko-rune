@@ -5866,6 +5866,9 @@ struct State {
     /// Reader wrap toggles for transcript code
     /// fences (v1 row state); absent = unwrapped.
     code_wrap: transcript::CodeWrap,
+    /// Reader expand toggles for long code fences
+    /// (v1 row state); absent = first chunk only.
+    code_expanded: transcript::CodeWrap,
     /// Silence-notice Stop sent, awaiting its settle
     /// (v1 "Stopping…"); cleared on settle/error.
     stopping: bool,
@@ -6214,6 +6217,7 @@ impl Default for State {
             checklist_open: false,
             details_open: transcript::DetailsOpen::new(),
             code_wrap: transcript::CodeWrap::new(),
+            code_expanded: transcript::CodeWrap::new(),
             stopping: false,
             image_viewer: None,
             output_view: None,
