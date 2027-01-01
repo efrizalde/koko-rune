@@ -130,8 +130,8 @@ mod spoken;
 mod ssh_host_keys;
 mod startup_recovery;
 mod stash;
-mod stray_typing;
 mod storage_rpc;
+mod stray_typing;
 mod syntax_palette;
 mod terminal;
 mod text;
@@ -31705,10 +31705,16 @@ mod tests {
         assert!(!stray_key(&mut s, &text("x"), &mut tx), "palette owns keys");
         s.rest.palette_open = false;
         s.rest.term_focused = true;
-        assert!(!stray_key(&mut s, &text("x"), &mut tx), "terminal owns keys");
+        assert!(
+            !stray_key(&mut s, &text("x"), &mut tx),
+            "terminal owns keys"
+        );
         s.rest.term_focused = false;
         s.settings.open = true;
-        assert!(!stray_key(&mut s, &text("x"), &mut tx), "settings owns keys");
+        assert!(
+            !stray_key(&mut s, &text("x"), &mut tx),
+            "settings owns keys"
+        );
         s.settings.open = false;
         assert_eq!(s.draft.text, "hi");
         // Shift+paste through the redirect: claimed,
