@@ -1708,6 +1708,15 @@ struct FindPaint {
     query: String,
     active: Option<usize>,
     seen: usize,
+    /// Fences this paint opened for the active match
+    /// (v1 `expandCode`), by content key: a jump
+    /// writes them to reader state
+    /// ([`persist_expand_code`]) so the fence stays
+    /// open after stepping past it, until Show less.
+    expand_keys: Vec<String>,
+    /// Collapsed diffs this paint uncollapsed for the
+    /// active match, likewise written by a jump.
+    uncollapse_keys: Vec<String>,
 }
 
 impl FindPaint {
@@ -1716,6 +1725,8 @@ impl FindPaint {
             query: query.to_owned(),
             active,
             seen: 0,
+            expand_keys: Vec::new(),
+            uncollapse_keys: Vec::new(),
         })
     }
 
@@ -2432,20 +2443,24 @@ fn code_block(
     // v1 `expandCode`: a find jump whose active match
     // sits past the first chunk opens the fence, so
     // the match paints (keyed for the reveal) instead
-    // of hiding behind `CodeMore`. Derived from the
-    // active match rather than written to the reader
-    // state: stepping past the fence folds it back,
-    // where v1 keeps it open until Show less.
+    // of hiding behind `CodeMore`. The jump also
+    // writes the opening to reader state
+    // ([`persist_expand_code`], recording the key
+    // here), so it stays open until Show less, as
+    // v1's row-state write does.
     let hidden: &str = if chunked {
         &body[chunks[0].len()..]
     } else {
         ""
     };
-    let expanded = stored_expanded
-        || (chunked
-            && find
-                .as_ref()
-                .is_some_and(|paint| paint.active_in_hidden(chunks[0], hidden)));
+    let find_opens = chunked
+        && find
+            .as_ref()
+            .is_some_and(|paint| paint.active_in_hidden(chunks[0], hidden));
+    if find_opens && let Some(paint) = find.as_mut() {
+        paint.expand_keys.push(key.clone());
+    }
+    let expanded = stored_expanded || find_opens;
     let shown: &str = if chunked && !expanded {
         chunks[0]
     } else {
@@ -3192,6 +3207,13 @@ fn diff_block(
         && find.as_ref().is_some_and(|paint| {
             paint.active_in_hidden(if stored_collapsed { "" } else { chunks[0] }, hidden)
         });
+    if find_opens && let Some(paint) = find.as_mut() {
+        // Recorded for the jump's reader-state write
+        // ([`persist_expand_code`]): expanded, and no
+        // longer collapsed, as v1 `expandCode` writes.
+        paint.expand_keys.push(key.clone());
+        paint.uncollapse_keys.push(key.clone());
+    }
     let expanded = stored_expanded || find_opens;
     let collapsed = stored_collapsed && !find_opens;
     let summary = patch_summary(diff);
@@ -5579,6 +5601,45 @@ pub fn jump_to_target(
     }
     scroll_to_active(tx, viewport_h, FindReveal::Target(target.clone()));
     true
+}
+
+/// Write a find jump's fence opening to reader state
+/// (v1 `useFindJump` calling `expandCode` before
+/// placing, `find/useFindJump.ts` at 4dcaca7): the
+/// fence holding the active match in its hidden chunk
+/// — or a collapsed diff holding it anywhere — opens
+/// `expanded: true, collapsed: false` in the shared
+/// row state, so it stays open after stepping past
+/// the match or closing find, until Show less. Paint
+/// alone derives the opening from the active match
+/// (r81), which folded it back; this persists it.
+/// Which fence opens is read off a dry paint of the
+/// target turn with the jump's mark, so the match
+/// counting is paint's own, never a second count
+/// that could drift from it. Call after
+/// [`jump_to_target`] lands (its work fold is open,
+/// as the revealing paint counts it).
+pub fn persist_expand_code(s: &mut State, target: &FindTarget, query: &str) {
+    let Some(idx) = turn_index_for_target(&s.transcript, target) else {
+        return;
+    };
+    let mark = FindMark {
+        query: query.to_owned(),
+        target: Some(target.clone()),
+        local_index: None,
+    };
+    let active = active_by_turn(s, Some(&mark)).get(idx).copied().flatten();
+    let mut paint = FindPaint::new(query, active);
+    let _dry = turn_el(&s.transcript[idx], idx, s, Tokens::of(s.mode), &mut paint);
+    let Some(paint) = paint else {
+        return;
+    };
+    for key in paint.expand_keys {
+        s.code_expanded.insert(key, true);
+    }
+    for key in paint.uncollapse_keys {
+        s.diff_collapsed.insert(key, false);
+    }
 }
 
 /// Active occurrence per turn index for `mark`, in
@@ -12131,6 +12192,68 @@ mod tests {
         };
         assert_eq!(active_by_turn(&s, Some(&mark)), [None, Some(0)]);
         assert_eq!(active_by_turn(&s, None), [None, None]);
+    }
+
+    #[test]
+    fn find_jump_persists_expand_code_like_v1() {
+        // A fence past one chunk, the only match hidden
+        // in its second piece: the jump writes the
+        // opening to reader state (v1 `expandCode`), so
+        // the fence stays open until Show less instead
+        // of folding back when find steps past it.
+        let body: String = (1..=40)
+            .map(|n| {
+                if n == 40 {
+                    "swap here".to_owned()
+                } else {
+                    format!("line {n}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut s = State {
+            transcript: vec![Turn {
+                user: "look".into(),
+                assistant: format!("```rust\n{body}\n```"),
+                user_seq: 10,
+                assistant_seq: 11,
+                ..Turn::default()
+            }],
+            ..State::default()
+        };
+        persist_expand_code(&mut s, &target(11, "message", 0), "swap");
+        assert_eq!(
+            s.code_expanded.get(&code_key("rust", &body)),
+            Some(&true),
+            "hidden-chunk fence opens in reader state"
+        );
+        // A match in the shown first chunk opens
+        // nothing: no reader-state write.
+        let shown = body.replacen("line 1", "swap first", 1);
+        s.transcript[0].assistant = format!("```rust\n{shown}\n```");
+        s.code_expanded.clear();
+        persist_expand_code(&mut s, &target(11, "message", 0), "swap");
+        assert!(s.code_expanded.is_empty(), "shown match writes nothing");
+        // A collapsed diff holding the match anywhere
+        // opens expanded and uncollapsed, both written.
+        let diff = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-swap old\n+swap new";
+        s.transcript[0].assistant = format!("```diff\n{diff}\n```");
+        s.diff_collapsed.insert(code_key("diff", diff), true);
+        persist_expand_code(&mut s, &target(11, "message", 0), "swap");
+        assert_eq!(
+            s.diff_collapsed.get(&code_key("diff", diff)),
+            Some(&false),
+            "collapsed diff uncollapses in reader state"
+        );
+        assert_eq!(
+            s.code_expanded.get(&code_key("diff", diff)),
+            Some(&true),
+            "collapsed diff expands in reader state"
+        );
+        // An unloaded target writes nothing.
+        s.code_expanded.clear();
+        persist_expand_code(&mut s, &target(99, "message", 0), "swap");
+        assert!(s.code_expanded.is_empty(), "unloaded target is a no-op");
     }
 
     #[test]
