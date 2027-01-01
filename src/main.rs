@@ -3593,6 +3593,34 @@ fn current_problem(s: &State) -> Option<(daemon::ThreadProblem, bool)> {
 /// attachments back as chips once (v1 2919c24). When the
 /// composer shows another thread, the draft stays saved
 /// restore-pending for the notice instead.
+/// Fold a transcript snapshot's request queue in (v1
+/// `requests/collapse.ts`): collapse is keyed by
+/// request id, so a card hidden while reading stays
+/// folded when its thread is revisited, a new id
+/// always surfaces expanded, and a folded id is
+/// forgotten once its own thread's queue no longer
+/// carries it (answered or resolved elsewhere). The
+/// outgoing front's fold is noted first, since Hide
+/// only flips `requests_open` in the view.
+fn apply_requests(s: &mut State, thread_id: &str, requests: Vec<settings::Request>) {
+    if let Some(front) = s.settings.requests.first() {
+        if s.settings.requests_open {
+            s.collapsed_requests.retain(|id| id != &front.id);
+        } else if !s.collapsed_requests.contains(&front.id) {
+            s.collapsed_requests.push(front.id.clone());
+        }
+    }
+    if s.requests_thread == thread_id {
+        s.collapsed_requests
+            .retain(|id| requests.iter().any(|r| &r.id == id));
+    }
+    s.settings.requests_open = requests
+        .first()
+        .is_some_and(|front| !s.collapsed_requests.contains(&front.id));
+    s.settings.requests = requests;
+    s.requests_thread = thread_id.to_owned();
+}
+
 fn answer_request(s: &mut State, i: usize) {
     let Some(ret) = s.settings.answer(i) else {
         return;
@@ -6800,6 +6828,16 @@ struct State {
     shield_since: Option<f64>,
     /// Daemon thread id the transcript belongs to.
     open_thread: String,
+    /// Request ids folded to the collapsed bar (v1
+    /// `requests/collapse.ts` store, keyed by request
+    /// id): a folded card stays folded across thread
+    /// switches until it resolves or is expanded; a
+    /// new id always surfaces expanded.
+    collapsed_requests: Vec<String>,
+    /// Thread the current `settings.requests` list
+    /// belongs to, so a same-thread refresh can forget
+    /// folded ids that resolved there.
+    requests_thread: String,
     /// Thread id to fetch via the client on the next poll.
     pending_open: Option<String>,
     /// Created thread (migrate/hand-off) to select once
@@ -7174,6 +7212,8 @@ impl Default for State {
             shield_shown: false,
             shield_since: None,
             open_thread: String::new(),
+            collapsed_requests: Vec::new(),
+            requests_thread: String::new(),
             pending_open: None,
             pending_select: None,
             draft: TextEdit::default(),
@@ -7741,12 +7781,7 @@ impl State {
                     }
                     self.slice = transcript::Slice::Live;
                     self.hover_turn = None;
-                    let same_front = self.settings.requests.first().map(|r| r.id.as_str())
-                        == requests.first().map(|r| r.id.as_str());
-                    if !same_front {
-                        self.settings.requests_open = !requests.is_empty();
-                    }
-                    self.settings.requests = requests;
+                    apply_requests(self, &thread_id, requests);
                 }
             }
             daemon::Event::Steered {
@@ -37992,6 +38027,42 @@ mod tests {
         assert!(rt.find("request-card").is_some());
         assert_eq!(rt.state.settings.requests.len(), 3);
         assert!(rt.state.settings.answered.is_empty());
+    }
+
+    #[test]
+    fn hidden_request_stays_folded_across_thread_switches() {
+        // v1 requests/collapse.ts at 4dcaca7: collapse
+        // is keyed by request id; a new id surfaces
+        // expanded, a folded id is forgotten when its
+        // own thread's queue drops it.
+        let queue = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| {
+                    let mut r = settings::seed_requests().remove(0);
+                    r.id = (*id).to_owned();
+                    r
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut s = State::default();
+        apply_requests(&mut s, "t1", queue(&["a"]));
+        assert!(s.settings.requests_open);
+        s.settings.requests_open = false; // Hide
+        apply_requests(&mut s, "t2", queue(&["b"]));
+        assert!(s.settings.requests_open, "new id expanded");
+        apply_requests(&mut s, "t1", queue(&["a"]));
+        assert!(!s.settings.requests_open, "a still folded");
+        // Expanding then leaving forgets the fold.
+        s.settings.requests_open = true;
+        apply_requests(&mut s, "t2", queue(&["b"]));
+        apply_requests(&mut s, "t1", queue(&["a"]));
+        assert!(s.settings.requests_open);
+        // Hidden, then resolved in its own thread: the
+        // next card opens and the fold is forgotten.
+        s.settings.requests_open = false;
+        apply_requests(&mut s, "t1", queue(&["c"]));
+        assert!(s.settings.requests_open);
+        assert!(s.collapsed_requests.is_empty());
     }
 
     #[test]
