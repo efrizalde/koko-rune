@@ -2077,22 +2077,27 @@ fn code_icon_button(t: Tokens, state: CodeIconState) -> El {
     }
 }
 
-/// Copy-flash stamps (v1 `CopyAction` copied state),
-/// keyed per copy button: epoch ms of the press.
-/// Absent or older than the flash = copy glyph.
-pub(crate) type CopiedAt = std::collections::HashMap<String, i64>;
+/// Copy-flash stamps, keyed per copy button: epoch
+/// ms of the press and how long its check holds
+/// (v1 `CopyAction` 1.4s, problem `useDetails` 1.5s).
+/// Absent or older than the hold = copy glyph.
+pub(crate) type CopiedAt = std::collections::HashMap<String, (i64, i64)>;
 
 /// v1 `CopyAction`: the green check holds 1.4s.
 const COPIED_FLASH_MS: i64 = 1400;
 
-fn copied_fresh(at: i64, now: i64) -> bool {
-    (0..COPIED_FLASH_MS).contains(&(now - at))
+/// v1 `useDetails` (kit/Problem.tsx): the problem
+/// detail copy check holds 1.5s.
+const PROBLEM_COPIED_MS: i64 = 1500;
+
+fn copied_fresh(at: i64, now: i64, hold_ms: i64) -> bool {
+    (0..hold_ms).contains(&(now - at))
 }
 
 fn is_copied(copied: Option<&CopiedAt>, key: &str) -> bool {
     copied
         .and_then(|state| state.get(key))
-        .is_some_and(|at| copied_fresh(*at, epoch_now_ms()))
+        .is_some_and(|(at, hold)| copied_fresh(*at, epoch_now_ms(), *hold))
 }
 
 /// Poll tick for the copy flash (v1's reset timer):
@@ -2100,7 +2105,8 @@ fn is_copied(copied: Option<&CopiedAt>, key: &str) -> bool {
 pub(crate) fn copied_tick(s: &mut State) -> bool {
     let now = epoch_now_ms();
     let before = s.copied_at.len();
-    s.copied_at.retain(|_, at| copied_fresh(*at, now));
+    s.copied_at
+        .retain(|_, (at, hold)| copied_fresh(*at, now, *hold));
     s.copied_at.len() != before
 }
 
@@ -2307,7 +2313,8 @@ fn code_copy_button(
         code_icon_button(t, CodeIconState::Rest)
             .label(if flashed { "Copied" } else { label })
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                s.copied_at.insert(key.clone(), epoch_now_ms());
+                s.copied_at
+                    .insert(key.clone(), (epoch_now_ms(), COPIED_FLASH_MS));
                 tx.copy(body.clone());
             })
             .child(
@@ -3734,7 +3741,8 @@ fn copy_button(
         .role("button")
         .label(if flashed { "Copied" } else { label }.to_owned())
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-            s.copied_at.insert(key.clone(), epoch_now_ms());
+            s.copied_at
+                .insert(key.clone(), (epoch_now_ms(), COPIED_FLASH_MS));
             tx.copy(copy_text.clone());
         })
         .child(
@@ -3907,7 +3915,8 @@ fn tool_result_card(tool: &ToolCall, output: String, t: Tokens, copied: Option<&
                         .center()
                         .hover(t.wash(0.06))
                         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                            s.copied_at.insert(copy_key.clone(), epoch_now_ms());
+                            s.copied_at
+                                .insert(copy_key.clone(), (epoch_now_ms(), COPIED_FLASH_MS));
                             tx.copy(copy_output.clone());
                         })
                         .child(
@@ -5045,6 +5054,12 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
         if let Some(detail) = detail {
             if open {
                 let copy_text = detail.to_owned();
+                // v1 `useDetails`: pressing copy flips
+                // the glyph to a check labelled Copied
+                // for 1.5s (r81 owed; the timed repaint
+                // landed with the other copy buttons).
+                let copy_key = content_key("turn-problem-copy", &failure.error, detail);
+                let flashed = is_copied(Some(&s.copied_at), &copy_key);
                 // Report a problem inside the box (v1
                 // `onReport`, r81): ghost button under the
                 // detail, mt4 ml-4; the press composes the
@@ -5087,13 +5102,26 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
                                 .child(
                                     el().size(24.0, 24.0)
                                         .role("button")
-                                        .label("Copy details".to_owned())
+                                        .label(
+                                            if flashed { "Copied" } else { "Copy details" }
+                                                .to_owned(),
+                                        )
                                         .radius(6.0)
                                         .hover(t.wash(0.05))
-                                        .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                                            s.copied_at.insert(
+                                                copy_key.clone(),
+                                                (epoch_now_ms(), PROBLEM_COPIED_MS),
+                                            );
                                             tx.copy(copy_text.clone());
                                         })
-                                        .child(icon(&COPY, 13.0).color(t.dim(0.66))),
+                                        // v1 IconButton sm: 14px glyph,
+                                        // iconSecondary in both states
+                                        // (no green, unlike CopyAction).
+                                        .child(
+                                            icon(if flashed { &CHECK } else { &COPY }, 14.0)
+                                                .color(t.dim(0.66)),
+                                        ),
                                 ),
                         )
                         .child(
@@ -10949,11 +10977,15 @@ mod tests {
     #[test]
     fn copied_flash_holds_1400ms() {
         // v1 `CopyAction`: check from the press until
-        // 1.4s, copy glyph before and after.
-        assert!(copied_fresh(1_000, 1_000));
-        assert!(copied_fresh(1_000, 2_399));
-        assert!(!copied_fresh(1_000, 2_400));
-        assert!(!copied_fresh(1_000, 999));
+        // 1.4s, copy glyph before and after. The
+        // problem detail copy (`useDetails`) holds its
+        // check 1.5s, past where CopyAction reverts.
+        assert!(copied_fresh(1_000, 1_000, COPIED_FLASH_MS));
+        assert!(copied_fresh(1_000, 2_399, COPIED_FLASH_MS));
+        assert!(!copied_fresh(1_000, 2_400, COPIED_FLASH_MS));
+        assert!(!copied_fresh(1_000, 999, COPIED_FLASH_MS));
+        assert!(copied_fresh(1_000, 2_499, PROBLEM_COPIED_MS));
+        assert!(!copied_fresh(1_000, 2_500, PROBLEM_COPIED_MS));
     }
 
     #[test]
