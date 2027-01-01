@@ -53,7 +53,13 @@ pub const COMMANDS: &[Command] = &[
     cmd("new-chat", "New chat", "Everywhere", "mod+n"),
     cmd("snooze-thread", "Snooze thread", "Thread", "mod+shift+z"),
     cmd("open-search", "Search", "Everywhere", "mod+k"),
+    // r86: the dock toggle and thread rename join
+    // the table (v1 keybindings.ts:90,218), so the
+    // palette caps and dispatch read the chord in
+    // force instead of fixed Ctrl+J / F2.
+    cmd("toggle-dock", "Toggle dock", "Thread", "mod+j"),
     cmd("find-in-thread", "Find in thread", "Thread", "mod+f"),
+    cmd("rename-thread", "Rename", "Thread list", "f2"),
     cmd(
         "mark-thread-unread",
         "Mark thread unread",
@@ -773,7 +779,7 @@ mod tests {
                 command.id
             );
         }
-        assert_eq!(COMMANDS.len(), 43);
+        assert_eq!(COMMANDS.len(), 45);
     }
 
     #[test]

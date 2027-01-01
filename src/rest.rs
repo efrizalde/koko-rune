@@ -6520,9 +6520,8 @@ fn renamable_project(s: &State) -> Option<usize> {
 }
 
 /// Suggested-row shortcut caps: none, fixed caps v1
-/// hardcodes (Settings ⌘,; Toggle dock / Rename
-/// thread, whose commands are not in the keybindings
-/// table yet), or the chord in force for a bindable
+/// hardcodes (Settings ⌘,), or the chord in force
+/// for a bindable
 /// command (v1 `kbd(chordCaps(commandChord(..)))`:
 /// shipped default per platform, rebound as rebound,
 /// no caps when unbound).
@@ -6581,7 +6580,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         ),
         (
             "Toggle right sidebar",
-            PaletteCaps::Fixed(&["Ctrl", "J"]),
+            PaletteCaps::Bound("toggle-dock"),
             &PANEL_R,
             0x0070_B8F3,
             PaletteAction::ToggleDock,
@@ -6734,7 +6733,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         ),
         (
             "Rename thread",
-            PaletteCaps::Fixed(&["F2"]),
+            PaletteCaps::Bound("rename-thread"),
             &PENCIL,
             0x0070_B8F3,
             PaletteAction::RenameThread,
@@ -10242,6 +10241,33 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             s.dock
                 .cycle_tab(if command.id == "next-tab" { 1 } else { -1 })
         }
+        // Dock toggle (v1 `dockShortcut`): home page
+        // outside Settings; the palette keeps no
+        // guard here, as v1.
+        "toggle-dock" => {
+            if s.rest.page != Page::Home || s.settings.open {
+                return false;
+            }
+            s.dock.toggle();
+            true
+        }
+        // Rename (v1 `renameShortcut`): home outside
+        // Settings/palette/sessions/dialog/find, open
+        // thread; a focused terminal keeps only the
+        // shipped chord, a custom binding overrides.
+        "rename-thread" => {
+            if !home
+                || s.rest.dialog.is_some()
+                || s.rest.find_open
+                || s.sessions.open
+                || (s.rest.term_focused && !custom)
+                || s.thread_at(s.selected).is_none()
+            {
+                return false;
+            }
+            run_palette_tx(s, PaletteAction::RenameThread, tx);
+            true
+        }
         "new-chat" => {
             s.rest.close_palette();
             run_palette_tx(s, PaletteAction::NewChat, tx);
@@ -10739,32 +10765,11 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         return true;
     }
     // Rebindable long tail (src/keybindings.rs):
-    // new chat, search, find, snooze, unread, next
-    // attention, reopen, close pane, copy, stash,
-    // parent, queued edit/send, split, back/forward.
+    // new chat, search, dock toggle, find, rename,
+    // snooze, unread, next attention, reopen, close
+    // pane, copy, stash, parent, queued edit/send,
+    // split, back/forward.
     if kb_dispatch(s, ev, tx) {
-        return true;
-    }
-    if ev.key == Key::Function(2) && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift
-    {
-        // F2 renames the open thread (v1 `renameShortcut`,
-        // nav/keys.ts): a focused terminal keeps F2 for its
-        // program, as do the find bar, settings, the
-        // palette, sessions, and any open dialog. The row
-        // edit itself (seed/keep draft, select whole,
-        // focus) is the palette Rename action's.
-        if s.rest.page != Page::Home
-            || s.settings.open
-            || s.rest.palette_open
-            || s.rest.dialog.is_some()
-            || s.rest.find_open
-            || s.rest.term_focused
-            || s.sessions.open
-            || s.thread_at(s.selected).is_none()
-        {
-            return false;
-        }
-        run_palette_tx(s, PaletteAction::RenameThread, tx);
         return true;
     }
     if ev.key == Key::Escape && s.rest.sidebar_menu.is_some() {
@@ -23458,6 +23463,41 @@ mod tests {
         s.rest.page = Page::Tasks;
         assert!(!key(&mut s, &f2, &mut tx));
         s.rest.page = Page::Home;
+        // Rename reads the chord in force (r86):
+        // unbound, F2 is dead; rebound, the new chord
+        // renames and a focused terminal yields to the
+        // custom binding (v1 `renameShortcut`).
+        s.settings.keybindings.set("rename-thread", None);
+        assert!(!key(&mut s, &f2, &mut tx));
+        assert!(s.rest.rename_thread.is_none());
+        s.settings.keybindings.set(
+            "rename-thread",
+            crate::keybindings::parse_chord("mod+shift+r"),
+        );
+        let rename = KeyEvent {
+            key: Key::Command('r'),
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                shift: true,
+                ..Mods::default()
+            },
+        };
+        s.rest.term_focused = true;
+        assert!(key(&mut s, &rename, &mut tx));
+        assert_eq!(s.rest.rename_thread, Some(s.selected));
+        s.rest.term_focused = false;
+        assert!(key(&mut s, &esc, &mut tx));
+        s.settings.keybindings.reset("rename-thread");
+        // Toggle dock dispatches mod+j (r86), home
+        // only; unbound, the press is dead.
+        let dock_open = s.dock.open;
+        assert!(key(&mut s, &cmd('j'), &mut tx));
+        assert_eq!(s.dock.open, !dock_open);
+        s.settings.keybindings.set("toggle-dock", None);
+        assert!(!key(&mut s, &cmd('j'), &mut tx));
+        assert_eq!(s.dock.open, !dock_open);
+        s.settings.keybindings.reset("toggle-dock");
         let plain = KeyEvent {
             key: Key::Text("k".to_owned()),
             mods: Mods::default(),
@@ -25886,6 +25926,15 @@ mod tests {
             ]
         );
         assert_eq!(items[1].keys, ["Ctrl", "N"]);
+        assert_eq!(items[2].keys, ["Ctrl", "J"]);
+        assert_eq!(
+            items
+                .iter()
+                .find(|i| i.label == "Rename thread")
+                .expect("Rename paints")
+                .keys,
+            ["F2"]
+        );
         assert_eq!(items[6].keys, ["Ctrl", "Shift", "Z"]);
         assert_eq!(items[7].keys, ["Ctrl", "Shift", "U"]);
         // Caps read the chord in force (v1
@@ -25911,6 +25960,27 @@ mod tests {
         );
         state.settings.keybindings.reset("new-chat");
         state.settings.keybindings.reset("snooze-thread");
+        // Toggle dock / Rename read the chord in
+        // force too (r86): rebound dock paints as
+        // rebound, unbound rename paints no caps.
+        state
+            .settings
+            .keybindings
+            .set("toggle-dock", crate::keybindings::parse_chord("alt+d"));
+        state.settings.keybindings.set("rename-thread", None);
+        let items = palette_items(&state);
+        assert_eq!(items[2].keys, ["Alt", "D"]);
+        assert!(
+            items
+                .iter()
+                .find(|i| i.label == "Rename thread")
+                .expect("Rename paints")
+                .keys
+                .is_empty(),
+            "unbound rename paints no caps"
+        );
+        state.settings.keybindings.reset("toggle-dock");
+        state.settings.keybindings.reset("rename-thread");
         // Snoozed open thread flips the row to Wake, no caps.
         state.thread_at_mut(state.selected).unwrap().snoozed = true;
         let items = palette_items(&state);
