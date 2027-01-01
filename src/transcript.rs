@@ -1088,8 +1088,8 @@ enum TableAlign {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Block {
     Para(String),
-    /// ATX heading: level 1-6 and its inline source.
-    /// v1 sizes h1..h6 off the 14px chat text
+    /// ATX or setext heading: level 1-6 and its inline
+    /// source. v1 sizes h1..h6 off the 14px chat text
     /// (`HEADING_SCALE` in `transcript/markdown.tsx`,
     /// `headingSizes` in `native/markdown.ts`).
     Heading {
@@ -1169,6 +1169,28 @@ fn atx_heading(line: &str) -> Option<(u8, &str)> {
     }
     // 1-6 always fits a u8.
     u8::try_from(level).ok().map(|level| (level, text))
+}
+
+/// A setext heading underline (v1 `markdown.tsx` at
+/// 4dcaca7: `/^ {0,3}(?:=+|-+)[ \t]*$/` marks the line
+/// above a setext heading, which native markdown then
+/// sizes like the ATX levels): `=`s are level 1, `-`s
+/// level 2. Only an underline under paragraph text
+/// counts; the caller checks that, so a lone `---`
+/// stays a thematic break.
+fn setext_level(line: &str) -> Option<u8> {
+    let indent = line.bytes().take_while(|b| *b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let marks = line[indent..].trim_end_matches([' ', '\t']);
+    if !marks.is_empty() && marks.bytes().all(|b| b == b'=') {
+        Some(1)
+    } else if !marks.is_empty() && marks.bytes().all(|b| b == b'-') {
+        Some(2)
+    } else {
+        None
+    }
 }
 
 /// Heading font size for a level: v1 `HEADING_SCALE`
@@ -1300,6 +1322,17 @@ fn parse_blocks(md: &str) -> Vec<Block> {
                 blocks.extend(parse_blocks(tail));
             }
             i = close_line + 1;
+        } else if !para.is_empty()
+            && let Some(level) = setext_level(line)
+        {
+            // Setext underline: the paragraph above is
+            // the heading (multi-line joins like prose),
+            // so `Title\n---` is an h2, not prose + rule.
+            blocks.push(Block::Heading {
+                level,
+                text: para.join(" "),
+            });
+            para.clear();
         } else if trimmed.is_empty() {
             flush(&mut para, &mut blocks);
         } else if let Some((level, head)) = atx_heading(trimmed) {
@@ -11201,6 +11234,31 @@ mod tests {
             let level = u8::try_from(level + 1).expect("1-6 fits");
             assert!((heading_size(level) - want).abs() < 0.01, "h{level}");
         }
+    }
+
+    #[test]
+    fn setext_headings_lift_like_v1() {
+        // `=` underlines level 1, `-` level 2 (even a
+        // multi-line title); a lone `---` with no
+        // paragraph above stays a rule, a lone `===`
+        // stays prose, and a 4-space indent is no
+        // underline (v1 allows at most 3).
+        let blocks = parse_blocks("Title\n===\n\nSub\ntitle\n---\n\n---\n\n===\n\nDeep\n    ===");
+        assert!(matches!(
+            blocks[..],
+            [
+                Block::Heading { level: 1, ref text },
+                Block::Heading { level: 2, ref sub },
+                Block::Rule,
+                Block::Para(ref lone),
+                Block::Para(ref deep),
+            ] if text == "Title"
+                && sub == "Sub title"
+                && lone == "==="
+                && deep == "Deep ==="
+        ));
+        assert_eq!(setext_level("  --  "), Some(2));
+        assert_eq!(setext_level("- -"), None);
     }
 
     #[test]
