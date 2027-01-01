@@ -1849,6 +1849,13 @@ pub struct Request {
     /// paints under its label; empty string = no line,
     /// and empty on every non-question card.
     pub option_descriptions: Vec<String>,
+    /// Per-option preview text, parallel to `options`
+    /// (v1 `QuestionOption.preview`, Question.tsx
+    /// `PreviewWell`): Markdown shown while its row is
+    /// the cursor — beside the rows at card width
+    /// >= 640, else under the row. Empty string = no
+    /// preview; empty on every non-question card.
+    pub option_previews: Vec<String>,
 }
 
 /// One MCP elicitation schema field (v1
@@ -1932,6 +1939,7 @@ pub fn seed_requests() -> Vec<Request> {
             multiple: false,
             form_fields: Vec::new(),
             option_descriptions: Vec::new(),
+            option_previews: Vec::new(),
         },
         Request {
             id: "r4-approval-2".to_owned(),
@@ -1963,6 +1971,7 @@ pub fn seed_requests() -> Vec<Request> {
             multiple: false,
             form_fields: Vec::new(),
             option_descriptions: Vec::new(),
+            option_previews: Vec::new(),
         },
         Request {
             id: "r4-approval-3".to_owned(),
@@ -1991,6 +2000,7 @@ pub fn seed_requests() -> Vec<Request> {
             multiple: false,
             form_fields: Vec::new(),
             option_descriptions: Vec::new(),
+            option_previews: Vec::new(),
         },
     ]
 }
@@ -3494,6 +3504,7 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
     let mut chip_override: Option<String> = None;
     let mut form_fields: Vec<FormField> = Vec::new();
     let mut option_descriptions: Vec<String> = Vec::new();
+    let mut option_previews: Vec<String> = Vec::new();
     // v1 connectorApproval: Codex per-app Computer Use
     // consent as an MCP elicitation with no form fields.
     let connector = (tool == "mcp_elicitation"
@@ -4112,11 +4123,13 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
             .unwrap_or("A question is waiting")
             .to_owned();
         // v1 `option` (userInput.ts): a bare string is
-        // its own label with no description; an object
-        // carries `label` + `description` (non-string
-        // reads empty), in both the normalized and the
+        // its own label with no description or preview;
+        // an object carries `label` + `description`
+        // (non-string reads empty) and a `preview` kept
+        // only when it has non-whitespace text (kept
+        // untrimmed), in both the normalized and the
         // harness shape.
-        let pairs: Vec<(String, String)> = q
+        let triples: Vec<(String, String, String)> = q
             .and_then(|q| q.get("options"))
             .and_then(serde_json::Value::as_array)
             .map(|opts| {
@@ -4129,19 +4142,26 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
                             .get("description")
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or_default();
-                        Some((label.to_owned(), description.to_owned()))
+                        let preview = o
+                            .get("preview")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|preview| !preview.trim().is_empty())
+                            .unwrap_or_default();
+                        Some((label.to_owned(), description.to_owned(), preview.to_owned()))
                     })
                     .collect()
             })
             .unwrap_or_default();
-        let labels: Vec<String> = pairs.iter().map(|(label, _)| label.clone()).collect();
-        option_descriptions = pairs
-            .into_iter()
-            .map(|(_, description)| description)
+        let labels: Vec<String> = triples.iter().map(|(label, _, _)| label.clone()).collect();
+        option_descriptions = triples
+            .iter()
+            .map(|(_, description, _)| description.clone())
             .collect();
-        // The Decline row carries no description; keep
-        // the vec parallel to `options`.
+        option_previews = triples.into_iter().map(|(_, _, preview)| preview).collect();
+        // The Decline row carries neither; keep both
+        // vecs parallel to `options`.
         option_descriptions.push(String::new());
+        option_previews.push(String::new());
         let mut options: Vec<(String, String)> = labels
             .iter()
             .map(|l| (l.clone(), "submit_answer".to_owned()))
@@ -4367,6 +4387,7 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
         multiple,
         form_fields,
         option_descriptions,
+        option_previews,
     }
 }
 
@@ -6730,6 +6751,11 @@ pub struct Settings {
     /// (v1 CardUi `expanded`, keyed by request id: a
     /// new front card starts clamped).
     pub request_well_expanded_for: String,
+    /// Front card id whose inline option preview is
+    /// expanded past six lines (v1 Question.tsx
+    /// `expanded`, reset per question there; keyed by
+    /// request id here like the well's).
+    pub request_preview_expanded_for: String,
     /// Highlighted option row on the front card (v1
     /// CardUi `highlight`, keyed by request id: a new
     /// front card starts at row 0).
@@ -7018,6 +7044,7 @@ impl Default for Settings {
             request_seen_for: String::new(),
             request_seen_at: None,
             request_well_expanded_for: String::new(),
+            request_preview_expanded_for: String::new(),
             request_highlight: 0,
             request_highlight_for: String::new(),
             request_keys_for: String::new(),
@@ -27757,6 +27784,8 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
         question,
         expandable,
         expanded,
+        preview_expandable,
+        preview_expanded,
         highlight,
         engaged,
         note_open,
@@ -27795,6 +27824,17 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
             front.custom && is_question_tool(&front.tool),
             request_well_expandable(st, front),
             st.request_well_expanded_for == front.id && !front.id.is_empty(),
+            // The cursor row's inline preview clamps
+            // past six lines (v1 PreviewWell
+            // `useExpandShortcut`); the pane layout
+            // never clamps, so toggling there is inert.
+            front
+                .option_previews
+                .get(request_highlight(st, front))
+                .is_some_and(|preview| {
+                    !preview.is_empty() && read_preview(preview).lines.len() > 6
+                }),
+            st.request_preview_expanded_for == front.id && !front.id.is_empty(),
             request_highlight(st, front),
             st.request_keys_for == front.id,
             request_note_open(st, front),
@@ -27820,10 +27860,17 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
         || (matches!(&ev.key, Key::Text(text) if text.eq_ignore_ascii_case("e"))
             && (ev.mods.cmd || ev.mods.ctrl));
     if expand_chord && !ev.mods.alt && !ev.mods.shift {
-        if !expandable {
+        if !expandable && !preview_expandable {
             return false;
         }
-        s.settings.request_well_expanded_for = if expanded { String::new() } else { id };
+        if expandable {
+            s.settings.request_well_expanded_for =
+                if expanded { String::new() } else { id.clone() };
+        }
+        if preview_expandable {
+            s.settings.request_preview_expanded_for =
+                if preview_expanded { String::new() } else { id };
+        }
         return true;
     }
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
@@ -27960,6 +28007,161 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+/// One option preview as the well draws it (v1
+/// Question.tsx `readPreview`): a single fenced block
+/// is code with its language labelled, anything else
+/// is prose. Lines are the trimmed preview's, or the
+/// fence body's.
+struct OptionPreview {
+    language: Option<String>,
+    lines: Vec<String>,
+}
+
+fn read_preview(preview: &str) -> OptionPreview {
+    let trimmed = preview.trim();
+    let fence_len = trimmed
+        .chars()
+        .take_while(|c| *c == '`' || *c == '~')
+        .count();
+    if fence_len >= 3 {
+        let fence_char = trimmed.chars().next().unwrap_or('`');
+        if trimmed.chars().take(fence_len).all(|c| c == fence_char)
+            && let Some((info, rest)) = trimmed[fence_len..].split_once('\n')
+        {
+            let fence: String = std::iter::repeat_n(fence_char, fence_len).collect();
+            if let Some(body) = rest.trim_end().strip_suffix(&fence) {
+                let body = body.strip_suffix('\n').unwrap_or(body);
+                return OptionPreview {
+                    language: Some(
+                        info.trim()
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    ),
+                    lines: body.split('\n').map(str::to_owned).collect(),
+                };
+            }
+        }
+    }
+    OptionPreview {
+        language: None,
+        lines: trimmed.split('\n').map(str::to_owned).collect(),
+    }
+}
+
+/// The cursor row's preview well (v1 Question.tsx
+/// `PreviewWell`): radius 8 on the well fill, pad
+/// 10/12 (40 right for code, under its language
+/// label), 8 vertical. Inline it clamps to six lines
+/// behind "Show all N lines"; as a pane it stands
+/// 4–12 code lines tall and scrolls. Prose paints
+/// 12.5/18, code mono 11.5/17 — the card has no
+/// Markdown renderer yet, so the source text paints
+/// as v1's themes size it (owed, docs/requests-r84.md).
+fn option_preview_well(preview: &str, pane: bool, expanded: bool, front_id: &str, t: Tokens) -> El {
+    let read = read_preview(preview);
+    let total = read.lines.len();
+    let clamped = !pane && !expanded && total > 6;
+    let shown: &[String] = if clamped {
+        &read.lines[..6]
+    } else {
+        &read.lines
+    };
+    let code = read.language.is_some();
+    let mut text_col = col().min_w(0.0);
+    if let Some(language) = read.language.as_deref().filter(|l| !l.is_empty()) {
+        // v1 labels the fence language top-right,
+        // tertiary 11/16 at weight 500.
+        text_col = text_col.child(row().justify_end().h(16.0).mb(-16.0).child(label(
+            language,
+            11.0,
+            500.0,
+            t.dim(0.45),
+        )));
+    }
+    let body = if code {
+        label(&shown.join("\n"), 11.5, 400.0, t.text)
+            .font(font(11.5, 400.0).lh(17.0).mono())
+            .wrap()
+    } else {
+        label(&shown.join("\n"), 12.5, 400.0, t.text)
+            .font(font(12.5, 400.0).lh(18.0))
+            .wrap()
+    };
+    text_col = text_col.child(body);
+    if !pane && total > 6 {
+        // ExpandLink (v1 Card.tsx): chevron, label,
+        // "or press" and the command-E key chips.
+        let front_id = front_id.to_owned();
+        let link_label = if expanded {
+            "Show less".to_owned()
+        } else {
+            format!("Show all {total} lines")
+        };
+        let kbd_chip = |keys: &str| {
+            row()
+                .h(18.0)
+                .items_center()
+                .px(5.0)
+                .radius(5.0)
+                .border(1.0, t.wash(0.10))
+                .child(label(keys, 11.0, 500.0, t.dim(0.50)))
+        };
+        text_col = text_col.child(
+            row()
+                .key("question-preview-expand")
+                .role("button")
+                .label(link_label.clone())
+                .h(22.0)
+                .mt(4.0)
+                .items_center()
+                .gap(4.0)
+                .radius(6.0)
+                .hover(t.wash(0.045))
+                .on_press(move |s: &mut State| {
+                    s.settings.request_preview_expanded_for = if expanded {
+                        String::new()
+                    } else {
+                        front_id.clone()
+                    };
+                })
+                .child(icon(if expanded { &CHEV_D } else { &CHEV_R }, 12.0).color(t.dim(0.45)))
+                .child(label(&link_label, 12.0, 500.0, t.dim(0.68)))
+                .child(label("or press", 12.0, 400.0, t.dim(0.45)).ml(4.0))
+                .child(kbd_chip("\u{2318}"))
+                .child(kbd_chip("E")),
+        );
+    }
+    let well = col()
+        .key("question-preview")
+        .radius(8.0)
+        .fill(t.wash(if t.dark { 0.026 } else { 0.04 }))
+        .border(1.0, t.border_light())
+        .pl(10.0)
+        .pr(if code { 40.0 } else { 12.0 })
+        .py(8.0)
+        .min_w(0.0);
+    if pane {
+        well.grow(1.05)
+            .shrink()
+            .min_h(4.0 * 17.0 + 16.0)
+            .max_h(12.0 * 17.0 + 16.0)
+            .child(text_col.scroll(ScrollSpec::default()).shrink().min_h(0.0))
+    } else {
+        // Under the cursor row on its text column:
+        // the list bleeds 8 into the gutter, so 42
+        // here is v1's 34 from the card content edge.
+        let well = well.mt(2.0).ml(42.0).mr(8.0).mb(6.0);
+        if expanded {
+            well.max_h(220.0)
+                .child(text_col.scroll(ScrollSpec::default()).shrink().min_h(0.0))
+        } else {
+            well.child(text_col)
+        }
     }
 }
 
@@ -28812,7 +29014,19 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
         .card
         .as_ref()
         .is_some_and(|card| !card.placeholder.is_empty());
-    let mut rows = col().mt(10.0).mx(-8.0).gap(2.0);
+    // Option previews (v1 Question.tsx): any preview
+    // on the question turns the cursor row's preview
+    // on — beside the rows when the card is at least
+    // 640 wide (the list then bleeds start-only),
+    // else under the cursor row.
+    let has_previews = front.option_previews.iter().any(|p| !p.is_empty());
+    let wide_preview = has_previews && width >= 640.0;
+    let preview_expanded = st.request_preview_expanded_for == front.id && !front.id.is_empty();
+    let mut rows = if wide_preview {
+        col().ml(-8.0).gap(2.0).grow(1.0).shrink().min_w(0.0)
+    } else {
+        col().mt(10.0).mx(-8.0).gap(2.0)
+    };
     let highlight = request_highlight(st, front);
     let note_open = request_note_open(st, front);
     let cancelling = request_cancel_locked(st, front);
@@ -29020,9 +29234,53 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             );
         }
         rows = rows.child(option);
+        if has_previews
+            && !wide_preview
+            && i == highlight
+            && let Some(preview) = front
+                .option_previews
+                .get(i)
+                .filter(|preview| !preview.is_empty())
+        {
+            rows = rows.child(option_preview_well(
+                preview,
+                false,
+                preview_expanded,
+                &front.id,
+                t,
+            ));
+        }
     }
     if !is_prompt {
-        body = body.child(rows);
+        if wide_preview {
+            // v1 `question-split`: rows and preview
+            // pane side by side, gap 12, 10 above; a
+            // cursor row with no preview says so in
+            // the pane instead of collapsing it.
+            let pane = match front
+                .option_previews
+                .get(highlight)
+                .filter(|preview| !preview.is_empty())
+            {
+                Some(preview) => option_preview_well(preview, true, preview_expanded, &front.id, t),
+                None => col()
+                    .key("question-preview")
+                    .radius(8.0)
+                    .fill(t.wash(if t.dark { 0.026 } else { 0.04 }))
+                    .border(1.0, t.border_light())
+                    .px(12.0)
+                    .grow(1.05)
+                    .shrink()
+                    .min_w(0.0)
+                    .min_h(4.0 * 17.0 + 16.0)
+                    .max_h(12.0 * 17.0 + 16.0)
+                    .center()
+                    .child(label("No preview", 12.0, 400.0, t.dim(0.45))),
+            };
+            body = body.child(row().mt(10.0).gap(12.0).child(rows).child(pane));
+        } else {
+            body = body.child(rows);
+        }
     }
     // Hint line + Cancel turn.
     let kbd = |keys: &str| {
@@ -32669,6 +32927,79 @@ mod tests {
             "/seed",
         );
         assert!(approval.option_descriptions.is_empty());
+    }
+
+    #[test]
+    fn question_option_previews_ride_their_rows() {
+        // v1 `option`/`questionsFor` (userInput.ts): a
+        // preview is kept only with non-whitespace text
+        // (kept untrimmed); bare-string and non-string
+        // previews have none, in both shapes, and the
+        // Decline slot stays empty.
+        let normalized = request_from_approval(
+            &serde_json::json!({
+                "id": "p1", "tool_name": "AskUserQuestion", "thread_id": "t1",
+                "questions": [{"id": "db", "question": "Which database?",
+                    "options": [
+                        {"label": "Postgres", "preview": "  select 1  "},
+                        {"label": "SQLite", "preview": "   "},
+                        {"label": "DuckDB", "preview": 42},
+                    ]}],
+                "input": {},
+            }),
+            "/seed",
+        );
+        assert_eq!(
+            normalized.option_previews,
+            vec![
+                "  select 1  ".to_owned(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ]
+        );
+        let harness = request_from_approval(
+            &serde_json::json!({
+                "id": "p2", "tool_name": "AskUserQuestion", "thread_id": "t1",
+                "input": {"questions": [{"question": "Retry?",
+                    "options": ["Three", {"label": "Five", "preview": "```rust\nretry()\n```"}]}]},
+            }),
+            "/seed",
+        );
+        assert_eq!(
+            harness.option_previews,
+            vec![
+                String::new(),
+                "```rust\nretry()\n```".to_owned(),
+                String::new()
+            ]
+        );
+        let approval = request_from_approval(
+            &serde_json::json!({
+                "id": "p3", "tool_name": "Bash", "thread_id": "t1",
+                "input": {"command": "ls"},
+            }),
+            "/seed",
+        );
+        assert!(approval.option_previews.is_empty());
+    }
+
+    #[test]
+    fn read_preview_splits_fence_from_prose() {
+        // v1 `readPreview`: one fenced block is code
+        // (language = first info word), anything else
+        // prose over the trimmed text.
+        let code = read_preview("```rust ignore\nfn main() {}\n```");
+        assert_eq!(code.language.as_deref(), Some("rust"));
+        assert_eq!(code.lines, vec!["fn main() {}".to_owned()]);
+        let tilde = read_preview("~~~\na\nb\n~~~");
+        assert_eq!(tilde.language.as_deref(), Some(""));
+        assert_eq!(tilde.lines.len(), 2);
+        let prose = read_preview("  hello\nworld  ");
+        assert_eq!(prose.language, None);
+        assert_eq!(prose.lines, vec!["hello".to_owned(), "world".to_owned()]);
+        // An unclosed fence is prose, as in v1's regex.
+        assert_eq!(read_preview("```rust\nx").language, None);
     }
 
     #[test]
