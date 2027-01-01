@@ -26939,18 +26939,21 @@ fn seed_queued_tray(s: &mut State, mode: Mode) {
     s.features.queue_pause_supported = true;
 }
 
-/// Seeded sidebar worktree groups (a29d4c6 #267):
-/// grouping on, Alpha's retry cluster open (it holds
-/// the selected row), Beta's offline cluster folded so
-/// the count paints. No v1 ref yet — this scene is the
-/// capture target for the next refs round.
+/// Seeded sidebar worktree groups (a29d4c6 #267),
+/// mirroring the v052 capture fixture at 4dcaca7
+/// (`parity/v052/reference-4dcaca7/projects-worktrees-*`,
+/// fakedaemon `v052` profile): the full Alpha list with
+/// the Transcript fixture selected over the tail
+/// backdrop, its three queued follow-ups in the tray,
+/// grouping on, and both clusters open — v1's default,
+/// so no fold is seeded. Alpha's retry cluster holds
+/// Add-retry + Fix (tid 2 + 1) below the main-checkout
+/// rows; Beta's offline cluster holds Turn + Offline
+/// (tid 4 + 5) below Crash.
 fn seed_projects_worktrees(s: &mut State, mode: Mode) {
-    seed_pals_empty(s);
-    s.mode = mode;
-    s.selected = SELECTED;
-    s.conn = daemon::Conn::Connected;
+    seed_transcript(s, mode, transcript::Slice::Tail);
     s.projects_ui.group_by_worktree = true;
-    for th in &mut s.projects[0].threads[1..] {
+    for th in &mut s.projects[0].threads[1..3] {
         th.worktree_branch = Some("koko/retry-backoff".to_owned());
         th.worktree_path = Some("/seed/worktrees/retry-backoff".to_owned());
     }
@@ -26958,10 +26961,29 @@ fn seed_projects_worktrees(s: &mut State, mode: Mode) {
         th.worktree_branch = Some("koko/offline-queue".to_owned());
         th.worktree_path = Some("/seed/worktrees/offline-queue".to_owned());
     }
-    // Seed project ids are empty; the fold key is
-    // `{project}:{cluster}` over that id.
-    s.projects_ui
-        .toggle_worktree_fold("", "/seed/worktrees/offline-queue");
+    // The capture frame is the queued-tray screen too
+    // (byte-identical refs): same three follow-ups as
+    // `seed_queued_tray`, third paused, on the selected
+    // fixture thread — which stays idle, as tid 13 is.
+    s.open_thread = "seed-thread".to_owned();
+    if let Some(thread) = s.thread_at_mut(s.selected) {
+        thread.id = "seed-thread".to_owned();
+    }
+    let item = |id: &str, text: &str, paused: bool| features::QueuedItem {
+        id: id.to_owned(),
+        thread_id: "seed-thread".to_owned(),
+        message: format!("{{\"parts\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}"),
+        paused,
+        blocked_reason: None,
+    };
+    s.features.queued = vec![
+        item("a", "also update the changelog", false),
+        item("b", "then run the full test suite", false),
+        item("c", "and draft the release notes", true),
+    ];
+    s.features.queued_thread = "seed-thread".to_owned();
+    s.features.queue_requested = true;
+    s.features.queue_pause_supported = true;
 }
 
 /// Seeded clone sheet (a29d4c6 `CloneProject`): a running
@@ -35187,12 +35209,15 @@ mod tests {
         rt.frame(0.0);
         assert!(
             rt.find("worktree-0-koko/retry-backoff").is_some(),
-            "open cluster paints"
+            "open Alpha cluster paints"
         );
         assert!(
             rt.find("worktree-1-koko/offline-queue").is_some(),
-            "folded cluster paints"
+            "open Beta cluster paints"
         );
+        // The 4dcaca7 capture frame carries the fixture
+        // thread's queued tray under the tail backdrop.
+        assert!(rt.find("composer-tray").is_some(), "queued tray paints");
 
         let mut state = State::default();
         seed_settings_storage(&mut state, Mode::Light);
