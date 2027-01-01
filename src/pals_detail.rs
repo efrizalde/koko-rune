@@ -123,10 +123,11 @@ pub enum Action {
         pal_id: String,
         page: Page,
     },
-    /// Jump to a pinned message (v1 `requestPinJump`).
+    /// Jump to a pinned message (v1 `requestPinJump`):
+    /// the pin's whole identity, landed by message id.
     JumpPin {
         thread_id: String,
-        seq: i64,
+        target: crate::transcript::MessageJump,
     },
     /// Unpin one message (v1 `useUnpin`).
     UnpinPin {
@@ -811,9 +812,9 @@ pub struct Detail {
     /// the last message replaces the list with the
     /// empty line, and the result still has to speak.
     pin_retained: Vec<String>,
-    /// A pin jump waiting for its transcript (v1
-    /// `requestPinJump`): `(thread_id, seq)`.
-    pub pin_jump: Option<(String, i64)>,
+    /// A pin/mention jump waiting for its transcript
+    /// (v1 `requestPinJump`): `(thread_id, target)`.
+    pub pin_jump: Option<(String, crate::transcript::MessageJump)>,
     computer_asked_for: Option<bool>,
     pub action: Option<Action>,
 }
@@ -1637,7 +1638,12 @@ fn pinned_section(s: &State, pal: &Pal, thread_id: &str, t: Tokens) -> El {
             let ago = format_relative_ago(&pin.pinned_at, now);
             let busy = detail.unpin_busy.contains(&pin.message_id);
             let jump_thread = thread_id.to_owned();
-            let seq = pin.seq;
+            let jump_target = crate::transcript::MessageJump {
+                message_id: pin.message_id.clone(),
+                turn_id: pin.turn_id.clone(),
+                seq: pin.seq,
+                role: pin.role.clone(),
+            };
             let unpin_thread = thread_id.to_owned();
             let unpin_id = pin.message_id.clone();
             let mut row_el = row()
@@ -1659,7 +1665,7 @@ fn pinned_section(s: &State, pal: &Pal, thread_id: &str, t: Tokens) -> El {
                         .on_press(move |s: &mut State| {
                             s.pals_detail.action = Some(Action::JumpPin {
                                 thread_id: jump_thread.clone(),
-                                seq,
+                                target: jump_target.clone(),
                             });
                         })
                         .child(

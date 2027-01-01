@@ -338,6 +338,10 @@ pub struct Turn {
     pub assistant_seq: i64,
     /// Daemon message id of the user entry (steer matching).
     pub id: String,
+    /// Daemon message id of the assistant entry (v1
+    /// answer `messageId`): the pin/mention jump's exact
+    /// landing identity. Empty until an answer lands.
+    pub assistant_id: String,
     /// Daemon turn id from the assistant entry; empty until
     /// one lands. A steer names the running one
     /// (`expected_turn_id`, v1 `runningTurnId`).
@@ -4324,6 +4328,71 @@ pub fn scroll_to_active(tx: &mut rune::Tx, viewport_h: f32, reveal: FindReveal) 
     );
 }
 
+/// One pin/mention jump target (v1 `JumpTarget`, a
+/// `MessagePin`'s identity fields): a pinned message or
+/// an `@you` mention, landed by the same request.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MessageJump {
+    /// The message itself (v1 `message_id`).
+    pub message_id: String,
+    /// The turn holding it (v1 `turn_id`).
+    pub turn_id: String,
+    /// Event sequence of the message (v1 `seq`).
+    pub seq: i64,
+    /// `assistant` answer or `user` row (v1 `role`).
+    pub role: String,
+}
+
+/// The transcript row key a jump lands on (v1
+/// `pinRowIndex`): the turn holding the message, by
+/// message id first (prompt or answer, v1
+/// `turnHoldsPin`), then its turn id, then seq for a
+/// target naming neither. An answer lands on its body
+/// row, not the turn's main row (the prompt and work
+/// above it); anything else lands on the main row.
+/// `None` when no loaded turn holds it.
+pub fn message_jump_key(turns: &[Turn], target: &MessageJump) -> Option<String> {
+    let by_message = (!target.message_id.is_empty()).then(|| {
+        turns
+            .iter()
+            .position(|turn| turn.id == target.message_id || turn.assistant_id == target.message_id)
+    });
+    let by_turn = (!target.turn_id.is_empty())
+        .then(|| turns.iter().position(|turn| turn.turn_id == target.turn_id));
+    let by_seq = (target.seq != 0).then(|| {
+        turns
+            .iter()
+            .position(|turn| turn.user_seq == target.seq || turn.assistant_seq == target.seq)
+    });
+    let idx = by_message
+        .flatten()
+        .or_else(|| by_turn.flatten())
+        .or_else(|| by_seq.flatten())?;
+    let turn = &turns[idx];
+    let answer = target.role == "assistant"
+        || (target.message_id.is_empty()
+            && target.turn_id.is_empty()
+            && turn.assistant_seq == target.seq);
+    Some(if answer && !turn.assistant.is_empty() {
+        format!("assistant-{idx}")
+    } else {
+        format!("turn-{idx}")
+    })
+}
+
+/// Jump to a pinned/mentioning message (v1
+/// `requestPinJump` landing): reveals its row in the
+/// transcript scroll. False when the turn is not
+/// loaded (older-history paging is owed, as with find
+/// jumps).
+pub fn jump_to_message(tx: &mut rune::Tx, turns: &[Turn], target: &MessageJump) -> bool {
+    let Some(key) = message_jump_key(turns, target) else {
+        return false;
+    };
+    tx.scroll_center_unless_visible_in("transcript-scroll", key);
+    true
+}
+
 /// Jump to `target` (v1 `selectFind`/`stepFind` landing):
 /// a fold holding it opens at once, only that fold
 /// (`find/mark.ts`), then the active match reveals.
@@ -4331,25 +4400,6 @@ pub fn scroll_to_active(tx: &mut rune::Tx, viewport_h: f32, reveal: FindReveal) 
 /// the caller pages older history in first
 /// ([`needs_older_page`], bounded by `MAX_FIND_PAGES`)
 /// and retries, as v1 `pageInTarget` does.
-/// Jump to the turn holding message `seq` (v1
-/// `requestPinJump` landing for a pinned message):
-/// reveals its row in the transcript scroll. False
-/// when the turn is not loaded (older-history paging
-/// is owed, as with find jumps).
-pub fn jump_to_seq(tx: &mut rune::Tx, turns: &[Turn], seq: i64) -> bool {
-    if seq == 0 {
-        return false;
-    }
-    let Some(idx) = turns
-        .iter()
-        .position(|turn| turn.user_seq == seq || turn.assistant_seq == seq)
-    else {
-        return false;
-    };
-    tx.scroll_center_unless_visible_in("transcript-scroll", format!("turn-{idx}"));
-    true
-}
-
 pub fn jump_to_target(
     tx: &mut rune::Tx,
     turns: &mut [Turn],
@@ -9129,6 +9179,16 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                 if turn.assistant_seq == 0 {
                     turn.assistant_seq = seq;
                 }
+                // The latest assistant entry is the answer
+                // a pin/mention names (v1 answer
+                // `messageId` = entry `id`).
+                if let Some(id) = entry
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    turn.assistant_id = id.to_owned();
+                }
                 if turn.started_ms == 0 {
                     turn.started_ms = at_ms;
                 }
@@ -10212,6 +10272,64 @@ mod tests {
             occurrence,
             generation: 1,
         }
+    }
+
+    #[test]
+    fn message_jump_lands_by_identity_like_v1() {
+        // v1 pinJump.test: a pinned prompt lands on its
+        // turn row, a pinned answer on its first piece,
+        // an unloaded pin has no row; seq alone still
+        // lands (saved-excerpt shape), answer seq on the
+        // answer row. Seq here deliberately disagrees
+        // with identity: message/turn id win.
+        let turns = fold_entries(&[
+            json!({"role":"user","id":"u1","seq":3,
+                "at":"2026-12-09T09:15:00Z",
+                "message":{"parts":[{"type":"text","text":"hi"}]}}),
+            json!({"role":"assistant","id":"a1","turn_id":"t1","seq":5,
+                "at":"2026-12-09T09:16:00Z","text":"answer"}),
+            json!({"role":"user","id":"u2","seq":7,
+                "at":"2026-12-09T09:17:00Z",
+                "message":{"parts":[{"type":"text","text":"again"}]}}),
+        ]);
+        assert_eq!(turns[0].assistant_id, "a1", "answer identity folds");
+        let jump = |message_id: &str, turn_id: &str, seq: i64, role: &str| MessageJump {
+            message_id: message_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            seq,
+            role: role.to_owned(),
+        };
+        assert_eq!(
+            message_jump_key(&turns, &jump("u1", "t1", 99, "user")).as_deref(),
+            Some("turn-0")
+        );
+        assert_eq!(
+            message_jump_key(&turns, &jump("a1", "t1", 99, "assistant")).as_deref(),
+            Some("assistant-0")
+        );
+        assert_eq!(
+            message_jump_key(&turns, &jump("u2", "t2", 99, "user")).as_deref(),
+            Some("turn-1")
+        );
+        // Turn id alone (answer identity not captured)
+        // still lands on the answer row.
+        assert_eq!(
+            message_jump_key(&turns, &jump("gone", "t1", 99, "assistant")).as_deref(),
+            Some("assistant-0")
+        );
+        assert_eq!(
+            message_jump_key(&turns, &jump("gone", "tx", 99, "user")),
+            None
+        );
+        assert_eq!(
+            message_jump_key(&turns, &jump("", "", 3, "")).as_deref(),
+            Some("turn-0")
+        );
+        assert_eq!(
+            message_jump_key(&turns, &jump("", "", 5, "")).as_deref(),
+            Some("assistant-0")
+        );
+        assert_eq!(message_jump_key(&turns, &jump("", "", 99, "")), None);
     }
 
     #[test]
