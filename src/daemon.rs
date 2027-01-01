@@ -6430,6 +6430,28 @@ impl Client<'_> {
                 self.call_rpc("github.pr.action", params)?
                     .map(|_| DockData::PullComment)
             }
+            DockFetch::PullRename {
+                project_id,
+                number,
+                repo,
+                title,
+                ..
+            } => {
+                // v1 `useReview.rename`: repo omitted when
+                // absent, never null; no head sha rides a
+                // rename.
+                let mut params = json!({
+                    "project_id": project_id,
+                    "number": number,
+                    "action": "rename",
+                    "title": title,
+                });
+                if let Some(repo) = repo {
+                    params["repo"] = json!(repo);
+                }
+                self.call_rpc("github.pr.action", params)?
+                    .map(|_| DockData::PullRename)
+            }
             DockFetch::Artifacts {
                 thread_id,
                 before_seq,
