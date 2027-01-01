@@ -5945,24 +5945,29 @@ fn find_btn(
     disabled: bool,
     on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
 ) -> El {
+    // v1 IconButton lit glyph: hover or keyboard
+    // focus lifts it to `text` while enabled.
+    let lights = crate::kit_glyph_lights(disabled, false, false);
+    let mut glyph = icon(glyph, 16.0).color(color);
+    if lights {
+        glyph = glyph.group_color(t.text);
+    }
+    let mut btn = el()
+        .key(key.to_owned())
+        .role("button")
+        .label(name.to_owned())
+        .disabled(disabled)
+        .size(28.0, 28.0)
+        .radius(9.0)
+        .center()
+        .hover(t.wash(0.06))
+        .press_fill(t.wash(0.09));
+    if lights {
+        btn = btn.hover_group();
+    }
     // v1 IconButton keyboard stop, dropped while
     // disabled (tabIndex -1, no ring).
-    crate::kit_keyboard_stop(
-        el().key(key.to_owned())
-            .role("button")
-            .label(name.to_owned())
-            .disabled(disabled)
-            .size(28.0, 28.0)
-            .radius(9.0)
-            .center()
-            .hover(t.wash(0.06))
-            .press_fill(t.wash(0.09))
-            .on_press(on_press)
-            .child(icon(glyph, 16.0).color(color)),
-        t,
-        !disabled,
-        false,
-    )
+    crate::kit_keyboard_stop(btn.on_press(on_press).child(glyph), t, !disabled, false)
 }
 
 /// Keyboard cap (v1 kit Kbd): 18 tall, radius 5, 11px.
@@ -14563,6 +14568,10 @@ pub fn terminal_view(s: &State, t: Tokens, reduced_motion: bool) -> El {
             |key: &str, text: &str, name: &str, on_press: fn(&mut State, &mut rune::Tx)| {
                 // v1 ghost kit Buttons: keyboard stops,
                 // Enter/Space step, kit focus ring.
+                // v1 kit Button ghost label lights to
+                // `text` on hover only (its `fg` reads
+                // `hover`, never `focused`), so the
+                // group is pointer-only here.
                 crate::kit_keyboard_stop(
                     row()
                         .key(key.to_owned())
@@ -14573,8 +14582,9 @@ pub fn terminal_view(s: &State, t: Tokens, reduced_motion: bool) -> El {
                         .px(8.0)
                         .radius(8.0)
                         .hover(t.wash(0.05))
+                        .hover_group_pointer()
                         .on_press(on_press)
-                        .child(label(text, 12.0, 400.0, t.dim(0.8))),
+                        .child(label(text, 12.0, 400.0, t.dim(0.8)).group_color(t.text)),
                     t,
                     true,
                     false,

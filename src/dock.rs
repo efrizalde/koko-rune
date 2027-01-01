@@ -13140,26 +13140,34 @@ fn find_icon_btn(
     t: Tokens,
     color: Color,
     disabled: bool,
+    overridden: bool,
     on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
 ) -> El {
+    // v1 IconButton lit glyph: hover or keyboard
+    // focus lifts it to `text`, unless disabled or
+    // the caller overrode the ink (the open
+    // replace toggle's accent).
+    let lights = crate::kit_glyph_lights(disabled, false, overridden);
+    let mut glyph = icon(glyph, 16.0).color(color);
+    if lights {
+        glyph = glyph.group_color(t.text);
+    }
+    let mut btn = el()
+        .key(key.to_owned())
+        .role("button")
+        .label(name.to_owned())
+        .disabled(disabled)
+        .size(28.0, 28.0)
+        .radius(9.0)
+        .center()
+        .hover(t.wash(0.06))
+        .press_fill(t.wash(0.09));
+    if lights {
+        btn = btn.hover_group();
+    }
     // v1 IconButton keyboard stop, dropped while
     // disabled (tabIndex -1, no ring).
-    crate::kit_keyboard_stop(
-        el().key(key.to_owned())
-            .role("button")
-            .label(name.to_owned())
-            .disabled(disabled)
-            .size(28.0, 28.0)
-            .radius(9.0)
-            .center()
-            .hover(t.wash(0.06))
-            .press_fill(t.wash(0.09))
-            .on_press(on_press)
-            .child(icon(glyph, 16.0).color(color)),
-        t,
-        !disabled,
-        false,
-    )
+    crate::kit_keyboard_stop(btn.on_press(on_press).child(glyph), t, !disabled, false)
 }
 
 /// Find/replace bar over the editable buffer (v1
@@ -13307,6 +13315,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                             t.dim(0.55)
                         },
                         false,
+                        dock.file_replace_open,
                         |s: &mut State, _tx: &mut rune::Tx| {
                             s.dock.file_replace_open = !s.dock.file_replace_open;
                         },
@@ -13370,6 +13379,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                     t,
                     t.dim(if find.count > 0 { 0.68 } else { 0.34 }),
                     find.count == 0,
+                    false,
                     |s: &mut State, _tx: &mut rune::Tx| {
                         s.dock.select_file_match(crate::rest::Step::Prev, None);
                     },
@@ -13381,6 +13391,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                     t,
                     t.dim(if find.count > 0 { 0.68 } else { 0.34 }),
                     find.count == 0,
+                    false,
                     |s: &mut State, _tx: &mut rune::Tx| {
                         s.dock.select_file_match(crate::rest::Step::Next, None);
                     },
@@ -13391,6 +13402,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                     "Close find",
                     t,
                     t.dim(0.68),
+                    false,
                     false,
                     // v1 `closeFind` hands focus back to
                     // the editor, as Escape already does.
@@ -21955,6 +21967,16 @@ mod tests {
                 (2.0, 2.0, accent(t).alpha(0.85))
             );
         }
+    }
+
+    #[test]
+    fn kit_glyph_lights_only_unoverridden_rest_ink() {
+        // v1 kit/IconButton.tsx: lit ink loses to
+        // disabled, active, and caller colour.
+        assert!(crate::kit_glyph_lights(false, false, false));
+        assert!(!crate::kit_glyph_lights(true, false, false));
+        assert!(!crate::kit_glyph_lights(false, true, false));
+        assert!(!crate::kit_glyph_lights(false, false, true));
     }
 
     #[test]

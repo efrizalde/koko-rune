@@ -374,6 +374,13 @@ fn icon_btn(
     if !disabled {
         btn = btn.hover(t.wash(0.06));
     }
+    // v1 IconButton lit glyph: hover or keyboard
+    // focus lifts it to `text`, unless active or
+    // disabled.
+    let lights = crate::kit_glyph_lights(disabled, active, false);
+    if lights {
+        btn = btn.hover_group();
+    }
     if active {
         btn = btn.fill(t.wash(0.08));
     }
@@ -386,9 +393,13 @@ fn icon_btn(
     } else {
         t.dim(0.68)
     };
+    let mut glyph = icon(glyph, 15.0).color(ink);
+    if lights {
+        glyph = glyph.group_color(t.text);
+    }
     // v1 IconButton keyboard stop, dropped while
     // disabled (tabIndex -1, no ring).
-    crate::kit_keyboard_stop(btn.child(icon(glyph, 15.0).color(ink)), t, !disabled, false)
+    crate::kit_keyboard_stop(btn.child(glyph), t, !disabled, false)
 }
 
 /// The viewer overlay: scrim, panel (radius 12,
