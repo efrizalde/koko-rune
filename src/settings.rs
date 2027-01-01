@@ -6109,6 +6109,20 @@ pub struct Settings {
     pub requests_open: bool,
     pub tab: usize,
     pub query: TextEdit,
+    /// Landed-row anchor (v1 `settings/anchor.ts`):
+    /// section title a search result / deep link aims
+    /// at, scroll retries left (a just-mounted list
+    /// drops the first reveal, v1 `revealHeader`), and
+    /// whether the landing tint may paint. Session-only.
+    pub landing_title: Option<&'static str>,
+    pub landing_tries: u8,
+    pub landing_tint: bool,
+    pub landing_focused: bool,
+    /// Section title whose landing tint is up, and the
+    /// poll-clock second it clears (700ms hold + 400ms
+    /// fade in v1; the port clears at the same end).
+    pub lit_title: Option<&'static str>,
+    pub lit_until: f64,
     // General
     pub default_provider: usize,
     pub default_permission: usize,
@@ -6737,6 +6751,12 @@ impl Default for Settings {
             requests_open: false,
             tab: 0,
             query: TextEdit::default(),
+            landing_title: None,
+            landing_tries: 0,
+            landing_tint: false,
+            landing_focused: false,
+            lit_title: None,
+            lit_until: 0.0,
             default_provider: 1, // Claude Code, v1 fresh-install default
             default_permission: 0,
             select_menu: None,
@@ -11133,8 +11153,103 @@ impl Settings {
             self.projects_page = project_page_for(Some(entry.section));
         }
         self.query = TextEdit::default();
+        self.aim_landing(id, true);
         true
     }
+
+    /// Aim the landed-row anchor at a search entry id
+    /// (v1 `aimAt`): the holding section's header is
+    /// scrolled to the top of the pane, focused, and
+    /// its card tinted briefly. Control rows carry no
+    /// search-id keys in the port yet, so a control
+    /// result lands on its section — v1's own fallback
+    /// when the control never mounts. `tint` is false
+    /// only for the seeded storage scene, which paints
+    /// the post-landing moment the v1 ref captured
+    /// (2s after the click, tint already gone).
+    pub fn aim_landing(&mut self, id: &str, tint: bool) {
+        let Some(entry) = SEARCH_ENTRIES
+            .iter()
+            .find(|entry| entry.id == id || entry.section == id)
+        else {
+            return;
+        };
+        let section = SEARCH_ENTRIES
+            .iter()
+            .find(|held| held.id == entry.section)
+            .unwrap_or(entry);
+        self.landing_title = Some(section.title);
+        // v1 revealHeader: retry each frame, at most
+        // 30 tries (~0.5s), until the list has moved.
+        self.landing_tries = 30;
+        self.landing_tint = tint;
+        self.landing_focused = false;
+    }
+
+    /// Forget a pending landing (v1 `aimAt(null)` on a
+    /// plain tab pick / sub-page switch).
+    pub fn clear_landing(&mut self) {
+        self.landing_title = None;
+        self.landing_tries = 0;
+    }
+
+    /// One poll of the landing anchor: scroll the aimed
+    /// header into view (retried while the pane mounts),
+    /// focus it once the scroll has had its beat, light
+    /// the tint, and clear the tint when it expires.
+    /// Returns true while polling must continue.
+    pub fn tick_landing(&mut self, now: f64, reduced_motion: bool, tx: &mut rune::Tx) -> bool {
+        let mut changed = false;
+        if self.lit_title.is_some() && now >= self.lit_until {
+            self.lit_title = None;
+            changed = true;
+        }
+        let Some(title) = self.landing_title else {
+            // Keep polling while the tint is up so it
+            // clears on time even with no other work.
+            return changed || self.lit_title.is_some();
+        };
+        if !self.open {
+            self.clear_landing();
+            return changed;
+        }
+        let key = section_header_key(title);
+        tx.scroll_into_view_in("settings-scroll", key.clone());
+        if self.landing_tint && !reduced_motion && self.lit_title != Some(title) {
+            self.lit_title = Some(title);
+            // LANDING_HOLD_MS 700 + 0.4s fade-out.
+            self.lit_until = now + 1.1;
+            changed = true;
+        }
+        self.landing_tries = self.landing_tries.saturating_sub(1);
+        // Focus after ~80ms (v1) so it cannot pull the
+        // scroll short of the top; 5 polls at 60fps.
+        if !self.landing_focused && self.landing_tries <= 25 {
+            tx.focus(key, true);
+            self.landing_focused = true;
+        }
+        if self.landing_tries == 0 {
+            self.landing_title = None;
+        }
+        true
+    }
+}
+
+/// Header key for a settings section title: the landing
+/// anchor's scroll/focus target (v1 section header).
+fn section_header_key(title: &str) -> String {
+    let mut key = String::from("settings-section-");
+    let mut dash = true;
+    for ch in title.chars() {
+        if ch.is_alphanumeric() {
+            key.extend(ch.to_lowercase());
+            dash = false;
+        } else if !dash {
+            key.push('-');
+            dash = true;
+        }
+    }
+    key.trim_end_matches('-').to_owned()
 }
 
 /// One variant's window material (v1
@@ -13064,9 +13179,13 @@ fn section_inner(
     // Hairline ink measured off the 62b5248 refs: 219 on
     // the 235 card light, 50 on 32 dark.
     let hairline = t.wash(if t.dark { 0.082 } else { 0.072 });
+    // Landing tint (v1 Section `lit`): optionSelected
+    // over the card while the anchor's tint is up; the
+    // selected-rail fill is that token in the port.
+    let lit = t.landing_lit == Some(title);
     let mut card = col()
         .radius(12.0)
-        .fill(card_fill(t))
+        .fill(if lit { t.rail_selected } else { card_fill(t) })
         .border(1.0, hairline)
         .clip_rounded(12.0);
     if shift_divider {
@@ -13086,11 +13205,19 @@ fn section_inner(
     }
     // v1 Section header: min-height 24 + margin-bottom 12
     // (Rune `h` is the border box, padding included).
-    let mut header = row().h(36.0).pb(10.0).items_center().gap(10.0).child(
-        label(title, 14.0, 600.0, t.text)
-            .pl(2.0)
-            .grow(if title_accessory.is_some() { 0.0 } else { 1.0 }),
-    );
+    let mut header = row()
+        .key(section_header_key(title))
+        .label(title.to_owned())
+        .focusable(true)
+        .h(36.0)
+        .pb(10.0)
+        .items_center()
+        .gap(10.0)
+        .child(
+            label(title, 14.0, 600.0, t.text)
+                .pl(2.0)
+                .grow(if title_accessory.is_some() { 0.0 } else { 1.0 }),
+        );
     if let Some(accessory) = title_accessory {
         header = header.child(accessory).child(el().grow(1.0));
     }
@@ -13256,6 +13383,10 @@ fn enter_settings_tab(s: &mut State, i: usize, deep_id: Option<&'static str>) {
     s.settings.memory.scope_menu_open = false;
     if let Some(id) = deep_id {
         s.settings.open_section(id);
+    } else {
+        // Plain tab pick forgets any pending landing
+        // (v1 `aimAt(null)` via openSettingsTab).
+        s.settings.clear_landing();
     }
     s.settings.query = TextEdit::default();
     if i == ACCOUNTS_TAB {
@@ -23560,11 +23691,12 @@ fn agent_pages(s: &State, t: Tokens) -> El {
 }
 
 /// Whole settings page inside the card (nav + content pane).
-pub fn view(s: &State, t: Tokens) -> El {
+pub fn view(s: &State, mut t: Tokens) -> El {
     let tab = &TABS[s.settings.tab.min(TABS.len() - 1)];
+    t.landing_lit = s.settings.lit_title;
     // ml-2: centred 680 column rounds 1px right of the
     // 49fe014 refs (card border x451 vs ref x450).
-    let mut column = col().w(680.0).pt(27.0).ml(-2.0);
+    let mut column = col().key("settings-scroll").w(680.0).pt(27.0).ml(-2.0);
     let mut title_row = row()
         .items_center()
         .child(label(tab.label, 28.0, 600.0, t.text).grow(1.0));
@@ -35972,6 +36104,32 @@ mod tests {
         submit_settings_search(&mut s);
         assert_eq!(s.settings.tab, tab);
         assert_eq!(s.settings.query.text, "  ");
+    }
+
+    #[test]
+    fn landing_anchor_aims_at_holding_section() {
+        // v1 anchor.ts: a section result aims at its
+        // section, a control result at its holding
+        // section (control rows carry no search-id keys
+        // yet), a plain tab pick forgets the aim.
+        let mut st = Settings::default();
+        st.aim_landing("storage-worktrees", false);
+        assert_eq!(st.landing_title, Some("Worktrees"));
+        assert_eq!(st.landing_tries, 30);
+        assert!(!st.landing_tint);
+        assert_eq!(
+            section_header_key("Worktrees"),
+            "settings-section-worktrees"
+        );
+        assert_eq!(
+            section_header_key("Terminal command history"),
+            "settings-section-terminal-command-history"
+        );
+        st.clear_landing();
+        assert_eq!(st.landing_title, None);
+        // Unknown ids aim at nothing.
+        st.aim_landing("no-such-entry", true);
+        assert_eq!(st.landing_title, None);
     }
 
     #[test]
