@@ -10,6 +10,9 @@
 //! Every mutation is a live daemon call or a named local
 //! preference write; nothing here fakes a success.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use rune::TextEdit;
 use serde_json::{Value, json};
 
@@ -6620,6 +6623,13 @@ pub struct Features {
     /// so switching threads never lets a row dispatch
     /// half-edited. Only the edit ending releases.
     pub queued_holds: crate::queued_edit_hold::QueuedEditHolds,
+    /// Quit flush signal: false while unlocks owed
+    /// at quit are still landing, true once the hold
+    /// machine is quiescent (or nothing was owed).
+    /// Shared with the quit-cleanup worker, which
+    /// holds the process open until it flips or its
+    /// bounded grace runs out.
+    pub quit_unlocks_settled: Arc<AtomicBool>,
     /// Daemon carries `queue.edit_lock.v1`; without
     /// it a queued edit opens unlocked, as before.
     pub queue_edit_lock_supported: bool,
@@ -6801,6 +6811,7 @@ impl Default for Features {
             queue_merge_confirm: None,
             queued_editing: None,
             queued_holds: crate::queued_edit_hold::QueuedEditHolds::default(),
+            quit_unlocks_settled: Arc::new(AtomicBool::new(true)),
             queue_edit_lock_supported: false,
             queued_edit_pending: None,
             queued_edit_settled: None,
@@ -6944,6 +6955,48 @@ impl Features {
     pub fn tick_queued_holds(&mut self, now_ms: u64) {
         let actions = self.queued_holds.tick(now_ms);
         self.queue_hold_actions(actions);
+    }
+
+    /// Window closing (v1 `beforeExit` ->
+    /// `releaseAll`): release every hold and resend
+    /// pending unlocks now, queueing the calls for
+    /// main to send at once. The settled signal
+    /// drops until the machine is quiescent, so the
+    /// quit grace can hold the process open for the
+    /// unlocks to land; the daemon lease is the
+    /// backstop when they cannot.
+    pub fn release_all_queued_holds(&mut self) {
+        let actions = self.queued_holds.release_all();
+        self.queue_hold_actions(actions);
+        let actions = self.queued_holds.flush_pending_unlocks();
+        self.queue_hold_actions(actions);
+        self.quit_unlocks_settled
+            .store(self.queued_holds.quiescent(), Ordering::SeqCst);
+    }
+
+    /// Nothing can land (offline or the client is
+    /// gone): stop the quit grace waiting on unlocks
+    /// that cannot be sent; the lease is the
+    /// backstop, as in v1 when the process cannot
+    /// finish the unlock.
+    pub fn abandon_quit_unlocks(&self) {
+        self.quit_unlocks_settled.store(true, Ordering::SeqCst);
+    }
+
+    /// Poll beat after the outbox drain: once every
+    /// unlock owed at quit has been answered (and
+    /// none is still queued unsent), raise the
+    /// settled signal for the quit-cleanup worker.
+    pub fn note_quit_unlocks_settled(&self) {
+        if !self.quit_unlocks_settled.load(Ordering::SeqCst)
+            && self.queued_holds.quiescent()
+            && !self
+                .outbox
+                .iter()
+                .any(|call| matches!(call, Call::QueueEditUnlock { .. }))
+        {
+            self.quit_unlocks_settled.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Cards for one thread, oldest first.

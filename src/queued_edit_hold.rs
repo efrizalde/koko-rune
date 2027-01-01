@@ -305,10 +305,6 @@ impl QueuedEditHolds {
     /// Release every hold (v1 `releaseAll`, the
     /// window closing on its way out; the daemon
     /// lease is the backstop).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "v1 model port; surface wiring owed")
-    )]
     pub fn release_all(&mut self) -> Vec<Action> {
         let rows: Vec<(String, String)> = self
             .holds
@@ -318,6 +314,30 @@ impl QueuedEditHolds {
         rows.iter()
             .flat_map(|(thread_id, id)| self.release(thread_id, id))
             .collect()
+    }
+
+    /// Resend every pending unlock now instead of at
+    /// its retry beat: the quit flush, where no beat
+    /// is coming. One already in flight is not
+    /// doubled.
+    pub fn flush_pending_unlocks(&mut self) -> Vec<Action> {
+        self.unlock_retry_at_ms = None;
+        let due: Vec<Receipt> = self
+            .pending_unlocks
+            .iter()
+            .filter(|receipt| !self.unlocks_in_flight.contains(&receipt.session_id))
+            .cloned()
+            .collect();
+        due.into_iter()
+            .flat_map(|receipt| self.unlock(receipt))
+            .collect()
+    }
+
+    /// Nothing held, settling, pending or in flight:
+    /// every unlock this window owed has landed or
+    /// been answered. The quit grace waits for this.
+    pub fn quiescent(&self) -> bool {
+        self.is_empty() && self.unlocks_in_flight.is_empty()
     }
 
     /// The row changed: when it no longer matches the
@@ -567,5 +587,58 @@ mod tests {
             holds.release_all(),
             vec![unlock("thread-2", "q2", "session-2", "v1")]
         );
+    }
+
+    #[test]
+    fn quit_flush_releases_every_hold_and_resends_pending_unlocks() {
+        // Window closing (v1 `beforeExit` ->
+        // `releaseAll`): confirmed holds unlock at
+        // once, a lock still landing unlocks when it
+        // confirms, and an unlock that failed earlier
+        // is resent now instead of at its retry beat.
+        // Quiescent only once every unlock is answered.
+        let mut holds = QueuedEditHolds::new(10_000, 5_000);
+        holds.acquire("thread-1", "q1", None, "session-1".into(), 0);
+        confirm(&mut holds, "thread-1", "q1", "session-1", 0);
+        holds.acquire("thread-2", "q2", None, "session-2".into(), 0);
+        holds.acquire("thread-3", "q3", None, "session-3".into(), 0);
+        confirm(&mut holds, "thread-3", "q3", "session-3", 0);
+        let actions = holds.release("thread-3", "q3");
+        let Action::Unlock(receipt3) = &actions[0] else {
+            panic!("unlock action");
+        };
+        let receipt3 = receipt3.clone();
+        holds.unlock_settled(&receipt3, false, 0);
+        assert!(!holds.quiescent());
+        // The quit flush: q1 unlocks, q2 is settling,
+        // q3's pending unlock resends without waiting
+        // for the 5s retry beat.
+        assert_eq!(
+            holds.release_all(),
+            vec![unlock("thread-1", "q1", "session-1", "v1")]
+        );
+        assert_eq!(
+            holds.flush_pending_unlocks(),
+            vec![unlock("thread-3", "q3", "session-3", "v1")]
+        );
+        assert!(holds.flush_pending_unlocks().is_empty(), "not doubled");
+        assert!(!holds.quiescent(), "settling + in flight");
+        // q2's lock confirms during the grace: its
+        // unlock goes out, then answers clear the rest.
+        assert_eq!(
+            holds.lock_settled("thread-2", "q2", "session-2", Ok("v2".into()), 1),
+            vec![unlock("thread-2", "q2", "session-2", "v2")]
+        );
+        for (thread, id, session, version) in [
+            ("thread-1", "q1", "session-1", "v1"),
+            ("thread-2", "q2", "session-2", "v2"),
+            ("thread-3", "q3", "session-3", "v1"),
+        ] {
+            let Action::Unlock(receipt) = unlock(thread, id, session, version) else {
+                panic!("unlock action");
+            };
+            holds.unlock_settled(&receipt, true, 2);
+        }
+        assert!(holds.quiescent());
     }
 }
