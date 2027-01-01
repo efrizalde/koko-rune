@@ -3272,18 +3272,21 @@ fn plain_text(md: &str) -> String {
     // Patterns are literals here, never user input; a
     // bad one degrades to never-match and the split
     // tests fail loudly (report_dialog `re` shape).
-    let re = |pattern: &str| match regex::Regex::new(pattern) {
-        Ok(regex) => regex,
-        Err(err) => {
-            debug_assert!(false, "plain_text pattern: {err}");
-            regex::Regex::new(r"[^\s\S]").expect("never-match literal")
+    fn re(pattern: &str) -> regex::Regex {
+        match regex::Regex::new(pattern) {
+            Ok(regex) => regex,
+            Err(err) => {
+                debug_assert!(false, "plain_text pattern: {err}");
+                re(r"[^\s\S]")
+            }
         }
-    };
+    }
     let text = re(r"`([^`]*)`").replace_all(md, "$1");
     let text = re(r"\[([^\]]*)\]\([^)]*\)").replace_all(&text, "$1");
     let text = re(r"\*\*([^*]+)\*\*|__([^_]+)__").replace_all(&text, "$1$2");
-    let text = re(r"(^|[^\w*])\*([^*\n]+)\*").replace_all(&text, "$1$2");
-    let text = re(r"(^|[^\w_])_([^_\n]+)_").replace_all(&text, "$1$2");
+    // JS `\w` is ASCII-only; spell it out.
+    let text = re(r"(^|[^A-Za-z0-9_*])\*([^*\n]+)\*").replace_all(&text, "$1$2");
+    let text = re(r"(^|[^A-Za-z0-9_])_([^_\n]+)_").replace_all(&text, "$1$2");
     text.trim().to_owned()
 }
 
