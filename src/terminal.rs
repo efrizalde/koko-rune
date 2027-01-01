@@ -3146,7 +3146,11 @@ impl Grid {
         }
         let (x, y) = (self.x, self.y);
         if self.insert {
-            self.insert_cells(y, x, width);
+            // v1 `print` inserts in the full pen style
+            // (`insertCells(..., this.style)`); only
+            // CSI `@` inserts in the erase style.
+            let pen = self.pen.clone();
+            self.insert_cells(y, x, width, pen);
         }
         let pen = self.pen.clone();
         let row = &mut self.buf_mut().screen[y];
@@ -3178,17 +3182,18 @@ impl Grid {
             }
             row.cells[x + 1] = Cell {
                 text: String::new(),
-                pen,
+                pen: pen.clone(),
                 width: 0,
             };
         }
         self.x += width;
-        // Orphaned second half under the cursor blanks.
+        // Orphaned second half under the cursor blanks
+        // in the full pen style (v1 `print`).
         let (x, y) = (self.x, self.y);
         if x < self.cols {
             let row = &mut self.buf_mut().screen[y];
             if row.cells.get(x).is_some_and(|c| c.width == 0) {
-                row.cells[x] = Cell::blank(Pen::default());
+                row.cells[x] = Cell::blank(pen);
             }
         }
     }
@@ -3225,8 +3230,13 @@ impl Grid {
         }
     }
 
-    fn insert_cells(&mut self, y: usize, x: usize, n: usize) {
-        let pen = self.erase_pen();
+    /// v1 `insertCells(line, x, n, style)`: the
+    /// caller picks the blank style — full pen from
+    /// insert-mode printing, erase style from
+    /// CSI `@`. It styles the inserted blanks, a
+    /// wide glyph cut at `x - 1`, and a wide glyph
+    /// truncated at the right edge.
+    fn insert_cells(&mut self, y: usize, x: usize, n: usize, pen: Pen) {
         let cols = self.cols;
         let row = &mut self.buf_mut().screen[y];
         if x > 0 && row.cells.get(x - 1).is_some_and(|c| c.width == 2) {
@@ -4534,7 +4544,8 @@ impl Session {
             "@" => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 let (x, y) = (self.grid.x.min(self.grid.cols - 1), self.grid.y);
-                self.grid.insert_cells(y, x, n);
+                let pen = self.grid.erase_pen();
+                self.grid.insert_cells(y, x, n, pen);
             }
             "A" => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
@@ -9201,5 +9212,64 @@ mod tests {
         });
         session.push_bytes(b"\x1b[S");
         assert!(session.grid.buf().screen[3].cells.is_empty());
+    }
+
+    #[test]
+    fn print_blank_cells_carry_full_pen_like_v1() {
+        // v1 `print` inserts in the full pen style
+        // (`insertCells(..., this.style)`) and blanks
+        // an orphaned wide second half in it too;
+        // only CSI `@` inserts in the erase style
+        // (background only).
+        let full_pen = Pen {
+            fg: Some(TermColor::Indexed(1)),
+            bg: Some(TermColor::Indexed(1)),
+            bold: true,
+            ..Pen::default()
+        };
+        let erase_pen = Pen {
+            bg: Some(TermColor::Indexed(1)),
+            ..Pen::default()
+        };
+        let session = |tail: &[u8]| {
+            let mut session = Session::new(Info {
+                cols: 5,
+                rows: 2,
+                ..info("term-1")
+            });
+            // `abc` + a wide glyph filling cols 3-4,
+            // red fg/bg + bold armed, cursor home.
+            session.push_bytes(b"\x1b[31;41;1mabc\xe3\x81\x82\x1b[H");
+            session.push_bytes(tail);
+            session
+        };
+        // Insert-mode print shifts the wide glyph
+        // off the right edge; the truncated cell
+        // blanks in the full pen, not erase style.
+        let printed = session(b"\x1b[4hX");
+        let row = &printed.grid.buf().screen[0];
+        assert_eq!(row.text(), "Xabc ");
+        assert_eq!(row.cells[4].text, "");
+        assert_eq!(row.cells[4].pen, full_pen);
+        // CSI `@` on the same row: inserted and
+        // truncated blanks carry erase style only.
+        let inserted = session(b"\x1b[@");
+        let row = &inserted.grid.buf().screen[0];
+        assert_eq!(row.text(), "abc ");
+        assert_eq!(row.cells[0].pen, erase_pen);
+        assert_eq!(row.cells[4].text, "");
+        assert_eq!(row.cells[4].pen, erase_pen);
+        // Overwriting a wide glyph's first half
+        // orphans its second half under the cursor;
+        // that blank carries the full pen.
+        let mut orphan = Session::new(Info {
+            cols: 5,
+            rows: 2,
+            ..info("term-1")
+        });
+        orphan.push_bytes(b"\x1b[31;41;1m\xe3\x81\x82\x1b[HX");
+        let row = &orphan.grid.buf().screen[0];
+        assert_eq!(row.cells[1].text, "");
+        assert_eq!(row.cells[1].pen, full_pen);
     }
 }
