@@ -3113,6 +3113,12 @@ fn answer_request(s: &mut State, i: usize) {
     let Some(ret) = s.settings.answer(i) else {
         return;
     };
+    apply_declined(s, &ret);
+}
+
+/// A declined draft back to its composer (at answer
+/// time, or at send settle for a live row card).
+fn apply_declined(s: &mut State, ret: &settings::DeclinedReturn) {
     if ret.thread_id.is_empty() || ret.thread_id == current_thread_id(s) {
         apply_declined_return(s, &ret.lines, &ret.attachments);
         s.settings.clear_question_draft(&ret.key);
@@ -7144,6 +7150,16 @@ impl State {
                             self.send_error = Some(format!("Model target failed: {reason}"));
                         }
                     }
+                }
+            }
+            daemon::Event::RespondSettled { id, result } => {
+                // A request card's send claim settles
+                // with `approvals.respond` (v1 `send`):
+                // landed keeps its lock and returns a
+                // declined draft, failed re-offers the
+                // rows under the SEND_ERROR line.
+                if let Some(ret) = self.settings.settle_request_send(&id, result.is_ok()) {
+                    apply_declined(self, &ret);
                 }
             }
             daemon::Event::InterruptSettled { thread_id, result } => {
@@ -24855,11 +24871,21 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 Some(daemon::Command::Interrupt { thread_id }) => Some(thread_id.clone()),
                 _ => None,
             };
-            if s.client.is_none()
-                && let Some(thread_id) = &interrupt_thread
-            {
-                s.settings
-                    .settle_request_cancel(thread_id, settings::CancelSettled::Failed);
+            // Same for a claimed send: a respond that
+            // never reaches the daemon settles failed
+            // under SEND_ERROR instead of locking.
+            let respond_id = match &command {
+                Some(daemon::Command::RespondApproval { id, .. }) => Some(id.clone()),
+                _ => None,
+            };
+            if s.client.is_none() {
+                if let Some(thread_id) = &interrupt_thread {
+                    s.settings
+                        .settle_request_cancel(thread_id, settings::CancelSettled::Failed);
+                }
+                if let Some(id) = &respond_id {
+                    s.settings.settle_request_send(id, false);
+                }
             }
             if let Some(command) = command
                 && let Some(client) = &s.client
@@ -24868,6 +24894,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 if let Some(thread_id) = &interrupt_thread {
                     s.settings
                         .settle_request_cancel(thread_id, settings::CancelSettled::Failed);
+                }
+                if let Some(id) = &respond_id {
+                    s.settings.settle_request_send(id, false);
                 }
                 s.client = None;
                 s.conn = daemon::Conn::Unavailable {

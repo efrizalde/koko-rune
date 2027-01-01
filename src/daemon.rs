@@ -924,6 +924,14 @@ pub enum Event {
         /// Answered, or the failure line.
         result: Result<(), String>,
     },
+    /// An `approvals.respond` settled (request card
+    /// send claim, v1 `send`).
+    RespondSettled {
+        /// Approval answered.
+        id: String,
+        /// Answered, or the failure line.
+        result: Result<(), String>,
+    },
     /// A permission switch (`threads.update`) settled.
     PermissionSettled {
         /// Thread whose mode was set.
@@ -2904,6 +2912,7 @@ enum InFlight {
     Permission(String),
     Interaction(String),
     Interrupt(String),
+    Respond(String),
 }
 
 /// Whether an `events.lagged` resyncs the
@@ -4571,12 +4580,17 @@ impl Client<'_> {
                     (None, Some(reason)) => json!({"decision": decision, "reason": reason}),
                     (None, None) => json!(decision),
                 };
-                drop(self.call_rpc(
+                self.in_flight = Some(InFlight::Respond(id.clone()));
+                let answered = self.call_rpc(
                     "approvals.respond",
                     json!({"approval_id": id, "decision": decision}),
-                )?);
+                )?;
+                self.in_flight = None;
                 self.transcript_dirty = true;
-                Ok(())
+                self.post(Event::RespondSettled {
+                    id,
+                    result: answered.map(|_| ()),
+                })
             }
             Command::SetScheduleEnabled { id, enabled } => {
                 drop(self.call_rpc(
@@ -6855,6 +6869,13 @@ fn session(
             thread_id,
             result: Err(
                 "connection lost while switching interaction mode \u{2014} switch may not have applied"
+                    .to_owned(),
+            ),
+        }),
+        Some(InFlight::Respond(id)) => Some(Event::RespondSettled {
+            id,
+            result: Err(
+                "connection lost while sending your choice \u{2014} it may not have landed"
                     .to_owned(),
             ),
         }),

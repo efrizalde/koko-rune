@@ -3881,6 +3881,30 @@ fn request_cancel_locked(st: &Settings, front: &Request) -> bool {
         && (st.request_cancelling_for == front.id || st.request_cancelled_for == front.id)
 }
 
+/// Whether the front card's choice is being sent or
+/// has landed (v1 CardUi `sending !== null || sent`):
+/// no row, note, cancel or key starts over it.
+fn request_send_locked(st: &Settings, front: &Request) -> bool {
+    !front.id.is_empty() && (st.request_sending_for == front.id || st.request_sent_for == front.id)
+}
+
+/// v1 actions.ts `SEND_ERROR`: the one failure line a
+/// refused `approvals.respond` paints on the card.
+pub const REQUEST_SEND_ERROR: &str =
+    "Unable to send your choice. Check the connection and pick again.";
+
+/// A live row card's claimed send, held until
+/// `approvals.respond` settles (v1 `send`): the
+/// follow-up note and a declined draft return only
+/// once it lands, never over a refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSend {
+    id: String,
+    kind: String,
+    follow_up: Option<(String, String)>,
+    declined: Option<DeclinedReturn>,
+}
+
 /// How a claimed turn cancel settled (v1
 /// `settleCardCancel(id, landed)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6052,6 +6076,19 @@ pub struct Settings {
     /// `cancelled`): the lock stays while the card
     /// leaves; a failed cancel clears both instead.
     pub request_cancelled_for: String,
+    /// Front card id whose choice is in flight (v1
+    /// CardUi `sending`, keyed by request id), and the
+    /// row it paints its spinner on.
+    pub request_sending_for: String,
+    pub request_sending_row: Option<usize>,
+    /// Front card id whose send landed (v1 CardUi
+    /// `sent`): the lock stays while the card leaves.
+    pub request_sent_for: String,
+    /// Front card id painting `REQUEST_SEND_ERROR`
+    /// after a refused send (v1 CardUi `error`).
+    pub request_send_error_for: String,
+    /// The claimed send awaiting its settle.
+    pub pending_send: Option<PendingSend>,
     /// Kept question drafts (v1 questionDrafts store).
     pub question_drafts: Vec<QuestionDraft>,
     /// Drafts were loaded from disk (live only): only then
@@ -6293,6 +6330,11 @@ impl Default for Settings {
             request_cancelling_for: String::new(),
             request_cancelling_thread: String::new(),
             request_cancelled_for: String::new(),
+            request_sending_for: String::new(),
+            request_sending_row: None,
+            request_sent_for: String::new(),
+            request_send_error_for: String::new(),
+            pending_send: None,
             question_drafts: Vec::new(),
             drafts_loaded: false,
             answered: Vec::new(),
@@ -8109,7 +8151,10 @@ impl Settings {
         // One synchronous claim (v1 `claimCardCancel`):
         // a second press, row or key starts nothing
         // over the interrupt already in flight.
-        if front.thread_id.is_empty() || request_cancel_locked(self, front) {
+        if front.thread_id.is_empty()
+            || request_cancel_locked(self, front)
+            || request_send_locked(self, front)
+        {
             return false;
         }
         let (id, thread_id) = (front.id.clone(), front.thread_id.clone());
@@ -8136,6 +8181,36 @@ impl Settings {
             self.request_cancelling_for = String::new();
         }
         self.request_cancelling_thread = String::new();
+    }
+
+    /// The claimed send settled (v1 `send`): landed
+    /// keeps the lock while the card leaves, records
+    /// the answer and only then queues the decline
+    /// follow-up / returns a declined draft; refused
+    /// releases the claim, paints `REQUEST_SEND_ERROR`
+    /// and the rows re-offer (the typed note is kept).
+    /// Another card's settle releases nothing.
+    pub fn settle_request_send(&mut self, id: &str, landed: bool) -> Option<DeclinedReturn> {
+        if self.request_sending_for.is_empty() || self.request_sending_for != id {
+            return None;
+        }
+        let pending = self.pending_send.take().filter(|held| held.id == id);
+        self.request_sending_for = String::new();
+        self.request_sending_row = None;
+        if !landed {
+            self.request_send_error_for = id.to_owned();
+            return None;
+        }
+        self.request_sent_for = id.to_owned();
+        let pending = pending?;
+        self.answered.push(pending.kind.clone());
+        if let Some((thread_id, text)) = pending.follow_up {
+            self.outbox.push(Out::DeclineNote { thread_id, text });
+        }
+        if pending.kind != "decline" {
+            self.clear_question_draft(id);
+        }
+        pending.declined
     }
 
     /// Loads dismissed suggested templates from
@@ -9914,9 +9989,11 @@ impl Settings {
             return false;
         };
         let reason = self.request_note.text.trim().to_owned();
-        let before = self.answered.len();
+        let (id, before) = (front.id.clone(), self.answered.len());
         self.answer_row(at, (!reason.is_empty()).then_some(reason), true);
-        self.answered.len() > before
+        // Answered at once, or claimed for the send
+        // settle (live row card, v1 `sendDecline`).
+        self.answered.len() > before || self.request_sending_for == id
     }
 
     #[expect(
@@ -9936,11 +10013,9 @@ impl Settings {
         // `chooseRow`/`sendDecline` stand down while
         // `cancelling || cancelled`), Decline included:
         // its note does not open over the interrupt.
-        if self
-            .requests
-            .first()
-            .is_some_and(|front| request_cancel_locked(self, front))
-        {
+        if self.requests.first().is_some_and(|front| {
+            request_cancel_locked(self, front) || request_send_locked(self, front)
+        }) {
             return None;
         }
         self.sync_request_custom();
@@ -9983,11 +10058,31 @@ impl Settings {
                 self.request_note_text_for = front.id.clone();
             }
             self.request_note_for = front.id.clone();
+            // Opening the note clears a refused send's
+            // error line (v1 `chooseRow` decline patch).
+            self.request_send_error_for = String::new();
             self.request_highlight = i;
             self.request_highlight_for = front.id.clone();
             return None;
         }
-        let front = self.requests.remove(0);
+        // A live row card (v1 ApprovalCard: not a
+        // question/form/prompt, a thread behind it)
+        // stays until `approvals.respond` settles;
+        // seeded rows and the other card families keep
+        // answering at once as before.
+        let live_row = self.requests.first().is_some_and(|front| {
+            !front.thread_id.is_empty()
+                && !front.custom
+                && front
+                    .card
+                    .as_ref()
+                    .is_none_or(|card| card.placeholder.is_empty())
+        });
+        let front = if live_row {
+            self.requests[0].clone()
+        } else {
+            self.requests.remove(0)
+        };
         let kind = front
             .options
             .get(i)
@@ -10029,6 +10124,48 @@ impl Settings {
             response,
             reason: reason.clone(),
         });
+        if live_row {
+            // One synchronous claim (v1 `claimCardSend`):
+            // the card stays, rows/note/cancel/keys lock,
+            // the note closes keeping its text for a
+            // refused retry, and the follow-up / draft
+            // return wait for the settle.
+            let follow_up = reason.as_deref().and_then(|note| {
+                let text = strip_fixed_denial(note);
+                (!text.is_empty()
+                    && !forwards_decline_reason(&front)
+                    && !front.thread_id.is_empty())
+                .then(|| (front.thread_id.clone(), text))
+            });
+            let declined = (kind == "decline")
+                .then(|| {
+                    self.question_drafts
+                        .iter()
+                        .find(|draft| draft.key == front.id)
+                        .and_then(|draft| {
+                            let lines = draft_restore_lines(draft);
+                            let attachments = draft_restore_attachments(draft);
+                            (!lines.is_empty() || !attachments.is_empty()).then(|| DeclinedReturn {
+                                key: front.id.clone(),
+                                thread_id: front.thread_id.clone(),
+                                lines,
+                                attachments,
+                            })
+                        })
+                })
+                .flatten();
+            self.request_sending_for = front.id.clone();
+            self.request_sending_row = Some(i);
+            self.request_send_error_for = String::new();
+            self.request_note_for = String::new();
+            self.pending_send = Some(PendingSend {
+                id: front.id.clone(),
+                kind,
+                follow_up,
+                declined,
+            });
+            return None;
+        }
         // A harness that drops a deny's `reason` gets the
         // note as the next message instead (v1
         // `sendDecline`); one that reads it must not also
@@ -26275,6 +26412,7 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
         engaged,
         note_open,
         cancel_locked,
+        send_locked,
     ) = {
         let st = &s.settings;
         if !st.requests_open
@@ -26309,6 +26447,7 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
             st.request_keys_for == front.id,
             request_note_open(st, front),
             request_cancel_locked(st, front),
+            request_send_locked(st, front),
         )
     };
     // Expand shortcut (v1 ExpandLink "or press cmd-E").
@@ -26327,7 +26466,10 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
     // turn again (v1 `handleCardKey`); the clamped
     // well above stays expandable for reading. The
     // open note keeps its text for a failed cancel.
-    if cancel_locked {
+    // Same while a send runs or has landed (v1
+    // `handleCardKey` sent lock; a sending card's
+    // rows, highlight and Esc claim nothing either).
+    if cancel_locked || send_locked {
         return matches!(ev.key, Key::Up | Key::Down | Key::Enter | Key::Escape)
             || matches!(&ev.key, Key::Text(text) if text.len() == 1 && text.bytes().all(|b| (b'1'..=b'9').contains(&b)));
     }
@@ -27102,6 +27244,11 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
     let highlight = request_highlight(st, front);
     let note_open = request_note_open(st, front);
     let cancelling = request_cancel_locked(st, front);
+    let sending_row = (st.request_sending_for == front.id)
+        .then_some(st.request_sending_row)
+        .flatten();
+    let sending = sending_row.is_some() || st.request_sent_for == front.id;
+    let send_error = st.request_send_error_for == front.id;
     // Note placeholder names the agent (v1 NoteField
     // `Tell ${agent} what to do instead`).
     let note_agent = if front.provider.is_empty() {
@@ -27138,16 +27285,21 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 Color::TRANSPARENT
             })
             .hover(t.wash(0.045))
-            .opacity(if cancelling { 0.38 } else { 1.0 })
+            // v1 OptionRow dim: cancelling dims every
+            // row, sending dims all but its own.
+            .opacity(if cancelling || (sending && sending_row != Some(i)) {
+                0.38
+            } else {
+                1.0
+            })
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 // Rows are disabled while cancelling
                 // (v1 OptionRow `dim` + `disabled`): no
                 // highlight move, no answer.
-                if s.settings
-                    .requests
-                    .first()
-                    .is_some_and(|front| request_cancel_locked(&s.settings, front))
-                {
+                if s.settings.requests.first().is_some_and(|front| {
+                    request_cancel_locked(&s.settings, front)
+                        || request_send_locked(&s.settings, front)
+                }) {
                     return;
                 }
                 if let Some(id) = s.settings.requests.first().map(|front| front.id.clone()) {
@@ -27202,7 +27354,11 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                             .grow(1.0)
                             .shrink(),
                     )
-                    .child(if highlighted && !open && !cancelling {
+                    .child(if sending_row == Some(i) {
+                        // v1 OptionRow sending spinner
+                        // (14) in place of the ↵ glyph.
+                        crate::spinner(s, t, 14.0)
+                    } else if highlighted && !open && !cancelling && !sending {
                         label("↵", 13.0, 400.0, fg)
                     } else {
                         el().size(13.0, 13.0)
@@ -27243,6 +27399,7 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                                     // the card (v1 `back`).
                                     let locked = s.settings.requests.first().is_some_and(|front| {
                                         request_cancel_locked(&s.settings, front)
+                                            || request_send_locked(&s.settings, front)
                                     });
                                     if ev.key == rune::Key::Escape && !locked {
                                         s.settings.request_note_for = String::new();
@@ -27273,7 +27430,35 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             .child(label(keys, 11.0, 500.0, t.dim(0.50)))
     };
     let hint = |text: &str| label(text, 12.0, 400.0, t.dim(0.36));
-    if !is_prompt && cancelling {
+    if !is_prompt && send_error && !sending && !cancelling {
+        // v1 Hints error line above the hint row:
+        // red 12/17, 6 below it.
+        body = body.child(
+            col()
+                .mt(8.0)
+                .pt(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_light())
+                .child(
+                    label(REQUEST_SEND_ERROR, 12.0, 400.0, t.red)
+                        .font(font(12.0, 400.0).lh(17.0))
+                        .wrap(),
+                ),
+        );
+    }
+    if !is_prompt && sending && !cancelling {
+        // v1 ApprovalCard hints while sending: the
+        // status word alone, no Cancel turn link.
+        body = body.child(
+            row()
+                .mt(8.0)
+                .pt(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_light())
+                .min_h(22.0)
+                .items_center()
+                .gap(5.0)
+                .child(hint("Sending your choice\u{2026}")),
+        );
+    } else if !is_prompt && cancelling {
         // v1 ApprovalCard hints while cancelling: the
         // status word alone, no Cancel turn link.
         body = body.child(
@@ -27292,9 +27477,12 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
         // next message, and the hint says so first.
         body = body.child(
             row()
-                .mt(8.0)
-                .pt(8.0)
-                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_light())
+                .mt(if send_error { 6.0 } else { 8.0 })
+                .pt(if send_error { 0.0 } else { 8.0 })
+                .border_sides(
+                    [if send_error { 0.0 } else { 1.0 }, 0.0, 0.0, 0.0],
+                    t.border_light(),
+                )
                 .min_h(22.0)
                 .items_center()
                 .gap(5.0)
@@ -27311,9 +27499,12 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
     } else if !is_prompt {
         body = body.child(
             row()
-                .mt(8.0)
-                .pt(8.0)
-                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_light())
+                .mt(if send_error { 6.0 } else { 8.0 })
+                .pt(if send_error { 0.0 } else { 8.0 })
+                .border_sides(
+                    [if send_error { 0.0 } else { 1.0 }, 0.0, 0.0, 0.0],
+                    t.border_light(),
+                )
                 .min_h(22.0)
                 .items_center()
                 .gap(5.0)
@@ -30625,6 +30816,47 @@ mod tests {
     }
 
     #[test]
+    fn send_claim_locks_card_until_respond_settles() {
+        let mut st = Settings {
+            requests: seed_requests(),
+            requests_open: true,
+            ..Settings::default()
+        };
+        st.requests[0].thread_id = "thread-7".to_owned();
+        // Picking a row claims the send: card stays, one
+        // respond queued, nothing answered yet.
+        assert!(st.answer(0).is_none());
+        assert_eq!(st.requests.len(), 3);
+        assert_eq!(st.request_sending_row, Some(0));
+        assert!(st.answered.is_empty());
+        assert_eq!(st.outbox.len(), 1);
+        // No second row, decline note or cancel over it.
+        assert!(st.answer(1).is_none());
+        assert!(st.answer(2).is_none());
+        assert!(st.request_note_for.is_empty());
+        assert!(!st.cancel_turn());
+        assert_eq!(st.outbox.len(), 1);
+        // Another card's settle releases nothing; a
+        // refused send re-offers under the error line.
+        assert!(st.settle_request_send("other", false).is_none());
+        assert_eq!(st.request_sending_row, Some(0));
+        assert!(st.settle_request_send("r4-approval-1", false).is_none());
+        assert_eq!(st.request_sending_row, None);
+        assert_eq!(st.request_send_error_for, "r4-approval-1");
+        assert!(st.answered.is_empty());
+        // Retry claims again and clears the error; a
+        // landed send records the answer and stays
+        // locked while the card leaves.
+        assert!(st.answer(0).is_none());
+        assert!(st.request_send_error_for.is_empty());
+        assert!(st.settle_request_send("r4-approval-1", true).is_none());
+        assert_eq!(st.answered, vec!["allow_once".to_owned()]);
+        assert!(st.answer(1).is_none(), "sent stays locked");
+        assert!(!st.cancel_turn());
+        assert_eq!(st.outbox.len(), 2);
+    }
+
+    #[test]
     fn request_keys_match_v1_choices() {
         use rune::{Key, KeyEvent, Mods};
         let key = |key: Key| KeyEvent {
@@ -30793,6 +31025,15 @@ mod tests {
         assert_eq!(s.settings.request_note.text, "use sqlite instead");
         s.settings.request_note = TextEdit::new("  The user declined. use sqlite  ");
         assert!(s.settings.send_decline());
+        // Live row card: claimed, not answered yet; the
+        // follow-up queues only once the send lands.
+        assert!(s.settings.answered.is_empty());
+        assert_eq!(s.settings.outbox.len(), 1);
+        assert!(
+            s.settings
+                .settle_request_send("r4-approval-1", true)
+                .is_none()
+        );
         assert_eq!(s.settings.answered, vec!["decline".to_owned()]);
         assert_eq!(
             s.settings.outbox,
@@ -30822,6 +31063,7 @@ mod tests {
         st.answer(2);
         st.request_note = TextEdit::new("nope");
         assert!(st.send_decline());
+        assert!(st.settle_request_send("r4-approval-1", true).is_none());
         assert_eq!(st.outbox.len(), 1, "forwarded, no follow-up");
         let mut codex = seed_requests().remove(0);
         name_request_agent(&mut codex, "codex");
