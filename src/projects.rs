@@ -1229,6 +1229,43 @@ pub fn snoozed_grouped(
     snoozed && !awaiting_approval && !filtering && !coordinator
 }
 
+/// Whether a settled thread leaves the plain list for
+/// the Settled group (v1 `inOlder` at 4dcaca7, shared
+/// by `buildRows` and `activityRows`): daemon
+/// `older_at` alone never groups a row that still asks
+/// for the reader — pinned, never-auto-settle, an
+/// unseen personal mention, a running/awaiting thread,
+/// an unread idle thread (`attentionKind` done), or a
+/// failure inside its four-hour claim (undismissed,
+/// readable `updated_at`) all stay in the main list,
+/// and the coordinator is exempt from the `older_at`
+/// leg entirely. A snoozed row claims no attention
+/// until it wakes, so its done/failed claim does not
+/// hold it out (Snoozed grouping still wins where it
+/// applies). The pending-request signal has no local
+/// field yet; awaiting-approval status covers its own
+/// leg. `dismissed` is the `last_seq` the reader waved
+/// the thread off at; `now` is unix seconds.
+pub fn settled_grouped(
+    th: &crate::Thread,
+    mentioned: bool,
+    dismissed: Option<i64>,
+    now: i64,
+) -> bool {
+    if !th.settled || th.coordinator() || is_pinned(th) || th.keep_out_of_older || mentioned {
+        return false;
+    }
+    match th.status {
+        Status::Idle => th.snoozed || !th.unread,
+        Status::Failed => {
+            th.snoozed
+                || dismissed.is_some_and(|at| th.last_seq <= at)
+                || crate::rest::rfc3339_secs(&th.updated_at).is_some_and(|at| now >= at + 4 * 3600)
+        }
+        Status::Pinned | Status::Pending | Status::Running => false,
+    }
+}
+
 /// Snoozed order (v1 `compareSnoozed`): soonest
 /// wake first, indefinite (or no deadline) last,
 /// then most recently updated. Deadlines are wire
@@ -3293,13 +3330,22 @@ pub enum ActivitySection {
 /// `busy` is v1's working-descendant signal: a failed
 /// root with a working child is blocked-active, any
 /// other root with one is Working (even settled);
-/// snoozed and pinned still win, as in v1. The
-/// pending/activity signals have no local field yet.
+/// snoozed and pinned still win, as in v1. Settled is
+/// v1's `inOlder` leg only (`settled_grouped`): the
+/// manual-mark leg still has no local field, so a
+/// coordinator or never-auto-settle row the reader
+/// settled by hand reads Active here until that lands.
+/// The pending/activity signals have no local field yet.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "v1 model port; bool fields mirror v1"
 )]
-pub fn activity_section(th: &crate::Thread, mentioned: bool, busy: bool) -> ActivitySection {
+pub fn activity_section(
+    th: &crate::Thread,
+    mentioned: bool,
+    busy: bool,
+    dismissed: Option<i64>,
+) -> ActivitySection {
     if th.snoozed && th.status != Status::Pending && !mentioned {
         ActivitySection::Snoozed
     } else if is_pinned(th) {
@@ -3308,7 +3354,7 @@ pub fn activity_section(th: &crate::Thread, mentioned: bool, busy: bool) -> Acti
         ActivitySection::Active
     } else if th.status == Status::Running || busy {
         ActivitySection::Working
-    } else if th.settled {
+    } else if settled_grouped(th, mentioned, dismissed, crate::daemon::now_unix()) {
         ActivitySection::Settled
     } else {
         ActivitySection::Active
@@ -3381,7 +3427,12 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
     let mut push = |idx: usize, th: &'a crate::Thread, project: &'a str| {
         let mentioned = newest_mention(&s.projects_ui, &th.id).is_some();
         let busy = !th.id.is_empty() && busy_roots.iter().any(|root| root == &th.id);
-        match activity_section(th, mentioned, busy) {
+        match activity_section(
+            th,
+            mentioned,
+            busy,
+            s.projects_ui.dismissals.get(&th.id).copied(),
+        ) {
             ActivitySection::Pinned => pinned.push((idx, th, project)),
             ActivitySection::Active => active.push((idx, th, project)),
             ActivitySection::Working => working.push((idx, th, project)),
@@ -3830,6 +3881,72 @@ mod tests {
     }
 
     #[test]
+    fn settled_grouping_matches_v1_in_older() {
+        // v1 `inOlder` at 4dcaca7: `older_at` groups
+        // only a read idle (or claim-expired/dismissed
+        // failed) row; every reader-asking state stays
+        // in the plain list / Activity Active.
+        let mut s = State::default();
+        let now = crate::rest::rfc3339_secs("2026-12-31T12:00:00Z").unwrap();
+        let th = &mut s.projects[0].threads[0];
+        th.status = Status::Idle;
+        th.pinned = false;
+        th.snoozed = false;
+        th.unread = false;
+        th.keep_out_of_older = false;
+        th.coordinator_project_id = None;
+        th.settled = false;
+        assert!(!settled_grouped(th, false, None, now));
+        th.settled = true;
+        assert!(settled_grouped(th, false, None, now));
+        assert!(!settled_grouped(th, true, None, now), "mention");
+        th.unread = true;
+        assert!(!settled_grouped(th, false, None, now), "unread");
+        th.snoozed = true;
+        assert!(settled_grouped(th, false, None, now), "snoozed claim");
+        th.snoozed = false;
+        th.unread = false;
+        th.pinned = true;
+        assert!(!settled_grouped(th, false, None, now), "pinned");
+        th.pinned = false;
+        th.keep_out_of_older = true;
+        assert!(!settled_grouped(th, false, None, now), "never auto-settle");
+        th.keep_out_of_older = false;
+        th.coordinator_project_id = Some("p1".to_owned());
+        assert!(!settled_grouped(th, false, None, now), "coordinator");
+        th.coordinator_project_id = None;
+        for status in [Status::Running, Status::Pending] {
+            th.status = status;
+            assert!(!settled_grouped(th, false, None, now), "{status:?}");
+        }
+        // Failed: fresh claim holds it out, expiry at
+        // four hours or a covering dismissal groups it,
+        // newer events than the dismissal revive it.
+        th.status = Status::Failed;
+        th.updated_at = "2026-12-31T09:00:00Z".to_owned();
+        th.last_seq = 5;
+        assert!(!settled_grouped(th, false, None, now), "fresh failure");
+        assert!(settled_grouped(th, false, Some(5), now), "dismissed");
+        assert!(!settled_grouped(th, false, Some(4), now), "newer events");
+        th.updated_at = "2026-12-31T08:00:00Z".to_owned();
+        assert!(settled_grouped(th, false, None, now), "claim expired");
+        th.updated_at = "junk".to_owned();
+        assert!(!settled_grouped(th, false, None, now), "unreadable stamp");
+        // Activity reads the same leg: a mentioned or
+        // coordinator settled row is Active, not Settled.
+        th.status = Status::Idle;
+        assert_eq!(
+            activity_section(th, true, false, None),
+            ActivitySection::Active
+        );
+        th.coordinator_project_id = Some("p1".to_owned());
+        assert_eq!(
+            activity_section(th, false, false, None),
+            ActivitySection::Active
+        );
+    }
+
+    #[test]
     fn activity_trailing_reserve_matches_v1_fcd3d08() {
         // Time alone 40, time + glyph 60; two hover
         // actions (54) never shrink either reserve.
@@ -3978,7 +4095,7 @@ mod tests {
         assert!(!child_working(&s.projects[0].threads[1]));
         let root = &s.projects[0].threads[0];
         assert_eq!(
-            activity_section(root, false, true),
+            activity_section(root, false, true, None),
             ActivitySection::Working
         );
         assert_eq!(
@@ -3995,18 +4112,18 @@ mod tests {
         let root = &mut s.projects[0].threads[0];
         root.status = Status::Failed;
         assert_eq!(
-            activity_section(&s.projects[0].threads[0], false, true),
+            activity_section(&s.projects[0].threads[0], false, true, None),
             ActivitySection::Active
         );
         s.projects[0].threads[0].settled = true;
         s.projects[0].threads[0].status = Status::Idle;
         assert_eq!(
-            activity_section(&s.projects[0].threads[0], false, true),
+            activity_section(&s.projects[0].threads[0], false, true, None),
             ActivitySection::Working
         );
         s.projects[0].threads[0].snoozed = true;
         assert_eq!(
-            activity_section(&s.projects[0].threads[0], false, true),
+            activity_section(&s.projects[0].threads[0], false, true, None),
             ActivitySection::Snoozed
         );
         // A parent cycle attaches nowhere, never promoted.
@@ -5053,24 +5170,24 @@ mod tests {
         th.pinned = false;
         th.snoozed = true;
         assert_eq!(
-            activity_section(&s.projects[0].threads[0], false, false),
+            activity_section(&s.projects[0].threads[0], false, false, None),
             ActivitySection::Snoozed
         );
         assert_eq!(
-            activity_section(&s.projects[0].threads[0], true, false),
+            activity_section(&s.projects[0].threads[0], true, false, None),
             ActivitySection::Active
         );
         // Blocked still wins over the mention wake order:
         // pinned next, then pending-active, then working.
         s.projects[0].threads[0].pinned = true;
         assert_eq!(
-            activity_section(&s.projects[0].threads[0], true, false),
+            activity_section(&s.projects[0].threads[0], true, false, None),
             ActivitySection::Pinned
         );
         s.projects[0].threads[0].pinned = false;
         s.projects[0].threads[0].status = Status::Pending;
         assert_eq!(
-            activity_section(&s.projects[0].threads[0], false, false),
+            activity_section(&s.projects[0].threads[0], false, false, None),
             ActivitySection::Active
         );
         s.projects[0].threads[0].status = Status::Idle;
