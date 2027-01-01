@@ -1486,8 +1486,9 @@ pub fn agent_page_for(section: &str) -> usize {
 /// accent-free; other scripts keep their marks.
 fn is_stripped_script(ch: char) -> bool {
     matches!(ch as u32,
+        // v1 also names 0x00aa/0x00ba; the Latin
+        // range above already covers them.
         0x0041..=0x024f
-        | 0x00aa | 0x00ba
         | 0x0370..=0x03ff
         | 0x0400..=0x04ff
         | 0x1e00..=0x1fff
