@@ -4847,12 +4847,17 @@ impl Session {
             }
             "8" => {
                 // OSC 8 ; params ; URI — empty URI clears.
-                let uri = arg.split_once(';').map_or("", |(_, uri)| uri);
-                self.grid.pen.link = if uri.is_empty() {
-                    None
-                } else {
-                    Some(uri.chars().take(2048).collect())
-                };
+                // No second `;` is inert in v1
+                // (`oscCommand`: `at < 0` returns), so a
+                // truncated form keeps the standing link
+                // instead of clearing it.
+                if let Some((_, uri)) = arg.split_once(';') {
+                    self.grid.pen.link = if uri.is_empty() {
+                        None
+                    } else {
+                        Some(uri.chars().take(2048).collect())
+                    };
+                }
             }
             // Successive specs walk 10 -> 11 -> 12
             // (v1 colorSlot loop): `OSC 10;fg;bg;cur`.
@@ -4903,29 +4908,40 @@ impl Session {
     }
 }
 
-/// X11 colour spec `rgb:r/g/b` or `#rrggbb`.
+/// X11 colour spec, v1 `parseColor`: `rgb:r/g/b`
+/// (case-insensitive, 1-4 hex digits per channel,
+/// exactly three) or `#rgb`/`#rrggbb`/`#rrrgggbbb`/
+/// `#rrrrggggbbbb`. Each channel scales by its digit
+/// count, rounded (`Math.round`), not truncated.
 fn parse_xcolor(spec: &str) -> Option<(u8, u8, u8)> {
-    if let Some(hex) = spec.strip_prefix('#') {
-        if hex.len() == 6 {
-            let v = u32::from_str_radix(hex, 16).ok()?;
-            return Some((
-                u8::try_from(v >> 16).ok()?,
-                u8::try_from(v >> 8 & 0xff).ok()?,
-                u8::try_from(v & 0xff).ok()?,
-            ));
+    fn scale(hex: &str) -> Option<u8> {
+        if hex.is_empty() || hex.len() > 4 {
+            return None;
         }
+        let value = u32::from_str_radix(hex, 16).ok()?;
+        let max = (1u32 << (hex.len() * 4)) - 1;
+        u8::try_from((value * 255 + max / 2) / max).ok()
+    }
+    if let Some(hex) = spec.strip_prefix('#') {
+        if hex.len() % 3 != 0 || hex.len() > 12 || hex.is_empty() {
+            return None;
+        }
+        let size = hex.len() / 3;
+        return Some((
+            scale(hex.get(..size)?)?,
+            scale(hex.get(size..size * 2)?)?,
+            scale(hex.get(size * 2..)?)?,
+        ));
+    }
+    let body = spec.get(4..).filter(|_| {
+        spec.get(..4)
+            .is_some_and(|head| head.eq_ignore_ascii_case("rgb:"))
+    })?;
+    let parts: Vec<&str> = body.split('/').collect();
+    if parts.len() != 3 {
         return None;
     }
-    let body = spec.strip_prefix("rgb:")?;
-    let mut parts = body.split('/');
-    let mut out = [0u8; 3];
-    for slot in &mut out {
-        let part = parts.next()?;
-        let value = u32::from_str_radix(part, 16).ok()?;
-        let max = (1u32 << (part.len() * 4)) - 1;
-        *slot = u8::try_from(value * 255 / max.max(1)).unwrap_or(0);
-    }
-    Some((out[0], out[1], out[2]))
+    Some((scale(parts[0])?, scale(parts[1])?, scale(parts[2])?))
 }
 
 /// Zero-width ranges, verbatim from v1 `width.ts`
@@ -9463,5 +9479,58 @@ mod tests {
             pen(b"\x1b[58;5;9m\x1b[58;7m").underline_color,
             Some(TermColor::Indexed(9))
         );
+    }
+
+    #[test]
+    fn osc8_and_xcolor_match_v1() {
+        // v1 `oscCommand`/`parseColor` at 4dcaca7:
+        // OSC 8 without its second `;` is inert, and
+        // `#rgb` forms scale per digit count, rounded.
+        let mut session = Session::new(info("term-1"));
+        session.push_bytes(b"\x1b]8;;https://example.com\x07");
+        assert_eq!(
+            session.grid.pen.link.as_deref(),
+            Some("https://example.com")
+        );
+        // Truncated forms keep the standing link;
+        // only an empty URI after `;;` clears it.
+        session.push_bytes(b"\x1b]8;id=1\x07\x1b]8\x07");
+        assert_eq!(
+            session.grid.pen.link.as_deref(),
+            Some("https://example.com"),
+            "no second ; is inert"
+        );
+        session.push_bytes(b"\x1b]8;;\x07");
+        assert_eq!(session.grid.pen.link, None);
+        // Hash forms: 3, 6, 9 and 12 digits.
+        let fg = |bytes: &[u8]| {
+            let mut session = Session::new(info("term-1"));
+            session.push_bytes(bytes);
+            session.grid.fg_override
+        };
+        assert_eq!(fg(b"\x1b]10;#f80\x07"), Some((255, 136, 0)));
+        assert_eq!(fg(b"\x1b]10;#ff8800\x07"), Some((255, 136, 0)));
+        assert_eq!(fg(b"\x1b]10;#123456789\x07"), Some((18, 69, 120)));
+        assert_eq!(fg(b"\x1b]10;#ffff00000000\x07"), Some((255, 0, 0)));
+        // Other lengths leave the colour standing.
+        assert_eq!(
+            fg(b"\x1b]10;#f00\x07\x1b]10;#ff\x07\x1b]10;#ffff\x07\x1b]10;#123456789012345\x07"),
+            Some((255, 0, 0)),
+            "invalid # lengths inert"
+        );
+        // rgb: rounds (0x010/0xfff -> 1, not 0), is
+        // case-insensitive, and wants exactly three
+        // 1-4 digit channels.
+        assert_eq!(fg(b"\x1b]10;rgb:010/000/000\x07"), Some((1, 0, 0)));
+        assert_eq!(fg(b"\x1b]10;RGB:FF/80/00\x07"), Some((255, 128, 0)));
+        assert_eq!(
+            fg(b"\x1b]10;#f00\x07\x1b]10;rgb:fffff/0/0\x07\x1b]10;rgb:ff/00\x07\x1b]10;rgb:ff/00/00/00\x07"),
+            Some((255, 0, 0)),
+            "malformed rgb: inert"
+        );
+        // OSC 4 shares the parser.
+        let mut palette = Session::new(info("term-1"));
+        palette.push_bytes(b"\x1b]4;1;#0f0\x07");
+        assert_eq!(palette.grid.palette_overrides, vec![(1, (0, 255, 0))]);
     }
 }
