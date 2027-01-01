@@ -2408,6 +2408,64 @@ pub fn project_nested_rows(
     painted
 }
 
+/// The painted rows of the Recents list (v1
+/// `buildRows` free-chat branch at 4dcaca7): the
+/// first [`MAX_PROJECT_THREADS`] shown roots in
+/// list order, each followed depth-first by its
+/// nested descendants. Unlike a project list, a
+/// child whose root is not among those capped
+/// roots paints nowhere (v1 keeps only
+/// `descendantsOf` the capped roots and drops a
+/// depth-0 child), and a child rides under a
+/// shown root even when the filter/bell does not
+/// show the child itself (v1 children come from
+/// `nav.children`, outside the shown set). A
+/// folded branch hides its subtree, a dismissed
+/// child leaves whole, and an untouched branch
+/// is open (v1 `defaultOpen: () => true`).
+/// `shown` is the filter/bell verdict per row;
+/// roots the reader cannot see never paint.
+pub fn recents_nested_rows(
+    rows: &[(usize, &crate::Thread, bool)],
+    expanded: &std::collections::HashMap<String, bool>,
+    dismissed: &std::collections::BTreeSet<String>,
+    selected: Option<usize>,
+) -> Vec<NestedRow> {
+    let children: Vec<(usize, &crate::Thread)> = rows
+        .iter()
+        .map(|&(idx, th, _)| (idx, th))
+        .filter(|(idx, th)| {
+            is_nested_child(th) && !child_dismissed(th, dismissed, selected == Some(*idx))
+        })
+        .collect();
+    let mut painted = Vec::new();
+    let mut roots = 0;
+    for &(idx, th, shown) in rows {
+        if !shown || is_nested_child(th) {
+            continue;
+        }
+        if roots >= MAX_PROJECT_THREADS {
+            break;
+        }
+        roots += 1;
+        if th.id.is_empty() {
+            painted.push(NestedRow {
+                idx,
+                depth: 0,
+                child_count: 0,
+                open: true,
+                last: true,
+                rails: 0,
+            });
+            continue;
+        }
+        let (root, descendants) = activity_children(idx, &th.id, &children, expanded);
+        painted.push(root);
+        painted.extend(descendants);
+    }
+    painted
+}
+
 /// One painted tree-connector piece (v1
 /// `tree/geometry.ts` `Segment`): a hairline box in
 /// the row's coordinates. `border` is the CSS-order
@@ -2724,6 +2782,23 @@ pub fn project_child_row(
     t: Tokens,
 ) -> El {
     child_row(idx, th, false, nested, 8.0, s, t)
+}
+
+/// A nested child in the Recents list (v1
+/// `ChildRow` there too): the same row, shifted
+/// 2px inside the list's 6px wrapper so its mark
+/// hangs one indent right of the Recents root
+/// mark (root centre 24, child 44, stem 24),
+/// where the project card's deeper root mark
+/// takes the 8px shift above.
+pub fn recents_child_row(
+    idx: usize,
+    th: &crate::Thread,
+    nested: &NestedRow,
+    s: &State,
+    t: Tokens,
+) -> El {
+    child_row(idx, th, false, nested, 2.0, s, t)
 }
 
 fn activity_row(
@@ -3903,6 +3978,71 @@ mod tests {
             painted.iter().map(|row| row.idx).collect::<Vec<_>>(),
             [0, 1, 2, 3, 4]
         );
+    }
+
+    #[test]
+    fn recents_rows_nest_only_under_capped_shown_roots() {
+        // v1 `buildRows` free-chat branch at
+        // 4dcaca7: roots cap at MAX_PROJECT_THREADS
+        // before nesting, children paint only as
+        // descendants of those roots (an orphan and
+        // a capped-out root's child paint nowhere),
+        // a child rides under a shown root even
+        // when the filter does not show it, and a
+        // folded or dismissed branch leaves whole.
+        let mut s = State::default();
+        let extra = s.projects[0].threads[1].clone();
+        while s.projects[0].threads.len() < 14 {
+            s.projects[0].threads.push(extra.clone());
+        }
+        // 0 root-1, 1 its child (unshown), 2 orphan,
+        // 3..=10 roots 2..=9 (the 9th root caps
+        // out), 11 child of the capped-out root,
+        // 12 grandchild under 1, 13 unshown root.
+        for at in 0..14 {
+            let th = &mut s.projects[0].threads[at];
+            th.id = format!("t{at}");
+            th.parent_thread_id = None;
+            th.machine_id = None;
+        }
+        for (at, parent) in [(1, "t0"), (2, "elsewhere"), (11, "t10"), (12, "t1")] {
+            let th = &mut s.projects[0].threads[at];
+            th.parent_thread_id = Some(parent.to_owned());
+            th.machine_id = Some("vps".to_owned());
+        }
+        let rows: Vec<(usize, &crate::Thread, bool)> = (0..14)
+            .map(|i| (i, &s.projects[0].threads[i], i != 1 && i != 13))
+            .collect();
+        let expanded = std::collections::HashMap::new();
+        let dismissed = std::collections::BTreeSet::new();
+        let painted = recents_nested_rows(&rows, &expanded, &dismissed, None);
+        assert_eq!(
+            painted
+                .iter()
+                .map(|row| (row.idx, row.depth, row.child_count))
+                .collect::<Vec<_>>(),
+            [
+                (0, 0, 1),
+                (1, 1, 1),
+                (12, 2, 0),
+                (3, 0, 0),
+                (4, 0, 0),
+                (5, 0, 0),
+                (6, 0, 0),
+                (7, 0, 0),
+                (8, 0, 0),
+                (9, 0, 0),
+            ]
+        );
+        let folded = std::collections::HashMap::from([("t0".to_owned(), false)]);
+        let painted = recents_nested_rows(&rows, &folded, &dismissed, None);
+        assert_eq!(painted[0].idx, 0);
+        assert!(!painted[0].open);
+        assert_eq!(painted[1].idx, 3, "folded root hides its subtree");
+        let dismissed = std::collections::BTreeSet::from(["t1".to_owned()]);
+        let painted = recents_nested_rows(&rows, &expanded, &dismissed, None);
+        assert_eq!(painted[0].child_count, 0);
+        assert_eq!(painted[1].idx, 3, "dismissed child leaves whole");
     }
 
     #[test]
