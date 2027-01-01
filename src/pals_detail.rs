@@ -765,6 +765,102 @@ pub fn channel_chip(channel: &PalChannel) -> (&'static str, Tone) {
     }
 }
 
+/// A pin/mention jump waiting for its transcript (v1
+/// `requestPinJump` + `usePinJumpLanding`): land when
+/// the message is loaded; when it is not, prove
+/// absence before calling the source gone. v1 pages
+/// older history to the start, then toasts `Source
+/// gone…`; this app loads whole history in one
+/// `threads.get`, so the proof is one fresh snapshot
+/// fetched after the jump was asked for — a snapshot
+/// already on screen may predate the message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinJump {
+    /// Thread the message lives in.
+    pub thread_id: String,
+    /// The message identity (v1 `JumpTarget`).
+    pub target: crate::transcript::MessageJump,
+    /// Composer takes the keyboard on arrival (v1
+    /// `jumpToMention`'s `focusThreadComposer`; a pin
+    /// press does not). Consumed by the first tick on
+    /// the thread, landed or not, as v1 focuses in a
+    /// microtask before the landing settles.
+    pub focus_composer: bool,
+    /// The post-jump refetch has been queued; cleared
+    /// `snapshot_seen` when it was, so a snapshot seen
+    /// after it is the fresh proof.
+    refetch_queued: bool,
+    /// A transcript snapshot for the thread landed
+    /// since the refetch was queued.
+    snapshot_seen: bool,
+}
+
+/// What one tick does with a [`PinJump`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinJumpStep {
+    /// Another thread is open; drop the jump.
+    Drop,
+    /// The message is loaded; reveal its row.
+    Land,
+    /// Absence is proven; say the source is gone.
+    Gone,
+    /// Still proving absence; queue the fresh snapshot
+    /// when `refetch`, then keep polling.
+    Wait { refetch: bool },
+}
+
+impl PinJump {
+    /// A jump just asked for (v1 `requestPinJump`).
+    #[must_use]
+    pub fn new(
+        thread_id: String,
+        target: crate::transcript::MessageJump,
+        focus_composer: bool,
+    ) -> Self {
+        Self {
+            thread_id,
+            target,
+            focus_composer,
+            refetch_queued: false,
+            snapshot_seen: false,
+        }
+    }
+
+    /// One tick's verdict: `found` is the landing
+    /// lookup over the loaded transcript, `connected`
+    /// whether a daemon can still answer a refetch
+    /// (seeded/offline, the loaded transcript is the
+    /// whole of it, so absence needs no proof).
+    #[must_use]
+    pub fn step(&self, open_thread: &str, found: bool, connected: bool) -> PinJumpStep {
+        if self.thread_id != open_thread {
+            PinJumpStep::Drop
+        } else if found {
+            PinJumpStep::Land
+        } else if !connected || (self.refetch_queued && self.snapshot_seen) {
+            PinJumpStep::Gone
+        } else {
+            PinJumpStep::Wait {
+                refetch: !self.refetch_queued,
+            }
+        }
+    }
+
+    /// The fresh snapshot was queued: only a snapshot
+    /// landing after this counts as the proof.
+    pub fn queue_refetch(&mut self) {
+        self.refetch_queued = true;
+        self.snapshot_seen = false;
+    }
+
+    /// A transcript snapshot for `thread_id` landed.
+    pub fn note_snapshot(&mut self, thread_id: &str) {
+        if self.thread_id == thread_id {
+            self.snapshot_seen = true;
+        }
+    }
+}
+
 /// Pane state (v1 component state, keyed by Pal: a
 /// different Pal remounts — tab/collapses reset).
 #[derive(Default)]
@@ -813,8 +909,8 @@ pub struct Detail {
     /// empty line, and the result still has to speak.
     pin_retained: Vec<String>,
     /// A pin/mention jump waiting for its transcript
-    /// (v1 `requestPinJump`): `(thread_id, target)`.
-    pub pin_jump: Option<(String, crate::transcript::MessageJump)>,
+    /// (v1 `requestPinJump`).
+    pub pin_jump: Option<PinJump>,
     computer_asked_for: Option<bool>,
     pub action: Option<Action>,
 }
@@ -846,6 +942,10 @@ impl Detail {
                 pin_spoken: std::mem::take(&mut self.pin_spoken),
                 unpin_attempts: std::mem::take(&mut self.unpin_attempts),
                 pin_retained: std::mem::take(&mut self.pin_retained),
+                // A jump asked for just before the pane
+                // remounts still lands (v1's jump store
+                // lives outside the pane).
+                pin_jump: std::mem::take(&mut self.pin_jump),
                 ..Self::default()
             };
         }
@@ -3007,6 +3107,56 @@ mod tests {
             delegation: true,
             subagent: false,
         }
+    }
+
+    #[test]
+    fn pin_jump_proves_absence_before_source_gone() {
+        // v1 usePinJumpLanding: land when loaded; page
+        // to the start before the `Source gone…` toast.
+        // Here the proof is one snapshot fetched after
+        // the jump: a snapshot already on screen (seen
+        // before the refetch) never proves absence.
+        let mut jump = PinJump::new(
+            "group-1".into(),
+            crate::transcript::MessageJump {
+                message_id: "m1".into(),
+                turn_id: "t1".into(),
+                seq: 5,
+                role: "assistant".into(),
+            },
+            true,
+        );
+        assert!(jump.focus_composer, "mention jump focuses");
+        assert_eq!(jump.step("other", true, true), PinJumpStep::Drop);
+        assert_eq!(jump.step("group-1", true, true), PinJumpStep::Land);
+        assert_eq!(
+            jump.step("group-1", false, true),
+            PinJumpStep::Wait { refetch: true }
+        );
+        jump.note_snapshot("group-1");
+        assert_eq!(
+            jump.step("group-1", false, true),
+            PinJumpStep::Wait { refetch: true },
+            "pre-jump snapshot proves nothing"
+        );
+        jump.queue_refetch();
+        assert_eq!(
+            jump.step("group-1", false, true),
+            PinJumpStep::Wait { refetch: false }
+        );
+        jump.note_snapshot("other");
+        assert_eq!(
+            jump.step("group-1", false, true),
+            PinJumpStep::Wait { refetch: false },
+            "another thread's snapshot proves nothing"
+        );
+        jump.note_snapshot("group-1");
+        assert_eq!(jump.step("group-1", false, true), PinJumpStep::Gone);
+        assert_eq!(
+            jump.step("group-1", false, false),
+            PinJumpStep::Gone,
+            "offline, the loaded transcript is all of it"
+        );
     }
 
     #[test]

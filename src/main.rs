@@ -4283,7 +4283,7 @@ fn pals_detail_action(s: &mut State, action: pals_detail::Action) {
                 s.pending_open = Some(thread_id.clone());
                 s.transcript.clear();
             }
-            s.pals_detail.pin_jump = Some((thread_id, target));
+            s.pals_detail.pin_jump = Some(pals_detail::PinJump::new(thread_id, target, false));
         }
         pals_detail::Action::UnpinPin {
             thread_id,
@@ -6964,6 +6964,13 @@ impl State {
                 pins,
             } => {
                 if thread_id == self.open_thread {
+                    // A waiting pin/mention jump reads this
+                    // snapshot as its absence proof once its
+                    // own refetch was queued (v1 pages to
+                    // the start, then calls the source gone).
+                    if let Some(jump) = &mut self.pals_detail.pin_jump {
+                        jump.note_snapshot(&thread_id);
+                    }
                     self.pals_detail.apply_approvals(&thread_id, approvals);
                     self.pals_detail.apply_pins(&thread_id, pins);
                     self.transcript = turns;
@@ -11142,14 +11149,16 @@ fn dismiss_all_attention(s: &mut State) {
 /// Jump to a mention's message and settle its reminder
 /// (v1 `jumpToMention`): open the group thread, reveal
 /// the mentioning message via the pin-jump landing
-/// (its message/turn identity, not seq alone), draft
-/// untouched (drafts are per-thread).
+/// (its message identity, not seq alone), and give the
+/// composer the keyboard back on arrival (v1
+/// `focusThreadComposer`) with its draft untouched
+/// (drafts are per-thread).
 fn jump_to_mention(s: &mut State, reminder: &attention::MentionReminder) {
     attention::settle_reminder(&mut s.projects_ui.mentions, &reminder.id);
     s.projects_ui.bell_menu = None;
     if let Some((idx, _, _)) = known_thread(s, &reminder.group_id) {
         s.select_thread(idx);
-        s.pals_detail.pin_jump = Some((
+        s.pals_detail.pin_jump = Some(pals_detail::PinJump::new(
             reminder.group_id.clone(),
             transcript::MessageJump {
                 message_id: reminder.message_id.clone(),
@@ -11157,6 +11166,7 @@ fn jump_to_mention(s: &mut State, reminder: &attention::MentionReminder) {
                 seq: reminder.seq,
                 role: reminder.role.clone(),
             },
+            true,
         ));
     }
 }
@@ -24854,20 +24864,47 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if take_usage_profile_reveal(s, tx) {
         changed = true;
     }
-    // A pinned-message jump reveals once its turn is
-    // loaded (v1 `requestPinJump`); a loaded transcript
-    // without the turn drops it (older-history paging
-    // owed, as with find).
-    if let Some((thread_id, target)) = s.pals_detail.pin_jump.clone() {
-        if thread_id != s.open_thread {
-            s.pals_detail.pin_jump = None;
-        } else if transcript::jump_to_message(tx, &s.transcript, &target) {
-            s.pals_detail.pin_jump = None;
-            changed = true;
-        } else if s.transcript.is_empty() {
-            tx.request_poll();
-        } else {
-            s.pals_detail.pin_jump = None;
+    // A pin/mention jump reveals once its message is
+    // loaded (v1 `usePinJumpLanding`); a mention jump
+    // gives the composer the keyboard back at once
+    // (v1 `focusThreadComposer` in a microtask, before
+    // the landing settles). A message absent from a
+    // fresh full snapshot is gone (v1 pages older
+    // history to the start, then toasts); until that
+    // snapshot lands, one refetch is queued and the
+    // jump keeps polling instead of dropping silently.
+    if let Some(jump) = s.pals_detail.pin_jump.clone() {
+        if jump.thread_id == s.open_thread && jump.focus_composer {
+            if let Some(waiting) = &mut s.pals_detail.pin_jump {
+                waiting.focus_composer = false;
+            }
+            tx.focus("composer-editor", false);
+        }
+        let found = transcript::message_jump_key(&s.transcript, &jump.target).is_some();
+        match jump.step(&s.open_thread, found, s.client.is_some()) {
+            pals_detail::PinJumpStep::Drop => {
+                s.pals_detail.pin_jump = None;
+            }
+            pals_detail::PinJumpStep::Land => {
+                transcript::jump_to_message(tx, &s.transcript, &jump.target);
+                s.pals_detail.pin_jump = None;
+                changed = true;
+            }
+            pals_detail::PinJumpStep::Gone => {
+                s.pals_detail.pin_jump = None;
+                s.rest.notice =
+                    Some("Source gone. That message is no longer in this thread.".to_owned());
+                changed = true;
+            }
+            pals_detail::PinJumpStep::Wait { refetch } => {
+                if refetch {
+                    if let Some(waiting) = &mut s.pals_detail.pin_jump {
+                        waiting.queue_refetch();
+                    }
+                    s.pending_open = Some(jump.thread_id.clone());
+                }
+                tx.request_poll();
+            }
         }
     }
     if s.client.is_some() {
