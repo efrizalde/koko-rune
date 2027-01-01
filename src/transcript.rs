@@ -784,8 +784,12 @@ fn list_item(line: &str) -> Option<(Option<u32>, &str)> {
 /// lines stay prose; nothing is dropped.
 fn parse_blocks(md: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
-    let mut para: Vec<&str> = Vec::new();
-    let flush = |para: &mut Vec<&str>, blocks: &mut Vec<Block>| {
+    let mut para: Vec<String> = Vec::new();
+    // v1 `strippingHtmlTags`: an unclosed mid-line
+    // details/div drops its tags (and later lines')
+    // so streamed text stays visible until the close.
+    let mut stripping_html_tags = false;
+    let flush = |para: &mut Vec<String>, blocks: &mut Vec<Block>| {
         if !para.is_empty() {
             blocks.push(Block::Para(para.join(" ")));
             para.clear();
@@ -812,8 +816,65 @@ fn parse_blocks(md: &str) -> Vec<Block> {
                 lang: lang.trim().to_owned(),
                 body: body.join("\n"),
             });
+        } else if let Some((tag, index, tag_end)) = mid_line_html_open(line) {
+            // A `<details>`/`<div>` opened mid-line (v1
+            // `midLineHtmlOpen` in `splitSpecialBlocks`):
+            // a closed details lifts like a line-start
+            // one, a closed div unwraps to its inner
+            // markdown, an unclosed one drops its tags
+            // so the text already arrived stays visible.
+            match details_close(&lines, i - 1, tag) {
+                None => {
+                    stripping_html_tags = true;
+                    para.push(strip_html_block_tags(line));
+                }
+                Some((close_line, tag_start, inline_end)) => {
+                    let before = &line[..index];
+                    let raw_inner = if close_line == i - 1 {
+                        line[tag_end..tag_start].to_owned()
+                    } else {
+                        let mut parts = vec![line[tag_end..].to_owned()];
+                        parts.extend(lines[i..close_line].iter().map(|l| (*l).to_owned()));
+                        parts.push(lines[close_line][..tag_start].to_owned());
+                        parts.join("\n")
+                    };
+                    let tail = &lines[close_line][inline_end..];
+                    if tag == b"details" {
+                        if !before.trim().is_empty() {
+                            para.push(before.trim_end().to_owned());
+                        }
+                        flush(&mut para, &mut blocks);
+                        let (summary, body) = parse_details_inner(&raw_inner);
+                        blocks.push(Block::Details {
+                            summary,
+                            body,
+                            open: details_is_open(&line[index + "<details".len()..tag_end - 1]),
+                        });
+                        if !tail.trim().is_empty() {
+                            para.push(tail.trim().to_owned());
+                        }
+                    } else {
+                        // The unwrapped text rejoins the
+                        // prose segment it opened in, so
+                        // inner markdown blocks still lift
+                        // without splitting the paragraph
+                        // before it.
+                        let mut segment = para.join("\n");
+                        if !segment.is_empty() {
+                            segment.push('\n');
+                        }
+                        para.clear();
+                        segment.push_str(&format!("{before}{raw_inner}{tail}"));
+                        blocks.extend(parse_blocks(&segment));
+                    }
+                    i = close_line + 1;
+                }
+            }
+        } else if stripping_html_tags && has_html_block_tag(line) {
+            para.push(strip_html_block_tags(line));
         } else if let Some((attrs, tag_end)) = details_open_tag(line)
-            && let Some((close_line, tag_start, inline_end)) = details_close(&lines, i - 1)
+            && let Some((close_line, tag_start, inline_end)) =
+                details_close(&lines, i - 1, b"details")
         {
             // Closed top-level `<details>` (v1
             // `splitSpecialBlocks`): lift the disclosure;
@@ -896,7 +957,7 @@ fn parse_blocks(md: &str) -> Vec<Block> {
             }
             blocks.push(table_block(raw));
         } else {
-            para.push(trimmed);
+            para.push(trimmed.to_owned());
         }
     }
     flush(&mut para, &mut blocks);
@@ -940,12 +1001,125 @@ fn details_is_open(attrs: &str) -> bool {
     })
 }
 
-/// Find the `</details>` closing the block opened at
-/// `start` (v1 `findDetailsClose`/`detailsLine`):
-/// nested details deepen, literal tags inside fenced
-/// examples are ignored. Returns the close line, the
-/// tag's byte start in it, and the index past `>`.
-fn details_close(lines: &[&str], start: usize) -> Option<(usize, usize, usize)> {
+/// A `<details>`/`<div>` opened mid-line (v1
+/// `midLineHtmlOpen`): prose before it, not escaped,
+/// outside a code span. Returns the tag name, its
+/// byte index, and the index past `>`. Only the
+/// first such tag on the line is considered, as v1.
+fn mid_line_html_open(line: &str) -> Option<(&'static [u8], usize, usize)> {
+    let lower = line.as_bytes().to_ascii_lowercase();
+    let mut at = 0;
+    let (tag, index, tag_end) = loop {
+        let rel = lower[at..].iter().position(|b| *b == b'<')?;
+        let start = at + rel;
+        let found = [b"details".as_slice(), b"div".as_slice()]
+            .into_iter()
+            .find(|name| {
+                lower[start + 1..].starts_with(name)
+                    && lower
+                        .get(start + 1 + name.len())
+                        .is_some_and(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+            });
+        match found {
+            Some(name) => {
+                let gt = lower[start..].iter().position(|b| *b == b'>')? + start;
+                break (name, start, gt + 1);
+            }
+            None => at = start + 1,
+        }
+    };
+    if index == 0 || line[..index].trim().is_empty() || line.as_bytes()[index - 1] == b'\\' {
+        return None;
+    }
+    // An odd run of backticks before the tag means it
+    // sits inside a code span; escaped ticks don't count.
+    let mut ticks = 0usize;
+    let mut bytes = line[..index].bytes().peekable();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'\\' if bytes.peek() == Some(&b'`') => {
+                let _ = bytes.next();
+            }
+            b'`' => ticks += 1,
+            _ => {}
+        }
+    }
+    (ticks % 2 == 0).then_some((tag, index, tag_end))
+}
+
+/// Whether the line carries a details/div/summary tag
+/// (v1's `strippingHtmlTags` continuation check).
+fn has_html_block_tag(line: &str) -> bool {
+    let lower = line.as_bytes().to_ascii_lowercase();
+    [
+        b"<details".as_slice(),
+        b"<div".as_slice(),
+        b"<summary".as_slice(),
+    ]
+    .into_iter()
+    .any(|tag| find_tag(&lower, tag, 0).is_some())
+        || [
+            b"</details".as_slice(),
+            b"</div".as_slice(),
+            b"</summary".as_slice(),
+        ]
+        .into_iter()
+        .any(|tag| find_tag(&lower, tag, 0).is_some())
+}
+
+/// The line with details/div/summary tags removed (v1
+/// `stripHtmlBlockTags`): a summary close reads as
+/// `: ` so its words stay a label for what follows.
+fn strip_html_block_tags(line: &str) -> String {
+    let lower = line.as_bytes().to_ascii_lowercase();
+    let mut out = String::new();
+    let mut at = 0;
+    while at < line.len() {
+        let Some(rel) = lower[at..].iter().position(|b| *b == b'<') else {
+            break;
+        };
+        let start = at + rel;
+        let rest = &lower[start..];
+        let name = [
+            b"</summary".as_slice(),
+            b"</details".as_slice(),
+            b"</div".as_slice(),
+            b"<summary".as_slice(),
+            b"<details".as_slice(),
+            b"<div".as_slice(),
+        ]
+        .into_iter()
+        .find(|name| {
+            rest.starts_with(name)
+                && rest
+                    .get(name.len())
+                    .is_some_and(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+        });
+        let Some(name) = name else {
+            out.push_str(&line[at..=start]);
+            at = start + 1;
+            continue;
+        };
+        let Some(gt) = rest.iter().position(|b| *b == b'>') else {
+            break;
+        };
+        out.push_str(&line[at..start]);
+        if name == b"</summary" && rest[name.len()..gt].iter().all(u8::is_ascii_whitespace) {
+            out.push_str(": ");
+        }
+        at = start + gt + 1;
+    }
+    out.push_str(&line[at..]);
+    out
+}
+
+/// Find the close tag closing the `tag` block opened
+/// at `start` (v1 `findDetailsClose`/`detailsLine`):
+/// nested same tags deepen, literal tags inside
+/// fenced examples are ignored. Returns the close
+/// line, the tag's byte start in it, and the index
+/// past `>`.
+fn details_close(lines: &[&str], start: usize, name: &[u8]) -> Option<(usize, usize, usize)> {
     let mut depth = 0usize;
     let mut fence: Option<(u8, usize)> = None;
     for (i, line) in lines.iter().enumerate().skip(start) {
@@ -974,13 +1148,16 @@ fn details_close(lines: &[&str], start: usize) -> Option<(usize, usize, usize)> 
                 break;
             };
             let tag = at + rel;
-            let closing = lower[tag..].starts_with(b"</details");
-            let opening = lower[tag..].starts_with(b"<details");
+            let closing = lower[tag..].starts_with(b"</")
+                && lower
+                    .get(tag + 2..)
+                    .is_some_and(|rest| rest.starts_with(name));
+            let opening = lower[tag + 1..].starts_with(name);
             if !closing && !opening {
                 at = tag + 1;
                 continue;
             }
-            let name_end = tag + if closing { 9 } else { 8 };
+            let name_end = tag + if closing { 2 } else { 1 } + name.len();
             // `\b` after the tag name, then up to `>`.
             if lower
                 .get(name_end)
@@ -9743,6 +9920,67 @@ mod tests {
         assert!(details_open_tag("    <details>").is_none());
         assert!(!details_is_open(" data-opened=\"1\""));
         assert!(details_is_open(" open=\"\""));
+    }
+
+    #[test]
+    fn mid_line_details_and_div_follow_v1() {
+        // Prose before a closed details lifts it; the
+        // prose before and the tail after stay prose.
+        let blocks =
+            parse_blocks("intro <details open><summary>More</summary>hidden</details> outro");
+        assert!(matches!(
+            blocks[..],
+            [
+                Block::Para(ref before),
+                Block::Details {
+                    ref summary,
+                    ref body,
+                    open: true
+                },
+                Block::Para(ref tail)
+            ] if before == "intro" && summary == "More" && body == "hidden" && tail == "outro"
+        ));
+        // Multi-line mid-line details: inner lines and
+        // the close line's head are the body.
+        let blocks = parse_blocks("see <details>\n<summary>S</summary>\nbody\n</details> done");
+        assert!(matches!(
+            blocks[..],
+            [
+                Block::Para(_),
+                Block::Details { ref body, .. },
+                Block::Para(ref tail)
+            ] if body == "body" && tail == "done"
+        ));
+        // A closed div unwraps into the prose segment,
+        // inner markdown included, nested divs deepen.
+        let blocks = parse_blocks("intro <div>\n\n- one\n- two\n\n</div>");
+        assert!(matches!(
+            blocks[..],
+            [Block::Para(ref before), Block::List { ref items, .. }]
+                if before == "intro" && items.len() == 2
+        ));
+        let blocks = parse_blocks("a <div>x <div>y</div> z</div> b");
+        assert!(matches!(
+            blocks[..],
+            [Block::Para(ref text)] if text == "a x y z b"
+        ));
+        // Unclosed mid-line (streaming): tags drop, a
+        // summary close reads as its label colon, and
+        // later tag lines strip too.
+        let blocks =
+            parse_blocks("intro <details><summary>More</summary>still\ntyping </details> on");
+        assert!(matches!(
+            blocks[..],
+            [Block::Para(ref text)]
+                if text == "intro More: still typing  on"
+        ));
+        // Inside a code span or escaped, no lift.
+        let blocks = parse_blocks("use `<details>` here");
+        assert!(matches!(blocks[..], [Block::Para(_)]));
+        let blocks = parse_blocks("escaped \\<details><summary>S</summary>x</details>");
+        assert!(matches!(blocks[..], [Block::Para(_)]));
+        assert!(mid_line_html_open("<details>at start").is_none());
+        assert!(mid_line_html_open("  <details>indented").is_none());
     }
 
     #[test]
