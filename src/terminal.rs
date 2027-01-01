@@ -2700,6 +2700,14 @@ fn rewrite_csi_segment(buf: &mut String, digit: u32) {
     buf.push_str(&value.to_string());
 }
 
+/// Whether a tab stop is set or cleared at the cursor
+/// column (v1 `buf.tabs[this.x] = true/false`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabStop {
+    Set,
+    Clear,
+}
+
 impl Grid {
     fn new(cols: u16, rows: u16) -> Self {
         let cols = usize::from(cols).clamp(2, 512);
@@ -2844,7 +2852,7 @@ impl Grid {
     /// pending wrap (`x == cols`) the stop lands
     /// one past the last column — the array grows
     /// — and never touches `cols - 1`.
-    fn set_tab(&mut self, on: bool) {
+    fn set_tab(&mut self, stop: TabStop) {
         if self.x > self.cols {
             return;
         }
@@ -2853,7 +2861,7 @@ impl Grid {
         if tabs.len() <= x {
             tabs.resize(x + 1, false);
         }
-        tabs[x] = on;
+        tabs[x] = stop == TabStop::Set;
     }
 
     fn restrict_cursor(&mut self) {
@@ -3461,7 +3469,7 @@ impl Grid {
                 self.x = 0;
                 self.index_down();
             }
-            '\u{88}' => self.set_tab(true),
+            '\u{88}' => self.set_tab(TabStop::Set),
             _ => {}
         }
     }
@@ -4388,7 +4396,7 @@ impl Session {
                 self.grid.x = 0;
                 self.grid.index_down();
             }
-            Some('H') => self.grid.set_tab(true),
+            Some('H') => self.grid.set_tab(TabStop::Set),
             Some('M') => self.grid.reverse_index(),
             // No ESC Z arm: v1 `escape` ignores it
             // (only CSI Z is cursor-back-tab there).
@@ -4692,7 +4700,7 @@ impl Session {
                 self.grid.restrict_cursor();
             }
             "g" => match params.first().copied().unwrap_or(0) {
-                0 => self.grid.set_tab(false),
+                0 => self.grid.set_tab(TabStop::Clear),
                 3 => {
                     self.grid.buf_mut().tabs.fill(false);
                 }

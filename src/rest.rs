@@ -20707,12 +20707,13 @@ fn menu_row(key: &'static str, label: &str, glyph: &'static Icon) -> SidebarMenu
 }
 
 /// The thread menu's settle direction (v1 row
-/// `settle` stamp): `Some(true)` settles, `Some(false)`
-/// reopens, `None` carries no settlement row. Recents
+/// `settle` stamp): `Some(Settle)` settles,
+/// `Some(Reopen)` reopens, `None` carries no
+/// settlement row. Recents
 /// rows (past every project's threads) stamp off the
 /// raw `older_at`; project rows off the grouped
 /// Settled stamp, flat under a filter/bell.
-fn menu_settle_stamp(s: &State, idx: usize, th: &crate::Thread) -> Option<bool> {
+fn menu_settle_stamp(s: &State, idx: usize, th: &crate::Thread) -> Option<Settlement> {
     let recents = idx >= s.projects.iter().map(|p| p.threads.len()).sum::<usize>();
     let form = if recents {
         crate::projects::RowForm::Recents
@@ -20732,11 +20733,11 @@ fn menu_settle_stamp(s: &State, idx: usize, th: &crate::Thread) -> Option<bool> 
         dismissed,
         s.projects_ui.filtering(),
     ) {
-        Some(false)
+        Some(Settlement::Reopen)
     } else if matches!(th.status, Status::Running | Status::Pending) {
         None
     } else {
-        Some(true)
+        Some(Settlement::Settle)
     }
 }
 
@@ -20775,10 +20776,10 @@ fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
             // it, so an Activity-opened menu reads the
             // Projects stamp.
             match idx.and_then(|at| menu_settle_stamp(s, at, th)) {
-                Some(false) => {
+                Some(Settlement::Reopen) => {
                     rows.push(menu_row("thread-menu-settlement", "Reopen thread", &UNDO));
                 }
-                Some(true) => rows.push(menu_row(
+                Some(Settlement::Settle) => rows.push(menu_row(
                     "thread-menu-settlement",
                     "Settle thread",
                     &CHECK_CIRCLE,
@@ -21042,13 +21043,29 @@ pub fn start_tags_at(s: &mut State, idx: usize) {
     s.rest.tag_input.focus = s.rest.tag_input.text.len();
 }
 
+/// Which way a settlement stamp moves a row (v1
+/// `setThreadSettled` settle vs reopen).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Settlement {
+    Settle,
+    Reopen,
+}
+
 /// Toggle settle on a specific row (palette, v1
 /// `toggleThreadSettled` reads the raw `older_at`).
 pub(crate) fn settle_at(s: &mut State, idx: usize) {
     let Some(settled) = s.thread_at(idx).map(|th| th.settled) else {
         return;
     };
-    settle_at_to(s, idx, !settled);
+    settle_at_to(
+        s,
+        idx,
+        if settled {
+            Settlement::Reopen
+        } else {
+            Settlement::Settle
+        },
+    );
 }
 
 /// Settle or reopen a specific row in the direction
@@ -21061,7 +21078,8 @@ pub(crate) fn settle_at(s: &mut State, idx: usize) {
 /// once. Direction is explicit because a settled-but-
 /// exempt row stamps Settle: settling it again keeps
 /// it settled, never toggles it back out.
-pub(crate) fn settle_at_to(s: &mut State, idx: usize, settle: bool) {
+pub(crate) fn settle_at_to(s: &mut State, idx: usize, direction: Settlement) {
+    let settle = direction == Settlement::Settle;
     let Some(th) = s.thread_at(idx) else { return };
     let (id, title, pinned, failed, last_seq) = (
         th.id.clone(),

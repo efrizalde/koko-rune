@@ -2153,22 +2153,25 @@ fn hover_button(
         .child(icon(glyph, 15.0).color(t.dim(0.72)))
 }
 
+/// The row-stamp inputs the hover cluster reads
+/// (v1 `buildRows`/`activityRows` busy, mention,
+/// dismissal and flat-list state at 4dcaca7).
+pub struct HoverStamp {
+    pub busy: bool,
+    pub mentioned: bool,
+    pub dismissed: Option<i64>,
+    pub flat: bool,
+}
+
 /// Hover reveal cluster (v1 `Reveal` in `TRAILING`):
 /// pin/unpin, then the `hover_second` action, each
 /// a 24px button with a 15px glyph. Presses ride the
 /// same rest actions as the context menu.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "v1-shaped flag parameter; an enum would only rename it"
-)]
 pub fn hover_actions(
     idx: usize,
     th: &crate::Thread,
     form: RowForm,
-    busy: bool,
-    mentioned: bool,
-    dismissed: Option<i64>,
-    flat: bool,
+    stamp: HoverStamp,
     t: Tokens,
 ) -> El {
     let id = if th.id.is_empty() {
@@ -2183,7 +2186,14 @@ pub fn hover_actions(
         t,
         move |s: &mut State| crate::rest::toggle_pin_at(s, idx),
     ));
-    cluster = match hover_second_busy(th, form, busy, mentioned, dismissed, flat) {
+    cluster = match hover_second_busy(
+        th,
+        form,
+        stamp.busy,
+        stamp.mentioned,
+        stamp.dismissed,
+        stamp.flat,
+    ) {
         HoverSecond::Wake => cluster.child(hover_button(
             format!("wake-{id}"),
             &crate::rest::ALARM,
@@ -2196,14 +2206,14 @@ pub fn hover_actions(
             &crate::rest::CHECK_CIRCLE,
             "Settle thread",
             t,
-            move |s: &mut State| crate::rest::settle_at_to(s, idx, true),
+            move |s: &mut State| crate::rest::settle_at_to(s, idx, crate::rest::Settlement::Settle),
         )),
         HoverSecond::Reopen => cluster.child(hover_button(
             format!("reopen-{id}"),
             &crate::rest::UNDO,
             "Reopen thread",
             t,
-            move |s: &mut State| crate::rest::settle_at_to(s, idx, false),
+            move |s: &mut State| crate::rest::settle_at_to(s, idx, crate::rest::Settlement::Reopen),
         )),
         HoverSecond::Archive => {
             let thread_id = th.id.clone();
@@ -3232,10 +3242,12 @@ fn activity_row(
             idx,
             th,
             RowForm::Activity,
-            busy,
-            mentioned,
-            dismissed,
-            false,
+            HoverStamp {
+                busy,
+                mentioned,
+                dismissed,
+                flat: false,
+            },
             t,
         )
     } else {

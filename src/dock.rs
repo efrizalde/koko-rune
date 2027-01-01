@@ -17212,6 +17212,7 @@ fn link_detail_pane(
         ));
     }
     if !url.is_empty() {
+        let url = url.clone();
         actions = actions.child(button(
             "dock-link-detail-open",
             "Open in browser",

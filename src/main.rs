@@ -10492,7 +10492,16 @@ fn thread_row(
         // working direct child offers Archive, not
         // Settle (v1 `buildRows` busy, r77).
         row_.child(projects::hover_actions(
-            idx, th, form, busy, mentioned, dismissed, flat, t,
+            idx,
+            th,
+            form,
+            projects::HoverStamp {
+                busy,
+                mentioned,
+                dismissed,
+                flat,
+            },
+            t,
         ))
     } else {
         row_.child(el().center().child(trailing))
