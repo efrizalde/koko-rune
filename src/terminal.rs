@@ -2839,6 +2839,23 @@ impl Grid {
         }
     }
 
+    /// Set/clear the tab stop at the raw cursor
+    /// column (v1 `buf.tabs[this.x] = …`): in
+    /// pending wrap (`x == cols`) the stop lands
+    /// one past the last column — the array grows
+    /// — and never touches `cols - 1`.
+    fn set_tab(&mut self, on: bool) {
+        if self.x > self.cols {
+            return;
+        }
+        let x = self.x;
+        let tabs = &mut self.buf_mut().tabs;
+        if tabs.len() <= x {
+            tabs.resize(x + 1, false);
+        }
+        tabs[x] = on;
+    }
+
     fn restrict_cursor(&mut self) {
         self.x = self.x.min(self.cols - 1);
         self.y = if self.origin {
@@ -3444,12 +3461,7 @@ impl Grid {
                 self.x = 0;
                 self.index_down();
             }
-            '\u{88}' => {
-                let x = self.x.min(self.cols - 1);
-                if let Some(tab) = self.buf_mut().tabs.get_mut(x) {
-                    *tab = true;
-                }
-            }
+            '\u{88}' => self.set_tab(true),
             _ => {}
         }
     }
@@ -4376,12 +4388,7 @@ impl Session {
                 self.grid.x = 0;
                 self.grid.index_down();
             }
-            Some('H') => {
-                let x = self.grid.x.min(self.grid.cols - 1);
-                if let Some(tab) = self.grid.buf_mut().tabs.get_mut(x) {
-                    *tab = true;
-                }
-            }
+            Some('H') => self.grid.set_tab(true),
             Some('M') => self.grid.reverse_index(),
             // No ESC Z arm: v1 `escape` ignores it
             // (only CSI Z is cursor-back-tab there).
@@ -4541,9 +4548,14 @@ impl Session {
             }
             ">c" if params.first().copied().unwrap_or(0) == 0 => self.answer("\u{1b}[>0;276;0c"),
             "c" if params.first().copied().unwrap_or(0) == 0 => self.answer("\u{1b}[?1;2c"),
+            // ICH/DCH/ECH (v1 `@`/`P`/`X`):
+            // restrict first, so a pending-wrap
+            // cursor lands on the last column and
+            // stays there, not past the edge.
             "@" => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
-                let (x, y) = (self.grid.x.min(self.grid.cols - 1), self.grid.y);
+                self.grid.restrict_cursor();
+                let (x, y) = (self.grid.x, self.grid.y);
                 let pen = self.grid.erase_pen();
                 self.grid.insert_cells(y, x, n, pen);
             }
@@ -4590,19 +4602,23 @@ impl Session {
                 self.grid
                     .set_cursor(col.saturating_sub(1), row.saturating_sub(1));
             }
+            // CHT/CBT (v1 `I`/`Z`): a pending-wrap
+            // cursor (`x == cols`) breaks without
+            // moving; it is not clamped first.
             "I" => {
-                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
-                for _ in 0..n {
-                    if self.grid.x < self.grid.cols {
+                if self.grid.x < self.grid.cols {
+                    let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                    for _ in 0..n {
                         self.grid.x = self.grid.next_tab(self.grid.x);
                     }
                 }
             }
             "Z" => {
-                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
-                for _ in 0..n {
-                    let x = self.grid.x.min(self.grid.cols - 1);
-                    self.grid.x = self.grid.prev_tab(x);
+                if self.grid.x < self.grid.cols {
+                    let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                    for _ in 0..n {
+                        self.grid.x = self.grid.prev_tab(self.grid.x);
+                    }
                 }
             }
             "J" | "?J" => self
@@ -4634,7 +4650,8 @@ impl Session {
             }
             "P" => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
-                let (x, y) = (self.grid.x.min(self.grid.cols - 1), self.grid.y);
+                self.grid.restrict_cursor();
+                let (x, y) = (self.grid.x, self.grid.y);
                 self.grid.delete_cells(y, x, n);
             }
             // SU (v1 `S`): splice inside the region;
@@ -4656,7 +4673,8 @@ impl Session {
             }
             "X" => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
-                let (x, y) = (self.grid.x.min(self.grid.cols), self.grid.y);
+                self.grid.restrict_cursor();
+                let (x, y) = (self.grid.x, self.grid.y);
                 self.grid.replace_cells(y, x, x + n);
             }
             "b" => {
@@ -4674,12 +4692,7 @@ impl Session {
                 self.grid.restrict_cursor();
             }
             "g" => match params.first().copied().unwrap_or(0) {
-                0 => {
-                    let x = self.grid.x.min(self.grid.cols - 1);
-                    if let Some(tab) = self.grid.buf_mut().tabs.get_mut(x) {
-                        *tab = false;
-                    }
-                }
+                0 => self.grid.set_tab(false),
                 3 => {
                     self.grid.buf_mut().tabs.fill(false);
                 }
@@ -4705,13 +4718,11 @@ impl Session {
             }
             "n" => match params.first().copied().unwrap_or(0) {
                 5 => self.answer("\u{1b}[0n"),
+                // DSR (v1 `n`): raw grid coordinates,
+                // origin mode does not offset the row
+                // (same answer as DECXCPR, minus `?`).
                 6 => {
-                    let (row, col) = if self.grid.origin {
-                        (self.grid.y + 1 - self.grid.top(), self.grid.x + 1)
-                    } else {
-                        (self.grid.y + 1, self.grid.x + 1)
-                    };
-                    self.answer(&format!("\u{1b}[{row};{col}R"));
+                    self.answer(&format!("\u{1b}[{};{}R", self.grid.y + 1, self.grid.x + 1));
                 }
                 _ => {}
             },
@@ -9271,5 +9282,70 @@ mod tests {
         let row = &orphan.grid.buf().screen[0];
         assert_eq!(row.cells[1].text, "");
         assert_eq!(row.cells[1].pen, full_pen);
+    }
+    #[test]
+    fn pending_wrap_cursor_and_dsr_match_v1() {
+        // v1 `csi` at 4dcaca7: `I`/`Z` break without
+        // moving at `x == cols`, `g`/HTS write
+        // `tabs[x]` raw (past the edge), `@`/`P`/`X`
+        // restrict first, and DSR `6n` answers raw
+        // `y + 1` even in origin mode.
+        let session = |tail: &[u8]| {
+            let mut session = Session::new(Info {
+                cols: 10,
+                rows: 5,
+                ..info("term-1")
+            });
+            session.push_bytes(b"0123456789");
+            assert_eq!(session.grid.x, 10, "pending wrap");
+            session.push_bytes(tail);
+            session
+        };
+        // CHT/CBT do not move a pending-wrap cursor.
+        assert_eq!(session(b"\x1b[I").grid.x, 10);
+        assert_eq!(session(b"\x1b[Z").grid.x, 10);
+        assert_eq!(session(b"\x1b[3Z").grid.x, 10);
+        // ICH/DCH/ECH restrict to the last column
+        // and act there; the cursor stays put.
+        for tail in [&b"\x1b[@"[..], b"\x1b[P", b"\x1b[X"] {
+            let acted = session(tail);
+            assert_eq!(acted.grid.x, 9, "{tail:?}");
+            assert_eq!(acted.grid.buf().screen[0].text(), "012345678 ");
+        }
+        // HTS in pending wrap sets tabs[cols], not
+        // tabs[cols - 1]; CSI g clears tabs[cols]
+        // and leaves a stop at cols - 1 standing.
+        let mut hts = Session::new(Info {
+            cols: 10,
+            rows: 5,
+            ..info("term-1")
+        });
+        hts.push_bytes(b"\x1b[9G\x1b[g\x1b[H0123456789\x1bH");
+        assert_eq!(hts.grid.buf().tabs.get(9), Some(&false));
+        assert_eq!(hts.grid.buf().tabs.get(10), Some(&true));
+        // C1 HTS (0x88) takes the same raw column.
+        hts.grid.control('\u{88}');
+        assert_eq!(hts.grid.buf().tabs.get(10), Some(&true));
+        let mut clear = Session::new(Info {
+            cols: 10,
+            rows: 5,
+            ..info("term-1")
+        });
+        clear.push_bytes(b"\x1b[10G\x1bH\x1b[H0123456789\x1b[g");
+        assert_eq!(clear.grid.buf().tabs.get(9), Some(&true));
+        assert_eq!(clear.grid.buf().tabs.get(10), Some(&false));
+        clear.push_bytes(b"\x1b[9G\t");
+        assert_eq!(clear.grid.x, 9, "stop at cols - 1 survived");
+        // DSR in origin mode: scroll region rows
+        // 2-4, origin on, cursor to origin row 2
+        // col 3 (raw row 3); v1 answers 3;3, not
+        // the origin-relative 2;3.
+        let mut dsr = Session::new(Info {
+            cols: 10,
+            rows: 5,
+            ..info("term-1")
+        });
+        dsr.push_bytes(b"\x1b[2;4r\x1b[?6h\x1b[2;3H\x1b[6n");
+        assert_eq!(dsr.pending_reply, b"\x1b[3;3R");
     }
 }
