@@ -1535,6 +1535,39 @@ impl FindPaint {
         })
     }
 
+    /// Matches in `text` counted as the fence body
+    /// paints them, line by line, so a query spanning
+    /// a newline counts nowhere, as on screen.
+    fn line_matches(&self, text: &str) -> usize {
+        text.lines()
+            .map(|line| find_ranges(line, &self.query).len())
+            .sum()
+    }
+
+    /// Whether the active match sits in `hidden`, the
+    /// part of a fence past its shown first chunk (or
+    /// the whole body of a collapsed diff): v1
+    /// `useFindJump` opens that fence first
+    /// (`expandCode`: expanded, not collapsed), so the
+    /// match exists to reveal instead of the jump
+    /// landing on a `CodeMore` footer.
+    fn active_in_hidden(&self, shown: &str, hidden: &str) -> bool {
+        let Some(active) = self.active else {
+            return false;
+        };
+        let start = self.seen + self.line_matches(shown);
+        (start..start + self.line_matches(hidden)).contains(&active)
+    }
+
+    /// Count `hidden`'s matches without painting
+    /// them, so matches after a folded fence keep
+    /// their occurrence numbers (the active index is
+    /// counted over the whole answer, hidden lines
+    /// included).
+    fn skip_hidden(&mut self, hidden: &str) {
+        self.seen += self.line_matches(hidden);
+    }
+
     /// Wash + active highlights for one rendered text.
     fn highlights(&mut self, text: &str) -> Vec<TextHighlight> {
         find_ranges(text, &self.query)
@@ -1954,10 +1987,27 @@ fn code_block(
     // fence paints, as with wrap above.
     let chunks = line_chunks(body);
     let chunked = chunks.len() > 1 && expanded_state.is_some();
-    let expanded = expanded_state
+    let stored_expanded = expanded_state
         .and_then(|state| state.get(&key))
         .copied()
         .unwrap_or(false);
+    // v1 `expandCode`: a find jump whose active match
+    // sits past the first chunk opens the fence, so
+    // the match paints (keyed for the reveal) instead
+    // of hiding behind `CodeMore`. Derived from the
+    // active match rather than written to the reader
+    // state: stepping past the fence folds it back,
+    // where v1 keeps it open until Show less.
+    let hidden: &str = if chunked {
+        &body[chunks[0].len()..]
+    } else {
+        ""
+    };
+    let expanded = stored_expanded
+        || (chunked
+            && find
+                .as_ref()
+                .is_some_and(|paint| paint.active_in_hidden(chunks[0], hidden)));
     let shown: &str = if chunked && !expanded {
         chunks[0]
     } else {
@@ -2051,6 +2101,13 @@ fn code_block(
     let mut body_el = col().key("code-body").px(12.0).pb(12.0);
     for line in lines {
         body_el = body_el.child(line);
+    }
+    if chunked && !expanded {
+        // Hidden matches still count, or every later
+        // match in the turn paints one occurrence off.
+        if let Some(paint) = find.as_mut() {
+            paint.skip_hidden(hidden);
+        }
     }
     let mut shell = col()
         .key("code-block")
@@ -2692,14 +2749,31 @@ fn diff_block(
         .unwrap_or(true);
     let chunks = line_chunks(diff);
     let chunked = chunks.len() > 1 && expanded_state.is_some();
-    let expanded = expanded_state
+    let stored_expanded = expanded_state
         .and_then(|state| state.get(&key))
         .copied()
         .unwrap_or(false);
-    let collapsed = collapsed_state
+    let stored_collapsed = collapsed_state
         .and_then(|state| state.get(&key))
         .copied()
         .unwrap_or(false);
+    // v1 `expandCode`, as on a code fence: a find
+    // jump into the hidden chunk — or anywhere in a
+    // collapsed diff, whose header row is all that
+    // exists — opens it expanded and uncollapsed.
+    let hidden: &str = if stored_collapsed {
+        diff
+    } else if chunked {
+        &diff[chunks[0].len()..]
+    } else {
+        ""
+    };
+    let find_opens = (stored_collapsed || (chunked && !stored_expanded))
+        && find.as_ref().is_some_and(|paint| {
+            paint.active_in_hidden(if stored_collapsed { "" } else { chunks[0] }, hidden)
+        });
+    let expanded = stored_expanded || find_opens;
+    let collapsed = stored_collapsed && !find_opens;
     let summary = patch_summary(diff);
     // v1 InlineDiffHeader over codeBar with pl6: the
     // toggle row grows (gap8, pl6, min-height 32,
@@ -2827,6 +2901,11 @@ fn diff_block(
         .fill(t.code_bg)
         .child(header);
     if collapsed {
+        // The whole body's matches count unpainted,
+        // as a folded code fence's hidden chunk does.
+        if let Some(paint) = find.as_mut() {
+            paint.skip_hidden(hidden);
+        }
         return block;
     }
     block = block.child(el().h(1.0).w_full().fill(t.border_light()));
@@ -2951,6 +3030,9 @@ fn diff_block(
     }
     block = block.child(body_el);
     if chunked && !expanded {
+        if let Some(paint) = find.as_mut() {
+            paint.skip_hidden(hidden);
+        }
         // v1 `CodeMore`, as on a code fence.
         let more_key = key;
         block = block
@@ -10866,6 +10948,41 @@ mod tests {
         assert!(second[1].key.is_none());
         assert_ne!(first[0].bg, second[0].bg, "active paints stronger");
         assert!(FindPaint::new("", Some(0)).is_none());
+    }
+
+    #[test]
+    fn find_active_in_hidden_chunk_opens_fence_and_skips_count() {
+        // One match shown, two hidden: only the hidden
+        // occurrences open the fence (v1 `expandCode`).
+        let shown = "swap one\nplain\n";
+        let hidden = "swap two\nswap three\n";
+        for (active, opens) in [(0, false), (1, true), (2, true), (3, false)] {
+            let paint = FindPaint::new("swap", Some(active)).unwrap();
+            assert_eq!(
+                paint.active_in_hidden(shown, hidden),
+                opens,
+                "active {active}"
+            );
+        }
+        // No active match (wash only) never opens it.
+        let paint = FindPaint::new("swap", None).unwrap();
+        assert!(!paint.active_in_hidden(shown, hidden));
+        // A collapsed diff hides its whole body: the
+        // first match already opens it.
+        let paint = FindPaint::new("swap", Some(0)).unwrap();
+        assert!(paint.active_in_hidden("", hidden));
+        // Matches before the fence offset the window.
+        let mut paint = FindPaint::new("swap", Some(2)).unwrap();
+        let _ = paint.highlights("swap before");
+        assert!(paint.active_in_hidden(shown, hidden));
+        // Skipping the hidden chunk keeps later
+        // occurrences numbered over the whole answer:
+        // shown 1 + hidden 2, so the next match is #3.
+        let mut paint = FindPaint::new("swap", Some(3)).unwrap();
+        let _ = paint.highlights("swap one");
+        paint.skip_hidden(hidden);
+        let next = paint.highlights("swap after");
+        assert!(next[0].key.is_some(), "later active match still keyed");
     }
 
     #[test]
