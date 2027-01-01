@@ -3868,6 +3868,14 @@ fn request_note_open(st: &Settings, front: &Request) -> bool {
     !front.id.is_empty() && st.request_note_for == front.id && decline_opens_note(front)
 }
 
+/// Whether the front card is locked by a turn cancel
+/// in flight or landed (v1 CardUi `cancelling ||
+/// cancelled`): no row, note or key starts over it.
+fn request_cancel_locked(st: &Settings, front: &Request) -> bool {
+    !front.id.is_empty()
+        && (st.request_cancelling_for == front.id || st.request_cancelled_for == front.id)
+}
+
 /// Whether a deny's `reason` reaches the agent (v1
 /// model.ts `forwardsDeclineReason`): the daemon's own
 /// consent cards read it, Claude's driver forwards it;
@@ -6011,6 +6019,17 @@ pub struct Settings {
     /// Request id `request_note` belongs to: opening
     /// another card's note starts empty.
     pub request_note_text_for: String,
+    /// Front card id whose turn cancel is in flight
+    /// (v1 CardUi `cancelling`, keyed by request id):
+    /// rows, note and keys lock until it settles.
+    pub request_cancelling_for: String,
+    /// Thread that cancel interrupts, so its settle
+    /// releases only this claim.
+    pub request_cancelling_thread: String,
+    /// Front card id whose cancel landed (v1 CardUi
+    /// `cancelled`): the lock stays while the card
+    /// leaves; a failed cancel clears both instead.
+    pub request_cancelled_for: String,
     /// Kept question drafts (v1 questionDrafts store).
     pub question_drafts: Vec<QuestionDraft>,
     /// Drafts were loaded from disk (live only): only then
@@ -6247,6 +6266,9 @@ impl Default for Settings {
             request_note_for: String::new(),
             request_note: TextEdit::default(),
             request_note_text_for: String::new(),
+            request_cancelling_for: String::new(),
+            request_cancelling_thread: String::new(),
+            request_cancelled_for: String::new(),
             question_drafts: Vec::new(),
             drafts_loaded: false,
             answered: Vec::new(),
@@ -7988,17 +8010,39 @@ impl Settings {
     /// request or no thread on it (seeded rows), so
     /// nothing is faked.
     pub fn cancel_turn(&mut self) -> bool {
-        let Some(thread_id) = self
-            .requests
-            .first()
-            .map(|front| front.thread_id.clone())
-            .filter(|id| !id.is_empty())
-        else {
+        let Some(front) = self.requests.first() else {
             return false;
         };
+        // One synchronous claim (v1 `claimCardCancel`):
+        // a second press, row or key starts nothing
+        // over the interrupt already in flight.
+        if front.thread_id.is_empty() || request_cancel_locked(self, front) {
+            return false;
+        }
+        let (id, thread_id) = (front.id.clone(), front.thread_id.clone());
+        self.request_cancelling_for = id;
+        self.request_cancelling_thread.clone_from(&thread_id);
         self.patches.push("request_cancel=turn".to_owned());
         self.outbox.push(Out::Interrupt { thread_id });
         true
+    }
+
+    /// The claimed cancel settled (v1
+    /// `settleCardCancel`): a landed cancel keeps the
+    /// lock while the card leaves, a failed one
+    /// releases it so the card re-offers its rows and
+    /// Esc can retry. Another thread's settle (the
+    /// silence Stop) never releases this claim.
+    pub fn settle_request_cancel(&mut self, thread_id: &str, landed: bool) {
+        if self.request_cancelling_for.is_empty() || self.request_cancelling_thread != thread_id {
+            return;
+        }
+        if landed {
+            self.request_cancelled_for = std::mem::take(&mut self.request_cancelling_for);
+        } else {
+            self.request_cancelling_for = String::new();
+        }
+        self.request_cancelling_thread = String::new();
     }
 
     /// Loads dismissed suggested templates from
@@ -9789,6 +9833,17 @@ impl Settings {
         sending_decline: bool,
     ) -> Option<DeclinedReturn> {
         if self.requests.is_empty() {
+            return None;
+        }
+        // A cancel claim locks every row (v1
+        // `chooseRow`/`sendDecline` stand down while
+        // `cancelling || cancelled`), Decline included:
+        // its note does not open over the interrupt.
+        if self
+            .requests
+            .first()
+            .is_some_and(|front| request_cancel_locked(self, front))
+        {
             return None;
         }
         self.sync_request_custom();
@@ -26051,7 +26106,18 @@ fn request_well_expandable(st: &Settings, front: &Request) -> bool {
 pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
     use rune::Key;
     // Front-card facts, owned so answering can mutate.
-    let (id, count, custom, question, expandable, expanded, highlight, engaged, note_open) = {
+    let (
+        id,
+        count,
+        custom,
+        question,
+        expandable,
+        expanded,
+        highlight,
+        engaged,
+        note_open,
+        cancel_locked,
+    ) = {
         let st = &s.settings;
         if !st.requests_open
             || st.open
@@ -26084,6 +26150,7 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
             request_highlight(st, front),
             st.request_keys_for == front.id,
             request_note_open(st, front),
+            request_cancel_locked(st, front),
         )
     };
     // Expand shortcut (v1 ExpandLink "or press cmd-E").
@@ -26096,6 +26163,15 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
     }
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
         return false;
+    }
+    // While a cancel runs or has landed the card
+    // takes no keys, and Escape must not stop the
+    // turn again (v1 `handleCardKey`); the clamped
+    // well above stays expandable for reading. The
+    // open note keeps its text for a failed cancel.
+    if cancel_locked {
+        return matches!(ev.key, Key::Up | Key::Down | Key::Enter | Key::Escape)
+            || matches!(&ev.key, Key::Text(text) if text.len() == 1 && text.bytes().all(|b| (b'1'..=b'9').contains(&b)));
     }
     // The decline note field owns its keys (v1
     // `handleCardKey` stands down while `ui.note`):
@@ -26863,6 +26939,7 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
     let mut rows = col().mt(10.0).mx(-8.0).gap(2.0);
     let highlight = request_highlight(st, front);
     let note_open = request_note_open(st, front);
+    let cancelling = request_cancel_locked(st, front);
     // Note placeholder names the agent (v1 NoteField
     // `Tell ${agent} what to do instead`).
     let note_agent = if front.provider.is_empty() {
@@ -26899,7 +26976,18 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 Color::TRANSPARENT
             })
             .hover(t.wash(0.045))
+            .opacity(if cancelling { 0.38 } else { 1.0 })
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                // Rows are disabled while cancelling
+                // (v1 OptionRow `dim` + `disabled`): no
+                // highlight move, no answer.
+                if s.settings
+                    .requests
+                    .first()
+                    .is_some_and(|front| request_cancel_locked(&s.settings, front))
+                {
+                    return;
+                }
                 if let Some(id) = s.settings.requests.first().map(|front| front.id.clone()) {
                     s.settings.request_highlight = i;
                     s.settings.request_highlight_for = id;
@@ -26952,7 +27040,7 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                             .grow(1.0)
                             .shrink(),
                     )
-                    .child(if highlighted && !open {
+                    .child(if highlighted && !open && !cancelling {
                         label("↵", 13.0, 400.0, fg)
                     } else {
                         el().size(13.0, 13.0)
@@ -26988,11 +27076,17 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                             })
                             .on_key_preview(
                                 |s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
-                                    if ev.key == rune::Key::Escape {
+                                    // Esc goes back only
+                                    // while no cancel owns
+                                    // the card (v1 `back`).
+                                    let locked = s.settings.requests.first().is_some_and(|front| {
+                                        request_cancel_locked(&s.settings, front)
+                                    });
+                                    if ev.key == rune::Key::Escape && !locked {
                                         s.settings.request_note_for = String::new();
                                         true
                                     } else {
-                                        false
+                                        ev.key == rune::Key::Escape && locked
                                     }
                                 },
                             )
@@ -27017,7 +27111,20 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             .child(label(keys, 11.0, 500.0, t.dim(0.50)))
     };
     let hint = |text: &str| label(text, 12.0, 400.0, t.dim(0.36));
-    if !is_prompt && note_open {
+    if !is_prompt && cancelling {
+        // v1 ApprovalCard hints while cancelling: the
+        // status word alone, no Cancel turn link.
+        body = body.child(
+            row()
+                .mt(8.0)
+                .pt(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_light())
+                .min_h(22.0)
+                .items_center()
+                .gap(5.0)
+                .child(hint("Cancelling turn\u{2026}")),
+        );
+    } else if !is_prompt && note_open {
         // v1 ApprovalCard note hints: a harness that
         // drops the deny's reason gets the note as the
         // next message, and the hint says so first.
@@ -30332,6 +30439,27 @@ mod tests {
         assert_eq!(st.patches, vec!["request_cancel=turn".to_owned()]);
         // The card stays until the daemon settles the turn.
         assert_eq!(st.requests.len(), 3);
+        // The claim locks the card: no second cancel,
+        // no row answer, no decline note over it.
+        assert!(!st.cancel_turn(), "already cancelling");
+        assert_eq!(st.outbox.len(), 1);
+        assert!(st.answer(0).is_none());
+        assert!(st.answer(2).is_none(), "decline does not open");
+        assert!(st.request_note_for.is_empty());
+        assert!(st.answered.is_empty());
+        assert_eq!(st.requests.len(), 3);
+        // Another thread's settle releases nothing; a
+        // failed cancel releases the lock for the retry.
+        st.settle_request_cancel("thread-9", false);
+        assert!(!st.cancel_turn(), "still claimed");
+        st.settle_request_cancel("thread-7", false);
+        assert!(st.cancel_turn(), "retry after failure");
+        // A landed cancel keeps the lock while the
+        // card leaves.
+        st.settle_request_cancel("thread-7", true);
+        assert!(!st.cancel_turn(), "cancelled stays locked");
+        assert!(st.answer(0).is_none());
+        assert_eq!(st.outbox.len(), 2);
     }
 
     #[test]
