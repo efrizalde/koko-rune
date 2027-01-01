@@ -11088,9 +11088,16 @@ fn thread_row(
 }
 
 fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens) -> El {
-    // Whole header is the disclosure press (v1 card header);
-    // a chevron-only nested button did not receive the press
-    // in the CI interaction test.
+    // v1 card-press split (`rows.tsx` ProjectHeader,
+    // `model.ts`): the header is "active" only while a
+    // new-thread draft sits in this project with no
+    // thread selected; pressing an active header folds
+    // it, pressing any other header starts a new thread
+    // in that project. The chevron always folds. A
+    // header being renamed takes no press.
+    let active =
+        s.new_chat && !p.id.is_empty() && s.draft_project.as_deref() == Some(p.id.as_str());
+    let renaming = s.rest.rename_project == Some(pi);
     let header = row()
         .key(format!("project-{pi}"))
         .role("button")
@@ -11106,11 +11113,20 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
         } else {
             [8.0, 8.0, 0.0, 0.0]
         })
-        .fill(t.wash(0.04))
-        .hover(t.wash(0.075))
+        // v1 header fill: active 0.09 over hover 0.075
+        // over the 0.04 project tint.
+        .fill(t.wash(if active { 0.09 } else { 0.04 }))
+        .hover(t.wash(if active { 0.09 } else { 0.075 }))
         .on_press(move |s: &mut State| {
-            if let Some(p) = s.projects.get_mut(pi) {
-                p.collapsed = !p.collapsed;
+            if renaming {
+                return;
+            }
+            if active {
+                if let Some(p) = s.projects.get_mut(pi) {
+                    p.collapsed = !p.collapsed;
+                }
+            } else {
+                rest::new_thread_in_project(s, pi);
             }
         })
         // v1 project context menu at the pointer
@@ -11241,13 +11257,28 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                     .label(format!("New thread in {}", p.name))
                     .on_press(move |s: &mut State| rest::new_thread_in_project(s, pi)),
                 )
-                .child(icon_button_glyph(
-                    &format!("project-{pi}-open"),
-                    if p.collapsed { &CHEV_R } else { &CHEV_D },
-                    14.0,
-                    t,
-                    t.dim(0.55),
-                )),
+                .child(
+                    // v1 ProjectActions chevron: always
+                    // folds, active header or not.
+                    icon_button_glyph(
+                        &format!("project-{pi}-open"),
+                        if p.collapsed { &CHEV_R } else { &CHEV_D },
+                        14.0,
+                        t,
+                        t.dim(0.55),
+                    )
+                    .role("button")
+                    .label(if p.collapsed {
+                        "Expand project"
+                    } else {
+                        "Collapse project"
+                    })
+                    .on_press(move |s: &mut State| {
+                        if let Some(p) = s.projects.get_mut(pi) {
+                            p.collapsed = !p.collapsed;
+                        }
+                    }),
+                ),
         );
     let mut block = col()
         .key(format!("project-block-{pi}"))
@@ -36687,6 +36718,56 @@ mod tests {
     }
 
     #[test]
+    fn project_header_press_matches_v1_card_split() {
+        // v1 `rows.tsx` ProjectHeader + `model.ts`:
+        // active = no thread selected and the new-thread
+        // draft sits in this project. Active header
+        // folds; any other header starts a draft there;
+        // the chevron always folds.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let state = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        let mut tick = 0.0;
+        let mut click = |rt: &mut Runtime<State>, key: &str| {
+            tick += 0.5;
+            let (x, y) = rt.find(key).expect("click target present");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(tick);
+        };
+        rt.frame(0.0);
+        rt.update(|s: &mut State, _tx: &mut Tx| {
+            s.projects[0].id = "alpha".to_owned();
+            s.projects[1].id = "beta".to_owned();
+        });
+        rt.frame(0.25);
+        // Thread selected: Alpha header starts its draft.
+        click(&mut rt, "project-0");
+        assert!(rt.state.new_chat);
+        assert_eq!(rt.state.draft_project.as_deref(), Some("alpha"));
+        assert!(!rt.state.projects[0].collapsed);
+        // Now active: the same header folds and unfolds.
+        click(&mut rt, "project-0");
+        assert!(rt.state.projects[0].collapsed, "active header folds");
+        click(&mut rt, "project-0");
+        assert!(!rt.state.projects[0].collapsed);
+        // Beta is inactive while Alpha holds the draft:
+        // its header moves the draft, never folds.
+        click(&mut rt, "project-1");
+        assert_eq!(rt.state.draft_project.as_deref(), Some("beta"));
+        assert!(!rt.state.projects[1].collapsed);
+        // The chevron folds even the active project.
+        click(&mut rt, "project-1-open");
+        assert!(rt.state.projects[1].collapsed, "chevron folds");
+    }
+
+    #[test]
     fn projects_org_create_and_search_interactions() {
         let env = Env {
             system_dark: false,
@@ -36721,17 +36802,17 @@ mod tests {
         click(&mut rt, "projects-empty-action");
         assert_eq!(rt.state.projects_ui.filter, projects::Filter::All);
         assert!(rt.find("thread-1").is_some());
-        // Collapse Gamma, then expand it again.
+        // v1 card-press split: an inactive header starts
+        // a new thread in its project; the chevron folds.
         click(&mut rt, "thread-6");
         assert_eq!(rt.state.selected, 6, "Gamma thread press lands");
         click(&mut rt, "project-0");
-        assert!(rt.state.projects[0].collapsed, "Alpha header press lands");
-        click(&mut rt, "project-0");
+        assert!(rt.state.new_chat, "Alpha header starts a draft");
         assert!(!rt.state.projects[0].collapsed);
-        click(&mut rt, "project-2");
-        assert!(rt.state.projects[2].collapsed, "Gamma header press lands");
+        click(&mut rt, "project-2-open");
+        assert!(rt.state.projects[2].collapsed, "Gamma chevron folds");
         assert!(rt.find("thread-6").is_none(), "collapsed rows hide");
-        click(&mut rt, "project-2");
+        click(&mut rt, "project-2-open");
         assert!(rt.find("thread-6").is_some());
         // View menu: Activity groups Pinned/Active.
         click(&mut rt, "sidebar-view");
