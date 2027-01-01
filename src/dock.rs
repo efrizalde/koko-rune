@@ -4245,6 +4245,19 @@ impl Dock {
         });
     }
 
+    /// PDF Reload (v1 FileViewer menu): re-read the open
+    /// PDF from disk. v1 refetches its preview; the port
+    /// has no PDF preview, so the forced read itself is
+    /// what reloads (size, binary note, gone state). The
+    /// row only paints for PDFs, and seeded scenes never
+    /// fetch.
+    fn reload_pdf(&mut self) {
+        if self.seeded || !is_pdf_path(&self.file_path) {
+            return;
+        }
+        self.queue_file(Refresh::Force);
+    }
+
     fn links_kind_state(&self) -> (LinksKind, &'static str) {
         let kind = if self.links_kind == 1 {
             LinksKind::Issues
@@ -13765,6 +13778,20 @@ fn is_pdf_path(path: &str) -> bool {
     }
 }
 
+/// The editor header's path label (v1 FileViewer): the
+/// full path with ` › ` separators, but a PDF keeps
+/// only its folder — the tab already shows the file
+/// name, so a root PDF's label is empty.
+fn editor_breadcrumb(path: &str) -> String {
+    if is_pdf_path(path) {
+        let mut parts: Vec<&str> = path.split('/').collect();
+        parts.pop();
+        parts.join(" \u{203a} ")
+    } else {
+        path.replace('/', " \u{203a} ")
+    }
+}
+
 /// What Copy contents puts on the clipboard (v1
 /// FileViewer `contents` item): the live buffer text
 /// when a buffer exists (unsaved edits included), else
@@ -13837,7 +13864,7 @@ fn can_preview(kind: Option<PreviewKind>, file: Option<&FileData>) -> bool {
 /// relative path, Copy absolute path, Copy contents,
 /// in v1's order; Send-to is not ported yet,
 /// docs/delta-141-b.md). Save hides for
-/// PDFs (their row is Reload, not ported) and disables
+/// PDFs (their row is Reload, always enabled) and disables
 /// unless the buffer is dirty and not saving, with the
 /// \u{2318}S shortcut shown as v1. Open/Reveal disable
 /// with no thread open (v1 `disabled={!threadId}`); the
@@ -13999,8 +14026,17 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
     }
     if is_pdf_path(&dock.file_path) {
         // v1: Reload, separator, then Open/Reveal (the
-        // Open-in group never paints for PDFs).
-        menu = menu.child(tab_menu_separator(t));
+        // Open-in group never paints for PDFs). Reload
+        // is always enabled in v1.
+        menu = menu
+            .child(item(
+                "file-action-reload-pdf",
+                "Reload",
+                None,
+                true,
+                Box::new(move |s: &mut State| s.dock.reload_pdf()),
+            ))
+            .child(tab_menu_separator(t));
     } else if !dock.seeded
         && let Some(absolute) = &absolute
         && !crate::editors::installed_editors().is_empty()
@@ -14778,7 +14814,7 @@ fn archive_listing_view(dock: &Dock, listing: &ArchiveListing, size: u64, t: Tok
 }
 
 fn editor_pane(dock: &Dock, t: Tokens) -> El {
-    let breadcrumb = dock.file_path.replace('/', " \u{203a} ");
+    let breadcrumb = editor_breadcrumb(&dock.file_path);
     let buffer = dock.buffer.as_ref().filter(|_| !dock.seeded);
     let name = dock
         .file_path
@@ -23087,6 +23123,45 @@ mod tests {
         for path in [".pdf", "report.pdf.", "report.pdf.txt", "pdf", "a.b/report"] {
             assert!(!is_pdf_path(path), "{path}");
         }
+    }
+
+    #[test]
+    fn editor_breadcrumb_keeps_only_the_folder_for_pdfs() {
+        // v1 FileViewer header at 4dcaca7: full path,
+        // folder only for a PDF (the tab names the file).
+        assert_eq!(
+            editor_breadcrumb("src/payments/webhook.rs"),
+            "src \u{203a} payments \u{203a} webhook.rs"
+        );
+        assert_eq!(editor_breadcrumb("docs/Report.PDF"), "docs");
+        assert_eq!(editor_breadcrumb("a/b/c.pdf"), "a \u{203a} b");
+        assert_eq!(editor_breadcrumb("report.pdf"), "");
+        assert_eq!(editor_breadcrumb("README.md"), "README.md");
+    }
+
+    #[test]
+    fn reload_pdf_rereads_only_a_live_pdf() {
+        // v1 FileViewer Reload at 4dcaca7: the open PDF
+        // re-reads from disk even with a landed read;
+        // other files and seeded scenes never fetch.
+        let mut dock = live_dock();
+        open_live_file(&mut dock, "docs/report.pdf", "", "v1");
+        dock.reload_pdf();
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::File {
+                project_id: "p1".into(),
+                path: "docs/report.pdf".into(),
+                encoding: None,
+            }]
+        );
+        open_live_file(&mut dock, "notes.txt", "hi\n", "v1");
+        dock.reload_pdf();
+        assert!(dock.take_pending().is_empty(), "non-PDF reload is a no-op");
+        dock.seeded = true;
+        dock.file_path = "docs/report.pdf".into();
+        dock.reload_pdf();
+        assert!(dock.take_pending().is_empty(), "seeded reload is a no-op");
     }
 
     #[test]
