@@ -954,6 +954,454 @@ pub struct CheckRow {
     pub status: String,
     /// Conclusion word (`SUCCESS`, `FAILURE`, ...), when done.
     pub conclusion: String,
+    /// Web URL of the run (v1 `PrCheck.url`); empty when
+    /// the daemon sent none, then the row is inert.
+    pub url: String,
+    /// Branch rules require it (`is_required`); absent
+    /// reads not-required, as in v1's group fold.
+    pub is_required: bool,
+    /// GitLab allowed-to-fail job (`allow_failure`): a
+    /// failed result folds skipped, never failed.
+    pub allow_failure: bool,
+    /// Workflow the job ran in (`workflow_name`), part
+    /// of the group key.
+    pub workflow_name: String,
+    /// Start time (`started_at`, RFC 3339), when sent.
+    pub started_at: String,
+    /// End time (`completed_at`, RFC 3339); empty while
+    /// running.
+    pub completed_at: String,
+}
+
+/// Conclusions that fail a check (v1 `FAILED` in
+/// `pullRequests.ts`).
+const CHECK_FAILED: [&str; 6] = [
+    "FAILURE",
+    "TIMED_OUT",
+    "CANCELLED",
+    "ACTION_REQUIRED",
+    "STARTUP_FAILURE",
+    "ERROR",
+];
+
+/// One check bucket (v1 `CheckBucket`): failed, then
+/// running, passed, skipped — also the group order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckBucket {
+    /// A failed conclusion (not allowed to fail).
+    Failed,
+    /// Queued or running.
+    Pending,
+    /// Succeeded.
+    Passed,
+    /// Skipped, neutral, stale, or allowed to fail.
+    Skipped,
+}
+
+impl CheckBucket {
+    /// Sort rank (v1 `GROUP_ORDER`).
+    fn rank(self) -> usize {
+        match self {
+            Self::Failed => 0,
+            Self::Pending => 1,
+            Self::Passed => 2,
+            Self::Skipped => 3,
+        }
+    }
+}
+
+impl CheckRow {
+    /// The bucket this check reads as (v1 `checkBucket`,
+    /// same rule as the daemon's; paged checks carry
+    /// lower-case values, so compare upper-cased).
+    pub fn bucket(&self) -> CheckBucket {
+        let status = self.status.to_ascii_uppercase();
+        let conclusion = self.conclusion.to_ascii_uppercase();
+        // A StatusContext reports its state in both fields.
+        if matches!(conclusion.as_str(), "PENDING" | "EXPECTED") {
+            return CheckBucket::Pending;
+        }
+        if !status.is_empty()
+            && status != "COMPLETED"
+            && !matches!(status.as_str(), "SUCCESS" | "FAILURE" | "ERROR")
+        {
+            return CheckBucket::Pending;
+        }
+        if conclusion == "SUCCESS" {
+            return CheckBucket::Passed;
+        }
+        if CHECK_FAILED.contains(&conclusion.as_str()) {
+            return if self.allow_failure {
+                CheckBucket::Skipped
+            } else {
+                CheckBucket::Failed
+            };
+        }
+        CheckBucket::Skipped
+    }
+
+    /// The conclusion in plain words (v1 `checkWord`):
+    /// running and queued are told apart.
+    pub fn word(&self) -> &'static str {
+        let status = self.status.to_ascii_uppercase();
+        let conclusion = self.conclusion.to_ascii_uppercase();
+        if self.allow_failure && CHECK_FAILED.contains(&conclusion.as_str()) {
+            return if conclusion == "CANCELLED" {
+                "Cancelled \u{b7} allowed to fail"
+            } else {
+                "Failed \u{b7} allowed to fail"
+            };
+        }
+        match self.bucket() {
+            CheckBucket::Passed => "Passed",
+            CheckBucket::Pending => {
+                if status.is_empty() {
+                    // A commit status: its state is the
+                    // conclusion.
+                    "Pending"
+                } else if matches!(
+                    status.as_str(),
+                    "QUEUED" | "WAITING" | "PENDING" | "REQUESTED"
+                ) {
+                    "Queued"
+                } else {
+                    "Running"
+                }
+            }
+            CheckBucket::Failed => match conclusion.as_str() {
+                "CANCELLED" => "Cancelled",
+                "TIMED_OUT" => "Timed out",
+                "ACTION_REQUIRED" => "Needs action",
+                "STARTUP_FAILURE" => "Failed to start",
+                "ERROR" => "Error",
+                _ => "Failed",
+            },
+            CheckBucket::Skipped => match conclusion.as_str() {
+                "NEUTRAL" => "Neutral",
+                "STALE" => "Stale",
+                _ => "Skipped",
+            },
+        }
+    }
+}
+
+/// Bucket tallies (v1 `PrChecksSummary`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChecksSummary {
+    /// Every check counted.
+    pub total: u64,
+    /// Passed checks.
+    pub passed: u64,
+    /// Failed checks.
+    pub failed: u64,
+    /// Running or queued checks.
+    pub pending: u64,
+    /// Skipped checks.
+    pub skipped: u64,
+}
+
+impl ChecksSummary {
+    /// Tally checks by bucket (v1 `summarizeChecks`).
+    pub fn of(checks: &[CheckRow]) -> Self {
+        let mut out = Self {
+            total: checks.len() as u64,
+            ..Self::default()
+        };
+        for check in checks {
+            match check.bucket() {
+                CheckBucket::Failed => out.failed += 1,
+                CheckBucket::Pending => out.pending += 1,
+                CheckBucket::Passed => out.passed += 1,
+                CheckBucket::Skipped => out.skipped += 1,
+            }
+        }
+        out
+    }
+
+    /// Header line (v1 `checksSummaryLine`): failures
+    /// first, empty buckets silent.
+    pub fn line(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.failed > 0 {
+            parts.push(format!("{} failed", self.failed));
+        }
+        if self.pending > 0 {
+            parts.push(format!("{} running", self.pending));
+        }
+        if self.passed > 0 {
+            parts.push(format!("{} passed", self.passed));
+        }
+        if self.skipped > 0 {
+            parts.push(format!("{} skipped", self.skipped));
+        }
+        parts.join(" \u{b7} ")
+    }
+
+    /// Bar segments failed -> running -> passed
+    /// -> skipped (v1 `barSegments`); the count is
+    /// the flex weight.
+    pub fn bar_segments(&self) -> Vec<(CheckBucket, u64)> {
+        [
+            (CheckBucket::Failed, self.failed),
+            (CheckBucket::Pending, self.pending),
+            (CheckBucket::Passed, self.passed),
+            (CheckBucket::Skipped, self.skipped),
+        ]
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .collect()
+    }
+}
+
+/// A check name without emoji and pictographs (v1
+/// `cleanCheckName`); the pictograph ranges here cover
+/// the common blocks, not the full Unicode property.
+fn clean_check_name(name: &str) -> String {
+    let stripped: String = name
+        .chars()
+        .filter(|ch| {
+            !matches!(
+                *ch as u32,
+                0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x200D | 0xFE0F | 0x20E3
+            )
+        })
+        .collect();
+    let cleaned = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        name.trim().to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// The job name without its matrix suffix (v1
+/// `baseName`): a trailing parenthesized shard tag
+/// drops, so shards share one row.
+fn check_base_name(name: &str) -> String {
+    let cleaned = clean_check_name(name);
+    if let Some(open) = cleaned.rfind(" (") {
+        if cleaned.ends_with(')') && !cleaned[open + 2..cleaned.len() - 1].contains(['(', ')']) {
+            let stripped = cleaned[..open].trim();
+            if !stripped.is_empty() {
+                return stripped.to_owned();
+            }
+        }
+    }
+    cleaned
+}
+
+/// "45s", "3m 12s", "1h 4m"
+/// (v1 `formatDuration`, whole seconds here).
+fn format_check_duration(secs: i64) -> String {
+    let total = secs.max(0);
+    if total < 60 {
+        return format!("{total}s");
+    }
+    let minutes = total / 60;
+    if minutes < 60 {
+        return format!("{minutes}m {:02}s", total % 60);
+    }
+    format!("{}h {:02}m", minutes / 60, minutes % 60)
+}
+
+/// Checks folded into one row per job (v1 `CheckGroup`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckGroup {
+    /// Stable row key (`workflow::base name`).
+    pub key: String,
+    /// The job name without its matrix suffix.
+    pub label: String,
+    /// The worst bucket among its checks.
+    pub bucket: CheckBucket,
+    /// Any shard is required by the branch rules.
+    pub required: bool,
+    /// Bucket tallies over its shards.
+    pub counts: ChecksSummary,
+    /// Shard progress, or the lone non-green word.
+    pub detail: String,
+    /// Wall-clock first start to last end (to `now`
+    /// while running); empty without a start.
+    pub elapsed: String,
+    /// The link to open: first failing shard, else first.
+    pub url: String,
+    /// Every shard is still queued (glyph choice).
+    pub all_queued: bool,
+}
+
+impl CheckGroup {
+    /// "Required \u{b7} shards 1/4 done"; empty
+    /// for a plain passed check (v1 `groupSubtitle`).
+    pub fn subtitle(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.required {
+            parts.push("Required");
+        }
+        if !self.detail.is_empty() {
+            parts.push(&self.detail);
+        }
+        parts.join(" \u{b7} ")
+    }
+}
+
+/// Fold checks into one row per job (v1 `groupChecks`):
+/// matrix shards share a row, rows run failed ->
+/// running -> passed -> skipped keeping
+/// first-seen order inside each bucket. `now_unix`
+/// closes a running group's elapsed.
+pub fn group_checks(checks: &[CheckRow], now_unix: i64) -> Vec<CheckGroup> {
+    let mut order: Vec<String> = Vec::new();
+    let mut members: Vec<Vec<&CheckRow>> = Vec::new();
+    for check in checks {
+        let key = format!("{}::{}", check.workflow_name, check_base_name(&check.name));
+        match order.iter().position(|held| held == &key) {
+            Some(at) => members[at].push(check),
+            None => {
+                order.push(key);
+                members.push(vec![check]);
+            }
+        }
+    }
+    let mut groups: Vec<CheckGroup> = order
+        .into_iter()
+        .zip(members)
+        .map(|(key, members)| {
+            let owned: Vec<CheckRow> = members.iter().map(|check| (*check).clone()).collect();
+            let counts = ChecksSummary::of(&owned);
+            let bucket = [
+                CheckBucket::Failed,
+                CheckBucket::Pending,
+                CheckBucket::Passed,
+                CheckBucket::Skipped,
+            ]
+            .into_iter()
+            .find(|bucket| match bucket {
+                CheckBucket::Failed => counts.failed > 0,
+                CheckBucket::Pending => counts.pending > 0,
+                CheckBucket::Passed => counts.passed > 0,
+                CheckBucket::Skipped => counts.skipped > 0,
+            })
+            .unwrap_or(CheckBucket::Skipped);
+            let sharded = members.len() > 1;
+            let done = counts.total - counts.pending;
+            let mut detail = String::new();
+            if sharded {
+                if counts.pending == 0 && counts.failed > 0 {
+                    detail = format!("{} of {} shards failed", counts.failed, counts.total);
+                } else if counts.pending == 0 {
+                    detail = format!("{} shards", counts.total);
+                } else {
+                    detail = format!("shards {done}/{} done", counts.total);
+                    if counts.failed > 0 {
+                        detail.push_str(&format!(" \u{b7} {} failed", counts.failed));
+                    }
+                }
+            } else if bucket != CheckBucket::Passed {
+                detail = members[0].word().to_owned();
+            }
+            if sharded
+                && members.iter().any(|check| {
+                    check.allow_failure
+                        && CHECK_FAILED.contains(&check.conclusion.to_ascii_uppercase().as_str())
+                })
+            {
+                if detail.is_empty() {
+                    detail = "allowed to fail".to_owned();
+                } else {
+                    detail.push_str(" \u{b7} allowed to fail");
+                }
+            }
+            let starts: Vec<i64> = members
+                .iter()
+                .filter_map(|check| crate::features::parse_iso_unix(&check.started_at))
+                .collect();
+            let ends: Vec<Option<i64>> = members
+                .iter()
+                .map(|check| crate::features::parse_iso_unix(&check.completed_at))
+                .collect();
+            let elapsed = match starts.iter().min() {
+                Some(first) => {
+                    let finished = counts.pending == 0 && ends.iter().all(Option::is_some);
+                    let end = if finished {
+                        ends.iter().filter_map(|end| *end).max().unwrap_or(*first)
+                    } else {
+                        now_unix
+                    };
+                    format_check_duration(end - first)
+                }
+                None => String::new(),
+            };
+            CheckGroup {
+                label: check_base_name(&members[0].name),
+                key,
+                bucket,
+                required: members.iter().any(|check| check.is_required),
+                counts,
+                detail,
+                elapsed,
+                url: members
+                    .iter()
+                    .find(|check| check.bucket() == CheckBucket::Failed)
+                    .unwrap_or(&members[0])
+                    .url
+                    .clone(),
+                all_queued: members.iter().all(|check| check.word() == "Queued"),
+            }
+        })
+        .collect();
+    groups.sort_by_key(|group| group.bucket.rank());
+    groups
+}
+
+/// Checks rows split for painting (v1 `foldChecks`):
+/// failed/running stay open, passed/skipped fold
+/// behind one disclosure counting checks, not jobs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRows {
+    /// Failed and running groups, always painted.
+    pub open: Vec<CheckGroup>,
+    /// Passed and skipped groups, behind the fold.
+    pub folded: Vec<CheckGroup>,
+    /// Passed checks inside the fold.
+    pub passed: u64,
+    /// Skipped checks inside the fold.
+    pub skipped: u64,
+}
+
+impl CheckRows {
+    /// Split grouped checks (v1 `foldChecks`).
+    pub fn of(groups: Vec<CheckGroup>) -> Self {
+        let (mut open, mut folded) = (Vec::new(), Vec::new());
+        for group in groups {
+            match group.bucket {
+                CheckBucket::Failed | CheckBucket::Pending => open.push(group),
+                CheckBucket::Passed | CheckBucket::Skipped => folded.push(group),
+            }
+        }
+        let passed = folded
+            .iter()
+            .filter(|group| group.bucket == CheckBucket::Passed)
+            .map(|group| group.counts.passed)
+            .sum();
+        let skipped = folded.iter().map(|group| group.counts.skipped).sum();
+        Self {
+            open,
+            folded,
+            passed,
+            skipped,
+        }
+    }
+
+    /// The folded row's words (v1 `foldedWords`).
+    pub fn folded_words(&self) -> Vec<String> {
+        let mut words = Vec::new();
+        if self.passed > 0 {
+            words.push(format!("{} passed", self.passed));
+        }
+        if self.skipped > 0 {
+            words.push(format!("{} skipped", self.skipped));
+        }
+        words
+    }
 }
 
 /// One reviewer row (v1 `ReviewerRow` in
@@ -1074,6 +1522,10 @@ pub struct PrDetail {
     pub timeline_counts: Option<TimelineCounts>,
     /// Checks, daemon order.
     pub checks: Vec<CheckRow>,
+    /// Reported tallies (`pull_request.checks_summary`);
+    /// `None` reads as tallied from `checks` (v1 Sidebar
+    /// fallback).
+    pub checks_summary: Option<ChecksSummary>,
     /// Author login (`pull_request.author`); empty when
     /// the account is gone.
     pub author: String,
@@ -1375,17 +1827,7 @@ impl PrDetail {
     pub fn failing_checks(&self) -> usize {
         self.checks
             .iter()
-            .filter(|check| {
-                matches!(
-                    check.conclusion.to_ascii_uppercase().as_str(),
-                    "FAILURE"
-                        | "TIMED_OUT"
-                        | "CANCELLED"
-                        | "ACTION_REQUIRED"
-                        | "STARTUP_FAILURE"
-                        | "ERROR"
-                )
-            })
+            .filter(|check| check.bucket() == CheckBucket::Failed)
             .count()
     }
 }
@@ -3967,6 +4409,12 @@ pub fn parse_pr_detail(result: &Value) -> Option<PrDetail> {
                     name: str_field(check, "name").to_owned(),
                     status: str_field(check, "status").to_owned(),
                     conclusion: str_field(check, "conclusion").to_owned(),
+                    url: str_field(check, "url").to_owned(),
+                    is_required: bool_field(check, "is_required"),
+                    allow_failure: bool_field(check, "allow_failure"),
+                    workflow_name: str_field(check, "workflow_name").to_owned(),
+                    started_at: str_field(check, "started_at").to_owned(),
+                    completed_at: str_field(check, "completed_at").to_owned(),
                 })
                 .filter(|check| !check.name.is_empty())
                 .collect()
@@ -4039,6 +4487,16 @@ pub fn parse_pr_detail(result: &Value) -> Option<PrDetail> {
             })
         }),
         checks,
+        checks_summary: pr
+            .get("checks_summary")
+            .filter(|sum| sum.is_object())
+            .map(|sum| ChecksSummary {
+                total: u64_field(sum, "total"),
+                passed: u64_field(sum, "passed"),
+                failed: u64_field(sum, "failed"),
+                pending: u64_field(sum, "pending"),
+                skipped: u64_field(sum, "skipped"),
+            }),
         author: str_field(pr, "author").to_owned(),
         created_at: str_field(pr, "created_at").to_owned(),
     })
@@ -4863,6 +5321,88 @@ mod tests {
     /// Mirrors v1 `linkedItemsModel.test.ts` sort/search cases
     /// (a29d4c6): mixed states with #12 stacked on #11.
     #[test]
+    fn checks_bucket_word_group_and_fold_follow_v1() {
+        let check = |name: &str, status: &str, conclusion: &str| CheckRow {
+            name: name.to_owned(),
+            status: status.to_owned(),
+            conclusion: conclusion.to_owned(),
+            url: format!("https://x/{name}"),
+            is_required: false,
+            allow_failure: false,
+            workflow_name: "ci".to_owned(),
+            started_at: "2026-12-20T00:00:00Z".to_owned(),
+            completed_at: "2026-12-20T00:03:12Z".to_owned(),
+        };
+        // v1 checkBucket: status context, running,
+        // allowed-to-fail folds skipped.
+        assert_eq!(check("a", "", "PENDING").bucket(), CheckBucket::Pending);
+        assert_eq!(check("a", "", "PENDING").word(), "Pending");
+        assert_eq!(check("a", "QUEUED", "").word(), "Queued");
+        assert_eq!(check("a", "IN_PROGRESS", "").word(), "Running");
+        let mut allowed = check("a", "COMPLETED", "FAILURE");
+        allowed.allow_failure = true;
+        assert_eq!(allowed.bucket(), CheckBucket::Skipped);
+        assert_eq!(allowed.word(), "Failed \u{b7} allowed to fail");
+        assert_eq!(check("a", "COMPLETED", "TIMED_OUT").word(), "Timed out");
+        assert_eq!(check("a", "COMPLETED", "NEUTRAL").word(), "Neutral");
+        // Matrix shards share a row; failed first; the
+        // link is the first failing shard.
+        let mut shard = check("Tests (2/4)", "COMPLETED", "FAILURE");
+        shard.is_required = true;
+        let checks = vec![
+            check("Tests (1/4)", "COMPLETED", "SUCCESS"),
+            shard,
+            check("Tests (3/4)", "IN_PROGRESS", ""),
+            check("Tests (4/4)", "COMPLETED", "SKIPPED"),
+            check("Lint", "COMPLETED", "SUCCESS"),
+            check("Docs", "COMPLETED", "SKIPPED"),
+        ];
+        let now = crate::features::parse_iso_unix("2026-12-20T00:05:00Z").expect("now");
+        let groups = group_checks(&checks, now);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].label, "Tests");
+        assert_eq!(groups[0].bucket, CheckBucket::Failed);
+        assert!(groups[0].required);
+        assert_eq!(
+            groups[0].subtitle(),
+            "Required \u{b7} shards 3/4 done \u{b7} 1 failed"
+        );
+        assert_eq!(groups[0].url, "https://x/Tests (2/4)");
+        // Running group elapsed closes at now: 5m.
+        assert_eq!(groups[0].elapsed, "5m 00s");
+        let summary = ChecksSummary::of(&checks);
+        assert_eq!(
+            summary.line(),
+            "1 failed \u{b7} 1 running \u{b7} 2 passed \u{b7} 2 skipped"
+        );
+        assert_eq!(
+            summary.bar_segments(),
+            [
+                (CheckBucket::Failed, 1),
+                (CheckBucket::Pending, 1),
+                (CheckBucket::Passed, 2),
+                (CheckBucket::Skipped, 2)
+            ]
+        );
+        // Fold: passed/skipped behind the disclosure,
+        // counting checks not jobs.
+        let rows = CheckRows::of(groups);
+        assert_eq!(rows.open.len(), 1);
+        assert_eq!(rows.folded.len(), 2);
+        assert_eq!(rows.folded_words(), ["1 passed", "1 skipped"]);
+        // Finished sharded detail + elapsed from ends.
+        let done = group_checks(
+            &[
+                check("Build (1/2)", "COMPLETED", "SUCCESS"),
+                check("Build (2/2)", "COMPLETED", "FAILURE"),
+            ],
+            now,
+        );
+        assert_eq!(done[0].detail, "1 of 2 shards failed");
+        assert_eq!(done[0].elapsed, "3m 12s");
+    }
+
+    #[test]
     fn pr_detail_parse_and_issues_paging() {
         let detail = parse_pr_detail(&json!({
             "pull_request": {"title": "Retry", "url": "https://x/pull/7",
@@ -4873,7 +5413,9 @@ mod tests {
                 "labels": [{"name": "bug", "color": "ff0000"}, {"name": ""}],
                 "auto_merge": {"merge_method": "merge", "enabled_by": "bo"},
                 "merge_queue": {"position": 2, "state": "QUEUED",
-                    "enqueued_by": "cy"}},
+                    "enqueued_by": "cy"},
+                "checks_summary": {"total": 9, "passed": 5,
+                    "failed": 1, "pending": 2, "skipped": 1}},
             "merge_state_status": "DIRTY", "head_sha": "abc1234def",
             "comment_count": 3, "body": "Why.\n\nHow.",
             "reviewers": ["bo", "", "cy"], "changed_files": 4,
@@ -4884,7 +5426,11 @@ mod tests {
             "merge_queue_required": true,
             "timeline_counts": {"comments": 9, "reviews": 2, "commits": 14},
             "checks": [
-                {"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE"},
+                {"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE",
+                 "url": "https://x/runs/1", "is_required": true,
+                 "workflow_name": "CI",
+                 "started_at": "2026-12-20T00:00:00Z",
+                 "completed_at": "2026-12-20T00:01:00Z"},
                 {"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
                 {"name": "", "status": "COMPLETED", "conclusion": "SUCCESS"},
                 {"name": "e2e", "status": "IN_PROGRESS"}]
@@ -4945,6 +5491,19 @@ mod tests {
         assert!(partial.opened_event(7).is_none());
         assert_eq!(detail.checks.len(), 3);
         assert_eq!(detail.failing_checks(), 1);
+        assert_eq!(detail.checks[0].url, "https://x/runs/1");
+        assert!(detail.checks[0].is_required);
+        assert_eq!(detail.checks[0].workflow_name, "CI");
+        assert_eq!(
+            detail.checks_summary,
+            Some(ChecksSummary {
+                total: 9,
+                passed: 5,
+                failed: 1,
+                pending: 2,
+                skipped: 1
+            })
+        );
         assert!(parse_pr_detail(&json!({"checks": []})).is_none());
         // Issues pages append deduped by repo+number;
         // has_more/failures ride the newest page.
