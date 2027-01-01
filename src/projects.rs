@@ -2943,6 +2943,115 @@ pub fn can_dismiss_child(th: &crate::Thread, selected: bool, child_count: usize)
     !child_working(th) && !selected && child_count == 0
 }
 
+/// How long a settled child keeps its row (v1
+/// `SUBAGENT_SIDEBAR_RECENT_MS` at 4dcaca7): one
+/// that settled longer ago was not seen finishing
+/// and its row never appears.
+pub const CHILD_RECENT_MS: i64 = 1500;
+
+/// A child's settle instant in epoch ms (v1
+/// `timeOf(childClock(thread).completedAt)`), the
+/// fractional part included so the recent window
+/// keeps its ms edge. `None` while it works, and
+/// for seed/plain rows and older daemons.
+fn child_completed_ms(th: &crate::Thread) -> Option<i64> {
+    let secs = crate::features::parse_iso_unix(&th.child_completed_at)?;
+    let digits: String = th
+        .child_completed_at
+        .get(19..)
+        .and_then(|tail| tail.strip_prefix('.'))
+        .map_or_else(String::new, |frac| {
+            frac.chars()
+                .take_while(char::is_ascii_digit)
+                .take(3)
+                .collect()
+        });
+    let millis: i64 = format!("{digits:0<3}").parse().unwrap_or(0);
+    Some(secs * 1000 + millis)
+}
+
+/// Whether one nested child lists on its own (v1
+/// `visibleSubagentThreads` keep set at 4dcaca7):
+/// working, being viewed, or settled within
+/// [`CHILD_RECENT_MS`]; dismissed and archived
+/// rows stay gone. A row with no readable settle
+/// stamp keeps listing — v1 drops a child with no
+/// clock record, but Rune cannot tell that from a
+/// seed/plain row or an older daemon, and hiding
+/// those would blank seeded scenes.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
+pub fn child_visible(
+    th: &crate::Thread,
+    dismissed: &std::collections::BTreeSet<String>,
+    selected: bool,
+    now_ms: i64,
+) -> bool {
+    !th.archived
+        && !child_dismissed(th, dismissed, selected)
+        && (child_working(th)
+            || selected
+            || child_completed_ms(th).is_none_or(|at| now_ms - at < CHILD_RECENT_MS))
+}
+
+/// The nested children a list paints (v1
+/// `visibleSubagentThreads` at 4dcaca7): the
+/// [`child_visible`] rows, plus every ancestor
+/// child of a kept row (unless dismissed), so a
+/// kept grandchild never jumps to the top level
+/// when its parent settled long ago.
+/// The wall clock in the i64 ms the child window
+/// compares against (`thread_cue::now_ms` is u64).
+fn now_ms_i64() -> i64 {
+    i64::try_from(crate::thread_cue::now_ms()).unwrap_or(i64::MAX)
+}
+
+fn visible_children<'a>(
+    rows: &[(usize, &'a crate::Thread)],
+    dismissed: &std::collections::BTreeSet<String>,
+    selected: Option<usize>,
+    now_ms: i64,
+) -> Vec<(usize, &'a crate::Thread)> {
+    let mut keep: std::collections::HashSet<&str> = rows
+        .iter()
+        .filter(|(idx, th)| {
+            is_nested_child(th) && child_visible(th, dismissed, selected == Some(*idx), now_ms)
+        })
+        .map(|(_, th)| th.id.as_str())
+        .collect();
+    let kept: Vec<&crate::Thread> = rows
+        .iter()
+        .filter(|(_, th)| keep.contains(th.id.as_str()))
+        .map(|(_, th)| *th)
+        .collect();
+    for th in kept {
+        let mut parent_id = th.parent_thread_id.as_deref();
+        let mut seen: std::collections::HashSet<&str> =
+            std::collections::HashSet::from([th.id.as_str()]);
+        while let Some(id) = parent_id {
+            if !seen.insert(id) {
+                break;
+            }
+            let Some((idx, parent)) = rows.iter().find(|(_, row)| row.id == id) else {
+                break;
+            };
+            if !is_nested_child(parent) {
+                break;
+            }
+            if !child_dismissed(parent, dismissed, selected == Some(*idx)) {
+                keep.insert(parent.id.as_str());
+            }
+            parent_id = parent.parent_thread_id.as_deref();
+        }
+    }
+    rows.iter()
+        .copied()
+        .filter(|(_, th)| is_nested_child(th) && keep.contains(th.id.as_str()))
+        .collect()
+}
+
 /// A nested child's pending badge (v1 `ChildRow`
 /// `pendingBadge` at 4dcaca7): an awaiting-approval
 /// child names its own wait beside the title, a
@@ -3181,13 +3290,7 @@ pub fn project_nested_rows(
     dismissed: &std::collections::BTreeSet<String>,
     selected: Option<usize>,
 ) -> Vec<NestedRow> {
-    let children: Vec<(usize, &crate::Thread)> = rows
-        .iter()
-        .copied()
-        .filter(|(idx, th)| {
-            is_nested_child(th) && !child_dismissed(th, dismissed, selected == Some(*idx))
-        })
-        .collect();
+    let children = visible_children(rows, dismissed, selected, now_ms_i64());
     let mut painted = Vec::new();
     for &(idx, th) in rows {
         let orphan = is_nested_child(th)
@@ -3197,7 +3300,7 @@ pub fn project_nested_rows(
         if is_nested_child(th) && !orphan {
             continue;
         }
-        if orphan && child_dismissed(th, dismissed, selected == Some(idx)) {
+        if orphan && !children.iter().any(|(child_idx, _)| *child_idx == idx) {
             continue;
         }
         if th.id.is_empty() {
@@ -3245,13 +3348,8 @@ pub fn recents_nested_rows(
     dismissed: &std::collections::BTreeSet<String>,
     selected: Option<usize>,
 ) -> Vec<NestedRow> {
-    let children: Vec<(usize, &crate::Thread)> = rows
-        .iter()
-        .map(|&(idx, th, _)| (idx, th))
-        .filter(|(idx, th)| {
-            is_nested_child(th) && !child_dismissed(th, dismissed, selected == Some(*idx))
-        })
-        .collect();
+    let flat: Vec<(usize, &crate::Thread)> = rows.iter().map(|&(idx, th, _)| (idx, th)).collect();
+    let children = visible_children(&flat, dismissed, selected, now_ms_i64());
     // v1 sorts the shown roots by
     // `byRecentLiveDesktop` before the cap, so the
     // cap keeps the newest, not the first listed.
@@ -3471,8 +3569,10 @@ fn provider_mark_el(th: &crate::Thread, size: f32, t: Tokens) -> El {
 /// ([`can_dismiss_child`]), swapping the result
 /// glyph for the archive-x button at the trailing
 /// inset (right 2); pressing records the dismissal
-/// and the row leaves the list. The timed hold +
-/// Leave collapse before that is not ported yet.
+/// and the row leaves the list. A settled row
+/// leaves on its own once it is no longer recent
+/// ([`child_visible`]); the 600ms hold + Leave
+/// collapse animation before that is not ported.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "v1-shaped flag parameter; an enum would only rename it"
@@ -4209,28 +4309,26 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
     // `visibleSubagentThreads` over `dismissedChildren`):
     // no row, no toggle count, no busy signal — unless
     // viewed or working again, when they return.
-    let listed = |idx: usize, th: &crate::Thread| {
-        is_nested_child(th)
-            && !child_dismissed(
-                th,
-                &s.projects_ui.dismissed_children,
-                idx == s.selected && !s.new_chat,
-            )
-    };
     for p in &s.projects {
         for th in &p.threads {
-            if s.project_in_space(p) && s.thread_on_machine(th) && listed(idx, th) {
+            if s.project_in_space(p) && s.thread_on_machine(th) && is_nested_child(th) {
                 children.push((idx, th));
             }
             idx += 1;
         }
     }
     for th in &s.recents {
-        if s.thread_on_machine(th) && listed(idx, th) {
+        if s.thread_on_machine(th) && is_nested_child(th) {
             children.push((idx, th));
         }
         idx += 1;
     }
+    let children = visible_children(
+        &children,
+        &s.projects_ui.dismissed_children,
+        (!s.new_chat).then_some(s.selected),
+        now_ms_i64(),
+    );
     let busy_roots: Vec<String> = children
         .iter()
         .filter(|(_, th)| child_working(th))
@@ -5899,6 +5997,78 @@ mod tests {
                 "{status:?}"
             );
         }
+    }
+
+    #[test]
+    fn settled_child_leaves_after_the_recent_window() {
+        // v1 `visibleSubagentThreads` at 4dcaca7: a
+        // settled child lists only while recent
+        // (<1500ms), working, or viewed; an ancestor
+        // of a kept row stays so the kept row never
+        // jumps to the top level.
+        let s = State::default();
+        let mut th = s.projects[0].threads[0].clone();
+        th.id = "child-1".to_owned();
+        th.parent_thread_id = Some("root-1".to_owned());
+        th.status = Status::Idle;
+        th.child_completed_at = "2026-11-02T09:05:00.250Z".to_owned();
+        let settled =
+            crate::features::parse_iso_unix("2026-11-02T09:05:00Z").expect("stamp") * 1000 + 250;
+        let none = std::collections::BTreeSet::new();
+        assert!(child_visible(&th, &none, false, settled + 1499), "recent");
+        assert!(
+            !child_visible(&th, &none, false, settled + 1500),
+            "window ends"
+        );
+        assert!(
+            child_visible(&th, &none, true, settled + 60_000),
+            "viewed stays"
+        );
+        let mut working = th.clone();
+        working.status = Status::Running;
+        assert!(
+            child_visible(&working, &none, false, settled + 60_000),
+            "working stays"
+        );
+        let mut archived = th.clone();
+        archived.archived = true;
+        assert!(
+            !child_visible(&archived, &none, false, settled),
+            "archived gone"
+        );
+        let mut unstamped = th.clone();
+        unstamped.child_completed_at.clear();
+        assert!(
+            child_visible(&unstamped, &none, false, settled + 60_000),
+            "no stamp keeps listing (seed/plain fallback)"
+        );
+        // Ancestor keep: the parent settled long ago,
+        // its working grandchild keeps it listed; a
+        // dismissed parent still leaves whole.
+        let mut parent = th.clone();
+        parent.id = "parent-1".to_owned();
+        let mut grand = working.clone();
+        grand.id = "grand-1".to_owned();
+        grand.parent_thread_id = Some("parent-1".to_owned());
+        let rows = [(0, &parent), (1, &grand)];
+        let kept = visible_children(&rows, &none, None, settled + 60_000);
+        assert_eq!(
+            kept.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(),
+            [0, 1],
+            "ancestor of a kept row stays"
+        );
+        let dismissed = std::collections::BTreeSet::from(["parent-1".to_owned()]);
+        let kept = visible_children(&rows, &dismissed, None, settled + 60_000);
+        assert_eq!(
+            kept.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(),
+            [1],
+            "dismissed ancestor leaves"
+        );
+        // An old settled orphan paints nowhere in a
+        // Projects list (real now is past its stamp).
+        let painted =
+            project_nested_rows(&[(0, &th)], &std::collections::HashMap::new(), &none, None);
+        assert!(painted.is_empty(), "old settled orphan hidden");
     }
 
     #[test]
