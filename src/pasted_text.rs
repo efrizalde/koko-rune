@@ -13,6 +13,15 @@
 //! is another lane's file in this round, so its rule
 //! is ported here verbatim instead of touching it.
 
+/// A pasted text's identity (v1 `contentHash`):
+/// SHA-1 hex of its bytes. The chip keeps it in
+/// the draft, so a restored chip with no local
+/// text still matches a duplicate paste.
+pub fn content_hash(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, bytes);
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Only offer a lossless edit (v1
 /// `editableAttachmentText`): a preview may end
 /// mid-character, and a decoder normally strips a
@@ -463,9 +472,10 @@ pub fn editor_meta(text: &str) -> String {
 /// removed, stale, or moving), the edited text must
 /// not duplicate another chip or an in-flight
 /// upload, and it must fit the attachment budget.
-/// Rune chips carry no content hash, so duplication
-/// compares the known texts byte for byte — the
-/// same outcome v1's hash comparison gives.
+/// Duplication compares the known texts byte for
+/// byte here; the caller also checks the other
+/// chips' kept hashes, for a restored chip whose
+/// text is not local (v1 hash comparison).
 /// `others` are the other chips' known texts
 /// (`None` when a chip's bytes are not local);
 /// `budget_left` is the remaining attachment bytes
@@ -512,7 +522,7 @@ pub fn can_save(has_saver: bool, dirty: bool, text: &str, busy: bool) -> bool {
 mod tests {
     use super::{
         PasteSpoken, PasteSpokenQueue, PasteUploadSettled, already_attached_text, can_save,
-        editable_attachment_text, editor_meta, format_bytes, is_pasted_text_name,
+        content_hash, editable_attachment_text, editor_meta, format_bytes, is_pasted_text_name,
         paste_inside_fenced_code, paste_keep_spoken, paste_meta, paste_preview, paste_spoken_line,
         paste_upload_settled_spoken, pasted_text_name, validate_save,
     };
@@ -541,6 +551,19 @@ mod tests {
             editable_attachment_text(&binary, 9000)
                 .unwrap_err()
                 .contains("text")
+        );
+    }
+
+    #[test]
+    fn content_hash_is_v1_sha1_hex() {
+        // v1 `createHash('sha1').digest('hex')`.
+        assert_eq!(
+            content_hash(b"abc"),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            content_hash(b""),
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709"
         );
     }
 

@@ -1592,35 +1592,9 @@ pub(crate) fn stash_current(s: &mut State) -> bool {
         id: s.next_stash_key,
         at: daemon::rfc3339_utc(daemon::now_unix()),
         text: s.draft.text.clone(),
-        attachments: s
-            .attachments
-            .iter()
-            .map(|a| match &a.state {
-                AttachState::Ready {
-                    asset_id,
-                    media_type,
-                    size,
-                } => stash::StashedAttachment {
-                    name: a.name.clone(),
-                    image: a.image,
-                    asset_id: asset_id.clone(),
-                    media_type: media_type.clone(),
-                    size: *size,
-                    borrowed: a.borrowed,
-                },
-                // Failed uploads ride as name-only and
-                // restore as failed chips, never faked
-                // ready.
-                _ => stash::StashedAttachment {
-                    name: a.name.clone(),
-                    image: a.image,
-                    asset_id: String::new(),
-                    media_type: media_type_for(&a.name).to_owned(),
-                    size: 0,
-                    borrowed: a.borrowed,
-                },
-            })
-            .collect(),
+        // Failed uploads ride as name-only and
+        // restore as failed chips, never faked ready.
+        attachments: stored_attachments(s),
         quotes,
         thread_id: (!thread_id.is_empty()).then_some(thread_id.clone()),
     };
@@ -1788,6 +1762,7 @@ fn open_queued_edit(s: &mut State, id: &str, message: &str) -> bool {
                 },
                 borrowed: true,
                 text: None,
+                hash: None,
             }
         })
         .collect();
@@ -1844,6 +1819,7 @@ fn restore_stash(s: &mut State, id: u64) {
                 },
                 borrowed: a.borrowed,
                 text: None,
+                hash: a.hash.clone(),
             }
         })
         .collect();
@@ -3267,6 +3243,7 @@ fn apply_declined_return(
                 },
                 borrowed: false,
                 text: None,
+                hash: None,
             });
         } else if let Some(path) = &item.path {
             if s.attachments.iter().any(|att| att.name == item.name) {
@@ -4450,6 +4427,12 @@ struct Attachment {
     /// or borrowed chips); those stay read-only here
     /// until an asset-bytes fetch exists.
     text: Option<String>,
+    /// Pasted-text identity (v1 `hash`, SHA-1 hex):
+    /// set at conversion and on an editor save,
+    /// kept in the stored draft, so a restored
+    /// chip with no local text still matches a
+    /// duplicate paste. `None` on a picked file.
+    hash: Option<String>,
 }
 
 /// MIME type by extension (v1 `uploadMediaType` fallback).
@@ -4508,6 +4491,7 @@ fn attach_paths(s: &mut State, files: &[std::path::PathBuf]) {
                     state: AttachState::Failed("File is larger than 25 MB.".to_owned()),
                     borrowed: false,
                     text: None,
+                    hash: None,
                 });
             }
             _ => match std::fs::read(path) {
@@ -4522,6 +4506,7 @@ fn attach_paths(s: &mut State, files: &[std::path::PathBuf]) {
                         state: AttachState::Failed(format!("Could not read file: {err}")),
                         borrowed: false,
                         text: None,
+                        hash: None,
                     });
                 }
             },
@@ -4557,6 +4542,7 @@ fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
             state: AttachState::Failed("File is larger than 25 MB.".to_owned()),
             borrowed: false,
             text,
+            hash: None,
         });
         return;
     }
@@ -4568,6 +4554,7 @@ fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
             state: AttachState::Failed("Not connected to kokod.".to_owned()),
             borrowed: false,
             text,
+            hash: None,
         });
         return;
     };
@@ -4592,6 +4579,7 @@ fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
         },
         borrowed: false,
         text,
+        hash: None,
     });
 }
 
@@ -4784,22 +4772,25 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
         && !pasted_text::paste_inside_fenced_code(&before, sel_start)
     {
         // The same text already attached or still
-        // uploading (v1 `addPastedText` hash match;
-        // Rune compares the known text, and the
-        // tracked original for a NUL-bearing paste
-        // whose chip carries none): point at its
-        // chip instead of converting a second one.
-        // Only a pasted-text chip counts — a picked
-        // file carries no hash in v1, so its text
-        // pasted large still converts. A failed
-        // chip holds nothing, so it never matches.
+        // uploading (v1 `addPastedText` hash match):
+        // point at its chip instead of converting a
+        // second one. The kept hash matches even a
+        // restored chip with no local text; the
+        // known text and the tracked original (a
+        // NUL-bearing paste whose chip carries
+        // none) match as before. A picked file
+        // carries no hash in v1, so its text pasted
+        // large still converts. A failed chip holds
+        // nothing, so it never matches.
+        let hash = pasted_text::content_hash(content.text().as_bytes());
         let duplicate = s.attachments.iter().find(|att| {
-            pasted_text::is_pasted_text_name(&att.name)
-                && !matches!(att.state, AttachState::Failed(_))
-                && (att.text.as_deref() == Some(content.text())
-                    || s.paste_conversions
-                        .iter()
-                        .any(|(k, text, _)| *k == att.key && text == content.text()))
+            !matches!(att.state, AttachState::Failed(_))
+                && (att.hash.as_deref() == Some(hash.as_str())
+                    || (pasted_text::is_pasted_text_name(&att.name)
+                        && (att.text.as_deref() == Some(content.text())
+                            || s.paste_conversions
+                                .iter()
+                                .any(|(k, text, _)| *k == att.key && text == content.text()))))
         });
         if let Some(att) = duplicate {
             let (key, name) = (att.key, att.name.clone());
@@ -4860,7 +4851,8 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
         // The original text rides along until the
         // upload settles, so a failed upload puts
         // it back inline (v1 `addPastedText`).
-        if let Some(att) = s.attachments.last() {
+        if let Some(att) = s.attachments.last_mut() {
+            att.hash = Some(hash);
             s.paste_notices.push(att.key);
             s.paste_conversions
                 .push((att.key, content.text().to_owned(), 1));
@@ -4978,6 +4970,19 @@ fn save_text_editor(s: &mut State) {
             _ => 0,
         })
         .sum();
+    // A restored chip's kept hash refuses the
+    // duplicate too (v1 `others.some(hash)`),
+    // where its text is not local to compare.
+    let value_hash = pasted_text::content_hash(value.as_bytes());
+    if s.attachments
+        .iter()
+        .any(|att| att.key != key && att.hash.as_deref() == Some(value_hash.as_str()))
+    {
+        if let Some(editor) = &mut s.text_editor {
+            editor.error = "This text is already attached.".to_owned();
+        }
+        return;
+    }
     let valid = pasted_text::validate_save(
         source.is_some(),
         false,
@@ -8182,6 +8187,7 @@ impl State {
                                     size: asset.size,
                                 };
                                 att.borrowed = false;
+                                att.hash = Some(pasted_text::content_hash(value.as_bytes()));
                                 att.text = Some(value);
                             }
                             self.text_editor = None;
@@ -23967,6 +23973,7 @@ fn stored_attachments(s: &State) -> Vec<stash::StashedAttachment> {
                 media_type: media_type.clone(),
                 size: *size,
                 borrowed: a.borrowed,
+                hash: a.hash.clone(),
             },
             _ => stash::StashedAttachment {
                 name: a.name.clone(),
@@ -23975,6 +23982,7 @@ fn stored_attachments(s: &State) -> Vec<stash::StashedAttachment> {
                 media_type: media_type_for(&a.name).to_owned(),
                 size: 0,
                 borrowed: a.borrowed,
+                hash: a.hash.clone(),
             },
         })
         .collect()
@@ -24042,6 +24050,7 @@ fn load_draft_attachments(s: &mut State, key: &str) {
                 },
                 borrowed: a.borrowed,
                 text: None,
+                hash: a.hash.clone(),
             }
         })
         .collect();
@@ -26308,6 +26317,7 @@ fn seed_composer(s: &mut State, mode: Mode) {
             },
             borrowed: false,
             text: None,
+            hash: None,
         },
         Attachment {
             key: 2,
@@ -26320,6 +26330,7 @@ fn seed_composer(s: &mut State, mode: Mode) {
             },
             borrowed: false,
             text: None,
+            hash: None,
         },
     ];
     s.agent = 0;
@@ -28258,6 +28269,7 @@ mod tests {
             state: AttachState::Uploading,
             borrowed: false,
             text: None,
+            hash: None,
         });
         s.attachments.push(Attachment {
             key: 2,
@@ -28266,6 +28278,7 @@ mod tests {
             state: AttachState::Uploading,
             borrowed: false,
             text: None,
+            hash: None,
         });
         // The daemon's specific refusal (pointer stub,
         // too large, ...) reaches the person unchanged.
@@ -29253,6 +29266,7 @@ mod tests {
             state: AttachState::Uploading,
             borrowed: false,
             text: None,
+            hash: None,
         });
         assert!(!can_send(&s), "uploading chip blocks send");
         s.apply(daemon::Event::UploadSettled {
@@ -29302,6 +29316,7 @@ mod tests {
             state: AttachState::Uploading,
             borrowed: false,
             text: None,
+            hash: None,
         });
         s.apply(daemon::Event::SendSettled(Ok(daemon::SendOutcome {
             thread_id: "t-new".to_owned(),
@@ -30585,6 +30600,7 @@ mod tests {
             state: AttachState::Uploading,
             borrowed: false,
             text: None,
+            hash: None,
         };
         let mut s = State {
             attachments: vec![uploading(41, "scan.bmp"), uploading(42, "notes.pdf")],
@@ -30731,6 +30747,65 @@ mod tests {
             &ClipboardContent::new(cancelled)
         ));
         assert_eq!(s.attachments.len(), chips + 1);
+    }
+
+    #[test]
+    fn restored_pasted_chip_matches_duplicate_by_kept_hash() {
+        // v1 keeps the chip's `hash` in the draft:
+        // after a restart the chip has no local
+        // text, yet pasting the same large text
+        // points at it instead of converting a
+        // second chip.
+        let mut s = State::default();
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        let large = "a".repeat(LARGE_PASTE_BYTES);
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new(large.clone())
+        ));
+        let key = s.attachments.last().unwrap().key;
+        let _ = commands_rx.try_recv().unwrap();
+        s.apply(daemon::Event::UploadSettled {
+            key,
+            result: Ok(daemon::AssetRow {
+                id: "asset-paste".to_owned(),
+                name: "pasted-text.txt".to_owned(),
+                media_type: "text/plain".to_owned(),
+                size: LARGE_PASTE_BYTES as u64,
+            }),
+        });
+        // Restart: only the stored draft survives,
+        // through its persisted JSON.
+        let stored = stored_attachments(&s);
+        drafts::keep(&mut s.stored_drafts, drafts::FREE_KEY, "", &stored, None);
+        s.stored_drafts = drafts::parse_drafts(&drafts::drafts_json(&s.stored_drafts));
+        s.attachments.clear();
+        s.paste_notices.clear();
+        s.paste_conversions.clear();
+        load_draft_attachments(&mut s, drafts::FREE_KEY);
+        assert_eq!(s.attachments.len(), 1);
+        assert!(s.attachments[0].text.is_none(), "no local text");
+        assert_eq!(
+            s.attachments[0].hash.as_deref(),
+            Some(pasted_text::content_hash(large.as_bytes()).as_str())
+        );
+        assert!(paste_into_composer(&mut s, &ClipboardContent::new(large)));
+        assert_eq!(s.attachments.len(), 1, "no second chip");
+        assert!(commands_rx.try_recv().is_err(), "no second upload");
+        assert_eq!(
+            s.rest.notice.as_deref(),
+            Some("pasted-text.txt is already attached.")
+        );
+        // A different large paste still converts.
+        let other = "b".repeat(LARGE_PASTE_BYTES);
+        assert!(paste_into_composer(&mut s, &ClipboardContent::new(other)));
+        assert_eq!(s.attachments.len(), 2);
+        assert_eq!(s.attachments.last().unwrap().name, "pasted-text-2.txt");
     }
 
     #[test]
@@ -33188,6 +33263,7 @@ mod tests {
             },
             borrowed: false,
             text: None,
+            hash: None,
         };
         let mut s = State {
             selected: 0,
@@ -33605,6 +33681,7 @@ mod tests {
             },
             borrowed: true,
             text: Some("hello".to_owned()),
+            hash: None,
         });
         open_text_editor(&mut s, 7);
         assert!(s.text_editor.is_some());
@@ -33678,6 +33755,7 @@ mod tests {
             },
             borrowed: false,
             text: Some("other".to_owned()),
+            hash: None,
         });
         open_text_editor(&mut s, 8);
         if let Some(editor) = &mut s.text_editor {
@@ -34056,6 +34134,7 @@ mod tests {
             },
             borrowed,
             text: None,
+            hash: None,
         };
         s.attachments = vec![chip(1, "theirs.png", true), chip(2, "mine.png", false)];
         assert!(stash_current(&mut s));

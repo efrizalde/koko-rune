@@ -48,6 +48,11 @@ pub struct StashedAttachment {
     /// belongs to the original thread, so draft cleanup
     /// never deletes it. Absent/false on a fresh pick.
     pub borrowed: bool,
+    /// Pasted-text identity (v1 draft `hash`):
+    /// kept so a restored chip matches a duplicate
+    /// paste with no local text. `None` on a
+    /// picked file, which v1 gives no hash.
+    pub hash: Option<String>,
 }
 
 /// One set-aside draft (v1 `StashEntry`).
@@ -400,6 +405,9 @@ pub(crate) fn attachment_json(a: &StashedAttachment) -> Value {
     if a.borrowed {
         row["borrowed"] = json!(true);
     }
+    if let Some(hash) = &a.hash {
+        row["hash"] = json!(hash);
+    }
     row
 }
 
@@ -414,6 +422,9 @@ pub(crate) fn parse_attachment(row: &Value) -> Option<StashedAttachment> {
             .get("borrowed")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        hash: text_of(row, "hash")
+            .filter(|hash| !hash.is_empty())
+            .map(str::to_owned),
     })
 }
 
@@ -560,6 +571,7 @@ mod tests {
             media_type: "text/plain".to_owned(),
             size: 1,
             borrowed: false,
+            hash: None,
         });
         assert_eq!(stash_preview(&files), "log.txt");
         assert_eq!(stash_preview(&entry(3, "")), "Empty prompt");
@@ -593,6 +605,7 @@ mod tests {
             media_type: "text/plain".to_owned(),
             size: 42,
             borrowed: true,
+            hash: Some("a9993e364706816aba3e25717850c26c9cd0d89d".to_owned()),
         });
         held.quotes.push(quote("thread-1", "check this"));
         let mut stashes = StashStore::default();
@@ -606,6 +619,11 @@ mod tests {
         // The borrowed marker survives the round trip
         // (#1878); the older entry's attachments stay fresh.
         assert!(loaded.get(7).expect("held").attachments[0].borrowed);
+        assert_eq!(
+            loaded.get(7).expect("held").attachments[0].hash.as_deref(),
+            Some("a9993e364706816aba3e25717850c26c9cd0d89d"),
+            "kept hash survives the round trip"
+        );
         assert_eq!(loaded.next_key(), 8, "ids never reissued");
         assert_eq!(loaded.max_quote_key(), 1);
         drop(std::fs::remove_dir_all(&dir));
