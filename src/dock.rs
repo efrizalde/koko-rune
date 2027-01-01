@@ -1532,6 +1532,21 @@ pub struct Dock {
     /// request's head (v1 `Reports`); boxed, Dock rides
     /// inside State on the stack.
     pr_reports: Option<Box<PrReports>>,
+    /// Timeline comment box text (v1 CommentBox); the
+    /// draft is kept per pull request below.
+    pr_comment: TextEdit,
+    /// Last comment-box text the tick synced into the
+    /// draft store (typing saves, v1 `saveDraft`).
+    pr_comment_seen: String,
+    /// Kept comment drafts (v1 `pulls.comment-drafts`):
+    /// key -> text, oldest first, capped at 40, persisted
+    /// beside `pulls.views` in device prefs.
+    pr_comment_drafts: Vec<(String, String)>,
+    /// Comment post failure shown above the box (v1
+    /// ProblemRow / toast leg); words return to the box.
+    pr_comment_error: Option<String>,
+    /// Optimistic comment id counter (v1 `pendingIds`).
+    pr_comment_seq: u64,
     artifacts: Load<Vec<ArtifactRow>>,
     artifacts_next: Option<i64>,
     artifacts_busy: bool,
@@ -1756,6 +1771,11 @@ impl Default for Dock {
             pr_checks_expanded: false,
             pr_head_copied: false,
             pr_reports: None,
+            pr_comment: TextEdit::default(),
+            pr_comment_seen: String::new(),
+            pr_comment_drafts: Vec::new(),
+            pr_comment_error: None,
+            pr_comment_seq: 0,
             artifacts: Load::Idle,
             artifacts_next: None,
             artifacts_busy: false,
@@ -4107,6 +4127,23 @@ impl Dock {
         self.pr_checks_expanded = false;
         self.pr_head_copied = false;
         self.pr_reports = None;
+        self.pr_comment_error = None;
+        // Comment draft kept per pull request (v1
+        // CommentBox `readDraft` on open).
+        let draft = self
+            .links_detail
+            .as_ref()
+            .filter(|detail| !detail.issue)
+            .map(|detail| {
+                let key = self.pr_comment_key(detail.repo.as_deref(), detail.number);
+                self.pr_comment_drafts
+                    .iter()
+                    .find(|(held, _)| held == &key)
+                    .map_or_else(String::new, |(_, text)| text.clone())
+            })
+            .unwrap_or_default();
+        self.pr_comment_seen.clone_from(&draft);
+        self.pr_comment = TextEdit::new(&draft);
         if fetch {
             self.queue_pr_detail();
             // v1 `useTimeline`: an unexpired remembered
@@ -4242,6 +4279,98 @@ impl Dock {
         self.queue_pr_timeline(page, cursor);
     }
 
+    /// Comment-draft key (v1 `draftKey` with the PR
+    /// prefix): project, repo, number. Rune has no
+    /// machine scoping at this surface, so the v1
+    /// `pullProjectKey` machine part is absent.
+    fn pr_comment_key(&self, repo: Option<&str>, number: u64) -> String {
+        format!(
+            "pr:{}/{}:{number}",
+            self.project_id,
+            repo.unwrap_or_default()
+        )
+    }
+
+    /// Keep the box text as this pull request's draft
+    /// (v1 `saveDraft`): empty drops, newest last, the
+    /// 40 most recent kept, each capped at 65,536 chars.
+    fn sync_pr_comment_draft(&mut self) {
+        self.pr_comment_seen.clone_from(&self.pr_comment.text);
+        let Some(detail) = &self.links_detail else {
+            return;
+        };
+        if detail.issue {
+            return;
+        }
+        let key = self.pr_comment_key(detail.repo.as_deref(), detail.number);
+        self.pr_comment_drafts.retain(|(held, _)| held != &key);
+        if !self.pr_comment.text.trim().is_empty() {
+            let text: String = self.pr_comment.text.chars().take(65_536).collect();
+            self.pr_comment_drafts.push((key, text));
+            while self.pr_comment_drafts.len() > 40 {
+                self.pr_comment_drafts.remove(0);
+            }
+        }
+        self.save_pr_views();
+    }
+
+    /// Post the comment box (v1 CommentBox `send`): the
+    /// trimmed words show in the timeline at once as a
+    /// `pending:` row, the box clears, and the call goes
+    /// out as `github.pr.action` comment against the
+    /// loaded head. A failure drops the row and returns
+    /// the words (settle arm).
+    fn send_pr_comment(&mut self) {
+        let body = self.pr_comment.text.trim().to_owned();
+        let Some(detail) = &self.links_detail else {
+            return;
+        };
+        if body.is_empty() || detail.issue || self.seeded || self.project_id.is_empty() {
+            return;
+        }
+        let Some(head_sha) = self
+            .pr_detail
+            .data()
+            .map(|fetched| fetched.head_sha.clone())
+            .filter(|head| !head.is_empty())
+        else {
+            return;
+        };
+        let (number, repo) = (detail.number, detail.repo.clone());
+        self.pr_comment_seq += 1;
+        let pending_id = format!("pending:{}", self.pr_comment_seq);
+        self.pr_comment = TextEdit::default();
+        self.pr_comment_error = None;
+        self.sync_pr_comment_draft();
+        if let Some(timeline) = match &mut self.pr_timeline {
+            Load::Ready(timeline) => Some(timeline),
+            Load::Loading(data) | Load::Failed(_, data) => data.as_mut(),
+            Load::Idle => None,
+        } {
+            timeline.events.push(TimelineEvent {
+                id: pending_id.clone(),
+                kind: "comment".to_owned(),
+                author: "You".to_owned(),
+                created_at: String::new(),
+                body: body.clone(),
+                state: String::new(),
+                sha: String::new(),
+                before_sha: String::new(),
+                target: String::new(),
+                inline_count: None,
+                inline_comments: Vec::new(),
+            });
+        }
+        self.queue(DockFetch::PullComment {
+            project_id: self.project_id.clone(),
+            number,
+            repo,
+            head_sha,
+            body,
+            pending_id,
+        });
+    }
+
     /// The detail read landed a head: read its published
     /// reports once (v1 `Reports` effect on
     /// project/repo/headSha). A head already listed or
@@ -4345,6 +4474,10 @@ impl Dock {
     }
 
     fn close_link_detail(&mut self) {
+        self.sync_pr_comment_draft();
+        self.pr_comment = TextEdit::default();
+        self.pr_comment_seen.clear();
+        self.pr_comment_error = None;
         self.links_detail = None;
         self.pr_detail = Load::Idle;
         self.pr_timeline = Load::Idle;
@@ -4376,6 +4509,17 @@ impl Dock {
         {
             *self.pr_views = views.clone();
         }
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(drafts) = value
+                .get("pulls.comment-drafts")
+                .and_then(|v| v.as_object())
+        {
+            self.pr_comment_drafts = drafts
+                .iter()
+                .filter_map(|(key, text)| text.as_str().map(|text| (key.clone(), text.to_owned())))
+                .collect();
+        }
         self.pr_views_path = Some(path);
     }
 
@@ -4395,6 +4539,15 @@ impl Dock {
             obj.insert(
                 "pulls.views".to_owned(),
                 serde_json::Value::Object((*self.pr_views).clone()),
+            );
+            obj.insert(
+                "pulls.comment-drafts".to_owned(),
+                serde_json::Value::Object(
+                    self.pr_comment_drafts
+                        .iter()
+                        .map(|(key, text)| (key.clone(), serde_json::Value::String(text.clone())))
+                        .collect(),
+                ),
             );
         }
         if let Some(root) = path.parent()
@@ -4620,6 +4773,9 @@ impl Dock {
                 thread_id: self.thread_id.clone(),
                 body: self.note.text.clone(),
             });
+        }
+        if self.pr_comment.text != self.pr_comment_seen {
+            self.sync_pr_comment_draft();
         }
         self.tick_editor(now);
         // Note editor autosave (v1 session: 500ms debounce,
@@ -5299,6 +5455,46 @@ impl Dock {
                     .is_some_and(|open| !open.issue && open.number == *number) =>
             {
                 self.pr_timeline.fail(reason);
+            }
+            (DockFetch::PullComment { .. }, Ok(DockData::PullComment)) => {
+                // v1 PR arm resolves with the pending
+                // comment itself: the optimistic row stands.
+            }
+            (
+                DockFetch::PullComment {
+                    project_id,
+                    number,
+                    body,
+                    pending_id,
+                    ..
+                },
+                Err(reason),
+            ) => {
+                // v1 `onFailed`: the pending row drops and
+                // the words go back in the box unless
+                // something new was typed meanwhile. The
+                // failure shows above the box; Rune has no
+                // ghProblem kind here, so the box stays
+                // usable instead of v1's blocking disable.
+                if let Some(timeline) = match &mut self.pr_timeline {
+                    Load::Ready(timeline) => Some(timeline),
+                    Load::Loading(data) | Load::Failed(_, data) => data.as_mut(),
+                    Load::Idle => None,
+                } {
+                    timeline.events.retain(|event| event.id != *pending_id);
+                }
+                let open = *project_id == self.project_id
+                    && self
+                        .links_detail
+                        .as_ref()
+                        .is_some_and(|open| !open.issue && open.number == *number);
+                if open {
+                    if self.pr_comment.text.trim().is_empty() {
+                        self.pr_comment = TextEdit::new(body);
+                        self.sync_pr_comment_draft();
+                    }
+                    self.pr_comment_error = Some(reason);
+                }
             }
             (
                 DockFetch::PullReports {
@@ -17799,6 +17995,79 @@ fn link_detail_pane(
             }
             None => {}
         }
+        // Comment box at the end of the timeline (v1
+        // CommentBox): Markdown in, Cmd/Ctrl+Enter or
+        // Comment posts, disabled until the detail head
+        // the post names has loaded.
+        if let Some(reason) = &dock.pr_comment_error {
+            body = body.child(
+                col()
+                    .key("dock-link-comment-problem")
+                    .gap(4.0)
+                    .child(
+                        label(
+                            &format!("Couldn\u{2019}t post the comment. {reason}"),
+                            12.0,
+                            400.0,
+                            t.red,
+                        )
+                        .wrap(),
+                    )
+                    .child(row().child(button(
+                        "dock-link-comment-problem-retry",
+                        "Try again",
+                        t,
+                        ButtonKind::Ghost,
+                        |s: &mut State| s.dock.pr_comment_error = None,
+                    ))),
+            );
+        }
+        let can_post = fetched.is_some_and(|fetched| !fetched.head_sha.is_empty())
+            && !dock.pr_comment.text.trim().is_empty();
+        body = body.child(
+            col()
+                .key("dock-link-comment-box")
+                .gap(8.0)
+                .child(
+                    col()
+                        .min_h(64.0)
+                        .px(10.0)
+                        .py(8.0)
+                        .radius(10.0)
+                        .fill(field_fill(t))
+                        .child(
+                            text_input(&dock.pr_comment, font(13.0, 400.0).lh(18.0))
+                                .key("dock-link-comment-input")
+                                .label("Comment")
+                                .color(t.text)
+                                .placeholder("Comment", t.dim(0.35))
+                                .on_edit(|s: &mut State| &mut s.dock.pr_comment)
+                                .on_key_preview(
+                                    |s: &mut State, ev: &KeyEvent, _tx: &mut rune::Tx| {
+                                        // v1: Cmd/Ctrl+Enter sends, plain Enter
+                                        // still adds a line.
+                                        if ev.key == Key::Enter && (ev.mods.cmd || ev.mods.ctrl) {
+                                            s.dock.send_pr_comment();
+                                            return true;
+                                        }
+                                        false
+                                    },
+                                )
+                                .grow(1.0),
+                        ),
+                )
+                .child(row().child(button(
+                    "dock-link-comment-send",
+                    "Comment",
+                    t,
+                    if can_post {
+                        ButtonKind::Primary
+                    } else {
+                        ButtonKind::Disabled
+                    },
+                    |s: &mut State| s.dock.send_pr_comment(),
+                ))),
+        );
     }
     body.scroll(ScrollSpec::default())
 }
@@ -20120,6 +20389,87 @@ mod tests {
         );
         dock.close_link_detail();
         assert!(dock.pr_reports.is_none());
+    }
+
+    #[test]
+    fn pr_comment_box_draft_send_and_failure_follow_v1() {
+        // v1 CommentBox + drafts.ts: draft kept per pull
+        // request across close/open, send posts trimmed
+        // words as an optimistic pending row and clears
+        // box + draft, failure drops the row and returns
+        // the words.
+        let mut dock = live_dock();
+        dock.take_pending();
+        let detail = LinkDetail {
+            issue: false,
+            number: 7,
+            title: "Retry".into(),
+            url: String::new(),
+            repo: None,
+            author: String::new(),
+            head: String::new(),
+            base: String::new(),
+            reason: String::new(),
+            additions: None,
+            deletions: None,
+            labels: Vec::new(),
+            linked: Vec::new(),
+        };
+        dock.open_link_detail(detail.clone());
+        dock.take_pending();
+        // No head loaded yet: send is a no-op.
+        dock.pr_comment = TextEdit::new("  ship it  ");
+        dock.send_pr_comment();
+        assert!(dock.take_pending().is_empty());
+        // Draft survives close/open (v1 readDraft).
+        dock.close_link_detail();
+        assert_eq!(
+            dock.pr_comment_drafts,
+            [("pr:p1/:7".to_owned(), "  ship it  ".to_owned())]
+        );
+        dock.open_link_detail(detail);
+        dock.take_pending();
+        assert_eq!(dock.pr_comment.text, "  ship it  ");
+        dock.apply(
+            &DockFetch::PullDetail {
+                project_id: "p1".into(),
+                number: 7,
+                repo: None,
+            },
+            Ok(DockData::PullDetail(Box::new(PrDetail {
+                state: "OPEN".into(),
+                head_sha: "abc123".into(),
+                ..PrDetail::default()
+            }))),
+        );
+        dock.take_pending();
+        dock.pr_timeline = Load::Ready(PrTimeline::default());
+        dock.send_pr_comment();
+        let post = DockFetch::PullComment {
+            project_id: "p1".into(),
+            number: 7,
+            repo: None,
+            head_sha: "abc123".into(),
+            body: "ship it".into(),
+            pending_id: "pending:1".into(),
+        };
+        assert_eq!(dock.take_pending(), vec![post.clone()]);
+        assert!(dock.pr_comment.text.is_empty());
+        assert!(dock.pr_comment_drafts.is_empty(), "send drops the draft");
+        let held = dock.pr_timeline.data().expect("timeline held");
+        assert_eq!(held.events.len(), 1);
+        assert_eq!(held.events[0].id, "pending:1");
+        assert_eq!(held.events[0].author, "You");
+        assert_eq!(held.events[0].body, "ship it");
+        // Failure: row drops, words return, error shows.
+        dock.apply(&post, Err("signed out".into()));
+        assert!(dock.pr_timeline.data().expect("held").events.is_empty());
+        assert_eq!(dock.pr_comment.text, "ship it");
+        assert_eq!(dock.pr_comment_error.as_deref(), Some("signed out"));
+        // Empty draft never posts.
+        dock.pr_comment = TextEdit::new("   ");
+        dock.send_pr_comment();
+        assert!(dock.take_pending().is_empty());
     }
 
     #[test]
