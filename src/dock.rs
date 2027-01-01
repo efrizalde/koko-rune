@@ -675,6 +675,10 @@ const VIDEO_EXTS: [&str; 5] = ["mp4", "mov", "mkv", "webm", "avi"];
 /// open, the file is not a PDF (those preview in Koko),
 /// it is not a held archive/office document, and the
 /// read is binary or the path names a video.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn auto_open_outside(path: &str, binary: bool, thread_open: bool) -> bool {
     thread_open
         && !is_pdf_path(path)
@@ -12852,6 +12856,10 @@ fn copy_contents_text(file: Option<&FileData>, buffer: Option<&str>) -> Option<S
 
 /// Whether the menu's Save row is enabled (v1
 /// `disabled={!buffer?.dirty || buffer.saving}`).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn save_menu_enabled(dirty: bool, saving: bool) -> bool {
     dirty && !saving
 }
@@ -12859,6 +12867,10 @@ fn save_menu_enabled(dirty: bool, saving: bool) -> bool {
 /// Whether the menu's Copy file row is enabled (v1
 /// `disabled={!threadId || !!buffer?.gone}`; the port's
 /// gone state is `file_gone`).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn copy_file_menu_enabled(thread_open: bool, gone: bool) -> bool {
     thread_open && !gone
 }
@@ -12866,6 +12878,10 @@ fn copy_file_menu_enabled(thread_open: bool, gone: bool) -> bool {
 /// Whether the menu's Wrap lines row is enabled (v1
 /// `disabled={!!file?.binary}`: only a landed binary
 /// read disables it, no read yet stays enabled).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn wrap_menu_enabled(binary: bool) -> bool {
     !binary
 }
@@ -13131,7 +13147,8 @@ fn find_option_btn(
 /// matches), glyph in the disabled ink.
 #[expect(
     clippy::fn_params_excessive_bools,
-    reason = "v1-shaped flag parameter; an enum would only rename it"
+    clippy::too_many_arguments,
+    reason = "v1-shaped flag parameters; an enum would only rename them"
 )]
 fn find_icon_btn(
     key: &str,
@@ -16386,14 +16403,21 @@ fn pr_view_normalized(
             v.as_i64().or_else(|| {
                 v.as_f64()
                     .filter(|n| n.is_finite() && n.fract() == 0.0)
-                    .map(|n| n as i64)
+                    .map(|n| {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "finite whole number checked; out-of-range saturates as v1"
+                        )]
+                        let whole = n as i64;
+                        whole
+                    })
             })
         })
     };
-    let section = match get("section").and_then(Value::as_str) {
-        Some(section @ ("summary" | "changes" | "timeline")) => section,
-        _ => "summary",
-    };
+    let section = get("section")
+        .and_then(Value::as_str)
+        .filter(|section| matches!(*section, "summary" | "changes" | "timeline"))
+        .unwrap_or("summary");
     let file = get("file")
         .and_then(Value::as_str)
         .map(|file| file.chars().take(8192).collect::<String>());

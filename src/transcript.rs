@@ -1048,7 +1048,7 @@ fn mid_line_html_open(line: &str) -> Option<(&'static [u8], usize, usize)> {
             _ => {}
         }
     }
-    (ticks % 2 == 0).then_some((tag, index, tag_end))
+    ticks.is_multiple_of(2).then_some((tag, index, tag_end))
 }
 
 /// Whether the line carries a details/div/summary tag
@@ -2382,12 +2382,11 @@ fn diff_header_line(line: &str) -> bool {
 /// pair (an unpaired `--- comment` stays a
 /// removal); context stays plain.
 fn diff_kind(line: &str, previous: Option<&str>, next: Option<&str>) -> DiffKind {
-    if line.starts_with("@@") || diff_header_line(line) {
-        DiffKind::Hunk
-    } else if line.starts_with("--- ") && next.is_some_and(|next| next.starts_with("+++ ")) {
-        DiffKind::Hunk
-    } else if line.starts_with("+++ ")
-        && previous.is_some_and(|previous| previous.starts_with("--- "))
+    if line.starts_with("@@")
+        || diff_header_line(line)
+        || (line.starts_with("--- ") && next.is_some_and(|next| next.starts_with("+++ ")))
+        || (line.starts_with("+++ ")
+            && previous.is_some_and(|previous| previous.starts_with("--- ")))
     {
         DiffKind::Hunk
     } else if line.starts_with('+') {
@@ -2635,6 +2634,7 @@ fn numbered_tool_rows<'a>(lines: &[&'a str]) -> Option<Vec<DiffRow<'a>>> {
 /// v1's expand button.
 #[expect(
     clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
     reason = "reader state maps plus the tool flag; bundling them hides the call sites"
 )]
 fn diff_block(
@@ -10177,7 +10177,8 @@ mod tests {
             " 51|next",
         ])
         .expect("provider form");
-        let got: Vec<(DiffKind, Option<i64>, Option<i64>, bool, &str)> = rows
+        type DiffRow<'a> = (DiffKind, Option<i64>, Option<i64>, bool, &'a str);
+        let got: Vec<DiffRow<'_>> = rows
             .iter()
             .map(|row| (row.kind, row.before, row.after, row.gap, row.text))
             .collect();

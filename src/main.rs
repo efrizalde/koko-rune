@@ -591,6 +591,10 @@ pub(crate) fn field_shell(
 /// Returns (width, offset, color) for Rune
 /// `El::focus_ring`, which paints keyboard focus
 /// only, as v1 `focusVisible` does.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub(crate) fn kit_focus_ring(t: Tokens, accent_filled: bool) -> (f32, f32, Color) {
     (
         2.0,

@@ -1246,6 +1246,10 @@ pub fn snoozed_grouped(
 /// field yet; awaiting-approval status covers its own
 /// leg. `dismissed` is the `last_seq` the reader waved
 /// the thread off at; `now` is unix seconds.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn settled_grouped(
     th: &crate::Thread,
     mentioned: bool,
