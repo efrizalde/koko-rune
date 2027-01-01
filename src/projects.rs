@@ -2353,6 +2353,61 @@ pub fn activity_children(
     (root, rows)
 }
 
+/// The painted rows of one Projects-view list (v1
+/// `buildRows` + `nestedThreadRows` at 4dcaca7): roots
+/// in list order, each followed depth-first by its
+/// nested children, a folded branch hiding its
+/// subtree and a dismissed child leaving whole (the
+/// same store Activity reads). A child whose parent
+/// is not in this list paints as an orphan child row
+/// at depth 0, never promoted to a thread row; a
+/// child under a dismissed or folded ancestor stays
+/// hidden with it. Connector facts ride each row:
+/// a depth-0 row closes every level, so each root's
+/// group reads the same alone as in the whole list.
+pub fn project_nested_rows(
+    rows: &[(usize, &crate::Thread)],
+    expanded: &std::collections::HashMap<String, bool>,
+    dismissed: &std::collections::BTreeSet<String>,
+    selected: Option<usize>,
+) -> Vec<NestedRow> {
+    let children: Vec<(usize, &crate::Thread)> = rows
+        .iter()
+        .copied()
+        .filter(|(idx, th)| {
+            is_nested_child(th) && !child_dismissed(th, dismissed, selected == Some(*idx))
+        })
+        .collect();
+    let mut painted = Vec::new();
+    for &(idx, th) in rows {
+        let orphan = is_nested_child(th)
+            && !rows
+                .iter()
+                .any(|(_, parent)| Some(parent.id.as_str()) == th.parent_thread_id.as_deref());
+        if is_nested_child(th) && !orphan {
+            continue;
+        }
+        if orphan && child_dismissed(th, dismissed, selected == Some(idx)) {
+            continue;
+        }
+        if th.id.is_empty() {
+            painted.push(NestedRow {
+                idx,
+                depth: 0,
+                child_count: 0,
+                open: true,
+                last: true,
+                rails: 0,
+            });
+            continue;
+        }
+        let (root, descendants) = activity_children(idx, &th.id, &children, expanded);
+        painted.push(root);
+        painted.extend(descendants);
+    }
+    painted
+}
+
 /// One painted tree-connector piece (v1
 /// `tree/geometry.ts` `Segment`): a hairline box in
 /// the row's coordinates. `border` is the CSS-order
@@ -2458,7 +2513,14 @@ pub fn tree_segments(nested: &NestedRow, anchor: f32, height: f32) -> Vec<TreeSe
 /// `TreeLines`, colour `treeLine`: ink 0.22 light /
 /// 0.2 dark; the contrast-theme 0.42 has no Tokens
 /// flag yet). Passive: no role, no press.
-fn tree_lines(idx: usize, nested: &NestedRow, anchor: f32, height: f32, t: Tokens) -> Vec<El> {
+pub fn tree_lines(
+    idx: usize,
+    nested: &NestedRow,
+    anchor: f32,
+    height: f32,
+    shift: f32,
+    t: Tokens,
+) -> Vec<El> {
     let color = t.dim(if t.dark { 0.2 } else { 0.22 });
     tree_segments(nested, anchor, height)
         .into_iter()
@@ -2468,7 +2530,7 @@ fn tree_lines(idx: usize, nested: &NestedRow, anchor: f32, height: f32, t: Token
                 .key(format!("tree-{idx}-{at}"))
                 .size(seg.width, seg.height)
                 .border_sides(seg.border, color)
-                .absolute(seg.left, seg.top);
+                .absolute(seg.left + shift, seg.top);
             if seg.elbow {
                 piece.corners([0.0, 0.0, 0.0, 6.0])
             } else {
@@ -2483,7 +2545,7 @@ fn tree_lines(idx: usize, nested: &NestedRow, anchor: f32, height: f32, t: Token
 /// down when open. Pressing records the reader's
 /// choice in `children_expanded` and selects
 /// nothing.
-fn child_toggle(id: &str, nested: &NestedRow, words: String, t: Tokens) -> El {
+pub fn child_toggle(id: &str, nested: &NestedRow, words: String, t: Tokens) -> El {
     let id = id.to_owned();
     let open = nested.open;
     el().key(format!("children-{id}"))
@@ -2528,11 +2590,12 @@ fn provider_mark_el(th: &crate::Thread, size: f32, t: Tokens) -> El {
 /// inset (right 2); pressing records the dismissal
 /// and the row leaves the list. The timed hold +
 /// Leave collapse before that is not ported yet.
-fn activity_child_row(
+fn child_row(
     idx: usize,
     th: &crate::Thread,
     settled_section: bool,
     nested: &NestedRow,
+    shift: f32,
     s: &State,
     t: Tokens,
 ) -> El {
@@ -2556,7 +2619,7 @@ fn activity_child_row(
         clippy::cast_precision_loss,
         reason = "depth is capped at 3 before the cast"
     )]
-    let indent = 8.0 + 20.0 * nested.depth.min(3) as f32;
+    let indent = shift + 8.0 + 20.0 * nested.depth.min(3) as f32;
     // v1 `reveal = hover && canLeave && !leaving`.
     let reveal = s.projects_ui.hover_thread == Some(idx)
         && can_dismiss_child(th, selected, nested.child_count);
@@ -2640,10 +2703,27 @@ fn activity_child_row(
     // Tree connectors over the fill (v1 `TreeLines`
     // after the row body): anchor is the mark centre
     // of the 28px row, height runs through the gap.
-    for piece in tree_lines(idx, nested, 14.0, 30.0, t) {
+    for piece in tree_lines(idx, nested, 14.0, 30.0, shift, t) {
         row_ = row_.child(piece);
     }
     row_
+}
+
+/// A nested child in the Projects view (v1
+/// `ChildRow` there too): the same row Activity
+/// paints, shifted 8px so its mark hangs one indent
+/// right of the project card's thread-row mark
+/// (card-relative root mark centre 24, child 44,
+/// stem 24), where Activity's list pad already
+/// accounts for the difference.
+pub fn project_child_row(
+    idx: usize,
+    th: &crate::Thread,
+    nested: &NestedRow,
+    s: &State,
+    t: Tokens,
+) -> El {
+    child_row(idx, th, false, nested, 8.0, s, t)
 }
 
 fn activity_row(
@@ -2955,7 +3035,7 @@ fn activity_row(
     // on the nested root): anchor is the mark centre
     // of the 46px row, height runs through the gap
     // into the first child. No children, no pieces.
-    for piece in tree_lines(idx, nested, 23.0, 48.0, t) {
+    for piece in tree_lines(idx, nested, 23.0, 48.0, 0.0, t) {
         row_ = row_.child(piece);
     }
     row_
@@ -3224,11 +3304,12 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
                     .map(|(_, child)| *child);
                 if let Some(child) = child {
                     list = list
-                        .child(activity_child_row(
+                        .child(child_row(
                             row.idx,
                             child,
                             section == "settled",
                             row,
+                            0.0,
                             s,
                             t,
                         ))
@@ -3746,6 +3827,82 @@ mod tests {
         let (root, rows) = activity_children(0, "elsewhere", &children, &expanded);
         assert_eq!(root.child_count, 0);
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn project_rows_nest_children_under_roots() {
+        // v1 `buildRows` + `nestedThreadRows` at
+        // 4dcaca7: a Projects list paints roots in
+        // order with their children depth-first
+        // under them (stored order between roots
+        // does not strand a child), a folded root
+        // hides its subtree, a dismissed child
+        // leaves, and a child whose parent is not
+        // in the list paints as an orphan at
+        // depth 0.
+        let mut s = State::default();
+        let extra = s.projects[0].threads[1].clone();
+        s.projects[0].threads.push(extra.clone());
+        s.projects[0].threads.push(extra.clone());
+        s.projects[0].threads.push(extra);
+        s.projects[0].threads[0].id = "root-1".to_owned();
+        for (at, id, parent) in [
+            (1, "child-1", "root-1"),
+            (2, "child-2", "root-1"),
+            (3, "orphan-1", "elsewhere"),
+            (4, "root-2", ""),
+        ] {
+            let th = &mut s.projects[0].threads[at];
+            th.id = id.to_owned();
+            if parent.is_empty() {
+                th.parent_thread_id = None;
+                th.machine_id = None;
+            } else {
+                th.parent_thread_id = Some(parent.to_owned());
+                th.machine_id = Some("vps".to_owned());
+            }
+        }
+        // Child stored before its root still nests.
+        let rows: Vec<(usize, &crate::Thread)> = [1, 0, 2, 3, 4]
+            .iter()
+            .map(|&i| (i, &s.projects[0].threads[i]))
+            .collect();
+        let expanded = std::collections::HashMap::new();
+        let dismissed = std::collections::BTreeSet::new();
+        let painted = project_nested_rows(&rows, &expanded, &dismissed, None);
+        assert_eq!(
+            painted
+                .iter()
+                .map(|row| (row.idx, row.depth, row.child_count, row.last))
+                .collect::<Vec<_>>(),
+            [
+                (0, 0, 2, true),
+                (1, 1, 0, false),
+                (2, 1, 0, true),
+                (3, 0, 0, true),
+                (4, 0, 0, true),
+            ]
+        );
+        let folded = std::collections::HashMap::from([("root-1".to_owned(), false)]);
+        let painted = project_nested_rows(&rows, &folded, &dismissed, None);
+        assert_eq!(
+            painted.iter().map(|row| row.idx).collect::<Vec<_>>(),
+            [0, 3, 4]
+        );
+        assert!(!painted[0].open);
+        let dismissed = std::collections::BTreeSet::from(["child-1".to_owned()]);
+        let painted = project_nested_rows(&rows, &expanded, &dismissed, None);
+        assert_eq!(
+            painted.iter().map(|row| row.idx).collect::<Vec<_>>(),
+            [0, 2, 3, 4]
+        );
+        assert_eq!(painted[0].child_count, 1);
+        // The viewed dismissed child stays listed.
+        let painted = project_nested_rows(&rows, &expanded, &dismissed, Some(1));
+        assert_eq!(
+            painted.iter().map(|row| row.idx).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4]
+        );
     }
 
     #[test]

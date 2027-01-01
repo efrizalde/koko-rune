@@ -9621,7 +9621,14 @@ fn nested_child(th: &Thread) -> bool {
 
 /// Custom thread row (kit defaults don't match v1): 28 tall, radius 8,
 /// 16 mark slot + 4 gap, 14px truncated title, status glyph trailing.
-fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
+fn thread_row(
+    idx: usize,
+    th: &Thread,
+    depth: f32,
+    nested: Option<projects::NestedRow>,
+    s: &State,
+    t: Tokens,
+) -> El {
     // Inline tag edit (v1 `Tags…`, #307): comma field
     // replaces the title; Enter commits, Escape
     // cancels at the root key handler.
@@ -9909,14 +9916,42 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
                 rest::open_thread_menu(s, idx, e.window_x, e.window_y);
             },
         )
-        .child(el().size(16.0, 16.0).center().child(if th.coordinator() {
-            // v1 `CoordinatorMark`: network glyph,
-            // ink 0.76, in the provider-mark slot.
-            icon(&ANTENNA, 14.0).color(t.dim(0.76))
-        } else {
-            pals_ui::thread_avatar(&s.pals_ui, &th.id, 14.0, t)
-                .unwrap_or_else(|| icon(&MARK, 14.0).color(CLAUDE))
-        }))
+        .child(
+            if let Some(nested) = nested.filter(|n| n.child_count > 0 && hovered) {
+                // v1 `showToggle`: a Projects root with
+                // nested children swaps its mark for the
+                // disclosure on hover, as in Activity.
+                projects::child_toggle(
+                    &th.id,
+                    &nested,
+                    format!(
+                        "{} {} nested {} of {}",
+                        if nested.open { "Collapse" } else { "Expand" },
+                        nested.child_count,
+                        if nested.child_count == 1 {
+                            "thread"
+                        } else {
+                            "threads"
+                        },
+                        if th.title.is_empty() {
+                            "Untitled"
+                        } else {
+                            &th.title
+                        }
+                    ),
+                    t,
+                )
+            } else {
+                el().size(16.0, 16.0).center().child(if th.coordinator() {
+                    // v1 `CoordinatorMark`: network glyph,
+                    // ink 0.76, in the provider-mark slot.
+                    icon(&ANTENNA, 14.0).color(t.dim(0.76))
+                } else {
+                    pals_ui::thread_avatar(&s.pals_ui, &th.id, 14.0, t)
+                        .unwrap_or_else(|| icon(&MARK, 14.0).color(CLAUDE))
+                })
+            },
+        )
         .child(
             label(
                 // v1 paints the coordinator row as
@@ -10001,6 +10036,16 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         // so seeded scenes are unchanged.
         if let Some(badge) = machine_badge(s, th, t) {
             row_ = row_.child(badge);
+        }
+    }
+    if let Some(nested) = nested {
+        // The stem below an open branch (v1
+        // `TreeLines` on the nested root): the row
+        // box sits 6px inside the card, so the stem
+        // shifts 2px to sit under the mark centre
+        // (pl 10 + 8) and runs through the gap.
+        for piece in projects::tree_lines(idx, &nested, 14.0, 30.0, 2.0, t) {
+            row_ = row_.child(piece);
         }
     }
     if hovered {
@@ -10268,34 +10313,50 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
         None => &[],
     };
     let plain: Vec<usize> = (0..listed.len()).collect();
+    // Nested children paint as v1 `ChildRow`s under
+    // their root in every Projects list (plain,
+    // worktree cluster, Settled), folded and
+    // dismissed branches hidden, connectors and the
+    // root's hover toggle included; only the
+    // Snoozed and Recents lists still paint them as
+    // plain thread rows.
+    let selected = (!s.new_chat).then_some(s.selected);
+    let nested_of = |rows: &[usize]| {
+        projects::project_nested_rows(
+            &rows
+                .iter()
+                .map(|&i| (first_idx + i, &p.threads[i]))
+                .collect::<Vec<_>>(),
+            &s.projects_ui.children_expanded,
+            &s.projects_ui.dismissed_children,
+            selected,
+        )
+    };
+    let paint = |nested: &projects::NestedRow| {
+        let i = nested.idx - first_idx;
+        if nested_child(&p.threads[i]) {
+            projects::project_child_row(nested.idx, &p.threads[i], nested, s, t)
+        } else {
+            thread_row(nested.idx, &p.threads[i], 1.0, Some(*nested), s, t)
+        }
+    };
     // Plain-list cap (v1 `MAX_PROJECT_THREADS`):
     // 8 top-level rows, the rest behind Show more;
     // worktree clusters and the disclosures below
     // are never capped, and a filter/bell lists
     // every match.
     let head_rows: &[usize] = if grouped.is_some() { main_rows } else { &plain };
+    let head_input: Vec<usize> = head_rows.iter().map(|&row| listed[row]).collect();
+    let head_painted = nested_of(&head_input);
     let (kept, hidden) = projects::capped_rows(
-        &head_rows
+        &head_painted
             .iter()
-            .map(|&row| !nested_child(&p.threads[listed[row]]))
+            .map(|nested| !nested_child(&p.threads[nested.idx - first_idx]))
             .collect::<Vec<_>>(),
         p.show_all || s.projects_ui.filtering(),
     );
     for &at in &kept {
-        let i = listed[head_rows[at]];
-        block = block
-            .child(thread_row(
-                first_idx + i,
-                &p.threads[i],
-                if nested_child(&p.threads[i]) {
-                    2.0
-                } else {
-                    1.0
-                },
-                s,
-                t,
-            ))
-            .child(el().h(2.0));
+        block = block.child(paint(&head_painted[at])).child(el().h(2.0));
     }
     let head_top = head_rows
         .iter()
@@ -10394,21 +10455,10 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
             }
             block = block.child(head).child(el().h(2.0));
             if open {
-                for &row in &cluster.rows {
-                    let i = listed[row];
-                    block = block
-                        .child(thread_row(
-                            first_idx + i,
-                            &p.threads[i],
-                            if nested_child(&p.threads[i]) {
-                                2.0
-                            } else {
-                                1.0
-                            },
-                            s,
-                            t,
-                        ))
-                        .child(el().h(2.0));
+                let cluster_input: Vec<usize> =
+                    cluster.rows.iter().map(|&row| listed[row]).collect();
+                for nested in &nested_of(&cluster_input) {
+                    block = block.child(paint(nested)).child(el().h(2.0));
                 }
             }
         }
@@ -10466,7 +10516,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
             for at in order {
                 let i = snoozed_rows[at];
                 block = block
-                    .child(thread_row(first_idx + i, &p.threads[i], 1.0, s, t))
+                    .child(thread_row(first_idx + i, &p.threads[i], 1.0, None, s, t))
                     .child(el().h(2.0));
             }
         }
@@ -10500,19 +10550,15 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
         );
     }
     if settled_open {
-        for (i, th) in p.threads.iter().enumerate() {
-            if !visible(th) || !settled_grouped(th) || snoozed_grouped(th) {
-                continue;
-            }
-            block = block
-                .child(thread_row(
-                    first_idx + i,
-                    th,
-                    if nested_child(th) { 2.0 } else { 1.0 },
-                    s,
-                    t,
-                ))
-                .child(el().h(2.0));
+        let settled_input: Vec<usize> = p
+            .threads
+            .iter()
+            .enumerate()
+            .filter(|(_, th)| visible(th) && settled_grouped(th) && !snoozed_grouped(th))
+            .map(|(i, _)| i)
+            .collect();
+        for nested in &nested_of(&settled_input) {
+            block = block.child(paint(nested)).child(el().h(2.0));
         }
     }
     if p.archived && !s.projects_ui.filtering() {
@@ -11410,6 +11456,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                             idx,
                             th,
                             if nested_child(th) { 1.0 } else { 0.0 },
+                            None,
                             s,
                             t,
                         )));
