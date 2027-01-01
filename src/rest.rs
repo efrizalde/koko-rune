@@ -14326,10 +14326,28 @@ pub fn terminal_view(s: &State, t: Tokens, reduced_motion: bool) -> El {
     // role textbox): click focuses it, keys preview here
     // before the line field edits, raw bytes go to the
     // shell. Focus-within tells the root chords to yield.
+    // The line being typed, exposed on the textbox for
+    // reading on demand (v1 aria-description): a
+    // description, not a live region, so typing never
+    // announces. Attached before any child mounts so it
+    // lands on the screen, not the line field inside.
+    let caret_description = term.active_session().map_or_else(String::new, |session| {
+        let caret = session.caret_line();
+        format!(
+            "Current line: {}, caret offset {}",
+            if caret.text.is_empty() {
+                "blank"
+            } else {
+                &caret.text
+            },
+            caret.offset
+        )
+    });
     let mut screen = col()
         .key("terminal-screen")
         .role("textbox")
         .label("Terminal")
+        .append_control_description(caret_description)
         .focusable(true)
         .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| terminal_key(s, ev, tx))
         .on_focus_within_change(|s: &mut State, within, _tx: &mut rune::Tx| {
@@ -14482,6 +14500,11 @@ pub fn terminal_view(s: &State, t: Tokens, reduced_motion: bool) -> El {
                 .wrap(),
         );
     }
+    // Screen-reader mirror + announcer (v1
+    // `terminal-output` / `terminal-announcer`), filled
+    // from the mounted window below.
+    let mut readable: Vec<(u64, String)> = Vec::new();
+    let mut announcement = String::new();
     match term.active_session() {
         None => {
             let note = if term.loading {
@@ -14507,8 +14530,10 @@ pub fn terminal_view(s: &State, t: Tokens, reduced_motion: bool) -> El {
                 _ => None,
             };
             let ranges = crate::terminal::paint_window_ranges(total, anchor);
+            announcement = session.announcement().to_owned();
             let mut mounted_from = 0_usize;
             for range in ranges {
+                readable.extend(session.readable_lines(range.clone()));
                 if range.start > mounted_from {
                     #[expect(clippy::cast_precision_loss, reason = "spacer rows <= scrollback cap")]
                     let gap = (range.start - mounted_from) as f32 * crate::terminal::ROW_PX;
@@ -15286,7 +15311,32 @@ pub fn terminal_view(s: &State, t: Tokens, reduced_motion: bool) -> El {
             },
         );
     }
-    pane.child(scrolled)
+    // The readable mirror: mounted lines in order for
+    // screen-reader navigation, plus the polite live
+    // announcer. Zero-size and out of flow (v1 1x1
+    // absolute), so pane geometry is the refs' exactly.
+    let mut mirror = col()
+        .key("terminal-output")
+        .role("log")
+        .label("Terminal output")
+        .size(0.0, 0.0)
+        .absolute(0.0, 0.0);
+    for (id, text) in readable {
+        mirror = mirror.child(
+            el().key(format!("terminal-output-{id}"))
+                .role("text")
+                .label(if text.is_empty() {
+                    " ".to_owned()
+                } else {
+                    text
+                })
+                .size(0.0, 0.0)
+                .absolute(0.0, 0.0),
+        );
+    }
+    pane.child(mirror)
+        .child(crate::spoken::announcer("terminal-announcer", announcement))
+        .child(scrolled)
 }
 
 /// Status glyph (v1 `tasks/Glyphs.tsx` shapes, mono tints).
