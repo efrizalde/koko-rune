@@ -1521,8 +1521,10 @@ pub struct Session {
     title_override: Option<String>,
     /// The VT grid: screen, history, cursor, modes.
     grid: Grid,
-    /// Incomplete UTF-8 tail carried across output chunks.
-    carry: Vec<u8>,
+    /// PTY byte decoder (v1 `Utf8ToUtf32`): invalid
+    /// sequences drop, a split sequence waits in its
+    /// interim for the next chunk.
+    decoder: Utf8Decoder,
     /// Incomplete escape sequence carried across output
     /// chunks (a CSI/OSC split by the PTY read boundary
     /// must not leak its params as text).
@@ -1781,6 +1783,201 @@ pub fn mouse_screen_row(paint_row: usize, history_offset: usize, grid_rows: usiz
         .min(grid_rows.saturating_sub(1))
 }
 
+/// v1 `Utf8ToUtf32` (xterm.js's decoder): invalid
+/// sequences, overlong forms, surrogates and U+FEFF
+/// are dropped, never replaced with U+FFFD, and a
+/// sequence split across chunks waits in `interim`.
+/// The rewinds are v1's: a starter whose continuation
+/// never comes drops alone and the next byte is
+/// re-read as its own start.
+#[derive(Default)]
+struct Utf8Decoder {
+    interim: [u8; 3],
+}
+
+impl Utf8Decoder {
+    fn decode(&mut self, input: &[u8]) -> String {
+        if input.is_empty() {
+            return String::new();
+        }
+        // Only a complete chunk can bypass the stateful
+        // decoder; U+FEFF drops even inside a valid one.
+        if self.interim[0] == 0
+            && let Ok(valid) = std::str::from_utf8(input)
+        {
+            return if valid.contains('\u{feff}') {
+                valid.replace('\u{feff}', "")
+            } else {
+                valid.to_owned()
+            };
+        }
+        let mut out = String::new();
+        let mut push = |out: &mut String, cp: u32| {
+            if let Some(ch) = char::from_u32(cp) {
+                out.push(ch);
+            }
+        };
+        let mut start = 0;
+        if self.interim[0] != 0 {
+            let first = self.interim[0];
+            let mut cp = u32::from(
+                first
+                    & if first & 0xe0 == 0xc0 {
+                        0x1f
+                    } else if first & 0xf0 == 0xe0 {
+                        0x0f
+                    } else {
+                        0x07
+                    },
+            );
+            let mut pos = 0;
+            loop {
+                pos += 1;
+                let tmp = self.interim.get(pos).copied().unwrap_or(0) & 0x3f;
+                if tmp == 0 || pos >= 4 {
+                    break;
+                }
+                cp = (cp << 6) | u32::from(tmp);
+            }
+            let kind = if first & 0xe0 == 0xc0 {
+                2
+            } else if first & 0xf0 == 0xe0 {
+                3
+            } else {
+                4
+            };
+            let missing = kind.saturating_sub(pos);
+            let mut discard = false;
+            while start < missing {
+                if start >= input.len() {
+                    // Consumed bytes stay in `interim` for
+                    // the next chunk, as in v1.
+                    return out;
+                }
+                let tmp = input[start];
+                start += 1;
+                if tmp & 0xc0 != 0x80 {
+                    start -= 1;
+                    discard = true;
+                    break;
+                }
+                if pos < self.interim.len() {
+                    self.interim[pos] = tmp;
+                }
+                pos += 1;
+                cp = (cp << 6) | u32::from(tmp & 0x3f);
+            }
+            if !discard {
+                match kind {
+                    2 if cp < 0x80 => start = start.saturating_sub(1),
+                    3 if cp < 0x0800 || (0xd800..=0xdfff).contains(&cp) || cp == 0xfeff => {}
+                    4 if cp < 0x1_0000 || cp > 0x10_ffff => {}
+                    _ => push(&mut out, cp),
+                }
+            }
+            self.interim = [0; 3];
+        }
+        let mut i = start;
+        while i < input.len() {
+            let byte1 = input[i];
+            i += 1;
+            if byte1 < 0x80 {
+                push(&mut out, u32::from(byte1));
+            } else if byte1 & 0xe0 == 0xc0 {
+                if i >= input.len() {
+                    self.interim[0] = byte1;
+                    return out;
+                }
+                let byte2 = input[i];
+                i += 1;
+                if byte2 & 0xc0 != 0x80 {
+                    i -= 1;
+                    continue;
+                }
+                let cp = (u32::from(byte1 & 0x1f) << 6) | u32::from(byte2 & 0x3f);
+                if cp < 0x80 {
+                    i -= 1;
+                    continue;
+                }
+                push(&mut out, cp);
+            } else if byte1 & 0xf0 == 0xe0 {
+                if i >= input.len() {
+                    self.interim[0] = byte1;
+                    return out;
+                }
+                let byte2 = input[i];
+                i += 1;
+                if byte2 & 0xc0 != 0x80 {
+                    i -= 1;
+                    continue;
+                }
+                if i >= input.len() {
+                    self.interim[0] = byte1;
+                    self.interim[1] = byte2;
+                    return out;
+                }
+                let byte3 = input[i];
+                i += 1;
+                if byte3 & 0xc0 != 0x80 {
+                    i -= 1;
+                    continue;
+                }
+                let cp = (u32::from(byte1 & 0x0f) << 12)
+                    | (u32::from(byte2 & 0x3f) << 6)
+                    | u32::from(byte3 & 0x3f);
+                if cp < 0x0800 || (0xd800..=0xdfff).contains(&cp) || cp == 0xfeff {
+                    continue;
+                }
+                push(&mut out, cp);
+            } else if byte1 & 0xf8 == 0xf0 {
+                if i >= input.len() {
+                    self.interim[0] = byte1;
+                    return out;
+                }
+                let byte2 = input[i];
+                i += 1;
+                if byte2 & 0xc0 != 0x80 {
+                    i -= 1;
+                    continue;
+                }
+                if i >= input.len() {
+                    self.interim[0] = byte1;
+                    self.interim[1] = byte2;
+                    return out;
+                }
+                let byte3 = input[i];
+                i += 1;
+                if byte3 & 0xc0 != 0x80 {
+                    i -= 1;
+                    continue;
+                }
+                if i >= input.len() {
+                    self.interim[0] = byte1;
+                    self.interim[1] = byte2;
+                    self.interim[2] = byte3;
+                    return out;
+                }
+                let byte4 = input[i];
+                i += 1;
+                if byte4 & 0xc0 != 0x80 {
+                    i -= 1;
+                    continue;
+                }
+                let cp = (u32::from(byte1 & 0x07) << 18)
+                    | (u32::from(byte2 & 0x3f) << 12)
+                    | (u32::from(byte3 & 0x3f) << 6)
+                    | u32::from(byte4 & 0x3f);
+                if cp < 0x1_0000 || cp > 0x10_ffff {
+                    continue;
+                }
+                push(&mut out, cp);
+            }
+            // Any other byte is illegal and skipped.
+        }
+        out
+    }
+}
+
 impl Session {
     /// A standalone session for an embedded terminal
     /// (the account sheet's login terminal, v1
@@ -1820,14 +2017,17 @@ impl Session {
     /// with it, so replayed scrollback never doubles
     /// what the pane already painted.
     pub fn reset_for_replay(&mut self) {
-        self.carry.clear();
+        // The decoder is the session's, not the screen's:
+        // v1 writes RIS straight to the model, so a split
+        // sequence in its interim survives the reset and
+        // meets the replay's first bytes.
         self.pending_escape.clear();
         self.pending_reply.clear();
         self.held_frame = None;
         self.selection = None;
         self.selecting = false;
         self.find_match = None;
-        self.push_bytes(b"\x1bc");
+        self.push_text("\u{1b}c");
     }
 
     /// Resize the grid to the embedded box.
@@ -1861,7 +2061,7 @@ impl Session {
             focus_reporting: false,
             title_override: None,
             grid,
-            carry: Vec::new(),
+            decoder: Utf8Decoder::default(),
             pending_escape: String::new(),
             pending_reply: Vec::new(),
             focused: false,
@@ -1905,36 +2105,11 @@ impl Session {
         }
     }
 
-    /// Folds raw PTY bytes into lines. Multi-byte chars split
-    /// across chunks are carried, genuinely invalid bytes
-    /// decode lossily in place (v2 link behaviour).
+    /// Folds raw PTY bytes into lines through the v1
+    /// decoder: split sequences wait, invalid bytes
+    /// drop instead of painting U+FFFD.
     fn push_bytes(&mut self, bytes: &[u8]) {
-        let mut buf = std::mem::take(&mut self.carry);
-        buf.extend_from_slice(bytes);
-        let mut text = String::new();
-        let mut rest: &[u8] = &buf;
-        loop {
-            match std::str::from_utf8(rest) {
-                Ok(valid) => {
-                    text.push_str(valid);
-                    break;
-                }
-                Err(error) => {
-                    let valid = error.valid_up_to();
-                    text.push_str(std::str::from_utf8(&rest[..valid]).unwrap_or_default());
-                    match error.error_len() {
-                        None => {
-                            self.carry = rest[valid..].to_vec();
-                            break;
-                        }
-                        Some(len) => {
-                            text.push('\u{fffd}');
-                            rest = &rest[valid + len..];
-                        }
-                    }
-                }
-            }
-        }
+        let text = self.decoder.decode(bytes);
         // Synchronized output (v1 `changed`): a chunk
         // that ends with the hold on keeps painting
         // the frame from before it; the chunk that
@@ -5551,7 +5726,7 @@ impl Terminals {
             focus_reporting: false,
             title_override: None,
             grid: Grid::new(COLS, ROWS),
-            carry: Vec::new(),
+            decoder: Utf8Decoder::default(),
             pending_escape: String::new(),
             pending_reply: Vec::new(),
             focused: false,
@@ -7214,6 +7389,42 @@ mod tests {
         for bad in ["====", "=Y==", "aGk", "aG$="] {
             assert_eq!(base64_decode(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn utf8_decoder_drops_invalid_like_v1() {
+        // v1 utf8.test.ts: invalid bytes drop, never
+        // paint U+FFFD (vim in a latin-1 locale, stray
+        // continuation, overlong NUL, surrogate, BOM).
+        let mut decoder = Utf8Decoder::default();
+        assert_eq!(
+            decoder.decode(&[0xe6, 0x7e, 0x57, 0x20, 0xff, 0x41]),
+            "~W A"
+        );
+        assert_eq!(decoder.decode(&[0x80, 0x41]), "A");
+        assert_eq!(decoder.decode(&[0xc0, 0x80, 0x41]), "A");
+        assert_eq!(decoder.decode(&[0xed, 0xa0, 0x80, 0x41]), "A");
+        assert_eq!(decoder.decode(&[0xef, 0xbb, 0xbf, 0x41]), "A");
+        assert_eq!(decoder.decode("a\u{feff}b".as_bytes()), "ab");
+        // A sequence split across chunks waits for the
+        // rest, one byte at a time included.
+        let mut decoder = Utf8Decoder::default();
+        let mut out = String::new();
+        for byte in "a🙂b漢".as_bytes() {
+            out.push_str(&decoder.decode(&[*byte]));
+        }
+        assert_eq!(out, "a🙂b漢");
+        // Through a session the dropped bytes never reach
+        // the grid, and the interim survives the replay
+        // reset (v1 writes RIS past the decoder).
+        let mut session = Session::new(info("term-1"));
+        session.push_bytes(&[0xe6, 0x7e, 0x57, 0x20, 0xff, 0x41]);
+        assert_eq!(session.partial, "~W A");
+        let mut session = Session::new(info("term-1"));
+        session.push_bytes(&[0xe6]);
+        session.reset_for_replay();
+        session.push_bytes(&[0xbc, 0xa2]);
+        assert_eq!(session.partial, "漢");
     }
 
     #[test]
