@@ -686,8 +686,11 @@ impl ExitCode {
             }
             text.parse::<f64>().ok()?
         };
-        (value.is_finite() && value.fract() == 0.0)
-            .then(|| Self(if value == 0.0 { 0.0 } else { value }))
+        (value.is_finite() && value.fract() == 0.0).then_some(Self(if value == 0.0 {
+            0.0
+        } else {
+            value
+        }))
     }
 }
 
@@ -736,6 +739,14 @@ fn decimal_grammar(text: &str) -> bool {
 /// `9007199254740992`, as v1 does). Past the `f64`
 /// range the value is infinite and the integer gate
 /// rejects it.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "limb is the low 32 bits by construction"
+)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "mantissa is at most 2^53, exact in f64"
+)]
 fn radix_value(digits: &str, radix: u32) -> Option<f64> {
     if digits.is_empty() {
         return None;
