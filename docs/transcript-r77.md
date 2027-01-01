@@ -63,6 +63,13 @@ rejects non-provider text, so no daemon call is
 invented. Copy still copies the raw provider
 text, as v1's Copy output does.
 
+Base `21914ef`'s test build did not compile
+(found by this lane's targeted test): a drafts
+test borrowed `s` both ways and a `ThreadRow`
+test initializer missed `child_started_at`. Both
+fixed forward minimally in `src/main.rs` tests;
+no behaviour change.
+
 Test: `numbered_tool_rows_follow_v1` (both v1
 `patchInfo.test.ts` excerpts verbatim: gutter
 numbers, gap flags, stripped text, file-line

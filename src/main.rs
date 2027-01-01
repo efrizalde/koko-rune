@@ -30264,11 +30264,12 @@ mod tests {
             attachments: vec![uploading(41, "scan.bmp"), uploading(42, "notes.pdf")],
             ..State::default()
         };
+        let stored = stored_attachments(&s);
         drafts::keep(
             &mut s.stored_drafts,
             drafts::FREE_KEY,
             "keep ",
-            &stored_attachments(&s),
+            &stored,
             None,
         );
         stash_draft_attachments(&mut s, drafts::FREE_KEY);
@@ -31768,6 +31769,7 @@ mod tests {
             model: String::new(),
             archived: false,
             child: false,
+            child_started_at: String::new(),
             parent_thread_id: None,
             delegation: false,
             subagent: false,
