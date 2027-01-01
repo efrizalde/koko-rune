@@ -10339,7 +10339,9 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         "stash-draft"
         | "edit-newest-queued"
         | "send-oldest-queued"
-        | "steer-or-send-and-advance" => {
+        | "steer-or-send-and-advance"
+        | "lower-reasoning-effort"
+        | "raise-reasoning-effort" => {
             // Composer chords (v1 Composer.tsx): the
             // home composer surface only, never a
             // focused terminal/dialog/palette/settings.
@@ -10353,6 +10355,15 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
                 // is never sent by habit.
                 "steer-or-send-and-advance" => {
                     return crate::send_chord(s);
+                }
+                // Effort pair (v1 `effortKeyPress`):
+                // consumed only when a step lands;
+                // the range ends pass through.
+                "lower-reasoning-effort" => {
+                    return crate::step_effort_key(s, -1);
+                }
+                "raise-reasoning-effort" => {
+                    return crate::step_effort_key(s, 1);
                 }
                 "stash-draft" => {
                     crate::stash_current(s);

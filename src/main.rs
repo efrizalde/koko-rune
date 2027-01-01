@@ -54,6 +54,7 @@ mod dock_rpc;
 mod drafts;
 mod edit_menu;
 mod editors;
+mod effort_step;
 mod export_thread;
 mod features;
 mod file_find;
@@ -6243,6 +6244,52 @@ fn pick_effort(s: &mut State, effort: &str) -> bool {
     let prev = snapshot(s);
     s.effort = Some(effort.to_owned());
     commit_pick(s, prev, PickKind::Target)
+}
+
+/// Effort key press (v1 `effortKeyPress`, #494):
+/// one step through the picked (or default) model's
+/// efforts from the effort in force — the pick, else
+/// the model's default — consumed only when a step
+/// lands, so the ends pass through. The draft and
+/// focus never move; only the chip changes. Stands
+/// down while a picker/menu/preview owns the
+/// keyboard (v1 `effortKeyAllowed` overlay legs;
+/// the page/dialog/palette/terminal legs are the
+/// dispatcher's) and while another target change
+/// applies (`target_busy`, v1 `changingModel`).
+/// Rapid-press accumulation onto a pending target
+/// and picker refusals are not modelled yet.
+pub(crate) fn step_effort_key(s: &mut State, direction: i8) -> bool {
+    if s.target_busy
+        || s.picker_open
+        || s.perm_open
+        || s.interaction_open
+        || s.add_menu_open
+        || s.delivery_menu_open
+        || s.text_editor.is_some()
+        || s.text_preview.is_some()
+        || s.image_viewer.is_some()
+    {
+        return false;
+    }
+    let choices = models_for(s, s.agent);
+    let chosen = s
+        .model_id
+        .as_ref()
+        .and_then(|id| choices.iter().find(|choice| &choice.id == id))
+        .or_else(|| choices.iter().find(|choice| choice.is_default))
+        .or_else(|| choices.first());
+    let Some(chosen) = chosen else {
+        return false;
+    };
+    if chosen.efforts.is_empty() {
+        return false;
+    }
+    let value = s.effort.as_deref().or(chosen.default_effort.as_deref());
+    let Some(next) = effort_step::step_effort(&chosen.efforts, &[], value, direction) else {
+        return false;
+    };
+    pick_effort(s, &next)
 }
 
 /// Permission menu row.
@@ -33104,6 +33151,32 @@ mod tests {
         assert!(pick_effort(&mut s, "max"));
         assert!(!s.target_busy);
         assert!(commands_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn effort_key_steps_the_chip_and_passes_at_the_ends() {
+        // v1 effortKeyPress (#494) on the seeded
+        // Codex range: one step per press, the ends
+        // unconsumed, a stale value enters near.
+        let mut s = State {
+            effort: Some("low".to_owned()),
+            draft: TextEdit::new("hi"),
+            ..State::default()
+        };
+        assert!(step_effort_key(&mut s, 1));
+        assert_eq!(s.effort.as_deref(), Some("medium"));
+        assert_eq!(s.draft.text, "hi", "draft never moves");
+        assert!(step_effort_key(&mut s, -1));
+        assert_eq!(s.effort.as_deref(), Some("low"));
+        assert!(!step_effort_key(&mut s, -1), "low end passes through");
+        assert_eq!(s.effort.as_deref(), Some("low"));
+        s.effort = Some("bogus".to_owned());
+        assert!(step_effort_key(&mut s, 1));
+        assert_eq!(s.effort.as_deref(), Some("low"), "stale enters near");
+        // A picker up owns the keyboard.
+        s.picker_open = true;
+        assert!(!step_effort_key(&mut s, 1));
+        assert_eq!(s.effort.as_deref(), Some("low"));
     }
 
     #[test]
