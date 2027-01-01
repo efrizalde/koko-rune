@@ -56,9 +56,13 @@ keep-held, inline-cancelled, keep-then-fail,
 remove). `cargo fmt` clean on the touched files
 (it also reformats `src/transcript.rs` on this
 tree; that drift was reverted, not shipped).
-Local targeted test result recorded in the lane
-return; full clippy/test are CI's gate, not
-claimed here. Parity vs `4dcaca7` refs not
+Local targeted `cargo test` did not finish in
+34 minutes on the shared CPU (12 lanes
+compiling), so compile/clippy/test are CI's
+gate, not claimed locally. `ohmyrust audit`:
+the tree's one error is pre-existing
+(`src/settings.rs` `PROD_UNWRAP`); this lane
+adds no error. Parity vs `4dcaca7` refs not
 measured in this lane; no parity number claimed.
 
 ## Remaining (exact)
