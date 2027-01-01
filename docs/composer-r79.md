@@ -38,9 +38,19 @@ Tests `paste_spoken_queue_suspends_when_announcer_unmounts`
 (`src/pasted_text.rs`: undelivered re-claim,
 delivered dropped, other draft untouched, idle
 no-op) and `composer_mounted_gates_on_replacing_surfaces`
-(`src/main.rs`). `rustfmt` on the touched files.
-Parity vs `4dcaca7` refs not measured in this
-lane; no parity number claimed.
+(`src/main.rs`), both green in CI run
+53097680780, whose `cargo fmt --check` and
+`cargo clippy --workspace --all-targets --
+-D warnings` also passed; `ohmyrust audit` 0
+errors. That run's full test step failed 14
+tests in untouched areas (daemon, dock, settings,
+terminal, transcript, and pre-r79 composer tests
+whose paths this lane does not touch); local
+targeted compile did not finish on the shared
+CPU (12 lanes) and was stopped once CI had
+proved the new tests. Parity vs `4dcaca7` refs
+not measured in this lane; no parity number
+claimed.
 
 ## Remaining (exact)
 
