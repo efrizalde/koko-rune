@@ -64,11 +64,20 @@ message landed on its surviving turn by turn id.
 ## Verification
 
 - `rustfmt --edition 2024` on the touched files.
-  Compile/test/clippy result recorded in the lane
-  return; 12 lanes on 1.5 shared CPUs, so CI on the
-  pushed branch is the full gate. No parity number
-  claimed; no seeded scene covers a pin/mention
-  jump. Not release-ready: unsigned, no device test.
+  CI on the pushed branch (run 53099847504, linux):
+  `cargo fmt --check` and `cargo clippy --workspace
+  --all-targets -- -D warnings` green (first push
+  failed clippy's no-bool-params on the new
+  signatures; fixed with two-variant enums), both
+  jump tests pass, 1094 passed / 14 failed — the
+  same 14 failures as base `ffd21ee`'s own CI
+  (1093/14, dock/settings/terminal/paste/toasts,
+  other lanes' surfaces), so this lane adds one
+  passing test and no failure. Local targeted test
+  compile was killed under 12-lane load; CI is the
+  gate. No parity number claimed; no seeded scene
+  covers a pin/mention jump. Not release-ready:
+  unsigned, no device test.
 
 ## Owed
 
