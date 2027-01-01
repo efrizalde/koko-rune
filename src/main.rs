@@ -7386,6 +7386,11 @@ impl State {
             }
             daemon::Event::Dock { fetch, result } => {
                 self.dock.apply(&fetch, result);
+                // A binary/video read opens in the default
+                // app on its own (v1 FileViewer effect).
+                if let Some(path) = self.dock.take_outside_open() {
+                    dock::open_dock_file(self, &path);
+                }
                 if let Some(notice) = self.dock.take_note_notice() {
                     self.rest.notice = Some(notice);
                 }

@@ -661,10 +661,25 @@ fn has_ext(path: &str, exts: &[&str]) -> bool {
 /// Archives and office documents never open in an outside
 /// app on their own (v1 `opensOutsideOnOpen`); that step
 /// stays a deliberate click ("Open outside Koko" on the
-/// binary note). Nothing auto-opens yet: v1's auto-open
-/// for other binary/video files is still owed.
+/// binary note).
 fn opens_outside_on_open(path: &str) -> bool {
     !has_ext(path, &ARCHIVE_EXTS) && !has_ext(path, &OFFICE_EXTS)
+}
+
+/// Video extensions v1 opens outside even when the read
+/// is not flagged binary (FileViewer auto-open effect).
+const VIDEO_EXTS: [&str; 5] = ["mp4", "mov", "mkv", "webm", "avi"];
+
+/// Whether a landed read opens in the default app on its
+/// own (v1 FileViewer effect at 4dcaca7): a thread is
+/// open, the file is not a PDF (those preview in Koko),
+/// it is not a held archive/office document, and the
+/// read is binary or the path names a video.
+fn auto_open_outside(path: &str, binary: bool, thread_open: bool) -> bool {
+    thread_open
+        && !is_pdf_path(path)
+        && opens_outside_on_open(path)
+        && (binary || has_ext(path, &VIDEO_EXTS))
 }
 
 /// ZIP containers Koko can list without unpacking (v1
@@ -1438,6 +1453,16 @@ pub struct Dock {
     /// The open file vanished from disk (2s poll read
     /// failed not-found): gone bar over the kept buffer.
     file_gone: bool,
+    /// A landed binary/video read waiting for the main
+    /// loop to open it in the default app (v1 FileViewer
+    /// auto-open effect); drained by `take_outside_open`.
+    outside_open_pending: Option<String>,
+    /// (thread, path) the auto-open already fired for, so
+    /// the 2s disk poll never reopens the outside app;
+    /// cleared when the shown file changes or a read
+    /// lands that no longer auto-opens (v1's effect
+    /// re-fires when `file.binary` flips back).
+    outside_opened_for: Option<(String, String)>,
     /// Close pressed on a dirty buffer: the close-dirty
     /// bar asks Save / Discard / Keep editing (v1).
     confirm_close: bool,
@@ -1693,6 +1718,8 @@ impl Default for Dock {
             autosave_delay_ms: AUTOSAVE_DEFAULT_MS,
             wrap_lines: true,
             file_gone: false,
+            outside_open_pending: None,
+            outside_opened_for: None,
             confirm_close: false,
             close_after_save: false,
             links: Load::Idle,
@@ -3458,6 +3485,8 @@ impl Dock {
         self.search = Load::Idle;
         self.search_key = None;
         self.file_path.clear();
+        self.outside_open_pending = None;
+        self.outside_opened_for = None;
         self.file_tabs.clear();
         self.preview_file = None;
         self.file_menu = false;
@@ -3540,6 +3569,12 @@ impl Dock {
     /// Drain a just-opened PR for auto-follow.
     pub fn take_created_pr(&mut self) -> Option<(String, u64, String, String)> {
         self.created_pr.take()
+    }
+
+    /// Drain a binary/video file to open in the default
+    /// app (v1 FileViewer auto-open effect).
+    pub fn take_outside_open(&mut self) -> Option<String> {
+        self.outside_open_pending.take()
     }
 
     /// Current editor source text (buffer when editable,
@@ -4966,6 +5001,22 @@ impl Dock {
                 self.file_gone = false;
                 if data.editable() {
                     self.adopt_read(&data);
+                }
+                // Binary/video files open in the default
+                // app on their own (v1 FileViewer effect);
+                // held archives/office documents and PDFs
+                // never do. Once per shown file: the disk
+                // poll re-reads must not reopen it, but a
+                // read that stops auto-opening re-arms it.
+                let key = (self.thread_id.clone(), path.clone());
+                if !self.seeded && auto_open_outside(path, data.binary, !self.thread_id.is_empty())
+                {
+                    if self.outside_opened_for.as_ref() != Some(&key) {
+                        self.outside_opened_for = Some(key);
+                        self.outside_open_pending = Some(path.clone());
+                    }
+                } else if self.outside_opened_for.as_ref() == Some(&key) {
+                    self.outside_opened_for = None;
                 }
                 self.file = Load::Ready(data);
             }
@@ -6550,6 +6601,8 @@ impl Dock {
             self.file = Load::Idle;
             self.conflict_read = false;
             self.file_gone = false;
+            self.outside_open_pending = None;
+            self.outside_opened_for = None;
             self.confirm_close = false;
             self.close_after_save = false;
             // A stashed draft shows at once; the re-read
@@ -12749,7 +12802,7 @@ fn copy_dock_file(s: &mut State, relative: &str) {
 /// `actOnThreadFile` open arm, local project root):
 /// failure lands in the notice pill, success is silent
 /// like v1 (no toast on open).
-fn open_dock_file(s: &mut State, relative: &str) {
+pub(crate) fn open_dock_file(s: &mut State, relative: &str) {
     let result = match crate::copy_file::absolute_file(&s.dock.project_path, relative) {
         Some(absolute) => crate::copy_file::open_file(&absolute),
         None => Err("Open the conversation again, then retry.".to_owned()),
@@ -21211,6 +21264,42 @@ mod tests {
         let mut binary = whole;
         binary.binary = true;
         assert!(!can_preview(Some(PreviewKind::Table), Some(&binary)));
+    }
+
+    #[test]
+    fn binary_and_video_files_auto_open_outside_once() {
+        // v1 FileViewer auto-open effect at 4dcaca7:
+        // binary or video, thread open, never a PDF or a
+        // held archive/office document.
+        assert!(auto_open_outside("blob.bin", true, true));
+        assert!(!auto_open_outside("blob.bin", false, true));
+        for path in ["clip.mp4", "clip.MOV", "a/b.mkv", "clip.webm", "clip.avi"] {
+            assert!(auto_open_outside(path, false, true), "{path}");
+        }
+        assert!(!auto_open_outside("bundle.zip", true, true));
+        assert!(!auto_open_outside("book.docx", true, true));
+        assert!(!auto_open_outside("report.pdf", true, true));
+        assert!(!auto_open_outside("blob.bin", true, false));
+        // The landed read queues one outside open; the
+        // disk poll re-read does not queue another, and a
+        // read that stops auto-opening re-arms it.
+        let mut dock = live_dock();
+        dock.open_file("blob.bin".into());
+        dock.take_pending();
+        let fetch = DockFetch::File {
+            project_id: "p1".into(),
+            path: "blob.bin".into(),
+        };
+        let mut binary = file_data("", "v1");
+        binary.binary = true;
+        dock.apply(&fetch, Ok(DockData::File(binary.clone())));
+        assert_eq!(dock.take_outside_open().as_deref(), Some("blob.bin"));
+        dock.apply(&fetch, Ok(DockData::File(binary.clone())));
+        assert_eq!(dock.take_outside_open(), None);
+        dock.apply(&fetch, Ok(DockData::File(file_data("text\n", "v2"))));
+        assert_eq!(dock.take_outside_open(), None);
+        dock.apply(&fetch, Ok(DockData::File(binary)));
+        assert_eq!(dock.take_outside_open().as_deref(), Some("blob.bin"));
     }
 
     #[test]
