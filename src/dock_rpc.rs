@@ -4042,7 +4042,12 @@ pub fn parse_content_search(result: &Value, run: u64) -> DockData {
     DockData::ContentSearch {
         run,
         matches,
-        next_cursor: opt_str(result, "next_cursor"),
+        // Opaque cursor: verbatim, never trimmed.
+        next_cursor: result
+            .get("next_cursor")
+            .and_then(Value::as_str)
+            .filter(|cursor| !cursor.is_empty())
+            .map(str::to_owned),
         skipped_binary: u64_field(result, "skipped_binary"),
         skipped_large: u64_field(result, "skipped_large"),
     }
