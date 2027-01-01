@@ -24778,6 +24778,18 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         &project_path,
         connected,
     );
+    // Explorer text search gate (v1 `canText`): the
+    // dock's fetches ride the local daemon, so its
+    // advertised features decide.
+    let can_text = s
+        .features
+        .local_features
+        .iter()
+        .any(|feature| feature == "files.search_content.v1");
+    if s.dock.can_text_search != can_text {
+        s.dock.can_text_search = can_text;
+        changed = true;
+    }
     // Artifact publish queues behind a running or
     // approval-waiting turn (v1 Artifacts `publish`).
     s.dock.thread_busy = !s.new_chat

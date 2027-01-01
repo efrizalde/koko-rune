@@ -526,6 +526,7 @@ enum Retry {
     PullTimeline,
     Artifacts,
     Notes,
+    ContentSearch,
 }
 
 /// The open file's edit buffer (v1 `fileBuffers.ts`
@@ -1264,6 +1265,22 @@ struct PrReports {
     error: Option<(u64, String)>,
 }
 
+/// Explorer text-search state (v1 `ContentState`):
+/// matches stream in capped batches until done, the
+/// cap, or Stop; the count and Stop stay visible
+/// while batches land.
+#[derive(Default)]
+struct ContentSearch {
+    matches: Vec<crate::dock_rpc::ContentMatch>,
+    done: bool,
+    capped: bool,
+    skipped_binary: u64,
+    skipped_large: u64,
+}
+
+/// Match cap for text search (v1 `CONTENT_MATCH_CAP`).
+const CONTENT_MATCH_CAP: usize = 1000;
+
 pub struct Dock {
     pub open: bool,
     /// Agent browser store (v1 agentBrowser/store.ts);
@@ -1422,6 +1439,32 @@ pub struct Dock {
     listings: HashMap<String, Load<Vec<EntryRow>>>,
     search: Load<Vec<String>>,
     search_key: Option<String>,
+    /// Daemon advertises `files.search_content.v1`
+    /// (v1 `canText`): without it the Explorer keeps
+    /// the plain file search and paints no mode row.
+    /// Set from the poll; seeded scenes never set it.
+    pub can_text_search: bool,
+    /// Explorer search mode (v1 `mode`): text searches
+    /// file contents on the daemon, files names.
+    search_text: bool,
+    /// Text-search Match case / Whole word toggles.
+    search_case: bool,
+    search_word: bool,
+    /// Streamed text-search results; `None` outside a
+    /// text search with a query (v1 `content`).
+    content: Option<ContentSearch>,
+    /// The run failed (v1 `contentFailed`): the status
+    /// line speaks the failure, matches stand.
+    content_failed: Option<String>,
+    /// Text-search generation (v1 `contentRun`): a new
+    /// query, toggle, mode, or Stop supersedes it.
+    content_run: u64,
+    /// (query, case, word) the current run answers;
+    /// the tick starts a run when the wanted key moves.
+    content_key: Option<(String, bool, bool)>,
+    /// Line a content-match open lands on once the
+    /// file's buffer exists (v1 `openTab` line).
+    pending_file_line: Option<(String, u64)>,
     file_path: String,
     /// Open file tabs in strip order (v1 `file:` document
     /// tabs): one chip each, `file_path` is the shown one.
@@ -1647,6 +1690,10 @@ pub struct Dock {
     history_query_at: f64,
     seen_file_query: String,
     file_query_at: f64,
+    /// Wanted text-search key last seen by the tick and
+    /// when it last moved (v1 300ms content debounce).
+    seen_content_key: Option<(String, bool, bool)>,
+    content_at: f64,
     seen_note: String,
     note_at: f64,
     /// Last 2s disk-poll read (frame-clock seconds).
@@ -1735,6 +1782,15 @@ impl Default for Dock {
             listings: HashMap::new(),
             search: Load::Idle,
             search_key: None,
+            can_text_search: false,
+            search_text: false,
+            search_case: false,
+            search_word: false,
+            content: None,
+            content_failed: None,
+            content_run: 0,
+            content_key: None,
+            pending_file_line: None,
             file_path: String::new(),
             file_tabs: Vec::new(),
             preview_file: None,
@@ -1829,6 +1885,8 @@ impl Default for Dock {
             history_query_at: 0.0,
             seen_file_query: String::new(),
             file_query_at: 0.0,
+            seen_content_key: None,
+            content_at: 0.0,
             seen_note: String::new(),
             note_at: 0.0,
             file_poll_at: f64::NEG_INFINITY,
@@ -3521,6 +3579,12 @@ impl Dock {
         self.tree_selected.clear();
         self.search = Load::Idle;
         self.search_key = None;
+        self.content = None;
+        self.content_failed = None;
+        self.content_run += 1;
+        self.content_key = None;
+        self.seen_content_key = None;
+        self.pending_file_line = None;
         self.file_path.clear();
         self.outside_open_pending = None;
         self.outside_opened_for = None;
@@ -4013,6 +4077,100 @@ impl Dock {
             query: query.to_owned(),
             explicit: true,
         });
+    }
+
+    /// Text mode is live only while the daemon offers
+    /// it (v1 `textMode = canText && mode === 'text'`).
+    fn text_mode(&self) -> bool {
+        self.can_text_search && self.search_text
+    }
+
+    /// The text search the current field + toggles ask
+    /// for; `None` outside text mode or on a blank
+    /// query (v1 effect guard).
+    fn content_wanted(&self) -> Option<(String, bool, bool)> {
+        let query = self.file_search.text.trim();
+        (self.text_mode() && !query.is_empty())
+            .then(|| (query.to_owned(), self.search_case, self.search_word))
+    }
+
+    /// Files/Text segmented pick (v1 `setMode`): the
+    /// other mode's results clear at once and any
+    /// streaming run is superseded; the tick starts
+    /// whichever search the new mode wants.
+    fn set_search_text(&mut self, text: bool) {
+        if self.search_text == text {
+            return;
+        }
+        self.search_text = text;
+        self.content_run += 1;
+        self.content = None;
+        self.content_failed = None;
+        self.content_key = None;
+        self.seen_content_key = None;
+        if text {
+            self.search = Load::Idle;
+            self.search_key = None;
+        }
+    }
+
+    /// Stop (v1 `onStop`): the run is superseded so
+    /// late batches drop; matches on screen stand.
+    fn stop_content_search(&mut self) {
+        self.content_run += 1;
+        if let Some(content) = &mut self.content {
+            content.done = true;
+        }
+    }
+
+    /// Queue one text-search batch for the current run.
+    fn queue_content(&mut self, cursor: Option<String>) {
+        let Some((query, case_sensitive, whole_word)) = self.content_key.clone() else {
+            return;
+        };
+        if self.project_id.is_empty() {
+            return;
+        }
+        self.queue(DockFetch::ContentSearch {
+            project_id: self.project_id.clone(),
+            thread_id: self.thread_id.clone(),
+            query,
+            case_sensitive,
+            whole_word,
+            cursor,
+            run: self.content_run,
+        });
+    }
+
+    /// Open a content match at its line (v1 `onOpen`:
+    /// a kept file tab, not a preview). The caret
+    /// lands when the buffer exists — at once for the
+    /// open/stashed file, else on the read's adopt.
+    fn open_content_match(&mut self, path: String, line: u64) {
+        self.tree_selected.clone_from(&path);
+        self.pending_file_line = Some((path.clone(), line));
+        self.open_file(path);
+        self.land_pending_line();
+    }
+
+    fn land_pending_line(&mut self) {
+        let Some((path, line)) = self.pending_file_line.clone() else {
+            return;
+        };
+        if path != self.file_path {
+            return;
+        }
+        let Some(buffer) = &mut self.buffer else {
+            return;
+        };
+        let at = crate::file_find::offset_of_line(
+            &buffer.edit.text,
+            usize::try_from(line).unwrap_or(1),
+            1,
+        );
+        buffer.edit.anchor = at;
+        buffer.edit.focus = at;
+        self.pending_file_line = None;
     }
 
     fn queue_file(&mut self, refresh: Refresh) {
@@ -4750,13 +4908,29 @@ impl Dock {
         if self.file_search.text != self.seen_file_query {
             self.seen_file_query = self.file_search.text.clone();
             self.file_query_at = now;
-        } else if now - self.file_query_at >= 0.2 {
+        } else if !self.text_mode() && now - self.file_query_at >= 0.2 {
             let query = self.seen_file_query.trim().to_owned();
             if query.is_empty() {
                 self.search_key = None;
             } else if self.search_key.as_deref() != Some(query.as_str()) {
                 self.queue_search(&query);
             }
+        }
+        // Text search (v1 content effect): a moved
+        // wanted key supersedes the run and clears to
+        // the searching state at once; batches start
+        // after the 300ms debounce.
+        let wanted = self.content_wanted();
+        if wanted != self.seen_content_key {
+            self.seen_content_key.clone_from(&wanted);
+            self.content_at = now;
+            self.content_run += 1;
+            self.content_key = None;
+            self.content_failed = None;
+            self.content = wanted.as_ref().map(|_| ContentSearch::default());
+        } else if wanted.is_some() && self.content_key != wanted && now - self.content_at >= 0.3 {
+            self.content_key = wanted;
+            self.queue_content(None);
         }
         if self.note.text != self.seen_note {
             self.seen_note = self.note.text.clone();
@@ -4862,8 +5036,10 @@ impl Dock {
             && ((self.source == Source::Commit
                 && self.history_key.as_ref().map(|(_, q, _)| q.as_str())
                     != Some(self.history_search.text.trim()))
-                || (!self.file_search.text.trim().is_empty()
+                || (!self.text_mode()
+                    && !self.file_search.text.trim().is_empty()
                     && self.search_key.as_deref() != Some(self.file_search.text.trim()))
+                || (self.content_wanted().is_some() && self.content_key != self.content_wanted())
                 || (self.searching()
                     && self.find_in_flight.is_none()
                     && self.find_wanted_path().is_some())
@@ -5203,6 +5379,44 @@ impl Dock {
                 self.search.fail(reason);
             }
             (
+                DockFetch::ContentSearch { run, .. },
+                Ok(DockData::ContentSearch {
+                    run: settled,
+                    matches,
+                    next_cursor,
+                    skipped_binary,
+                    skipped_large,
+                }),
+            ) if *run == self.content_run && settled == self.content_run => {
+                // Streamed batches (v1): append, count the
+                // skips, chain while a cursor stands and
+                // the cap is unreached.
+                let mut next = None;
+                if let Some(content) = &mut self.content {
+                    content.matches.extend(matches);
+                    content.skipped_binary += skipped_binary;
+                    content.skipped_large += skipped_large;
+                    content.capped =
+                        content.matches.len() >= CONTENT_MATCH_CAP && next_cursor.is_some();
+                    content.matches.truncate(CONTENT_MATCH_CAP);
+                    content.done = next_cursor.is_none() || content.capped;
+                    if !content.done {
+                        next = next_cursor;
+                    }
+                }
+                if next.is_some() {
+                    self.queue_content(next);
+                }
+            }
+            (DockFetch::ContentSearch { run, .. }, Err(reason)) if *run == self.content_run => {
+                // v1: the run settles done + failed; the
+                // matches already streamed stand.
+                if let Some(content) = &mut self.content {
+                    content.done = true;
+                }
+                self.content_failed = Some(reason);
+            }
+            (
                 DockFetch::File {
                     project_id, path, ..
                 },
@@ -5212,6 +5426,7 @@ impl Dock {
                 self.file_gone = false;
                 if data.editable() {
                     self.adopt_read(&data);
+                    self.land_pending_line();
                 }
                 // Binary/video files open in the default
                 // app on their own (v1 FileViewer effect);
@@ -7156,6 +7371,15 @@ impl Dock {
             }
             Retry::Artifacts => self.queue_artifacts(Refresh::Force),
             Retry::Notes => self.queue_notes(Refresh::Force),
+            Retry::ContentSearch => {
+                // ErrorLine retry: a fresh run for the
+                // same wanted key, at once.
+                self.content_run += 1;
+                self.content = Some(ContentSearch::default());
+                self.content_failed = None;
+                self.content_key = self.content_wanted();
+                self.queue_content(None);
+            }
         }
     }
 }
@@ -12678,6 +12902,242 @@ fn live_tree_rows(dock: &Dock, dir: &str, depth: usize, t: Tokens, out: &mut Vec
     }
 }
 
+/// What a screen reader hears from text search (v1
+/// `contentSearchSpoken`): batches stream in, so the
+/// spoken line stays "Searching." until the run
+/// settles — announcing every batch count would queue
+/// stale numbers.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
+fn content_search_spoken(
+    done: bool,
+    capped: bool,
+    matches: usize,
+    files: usize,
+    failed: bool,
+) -> String {
+    if failed {
+        return "Search failed.".to_owned();
+    }
+    if !done {
+        return "Searching.".to_owned();
+    }
+    if capped {
+        return format!("Showing first {matches} matches.");
+    }
+    if matches == 0 {
+        return "No matches.".to_owned();
+    }
+    format!(
+        "{matches} {} in {files} {}.",
+        if matches == 1 { "match" } else { "matches" },
+        if files == 1 { "file" } else { "files" }
+    )
+}
+
+/// The visible status line over text results (v1
+/// `ContentResults` status + skipped note).
+fn content_status(content: Option<&ContentSearch>) -> String {
+    let matches = content.map_or(0, |c| c.matches.len());
+    let files = content.map_or(0, |c| {
+        c.matches
+            .iter()
+            .map(|m| m.path.as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    });
+    let mut status = match content {
+        Some(c) if c.done && c.capped => format!("Showing first {matches} matches"),
+        Some(c) if c.done && matches > 0 => format!(
+            "{matches} {} in {files} {}",
+            if matches == 1 { "match" } else { "matches" },
+            if files == 1 { "file" } else { "files" }
+        ),
+        Some(c) if c.done => "No matches".to_owned(),
+        _ => format!(
+            "Searching\u{2026} {matches} {}",
+            if matches == 1 { "match" } else { "matches" }
+        ),
+    };
+    if let Some(c) = content {
+        let skipped = [
+            (c.skipped_binary > 0).then(|| format!("{} binary", c.skipped_binary)),
+            (c.skipped_large > 0).then(|| format!("{} large", c.skipped_large)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ");
+        if !skipped.is_empty() {
+            status.push_str(&format!(" \u{b7} Skipped {skipped}"));
+        }
+    }
+    status
+}
+
+/// A small pressed-state toggle for the Text search
+/// options (v1 `SearchToggle`): h24, radius 7, the
+/// selected fill while on, secondary hover.
+fn search_toggle(
+    key: &'static str,
+    text: &'static str,
+    name: &'static str,
+    on: On,
+    t: Tokens,
+) -> El {
+    let active = on == On::Yes;
+    let selected = t.accent().alpha(if t.dark { 0.16 } else { 0.11 });
+    let mut btn = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(name.to_owned())
+        .h(24.0)
+        .items_center()
+        .px(8.0)
+        .radius(7.0)
+        .fill(if active { selected } else { Color::TRANSPARENT })
+        .hover(t.wash(0.06));
+    if active {
+        btn = btn.checked(true);
+    }
+    crate::kit_keyboard_stop(
+        btn.on_press(move |s: &mut State| match key {
+            "dock-search-case" => s.dock.search_case = !s.dock.search_case,
+            _ => s.dock.search_word = !s.dock.search_word,
+        })
+        .child(label(
+            text,
+            12.0,
+            500.0,
+            if active { t.text } else { t.dim(0.58) },
+        )),
+        t,
+        true,
+        false,
+    )
+}
+
+/// Content matches grouped by file (v1
+/// `ContentResults`): the count and Stop stay visible
+/// while batches stream in; a match opens its file
+/// at the line.
+fn content_results(dock: &Dock, t: Tokens) -> El {
+    let content = dock.content.as_ref();
+    let matches: &[crate::dock_rpc::ContentMatch] = content.map_or(&[], |c| c.matches.as_slice());
+    let files = matches
+        .iter()
+        .map(|m| m.path.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    let spoken = content_search_spoken(
+        content.is_some_and(|c| c.done),
+        content.is_some_and(|c| c.capped),
+        matches.len(),
+        files,
+        dock.content_failed.is_some(),
+    );
+    let mut head = row()
+        .items_center()
+        .gap(8.0)
+        .pl(12.0)
+        .pr(8.0)
+        .pt(2.0)
+        .pb(6.0)
+        .child(
+            el().key("dock-content-status")
+                .role("status")
+                .live_region(LiveRegion::Polite)
+                .label(spoken)
+                .child(label(&content_status(content), 12.0, 400.0, t.dim(0.58))),
+        );
+    if content.is_some_and(|c| !c.done) {
+        head = head.child(button(
+            "dock-content-stop",
+            "Stop",
+            t,
+            ButtonKind::Ghost,
+            |s: &mut State| s.dock.stop_content_search(),
+        ));
+    }
+    let mut list = col().key("dock-content-results").w_full().pb(8.0);
+    if let Some(reason) = &dock.content_failed {
+        list = list.child(error_line(
+            "dock-content-problem",
+            "read the project files",
+            reason,
+            Retry::ContentSearch,
+            t,
+        ));
+    }
+    let selected = t.accent().alpha(if t.dark { 0.16 } else { 0.11 });
+    let mut last_path = "";
+    for (index, m) in matches.iter().enumerate() {
+        if m.path != last_path {
+            last_path = &m.path;
+            list = list.child(
+                label(&m.path, 12.0, 500.0, t.dim(0.45))
+                    .truncate()
+                    .pl(12.0)
+                    .pr(12.0)
+                    .pt(8.0)
+                    .pb(2.0),
+            );
+        }
+        let (start, end) = m.match_bytes();
+        let spans = (end > start)
+            .then(|| {
+                vec![
+                    Span::new(start, end)
+                        .color(t.text)
+                        .weight(600.0)
+                        .bg(selected, 0.0),
+                ]
+            })
+            .unwrap_or_default();
+        let (path, line) = (m.path.clone(), m.line);
+        list = list.child(crate::kit_keyboard_stop(
+            row()
+                .key(format!("dock-content-match-{}-{}-{index}", m.path, m.line))
+                .role("button")
+                .label(format!("{} line {}", m.path, m.line))
+                .items_center()
+                .gap(8.0)
+                .px(12.0)
+                .py(3.0)
+                .hover(t.wash(0.06))
+                .on_press(move |s: &mut State| {
+                    s.dock.open_content_match(path.clone(), line);
+                })
+                .child(
+                    row().w(28.0).justify_end().child(
+                        label(&m.line.to_string(), 12.0, 400.0, t.dim(0.45))
+                            .font(font(12.0, 400.0).mono()),
+                    ),
+                )
+                .child(
+                    rich(m.text.clone(), spans)
+                        .font(font(12.0, 400.0).mono().lh(16.0))
+                        .color(t.dim(0.58))
+                        .nowrap()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                ),
+            t,
+            true,
+            false,
+        ));
+    }
+    col()
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .child(head)
+        .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+}
+
 fn explorer_pane(dock: &Dock, t: Tokens) -> El {
     let query = dock.file_search.text.trim().to_owned();
     let mut tree = col().key("dock-file-tree").w_full();
@@ -12708,7 +13168,7 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
             "Open a thread in a project to browse its files.",
             t,
         ));
-    } else if !query.is_empty() {
+    } else if !query.is_empty() && !dock.text_mode() {
         // Live search: daemon hits, or its loading/error state.
         if let Some(reason) = dock.search.error() {
             tree = tree.child(error_line(
@@ -12770,7 +13230,8 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
     // polite, zero-size): settled query + count, never
     // the previous count under a new query. Live only;
     // seeded scenes paint no announcer.
-    let spoken = if dock.seeded {
+    let text_mode = dock.text_mode();
+    let spoken = if dock.seeded || text_mode {
         String::new()
     } else {
         file_search_spoken(
@@ -12805,8 +13266,16 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
                 .child(search(
                     "dock-file-search",
                     &dock.file_search,
-                    "Search files",
-                    "Search files\u{2026}",
+                    if text_mode {
+                        "Search text"
+                    } else {
+                        "Search files"
+                    },
+                    if text_mode {
+                        "Search text\u{2026}"
+                    } else {
+                        "Search files\u{2026}"
+                    },
                     28.0,
                     On::from(dock.search_focused == "dock-file-search"),
                     t,
@@ -12827,7 +13296,51 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
             }
             head
         })
-        .child(tree.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+        .child(if dock.can_text_search && !dock.seeded {
+            // Search mode row (v1 `dock-search-mode`):
+            // Files/Text segmented sm, plus the Aa/Word
+            // toggles in text mode. An older daemon
+            // without the feature paints no row.
+            let mut mode_row = row()
+                .items_center()
+                .gap(6.0)
+                .px(8.0)
+                .pb(6.0)
+                .child(segmented(
+                    "dock-search-mode",
+                    &["Files", "Text"],
+                    usize::from(dock.search_text),
+                    9.0,
+                    Tone::Accent,
+                    t,
+                    |s: &mut State, i: usize| s.dock.set_search_text(i == 1),
+                ));
+            if text_mode {
+                mode_row = mode_row
+                    .child(search_toggle(
+                        "dock-search-case",
+                        "Aa",
+                        "Match case",
+                        On::from(dock.search_case),
+                        t,
+                    ))
+                    .child(search_toggle(
+                        "dock-search-word",
+                        "Word",
+                        "Whole word",
+                        On::from(dock.search_word),
+                        t,
+                    ));
+            }
+            mode_row
+        } else {
+            row().size(0.0, 0.0)
+        })
+        .child(if text_mode && !query.is_empty() {
+            content_results(dock, t)
+        } else {
+            tree.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0)
+        })
 }
 
 /// Tiny Rust tint for the editor, matching v1's semantic
@@ -19728,6 +20241,94 @@ mod tests {
     }
 
     #[test]
+    fn content_search_streams_caps_and_drops_stale_runs() {
+        use crate::dock_rpc::{ContentMatch, DockData, DockFetch};
+        let hit = |line: u64| ContentMatch {
+            path: "src/lib.rs".into(),
+            line,
+            text: "let needle = 1;".into(),
+            match_start: 4,
+            match_end: 10,
+        };
+        let mut dock = live_dock();
+        dock.can_text_search = true;
+        dock.set_search_text(true);
+        dock.file_search = TextEdit::new("needle");
+        dock.take_pending();
+        // Debounce: the wanted key clears to searching
+        // at once, the first batch waits 300ms.
+        dock.tick(10.0);
+        assert!(dock.content.is_some());
+        assert!(dock.take_pending().is_empty());
+        dock.tick(10.31);
+        let pending = dock.take_pending();
+        assert_eq!(pending.len(), 1);
+        let DockFetch::ContentSearch { run, cursor, .. } = &pending[0] else {
+            panic!("content fetch queued");
+        };
+        assert!(cursor.is_none());
+        let run = *run;
+        // A batch with a cursor appends and chains.
+        dock.apply(
+            &pending[0],
+            Ok(DockData::ContentSearch {
+                run,
+                matches: vec![hit(3)],
+                next_cursor: Some("c2".into()),
+                skipped_binary: 2,
+                skipped_large: 0,
+            }),
+        );
+        let chained = dock.take_pending();
+        assert_eq!(chained.len(), 1);
+        assert_eq!(
+            content_status(dock.content.as_ref()),
+            "Searching\u{2026} 1 match \u{b7} Skipped 2 binary"
+        );
+        // Stop supersedes: the chained batch's answer
+        // drops, matches stand, status settles.
+        dock.stop_content_search();
+        dock.apply(
+            &chained[0],
+            Ok(DockData::ContentSearch {
+                run,
+                matches: vec![hit(9)],
+                next_cursor: None,
+                skipped_binary: 0,
+                skipped_large: 0,
+            }),
+        );
+        assert_eq!(dock.content.as_ref().unwrap().matches.len(), 1);
+        assert!(dock.content.as_ref().unwrap().done);
+        // Cap: 1000 matches with a cursor left settles
+        // capped and queues nothing more.
+        dock.retry(Retry::ContentSearch);
+        let pending = dock.take_pending();
+        let DockFetch::ContentSearch { run, .. } = &pending[0] else {
+            panic!("retry fetch queued");
+        };
+        let run = *run;
+        dock.apply(
+            &pending[0],
+            Ok(DockData::ContentSearch {
+                run,
+                matches: (0..1005).map(hit).collect(),
+                next_cursor: Some("more".into()),
+                skipped_binary: 0,
+                skipped_large: 1,
+            }),
+        );
+        let content = dock.content.as_ref().unwrap();
+        assert_eq!(content.matches.len(), CONTENT_MATCH_CAP);
+        assert!(content.done && content.capped);
+        assert!(dock.take_pending().is_empty());
+        assert_eq!(
+            content_status(dock.content.as_ref()),
+            "Showing first 1000 matches \u{b7} Skipped 1 large"
+        );
+    }
+
+    #[test]
     fn repo_filter_and_file_search_spoken_match_v1() {
         // v1 diffRepoFilter.ts: hidden for one repo with
         // no filter; chosen repo stays when it goes clean.
@@ -19769,6 +20370,27 @@ mod tests {
             "Showing 80 files matching \u{201c}rs\u{201d}. More may be available."
         );
         assert_eq!(file_search_spoken("rs", "rs", Some(3), true), "");
+        // v1 contentSearchStatus.ts.
+        assert_eq!(
+            content_search_spoken(false, false, 3, 1, false),
+            "Searching."
+        );
+        assert_eq!(
+            content_search_spoken(true, false, 0, 0, false),
+            "No matches."
+        );
+        assert_eq!(
+            content_search_spoken(true, false, 1, 1, false),
+            "1 match in 1 file."
+        );
+        assert_eq!(
+            content_search_spoken(true, true, 1000, 40, false),
+            "Showing first 1000 matches."
+        );
+        assert_eq!(
+            content_search_spoken(true, false, 2, 1, true),
+            "Search failed."
+        );
         // v1 diffFilesSpoken.ts: browsing All and unready
         // states stay silent; repository/path filters speak.
         assert_eq!(diff_files_spoken(true, 12, 12, None, false), "");
