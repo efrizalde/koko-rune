@@ -4079,7 +4079,13 @@ fn live_work(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Fi
     col_el
 }
 
-fn work_fold(turn: &Turn, idx: usize, t: Tokens, find: &mut Option<FindPaint>) -> El {
+fn work_fold(
+    turn: &Turn,
+    idx: usize,
+    t: Tokens,
+    find: &mut Option<FindPaint>,
+    copied: Option<&CopiedAt>,
+) -> El {
     let chevron: &'static Icon = if turn.work_open {
         &crate::CHEV_D
     } else {
@@ -4131,7 +4137,7 @@ fn work_fold(turn: &Turn, idx: usize, t: Tokens, find: &mut Option<FindPaint>) -
             t,
             find,
             Tense::Settled,
-            Some(&s.copied_at),
+            copied,
         ));
         fold = fold.child(members);
     }
@@ -4505,7 +4511,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
     } else if !turn.worked.is_empty() || !turn.tools.is_empty() {
         col_el = col_el
             .child(el().h(14.0))
-            .child(work_fold(turn, idx, t, find));
+            .child(work_fold(turn, idx, t, find, Some(&s.copied_at)));
     }
     let blocks = parse_blocks(&turn.assistant);
     // Slice framing at 4dcaca7: palette/find/projects refs
