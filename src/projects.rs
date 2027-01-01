@@ -48,6 +48,13 @@ pub(crate) static RADAR: rune::Icon = glyph(
     r#"<path d="M12 12 19.5 4.5M12 5a7 7 0 1 0 7 7M12 8.5a3.5 3.5 0 1 0 3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/>"#,
 );
 
+/// v1 `N.stop` (nav/glyphs.ts `stop-filled`): the
+/// stopped child's filled square.
+static CHILD_STOP: rune::Icon = glyph(
+    "child-stop",
+    r#"<rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor"/>"#,
+);
+
 /// v1 `A.dismissThread` (motion/actionGlyphs.ts):
 /// the Line set `archive-x`, stroke 1.75.
 static DISMISS_CHILD: rune::Icon = glyph(
@@ -2865,9 +2872,46 @@ pub fn is_nested_child(th: &crate::Thread) -> bool {
 
 /// A child still working or waiting on its root
 /// (v1 `isChildWorking`: phases working/waiting,
-/// which Rune's row status spells Running/Pending).
+/// which Rune's row status spells Running/Pending,
+/// or a working phase word whose thread status
+/// lags it — subagent `pending`/`running`/
+/// `waiting`/`stopping`, delegation `running`).
 pub fn child_working(th: &crate::Thread) -> bool {
     matches!(th.status, Status::Running | Status::Pending)
+        || matches!(
+            th.child_status.as_str(),
+            "pending" | "running" | "waiting" | "stopping"
+        )
+}
+
+/// A finished child's result (v1 `ChildRow`
+/// `phase` at 4dcaca7): done wears the check,
+/// failed the octagon, stopped the filled square.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildResult {
+    Done,
+    Failed,
+    Stopped,
+}
+
+/// The result a nested child paints, `None` while
+/// it works (v1 `rowPhase` + `!working`): the
+/// phase word decides — `completed` done, `failed`
+/// failed, `stopped`/`interrupted`/`cancelled`
+/// stopped. No word (seed/plain rows, older
+/// daemons) keeps the thread-status fallback:
+/// failed or damaged reads failed, else done.
+pub fn child_result(th: &crate::Thread) -> Option<ChildResult> {
+    if child_working(th) {
+        return None;
+    }
+    Some(match th.child_status.as_str() {
+        "completed" => ChildResult::Done,
+        "failed" => ChildResult::Failed,
+        "stopped" | "interrupted" | "cancelled" => ChildResult::Stopped,
+        _ if th.status == Status::Failed || th.problem.is_some() => ChildResult::Failed,
+        _ => ChildResult::Done,
+    })
 }
 
 /// Whether a dismissed child stays off the list (v1
@@ -3414,9 +3458,10 @@ fn provider_mark_el(th: &crate::Thread, size: f32, t: Tokens) -> El {
 /// `MAX_DEPTH`), provider mark, title a step quieter
 /// than the parent (ink 0.82, settled ink in the
 /// Settled section), result glyph at the right while
-/// it is not working — failed octagon, else the
-/// check. A child with children of its own wears the
-/// expand chevron in the indent before its mark (v1
+/// it is not working — failed octagon, stopped
+/// square, else the check. A child with children
+/// of its own wears the expand chevron in the
+/// indent before its mark (v1
 /// `ChildToggle` on the parent stem). A waiting child
 /// names the wait with the amber pending badge beside
 /// its title and paints no result glyph (v1
@@ -3570,17 +3615,16 @@ fn child_row(
                 s.projects_ui.dismissed_children.insert(id.clone());
             },
         ));
-    } else if !child_working(th) {
+    } else if let Some(result) = child_result(th) {
         // No glyph while it works or waits: its
         // presence says so, and the parent shows the
-        // loader (v1 `!working`).
-        row_ = row_.child(el().size(15.0, 15.0).center().child(
-            if th.status == Status::Failed || th.problem.is_some() {
-                icon(&ALERT, 12.0).color(t.red)
-            } else {
-                icon(&CHECK, 12.0).color(t.dim(0.55))
-            },
-        ));
+        // loader (v1 `!working`). A stopped child
+        // wears the filled square, never the check.
+        row_ = row_.child(el().size(15.0, 15.0).center().child(match result {
+            ChildResult::Failed => icon(&ALERT, 12.0).color(t.red),
+            ChildResult::Stopped => icon(&CHILD_STOP, 10.0).color(t.muted(0.5)),
+            ChildResult::Done => icon(&CHECK, 12.0).color(t.muted(0.55)),
+        }));
     }
     // Tree connectors over the fill (v1 `TreeLines`
     // after the row body): anchor is the mark centre
@@ -5898,6 +5942,42 @@ mod tests {
         // only on the cue hover reveal.
         assert_eq!(activity_project_ink(false), ActivityProjectInk::Secondary);
         assert_eq!(activity_project_ink(true), ActivityProjectInk::Revealed);
+    }
+
+    #[test]
+    fn child_result_glyph_matches_v1_phase() {
+        // v1 `rowPhase` at 4dcaca7: the phase word
+        // decides the trailing glyph; a stopped
+        // child never wears the done check.
+        let s = State::default();
+        let mut th = s.projects[0].threads[0].clone();
+        th.status = Status::Idle;
+        th.problem = None;
+        for (word, want) in [
+            ("completed", Some(ChildResult::Done)),
+            ("failed", Some(ChildResult::Failed)),
+            ("stopped", Some(ChildResult::Stopped)),
+            ("interrupted", Some(ChildResult::Stopped)),
+            ("cancelled", Some(ChildResult::Stopped)),
+            ("pending", None),
+            ("running", None),
+            ("waiting", None),
+            ("stopping", None),
+            // No word: the thread-status fallback.
+            ("", Some(ChildResult::Done)),
+        ] {
+            th.child_status = word.to_owned();
+            assert_eq!(child_result(&th), want, "{word}");
+            assert_eq!(child_working(&th), want.is_none(), "{word} working");
+        }
+        th.child_status.clear();
+        th.status = Status::Failed;
+        assert_eq!(child_result(&th), Some(ChildResult::Failed), "fallback");
+        // A running thread paints none whatever its
+        // last phase word says (v1 `!working`).
+        th.status = Status::Running;
+        th.child_status = "completed".to_owned();
+        assert_eq!(child_result(&th), None, "running");
     }
 
     #[test]
