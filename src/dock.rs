@@ -12820,17 +12820,23 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                     t,
                 ))
                 .child(
-                    label(
-                        &count,
-                        12.0,
-                        400.0,
-                        if find.error.is_some() {
-                            t.red
-                        } else {
-                            t.dim(0.58)
-                        },
-                    )
-                    .key("file-find-count"),
+                    // v1 count is a polite status region
+                    // (flexShrink 0), label painted inside.
+                    row()
+                        .key("file-find-count")
+                        .role("status")
+                        .live_region(LiveRegion::Polite)
+                        .label(count.clone())
+                        .child(label(
+                            &count,
+                            12.0,
+                            400.0,
+                            if find.error.is_some() {
+                                t.red
+                            } else {
+                                t.dim(0.58)
+                            },
+                        )),
                 )
                 .child(el().grow(1.0).shrink().min_w(0.0))
                 .child(find_icon_btn(
@@ -12973,6 +12979,10 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
 /// `Line {current} of {total}` or the range error).
 fn file_goto_bar(goto: &FileGoto, t: Tokens) -> El {
     let shell = crate::field_shell(t, field_fill(t), goto.focused, goto.error.is_some());
+    let hint = goto
+        .error
+        .clone()
+        .unwrap_or_else(|| format!("Line {} of {}", goto.current, goto.total));
     row()
         .key("file-goto-bar")
         .h(40.0)
@@ -13045,20 +13055,29 @@ fn file_goto_bar(goto: &FileGoto, t: Tokens) -> El {
                 ),
         )
         .child(
-            label(
-                goto.error
-                    .as_deref()
-                    .unwrap_or(&format!("Line {} of {}", goto.current, goto.total)),
-                12.0,
-                400.0,
-                if goto.error.is_some() {
-                    t.red
-                } else {
-                    t.dim(0.58)
-                },
-            )
-            .key("file-goto-hint")
-            .truncate(),
+            // v1 hint is a polite status region
+            // (flexShrink 1, minWidth 0), truncating
+            // label painted inside.
+            row()
+                .key("file-goto-hint")
+                .role("status")
+                .live_region(LiveRegion::Polite)
+                .label(hint.clone())
+                .shrink()
+                .min_w(0.0)
+                .child(
+                    label(
+                        &hint,
+                        12.0,
+                        400.0,
+                        if goto.error.is_some() {
+                            t.red
+                        } else {
+                            t.dim(0.58)
+                        },
+                    )
+                    .truncate(),
+                ),
         )
 }
 
