@@ -1451,13 +1451,23 @@ pub struct Dock {
     pr_detail: Load<PrDetail>,
     /// `github.pr.page` timeline for the open pull request.
     pr_timeline: Load<PrTimeline>,
-    /// Timeline filter chip (v1 `TimelineFilter`); a new
-    /// detail starts on All.
+    /// Timeline filter chip (v1 `TimelineFilter`);
+    /// restored per PR from `pulls.views` (v1
+    /// viewState.ts), All when never saved.
     pr_timeline_filter: TimelineFilter,
     /// Inline comments shown under reviews (v1
-    /// Timeline `inline`, default on; per-PR
-    /// persistence is the owed viewState leg).
+    /// Timeline `inline`, default on, restored with
+    /// the filter).
     pr_timeline_inline: bool,
+    /// Saved per-PR views (v1 `pulls.views`, LRU 80);
+    /// boxed, Dock rides inside State on the stack.
+    pr_views: Box<serde_json::Map<String, serde_json::Value>>,
+    /// `device-prefs.json` once views loaded live;
+    /// `None` seeded/tests, so nothing persists.
+    pr_views_path: Option<std::path::PathBuf>,
+    /// Open detail's view key (v1 dock `viewKey`);
+    /// `None` for issues and no detail.
+    pr_view_key: Option<String>,
     /// Folded passed/skipped checks expanded (v1
     /// `ChecksSection` local state, starts folded).
     pr_checks_expanded: bool,
@@ -1679,6 +1689,9 @@ impl Default for Dock {
             pr_timeline: Load::Idle,
             pr_timeline_filter: TimelineFilter::All,
             pr_timeline_inline: true,
+            pr_views: Box::default(),
+            pr_views_path: None,
+            pr_view_key: None,
             pr_checks_expanded: false,
             pr_head_copied: false,
             pr_reports: None,
@@ -3451,6 +3464,7 @@ impl Dock {
         self.pr_timeline = Load::Idle;
         self.pr_timeline_filter = TimelineFilter::All;
         self.pr_timeline_inline = true;
+        self.pr_view_key = None;
         self.pr_checks_expanded = false;
         self.pr_head_copied = false;
         self.pr_reports = None;
@@ -3986,11 +4000,16 @@ impl Dock {
     fn open_link_detail(&mut self, detail: LinkDetail) {
         self.links_sort_open = false;
         let fetch = !detail.issue && !self.seeded && !self.project_id.is_empty();
+        // Per-PR view (v1 readView): the saved filter /
+        // inline toggle come back with the detail.
+        #[cfg(not(test))]
+        if !self.seeded {
+            self.load_pr_views();
+        }
+        self.restore_pr_view(&detail);
         self.links_detail = Some(detail);
         self.pr_detail = Load::Idle;
         self.pr_timeline = Load::Idle;
-        self.pr_timeline_filter = TimelineFilter::All;
-        self.pr_timeline_inline = true;
         self.pr_checks_expanded = false;
         self.pr_head_copied = false;
         self.pr_reports = None;
@@ -4156,9 +4175,130 @@ impl Dock {
         self.pr_timeline = Load::Idle;
         self.pr_timeline_filter = TimelineFilter::All;
         self.pr_timeline_inline = true;
+        self.pr_view_key = None;
         self.pr_checks_expanded = false;
         self.pr_head_copied = false;
         self.pr_reports = None;
+    }
+
+    /// Read `pulls.views` once, live only (v1 persist
+    /// store init; seeded scenes keep the defaults).
+    #[cfg(not(test))]
+    fn load_pr_views(&mut self) {
+        if self.pr_views_path.is_some() {
+            return;
+        }
+        let path = crate::bundle::app_root().join("device-prefs.json");
+        self.load_pr_views_from(path);
+    }
+
+    fn load_pr_views_from(&mut self, path: std::path::PathBuf) {
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(views) = value.get("pulls.views").and_then(|v| v.as_object())
+        {
+            *self.pr_views = views.clone();
+        }
+        self.pr_views_path = Some(path);
+    }
+
+    /// Persist `pulls.views`, preserving sibling prefs
+    /// (v1 save; temp + rename like the note tabs). A
+    /// dock that never loaded live writes nothing.
+    fn save_pr_views(&self) {
+        let Some(path) = &self.pr_views_path else {
+            return;
+        };
+        let mut doc = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert(
+                "pulls.views".to_owned(),
+                serde_json::Value::Object((*self.pr_views).clone()),
+            );
+        }
+        if let Some(root) = path.parent()
+            && std::fs::create_dir_all(root).is_ok()
+        {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, doc.to_string()).is_ok() {
+                drop(std::fs::rename(&tmp, path));
+            }
+        }
+    }
+
+    /// Restore the open detail's saved view (v1 dock
+    /// `viewKey` + `readView`): filter and inline
+    /// toggle; an unknown filter reads All, as in v1
+    /// Timeline. Issues save no view.
+    fn restore_pr_view(&mut self, detail: &LinkDetail) {
+        self.pr_timeline_filter = TimelineFilter::All;
+        self.pr_timeline_inline = true;
+        self.pr_view_key = (!detail.issue).then(|| {
+            let thread = if self.thread_id.is_empty() {
+                "home"
+            } else {
+                &self.thread_id
+            };
+            format!(
+                "koko.dock.links.{thread}.{}.{}:{}",
+                self.project_id,
+                detail.repo.as_deref().unwrap_or_default(),
+                detail.number
+            )
+        });
+        let Some(view) = self
+            .pr_view_key
+            .as_ref()
+            .and_then(|key| self.pr_views.get(key))
+        else {
+            return;
+        };
+        let view = pr_view_normalized(Some(view));
+        if let Some(filter) = view.get("filter").and_then(|v| v.as_str()) {
+            self.pr_timeline_filter = TimelineFilter::ALL
+                .into_iter()
+                .find(|(_, value, _)| *value == filter)
+                .map_or(TimelineFilter::All, |(filter, _, _)| filter);
+        }
+        if let Some(inline) = view.get("inline").and_then(|v| v.as_bool()) {
+            self.pr_timeline_inline = inline;
+        }
+    }
+
+    /// Save one field of the open detail's view (v1
+    /// `saveView`): the whole normalized view writes
+    /// back, newest last, oldest past 80 dropped.
+    fn save_pr_view_field(&mut self, field: &str, value: serde_json::Value) {
+        let Some(key) = self.pr_view_key.clone() else {
+            return;
+        };
+        let mut view = pr_view_normalized(self.pr_views.get(&key));
+        view.insert(field.to_owned(), value);
+        self.pr_views.shift_remove(&key);
+        self.pr_views.insert(key, serde_json::Value::Object(view));
+        while self.pr_views.len() > 80 {
+            let Some(oldest) = self.pr_views.keys().next().cloned() else {
+                break;
+            };
+            self.pr_views.shift_remove(&oldest);
+        }
+        self.save_pr_views();
+    }
+
+    /// Filter chip pick (v1 Timeline onChange).
+    fn set_pr_timeline_filter(&mut self, filter: TimelineFilter) {
+        self.pr_timeline_filter = filter;
+        self.save_pr_view_field("filter", filter.value().into());
+    }
+
+    /// Inline-comments toggle pick (v1 PickerChip).
+    fn toggle_pr_timeline_inline(&mut self) {
+        self.pr_timeline_inline = !self.pr_timeline_inline;
+        self.save_pr_view_field("inline", self.pr_timeline_inline.into());
     }
 
     fn queue_artifacts(&mut self, refresh: Refresh) {
@@ -15934,6 +16074,88 @@ impl TimelineFilter {
     }
 }
 
+/// v1 `readView` (pulls/viewState.ts): one saved
+/// `PrView` with every field validated, defaults for
+/// anything missing or malformed. Fields Rune does not
+/// paint yet (section/file/query/lines/pages/scroll)
+/// still round-trip, so a save never drops them.
+fn pr_view_normalized(
+    value: Option<&serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::{Value, json};
+    let get = |field: &str| value.and_then(|v| v.get(field));
+    let int = |field: &str| {
+        get(field).and_then(|v| {
+            v.as_i64().or_else(|| {
+                v.as_f64()
+                    .filter(|n| n.is_finite() && n.fract() == 0.0)
+                    .map(|n| n as i64)
+            })
+        })
+    };
+    let section = match get("section").and_then(Value::as_str) {
+        Some(section @ ("summary" | "changes" | "timeline")) => section,
+        _ => "summary",
+    };
+    let file = get("file")
+        .and_then(Value::as_str)
+        .map(|file| file.chars().take(8192).collect::<String>());
+    let query = get("query")
+        .and_then(Value::as_str)
+        .map_or_else(String::new, |query| query.chars().take(256).collect());
+    let mut scroll = serde_json::Map::new();
+    if let Some(saved) = get("scroll").and_then(Value::as_object) {
+        for (slot, anchor) in saved.iter().skip(saved.len().saturating_sub(12)) {
+            let Some(pair) = anchor.as_array().filter(|pair| pair.len() == 2) else {
+                continue;
+            };
+            let finite = pair.iter().all(|n| n.as_f64().is_some_and(f64::is_finite));
+            let first_ok = pair[0]
+                .as_f64()
+                .is_some_and(|n| n.fract() == 0.0 && n >= 0.0);
+            if finite && first_ok {
+                scroll.insert(slot.clone(), anchor.clone());
+            }
+        }
+    }
+    let mut view = serde_json::Map::new();
+    view.insert("section".into(), section.into());
+    view.insert("file".into(), file.map_or(Value::Null, Value::String));
+    view.insert(
+        "filePage".into(),
+        json!(int("filePage").map_or(1, |n| n.clamp(1, 100))),
+    );
+    view.insert("query".into(), query.into());
+    view.insert(
+        "lines".into(),
+        json!(
+            int("lines")
+                .filter(|n| *n >= 600)
+                .map_or(600, |n| n.min(9_007_199_254_740_991))
+        ),
+    );
+    view.insert(
+        "filter".into(),
+        get("filter")
+            .and_then(Value::as_str)
+            .unwrap_or("all")
+            .into(),
+    );
+    view.insert(
+        "inline".into(),
+        get("inline")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+            .into(),
+    );
+    view.insert(
+        "timelinePages".into(),
+        json!(int("timelinePages").map_or(1, |n| n.clamp(1, 300))),
+    );
+    view.insert("scroll".into(), Value::Object(scroll));
+    view
+}
+
 /// What the timeline list draws (v1 `TimelineItem`): one
 /// event, or a run of commits by one author.
 enum TimelineItem<'a> {
@@ -16559,7 +16781,7 @@ fn link_detail_pane(
                     } else {
                         ButtonKind::Ghost
                     },
-                    move |s: &mut State| s.dock.pr_timeline_filter = filter,
+                    move |s: &mut State| s.dock.set_pr_timeline_filter(filter),
                 ));
             }
             // Inline-comments toggle beside the chips
@@ -16574,9 +16796,7 @@ fn link_detail_pane(
                 } else {
                     ButtonKind::Ghost
                 },
-                move |s: &mut State| {
-                    s.dock.pr_timeline_inline = !s.dock.pr_timeline_inline;
-                },
+                move |s: &mut State| s.dock.toggle_pr_timeline_inline(),
             ));
             body = body.child(chips);
         }
@@ -19137,6 +19357,78 @@ mod tests {
             inline_more_text(Some(25), 20).as_deref(),
             Some("and 5 more inline comments on GitHub")
         );
+    }
+
+    #[test]
+    fn pr_view_restores_filter_and_inline_per_pull_request() {
+        // v1 viewState.ts: filter + inline survive close
+        // and reopen per PR; other saved fields round-trip
+        // normalized; the store keeps the newest 80.
+        let dir = std::env::temp_dir().join(format!("koko-rune-pr-views-{}", std::process::id()));
+        let path = dir.join("device-prefs.json");
+        let detail = |number: u64| LinkDetail {
+            issue: false,
+            number,
+            title: "Retry".into(),
+            url: String::new(),
+            repo: Some("member".into()),
+            author: "ana".into(),
+            head: String::new(),
+            base: String::new(),
+            reason: String::new(),
+            additions: None,
+            deletions: None,
+            labels: Vec::new(),
+            linked: Vec::new(),
+        };
+        let mut dock = live_dock();
+        dock.load_pr_views_from(path.clone());
+        dock.open_link_detail(detail(7));
+        assert_eq!(dock.pr_timeline_filter, TimelineFilter::All);
+        assert!(dock.pr_timeline_inline);
+        dock.set_pr_timeline_filter(TimelineFilter::Reviews);
+        dock.toggle_pr_timeline_inline();
+        dock.close_link_detail();
+        // Another PR starts on the defaults; #7 restores.
+        dock.open_link_detail(detail(8));
+        assert_eq!(dock.pr_timeline_filter, TimelineFilter::All);
+        assert!(dock.pr_timeline_inline);
+        dock.open_link_detail(detail(7));
+        assert_eq!(dock.pr_timeline_filter, TimelineFilter::Reviews);
+        assert!(!dock.pr_timeline_inline);
+        // The file holds the full normalized view under
+        // the v1 dock key, siblings preserved on save.
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("prefs written"))
+                .expect("prefs parse");
+        let view = &saved["pulls.views"]["koko.dock.links.t1.p1.member:7"];
+        assert_eq!(view["filter"], "reviews");
+        assert_eq!(view["inline"], false);
+        assert_eq!(view["section"], "summary");
+        assert_eq!(view["lines"], 600);
+        // Malformed saved values read as defaults (v1
+        // readView), unknown filter as All (Timeline).
+        let bad = pr_view_normalized(Some(&serde_json::json!({
+            "section": "nope", "filePage": 0, "lines": 12,
+            "filter": "bogus", "inline": "yes",
+            "timelinePages": 999,
+            "scroll": { "timeline:all": [3, 1.5], "bad": [-1, 0] }
+        })));
+        assert_eq!(bad["section"], "summary");
+        assert_eq!(bad["filePage"], 1);
+        assert_eq!(bad["lines"], 600);
+        assert_eq!(bad["timelinePages"], 300);
+        assert_eq!(bad["scroll"]["timeline:all"][0], 3);
+        assert!(bad["scroll"].get("bad").is_none());
+        // LRU: touching #7 moves it newest; past 80 the
+        // oldest drops.
+        for number in 100..185 {
+            dock.open_link_detail(detail(number));
+            dock.set_pr_timeline_filter(TimelineFilter::Comments);
+        }
+        assert_eq!(dock.pr_views.len(), 80);
+        assert!(!dock.pr_views.contains_key("koko.dock.links.t1.p1.member:7"));
+        drop(std::fs::remove_dir_all(dir));
     }
 
     #[test]
