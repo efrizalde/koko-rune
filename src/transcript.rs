@@ -2361,14 +2361,12 @@ fn code_copy_button(
     )
 }
 
-/// A fence's stored reader toggle (v1 `useRowState`),
-/// or its surface default when the reader never
-/// pressed it; no state at all reads the default too.
-fn code_toggle(state: Option<&CodeWrap>, key: &str, default: bool) -> bool {
-    state
-        .and_then(|state| state.get(key))
-        .copied()
-        .unwrap_or(default)
+/// A fence's stored reader toggle (v1 `useRowState`):
+/// `None` when the reader never pressed it (or no
+/// state is carried), so the caller paints its
+/// surface default.
+fn stored_toggle(state: Option<&CodeWrap>, key: &str) -> Option<bool> {
+    state.and_then(|state| state.get(key)).copied()
 }
 
 fn code_block(
@@ -2386,7 +2384,7 @@ fn code_block(
     // (`CodeChunk` `softWrap`), in preview surfaces
     // too (shared reader state, r86).
     let key = code_key(lang, body);
-    let wrap = code_toggle(wrap_state, &key, false);
+    let wrap = stored_toggle(wrap_state, &key).unwrap_or(false);
     // v1 Transcript.tsx at 4dcaca7: a fence longer
     // than one `lineChunks` piece paints only the
     // first piece until the reader expands it (header
@@ -2394,7 +2392,7 @@ fn code_block(
     // surfaces too (shared reader state, r86).
     let chunks = line_chunks(body);
     let chunked = chunks.len() > 1 && expanded_state.is_some();
-    let stored_expanded = code_toggle(expanded_state, &key, false);
+    let stored_expanded = stored_toggle(expanded_state, &key).unwrap_or(false);
     // v1 `expandCode`: a find jump whose active match
     // sits past the first chunk opens the fence, so
     // the match paints (keyed for the reveal) instead
@@ -3138,11 +3136,11 @@ fn diff_block(
     let key = code_key(lang, diff);
     // v1 DiffFence: wrap starts on, expanded and
     // collapsed start off.
-    let wrap = code_toggle(wrap_state, &key, true);
+    let wrap = stored_toggle(wrap_state, &key).unwrap_or(true);
     let chunks = line_chunks(diff);
     let chunked = chunks.len() > 1 && expanded_state.is_some();
-    let stored_expanded = code_toggle(expanded_state, &key, false);
-    let stored_collapsed = code_toggle(collapsed_state, &key, false);
+    let stored_expanded = stored_toggle(expanded_state, &key).unwrap_or(false);
+    let stored_collapsed = stored_toggle(collapsed_state, &key).unwrap_or(false);
     // v1 `expandCode`, as on a code fence: a find
     // jump into the hidden chunk — or anywhere in a
     // collapsed diff, whose header row is all that
@@ -11106,18 +11104,18 @@ mod tests {
             (CodeWrap::new(), CodeWrap::new(), CodeWrap::new());
         // At rest: code unwrapped + unexpanded, diff
         // wrapped + open (the surface defaults).
-        assert!(!code_toggle(Some(&wrap), &key, false));
-        assert!(!code_toggle(Some(&expanded), &key, false));
-        assert!(code_toggle(Some(&wrap), &key, true));
-        assert!(!code_toggle(Some(&collapsed), &key, false));
-        assert!(!code_toggle(None, &key, false));
+        assert_eq!(stored_toggle(Some(&wrap), &key), None);
+        assert_eq!(stored_toggle(Some(&expanded), &key), None);
+        assert!(stored_toggle(Some(&wrap), &key).unwrap_or(true));
+        assert_eq!(stored_toggle(Some(&collapsed), &key), None);
+        assert_eq!(stored_toggle(None, &key), None);
         wrap.insert(key.clone(), true);
         expanded.insert(key.clone(), true);
         collapsed.insert(key.clone(), true);
-        assert!(code_toggle(Some(&wrap), &key, false));
-        assert!(code_toggle(Some(&expanded), &key, false));
-        assert!(code_toggle(Some(&collapsed), &key, false));
-        assert!(!code_toggle(Some(&wrap), "code:other", false));
+        assert_eq!(stored_toggle(Some(&wrap), &key), Some(true));
+        assert_eq!(stored_toggle(Some(&expanded), &key), Some(true));
+        assert_eq!(stored_toggle(Some(&collapsed), &key), Some(true));
+        assert_eq!(stored_toggle(Some(&wrap), "code:other"), None);
         // The preview entry point builds chunked at
         // rest, wrapped + expanded once stored, and
         // with a collapsed diff fence.

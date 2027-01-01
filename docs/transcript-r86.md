@@ -43,7 +43,7 @@ flash r85 threaded:
   `&ReaderState` where they took details + copied.
   `main.rs` passes the state's five maps; Pal
   consult passes its own state's.
-- `code_toggle` extracted for the stored-toggle
+- `stored_toggle` extracted for the stored-toggle
   lookup code and diff fences share (surface
   default when unpressed), replacing five inline
   copies; stale "preview surfaces carry no row
