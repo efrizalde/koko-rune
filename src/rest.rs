@@ -26283,7 +26283,10 @@ mod tests {
         assert_eq!(s.selected, 2, "selection untouched");
         assert!(s.rest.sidebar_menu.is_none(), "pick closes");
         // Settling unpins (v1 settle patch) and the row
-        // then offers Reopen.
+        // then offers Reopen. A daemon id first: the
+        // manual settled mark keys on it (v1
+        // `nav.settled`).
+        s.thread_at_mut(1).unwrap().id = "t-menu".to_owned();
         open_thread_menu(&mut s, 1, 40.0, 40.0);
         pick_sidebar_menu(&mut s, &mut tx, 2);
         let th = s.thread_at(1).expect("row stays listed");
@@ -26294,11 +26297,24 @@ mod tests {
                 .iter()
                 .any(|row| row.label == "Reopen thread")
         );
-        // Settled but never-auto-settle: exempt from
-        // grouping, so the stamp reads Settle again
-        // (v1 `settleOf`), and picking it settles in
-        // place rather than toggling back out.
+        // Settled by hand but never-auto-settle: the
+        // manual mark's presence stamps Reopen (v1
+        // `settleOf` reads `nav.settled`), exempt
+        // from grouping or not.
         s.thread_at_mut(1).unwrap().keep_out_of_older = true;
+        open_thread_menu(&mut s, 1, 40.0, 40.0);
+        assert!(
+            sidebar_menu_rows(&s)
+                .iter()
+                .any(|row| row.label == "Reopen thread"),
+            "marked exempt row reopens"
+        );
+        // Once the daemon stamp lands the mark clears;
+        // exempt from grouping, the stamp then reads
+        // Settle again (v1 `settleOf` over `olderIds`),
+        // and picking it settles in place rather than
+        // toggling back out.
+        s.projects_ui.settled_marks.clear();
         open_thread_menu(&mut s, 1, 40.0, 40.0);
         let at = sidebar_menu_rows(&s)
             .iter()
@@ -26317,6 +26333,7 @@ mod tests {
         s.thread_at_mut(1).unwrap().keep_out_of_older = false;
         // Mark unread un-settles; a second menu disables
         // the row while unread (v1).
+        open_thread_menu(&mut s, 1, 40.0, 40.0);
         let at = sidebar_menu_rows(&s)
             .iter()
             .position(|row| row.label == "Mark unread")

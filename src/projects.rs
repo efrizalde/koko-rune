@@ -4286,6 +4286,7 @@ mod tests {
         th.status = Status::Idle;
         th.snoozed = false;
         th.settled = false;
+        th.pinned = false;
         // Both views settle/reopen (v1 reveal); only
         // running/pending split Archive vs nothing.
         assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Settle);
