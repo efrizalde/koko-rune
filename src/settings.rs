@@ -5667,6 +5667,15 @@ pub struct Settings {
     pub lead_max_children: usize,
     pub max_depth: usize,
     pub rotation_budget_tokens: u64,
+    /// Typed drafts for the three Delegation
+    /// NumberFields (v1 `NumberField` draft state),
+    /// in row order: per-thread, per-Coordinator,
+    /// depth. `delegation_adopted` is the value each
+    /// draft last adopted (v1 `adopted`): a document
+    /// value that differs reseeds the draft, an echo
+    /// of our own commit does not clobber typing.
+    pub delegation_edits: [TextEdit; 3],
+    pub delegation_adopted: [usize; 3],
     // Background
     pub save_power_on_battery: bool,
     pub keep_awake_while_working: bool,
@@ -6107,6 +6116,8 @@ impl Default for Settings {
             lead_max_children: 6,
             max_depth: 2,
             rotation_budget_tokens: 200_000,
+            delegation_edits: [TextEdit::new("4"), TextEdit::new("6"), TextEdit::new("2")],
+            delegation_adopted: [4, 6, 2],
             save_power_on_battery: false,
             keep_awake_while_working: true,
             extra: (0..24).map(|i| i != 9).collect(), // 9: daemon auto-update off
@@ -6320,19 +6331,11 @@ pub enum SelectMenu {
     AccountIdle,
     /// Storage > Worktrees project filter.
     StorageProject,
-    /// Behavior > Delegation > Active agents per
-    /// thread (v1 NumberField 1..16; popover here
-    /// instead of the old cycle press).
-    MaxAgents,
-    /// Behavior > Delegation > Active agents per
-    /// Coordinator (v1 NumberField 1..16).
-    LeadMaxAgents,
     /// Behavior > Delegation > Refresh Coordinator
-    /// context at (v1 rotation budget select).
+    /// context at (v1 rotation budget select). The
+    /// three NumberField rows beside it are typed
+    /// fields now, not popovers.
     RotationBudget,
-    /// Behavior > Delegation > Delegation depth
-    /// (v1 NumberField 1..4).
-    MaxDepth,
     /// Coordinator > Before starting work (dynamic).
     CoordinatorAutonomy,
     /// Coordinator > Agents work in (dynamic).
@@ -6382,10 +6385,7 @@ impl SelectMenu {
             | Self::RoleAgent
             | Self::RoleModel
             | Self::RoleEffort
-            | Self::MaxAgents
-            | Self::LeadMaxAgents
-            | Self::RotationBudget
-            | Self::MaxDepth => 0,
+            | Self::RotationBudget => 0,
         }
     }
 
@@ -6412,10 +6412,7 @@ impl SelectMenu {
                 | Self::RoleAgent
                 | Self::RoleModel
                 | Self::RoleEffort
-                | Self::MaxAgents
-                | Self::LeadMaxAgents
                 | Self::RotationBudget
-                | Self::MaxDepth
         )
     }
 
@@ -6789,30 +6786,6 @@ impl Settings {
                 // null leg).
                 self.account_set_idle(&kind, (!value.is_empty()).then_some(value.as_str()));
             }
-            SelectMenu::MaxAgents | SelectMenu::LeadMaxAgents | SelectMenu::MaxDepth
-                if index != self.select_selected =>
-            {
-                let max = if menu == SelectMenu::MaxDepth { 4 } else { 16 };
-                if let Ok(next) = self.select_options[index].0.parse::<usize>()
-                    && (1..=max).contains(&next)
-                {
-                    let key = match menu {
-                        SelectMenu::MaxAgents => {
-                            self.max_active_children = next;
-                            "max_active_children"
-                        }
-                        SelectMenu::LeadMaxAgents => {
-                            self.lead_max_children = next;
-                            "lead_max_children"
-                        }
-                        _ => {
-                            self.max_depth = next;
-                            "max_depth"
-                        }
-                    };
-                    self.patch(key, &next.to_string());
-                }
-            }
             SelectMenu::RotationBudget if index != self.select_selected => {
                 if let Ok(next) = self.select_options[index].0.parse::<u64>()
                     && (next == 0 || next >= 50_000)
@@ -6888,6 +6861,108 @@ impl Settings {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// One Delegation NumberField's saved value, by
+    /// row (0 per-thread, 1 per-Coordinator, 2 depth).
+    fn delegation_value(&self, at: usize) -> usize {
+        match at {
+            0 => self.max_active_children,
+            1 => self.lead_max_children,
+            _ => self.max_depth,
+        }
+    }
+
+    /// Commit one Delegation NumberField draft (v1
+    /// `NumberField.commit`, min 1 here so an empty
+    /// draft keeps the saved value, a non-number
+    /// reverts, the rest rounds and clamps to the
+    /// row range; only a changed value patches).
+    fn commit_delegation(&mut self, at: usize) {
+        let text = self.delegation_edits[at].text.clone();
+        self.commit_delegation_text(at, &text);
+    }
+
+    fn commit_delegation_text(&mut self, at: usize, text: &str) {
+        let value = self.delegation_value(at);
+        let next = if text.trim().is_empty() {
+            value as f64
+        } else {
+            match text.trim().parse::<f64>() {
+                Ok(n) if n.is_finite() => n,
+                _ => {
+                    self.revert_delegation(at);
+                    return;
+                }
+            }
+        };
+        let max = if at == 2 { 4.0 } else { 16.0 };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "rounded and clamped to 1..=16"
+        )]
+        let bounded = next.round().clamp(1.0, max) as usize;
+        if self.delegation_edits[at].text != bounded.to_string() {
+            self.delegation_edits[at] = TextEdit::new(bounded.to_string());
+        }
+        self.delegation_adopted[at] = bounded;
+        if bounded != value {
+            let key = match at {
+                0 => {
+                    self.max_active_children = bounded;
+                    "max_active_children"
+                }
+                1 => {
+                    self.lead_max_children = bounded;
+                    "lead_max_children"
+                }
+                _ => {
+                    self.max_depth = bounded;
+                    "max_depth"
+                }
+            };
+            self.patch(key, &bounded.to_string());
+        }
+    }
+
+    /// Arrow-key step (v1 NumberField `onKeyDown`:
+    /// commit `(Number(draft) || 0) + delta`, so an
+    /// empty or non-number draft steps from 0).
+    fn step_delegation(&mut self, at: usize, delta: i64) {
+        let draft = self.delegation_edits[at].text.trim().to_owned();
+        let base = if draft.is_empty() {
+            0.0
+        } else {
+            match draft.parse::<f64>() {
+                Ok(n) if n != 0.0 => n,
+                _ => 0.0,
+            }
+        };
+        #[expect(clippy::cast_precision_loss, reason = "delta is ±1 or ±10")]
+        let text = (base + delta as f64).to_string();
+        self.commit_delegation_text(at, &text);
+    }
+
+    /// Escape (v1 NumberField): the draft reverts to
+    /// the saved value, nothing patches.
+    fn revert_delegation(&mut self, at: usize) {
+        let value = self.delegation_value(at);
+        self.delegation_edits[at] = TextEdit::new(value.to_string());
+        self.delegation_adopted[at] = value;
+    }
+
+    /// Reseed a draft whose saved value moved under
+    /// it (v1 `adopted`): called after `apply_doc`
+    /// reads the three rows.
+    fn adopt_delegation(&mut self) {
+        for at in 0..3 {
+            let value = self.delegation_value(at);
+            if value != self.delegation_adopted[at] {
+                self.delegation_adopted[at] = value;
+                self.delegation_edits[at] = TextEdit::new(value.to_string());
+            }
         }
     }
 
@@ -7793,6 +7868,7 @@ impl Settings {
         {
             self.rotation_budget_tokens = n;
         }
+        self.adopt_delegation();
         // Coordinator defaults (v1
         // `effectiveCoordinatorSettings`): a set field
         // wins, an absent/unknown one reads as the
@@ -12778,7 +12854,7 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
                 // Accounts anchors after the master-detail
                 // card; Storage after the Worktrees
                 // section (Storage sizes, Worktrees).
-                SelectMenu::AccountIdle | SelectMenu::MaxAgents => 1,
+                SelectMenu::AccountIdle => 1,
                 SelectMenu::StorageProject => 2,
                 SelectMenu::ProjectOlderAfter
                 | SelectMenu::ProjectSettleAfter
@@ -17004,6 +17080,74 @@ fn delegation_row(
     )
 }
 
+/// One Delegation NumberField row (v1 `NumberField`:
+/// 88 wide, value left, unit trailing in tertiary
+/// 12; commits on blur/Enter/arrow keys, Escape
+/// reverts — see `commit_delegation`).
+fn delegation_number_row(
+    s: &State,
+    at: usize,
+    title: &'static str,
+    desc: &str,
+    key: &'static str,
+    unit: &'static str,
+    t: Tokens,
+) -> El {
+    let field = row()
+        .key(key)
+        .w(88.0)
+        .h(28.0)
+        .items_center()
+        .gap(6.0)
+        .px(10.0)
+        .radius(9.0)
+        .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+        .child(
+            text_input(&s.settings.delegation_edits[at], font(13.0, 400.0))
+                .key(match at {
+                    0 => "settings-max-agents-input",
+                    1 => "settings-lead-max-agents-input",
+                    _ => "settings-max-depth-input",
+                })
+                .label(title)
+                .color(t.text)
+                .single_line()
+                .on_edit(move |s: &mut State| &mut s.settings.delegation_edits[at])
+                .on_submit(move |s: &mut State, _: &mut rune::Tx| {
+                    s.settings.commit_delegation(at);
+                })
+                .on_focus_change(move |s: &mut State, focused, _: &mut rune::Tx| {
+                    if !focused {
+                        s.settings.commit_delegation(at);
+                    }
+                })
+                .on_key_preview(
+                    move |s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+                        let step = if ev.mods.shift { 10 } else { 1 };
+                        match ev.key {
+                            rune::Key::Escape => {
+                                s.settings.revert_delegation(at);
+                                true
+                            }
+                            rune::Key::Up => {
+                                s.settings.step_delegation(at, step);
+                                true
+                            }
+                            rune::Key::Down => {
+                                s.settings.step_delegation(at, -step);
+                                true
+                            }
+                            _ => false,
+                        }
+                    },
+                )
+                .grow(1.0)
+                .shrink(),
+        )
+        .child(label(unit, 12.0, 400.0, t.dim(0.45)));
+    setting_row(title, desc, field, t)
+}
+
 /// One Coordinator per-role row (v1 `RoleRow`):
 /// agent select always, model select once an agent
 /// is chosen and listed, effort select when that
@@ -17163,35 +17307,24 @@ fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
                     "Delegation",
                     vec![
                         // v1 NumberFields (1..16 / 1..16 /
-                        // 1..4) list their range in the
-                        // popover instead of cycling one
-                        // press at a time, as MaxAgents
-                        // already did; rotation is v1's
+                        // 1..4), typed; rotation is v1's
                         // compact select.
-                        delegation_row(
+                        delegation_number_row(
+                            s,
+                            0,
                             "Active agents per thread",
                             "At this limit, the thread waits for an agent to finish before delegating again.",
                             "settings-max-agents",
-                            format!("{} agents", st.max_active_children),
-                            SelectMenu::MaxAgents,
-                            (1..=16_u32)
-                                .map(|n| (n.to_string(), format!("{n} agents")))
-                                .collect(),
-                            st.max_active_children.clamp(1, 16) - 1,
-                            -(30.0 + 79.4 + 101.8 + 101.8 + 50.9),
+                            "agents",
                             t,
                         ),
-                        delegation_row(
+                        delegation_number_row(
+                            s,
+                            1,
                             "Active agents per Coordinator",
                             "Maximum number of agents a project\u{2019}s Coordinator can run at once.",
                             "settings-lead-max-agents",
-                            format!("{} agents", st.lead_max_children),
-                            SelectMenu::LeadMaxAgents,
-                            (1..=16_u32)
-                                .map(|n| (n.to_string(), format!("{n} agents")))
-                                .collect(),
-                            st.lead_max_children.clamp(1, 16) - 1,
-                            -(30.0 + 101.8 + 101.8 + 39.7),
+                            "agents",
                             t,
                         ),
                         {
@@ -17210,17 +17343,13 @@ fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
                                 t,
                             )
                         },
-                        delegation_row(
+                        delegation_number_row(
+                            s,
+                            2,
                             "Delegation depth",
                             "At level 1, only the main thread can delegate. Each extra level lets its agents delegate again.",
                             "settings-max-depth",
-                            format!("{} levels", st.max_depth),
-                            SelectMenu::MaxDepth,
-                            (1..=4_u32)
-                                .map(|n| (n.to_string(), format!("{n} levels")))
-                                .collect(),
-                            st.max_depth.clamp(1, 4) - 1,
-                            -(30.0 + 50.9),
+                            "levels",
                             t,
                         ),
                     ],
@@ -32663,40 +32792,74 @@ mod tests {
     }
 
     #[test]
-    fn max_agents_popover_picks_instead_of_cycling() {
+    fn delegation_number_fields_commit_step_revert() {
         let mut st = Settings::default();
-        let options: Vec<(String, String)> = (1..=16_u32)
-            .map(|n| (n.to_string(), format!("{n} agents")))
-            .collect();
-        let selected = st.max_active_children.clamp(1, 16) - 1;
-        st.toggle_dynamic_select_menu_sized(
-            SelectMenu::MaxAgents,
-            options.clone(),
-            selected,
-            String::new(),
-            -80.9,
-            96.0,
-            0.0,
-            "settings-max-agents",
-        );
-        assert_eq!(st.select_active, selected);
-        // Same-value pick patches nothing.
-        st.pick_select(selected);
-        assert!(st.patches.is_empty());
-        st.toggle_dynamic_select_menu_sized(
-            SelectMenu::MaxAgents,
-            options,
-            selected,
-            String::new(),
-            -80.9,
-            96.0,
-            0.0,
-            "settings-max-agents",
-        );
-        st.pick_select(15);
+        // Drafts seed from the built-ins (v1 shown(value)).
+        assert_eq!(st.delegation_edits[0].text, "4");
+        assert_eq!(st.delegation_edits[1].text, "6");
+        assert_eq!(st.delegation_edits[2].text, "2");
+        // Typed commit patches once; same value patches
+        // nothing (v1 bounded !== value).
+        st.delegation_edits[0] = TextEdit::new("12");
+        st.commit_delegation(0);
+        assert_eq!(st.max_active_children, 12);
+        assert_eq!(st.patches, ["max_active_children=12"]);
+        st.commit_delegation(0);
+        assert_eq!(st.patches.len(), 1);
+        // Out of range clamps, fractions round (v1
+        // Math.round + clamp).
+        st.delegation_edits[0] = TextEdit::new("99");
+        st.commit_delegation(0);
         assert_eq!(st.max_active_children, 16);
-        assert_eq!(st.patches, ["max_active_children=16"]);
-        assert_eq!(st.select_menu, None);
+        assert_eq!(st.delegation_edits[0].text, "16");
+        st.delegation_edits[0] = TextEdit::new("3.6");
+        st.commit_delegation(0);
+        assert_eq!(st.max_active_children, 4);
+        // Empty keeps the saved value (min > 0); a
+        // non-number reverts. Neither patches.
+        let patches = st.patches.len();
+        st.delegation_edits[0] = TextEdit::new("  ");
+        st.commit_delegation(0);
+        assert_eq!(st.delegation_edits[0].text, "4");
+        st.delegation_edits[0] = TextEdit::new("abc");
+        st.commit_delegation(0);
+        assert_eq!(st.delegation_edits[0].text, "4");
+        assert_eq!(st.patches.len(), patches);
+        // Arrow steps commit from the draft (Shift is
+        // x10 at the paint seam); empty/non-number
+        // drafts step from 0 (v1 Number(draft) || 0).
+        st.step_delegation(1, 1);
+        assert_eq!(st.lead_max_children, 7);
+        st.step_delegation(1, -10);
+        assert_eq!(st.lead_max_children, 1);
+        st.delegation_edits[1] = TextEdit::new("");
+        st.step_delegation(1, 1);
+        assert_eq!(st.lead_max_children, 1);
+        assert_eq!(st.delegation_edits[1].text, "1");
+        // Depth clamps at 4; Escape reverts the draft.
+        st.delegation_edits[2] = TextEdit::new("9");
+        st.commit_delegation(2);
+        assert_eq!(st.max_depth, 4);
+        st.delegation_edits[2] = TextEdit::new("3");
+        st.revert_delegation(2);
+        assert_eq!(st.delegation_edits[2].text, "4");
+        assert_eq!(st.max_depth, 4);
+        // A document value reseeds the draft (v1
+        // adopted); an echo of the same value does not
+        // clobber typing.
+        st.apply_doc(serde_json::json!({
+            "orchestration": {"max_active_children": 8},
+        }));
+        assert_eq!(st.delegation_edits[0].text, "8");
+        st.delegation_edits[0] = TextEdit::new("1");
+        st.apply_doc(serde_json::json!({
+            "orchestration": {"max_active_children": 8},
+        }));
+        assert_eq!(st.delegation_edits[0].text, "1");
+        st.apply_doc(serde_json::json!({
+            "orchestration": {"max_active_children": 9},
+        }));
+        assert_eq!(st.delegation_edits[0].text, "9");
     }
 
     #[test]
@@ -32832,34 +32995,10 @@ mod tests {
         );
         st.pick_select(4);
         assert_eq!(st.rotation_budget_tokens, 0);
-        let lead: Vec<(String, String)> = (1..=16_u32)
-            .map(|n| (n.to_string(), format!("{n} agents")))
-            .collect();
-        st.toggle_dynamic_select_menu_sized(
-            SelectMenu::LeadMaxAgents,
-            lead,
-            15,
-            String::new(),
-            -273.3,
-            96.0,
-            0.0,
-            "settings-lead-max-agents",
-        );
-        st.pick_select(5);
-        let depth: Vec<(String, String)> = (1..=4_u32)
-            .map(|n| (n.to_string(), format!("{n} levels")))
-            .collect();
-        st.toggle_dynamic_select_menu_sized(
-            SelectMenu::MaxDepth,
-            depth,
-            2,
-            String::new(),
-            -80.9,
-            96.0,
-            0.0,
-            "settings-max-depth",
-        );
-        st.pick_select(0);
+        st.delegation_edits[1] = TextEdit::new("6");
+        st.commit_delegation(1);
+        st.delegation_edits[2] = TextEdit::new("1");
+        st.commit_delegation(2);
         assert_eq!(
             st.patches,
             [
