@@ -4832,7 +4832,9 @@ fn stray_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         settings_open: s.settings.open,
         palette_open: s.rest.palette_open,
         nav_overlay_open: s.sessions.open || s.rest.find_open,
-        kit_overlay_open: s.text_editor.is_some() || s.edit_menu.is_some(),
+        kit_overlay_open: s.text_editor.is_some()
+            || s.text_preview.is_some()
+            || s.edit_menu.is_some(),
         dialog_open: s.rest.dialog.is_some(),
         menu_open: s.add_menu_open
             || s.delivery_menu_open
@@ -5097,6 +5099,105 @@ fn open_text_editor(s: &mut State, key: u64) {
         error: String::new(),
         discard: false,
     });
+}
+
+/// Read-only attachment text preview (v1
+/// `AttachmentTextPreview` with no saver): the
+/// bounded head loads from the daemon, then reads
+/// as text (truncated named), binary, or failed
+/// with a retry. Copy takes the shown text.
+#[derive(Debug, Clone)]
+struct TextAttachmentPreview {
+    /// Asset being read; a settle naming another
+    /// asset is stale and drops.
+    asset_id: String,
+    /// Chip title at open.
+    name: String,
+    /// Chip size at open (the footer's byte note
+    /// when the preview is whole).
+    size: u64,
+    /// Load state.
+    state: TextPreviewState,
+    /// Copy landed; the check shows until the
+    /// preview closes or reloads.
+    copied: bool,
+    /// Dialog expanded to the window (v1 Expand).
+    expanded: bool,
+}
+
+#[derive(Debug, Clone)]
+enum TextPreviewState {
+    Loading,
+    Failed,
+    Binary,
+    Text {
+        text: String,
+        /// Footer note: byte size, or the
+        /// truncated line.
+        note: String,
+    },
+}
+
+/// Open the read-only preview for a ready chip
+/// whose bytes are not local (restored/borrowed):
+/// v1 opens `AttachmentTextPreview` on the chip
+/// and reads `assetTextHead`. Local-text chips
+/// keep the editor; images keep their viewer.
+fn open_text_preview(s: &mut State, key: u64) {
+    let Some(att) = s.attachments.iter().find(|att| att.key == key) else {
+        return;
+    };
+    let AttachState::Ready { asset_id, size, .. } = &att.state else {
+        return;
+    };
+    if att.image || att.text.is_some() {
+        return;
+    }
+    let preview = TextAttachmentPreview {
+        asset_id: asset_id.clone(),
+        name: chip_title(att).to_owned(),
+        size: *size,
+        state: TextPreviewState::Loading,
+        copied: false,
+        expanded: false,
+    };
+    s.text_preview = Some(preview);
+    fetch_text_preview(s);
+}
+
+/// (Re)read the open preview's head (v1 load /
+/// Try again): loading shows, copy clears.
+fn fetch_text_preview(s: &mut State) {
+    let Some(preview) = &mut s.text_preview else {
+        return;
+    };
+    preview.state = TextPreviewState::Loading;
+    preview.copied = false;
+    let asset_id = preview.asset_id.clone();
+    let queued = s.client.as_ref().is_some_and(|client| {
+        client
+            .commands
+            .send(daemon::Command::AssetTextHead { asset_id })
+            .is_ok()
+    });
+    if !queued && let Some(preview) = &mut s.text_preview {
+        preview.state = TextPreviewState::Failed;
+    }
+}
+
+/// Copy the shown preview text (v1 `CopyPreview`):
+/// Copied shows only once the write lands.
+fn copy_text_preview(s: &mut State) {
+    let Some(preview) = &mut s.text_preview else {
+        return;
+    };
+    let TextPreviewState::Text { text, .. } = &preview.state else {
+        return;
+    };
+    if text.is_empty() {
+        return;
+    }
+    preview.copied = copy_file::write_clipboard_text(text).is_ok();
 }
 
 /// Close the editor; dirty asks first (v1 `close`).
@@ -6271,6 +6372,11 @@ struct State {
     /// Open pasted-text editor (v1
     /// `AttachmentTextPreview` edit mode), when up.
     text_editor: Option<TextAttachmentEditor>,
+    /// Open read-only text preview (v1
+    /// `AttachmentTextPreview` without a saver),
+    /// when up: a ready chip whose bytes are not
+    /// local reads its head from the daemon.
+    text_preview: Option<TextAttachmentPreview>,
     /// Large-paste notices still up (v1
     /// `PasteNotice`), by attachment key: the
     /// noticed chip shows in the notice row, not
@@ -6625,6 +6731,7 @@ impl Default for State {
             attachments: Vec::new(),
             next_attach_key: 1,
             text_editor: None,
+            text_preview: None,
             paste_notices: Vec::new(),
             paste_conversions: Vec::new(),
             cancelled_pastes: Vec::new(),
@@ -8299,6 +8406,33 @@ impl State {
                 };
                 if let Some(fallback) = fallback {
                     send_image_fetch(self, fallback);
+                }
+            }
+            daemon::Event::AssetTextHead { asset_id, result } => {
+                // Only the preview still waiting on
+                // this asset takes the answer; a
+                // closed or reopened preview drops it.
+                if let Some(preview) = &mut self.text_preview
+                    && preview.asset_id == asset_id
+                    && matches!(preview.state, TextPreviewState::Loading)
+                {
+                    preview.state = match result {
+                        None => TextPreviewState::Failed,
+                        Some((bytes, total)) => match pasted_text::text_preview_of(&bytes, total) {
+                            pasted_text::TextPreview::Binary => TextPreviewState::Binary,
+                            pasted_text::TextPreview::Text { text, truncated } => {
+                                let note = if truncated {
+                                    pasted_text::truncated_note(
+                                        u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                                        total,
+                                    )
+                                } else {
+                                    pasted_text::format_bytes(preview.size)
+                                };
+                                TextPreviewState::Text { text, note }
+                            }
+                        },
+                    };
                 }
             }
             daemon::Event::SkillText { call, result } => match *call {
@@ -13815,6 +13949,20 @@ fn attachments_row(s: &State, t: Tokens) -> El {
                         .hover(t.wash(0.07))
                         .on_press(move |s: &mut State| open_text_editor(s, att_key))
                         .child(icon(&DRAFT_PENCIL, 11.0).color(t.dim(0.6)))
+                } else if !att.image && matches!(att.state, AttachState::Ready { .. }) {
+                    // No local bytes (restored/borrowed
+                    // chip): the read-only preview
+                    // reads the head from the daemon
+                    // (v1 chip open).
+                    el().key(format!("attachment-{i}-preview"))
+                        .role("button")
+                        .label(format!("Preview {}", att.name))
+                        .size(20.0, 20.0)
+                        .radius(6.0)
+                        .center()
+                        .hover(t.wash(0.07))
+                        .on_press(move |s: &mut State| open_text_preview(s, att_key))
+                        .child(icon(&EYE, 11.0).color(t.dim(0.6)))
                 } else {
                     el().size(0.0, 0.0)
                 })
@@ -17847,6 +17995,183 @@ fn text_editor_overlay(s: &State, t: Tokens) -> Option<El> {
     Some(
         col()
             .key("attachment-text-overlay")
+            .w_full()
+            .h_full()
+            .center()
+            .items_center()
+            .fill(Color::BLACK.alpha(0.32))
+            .child(body)
+            .absolute(0.0, 0.0),
+    )
+}
+
+/// Read-only attachment text preview dialog (v1
+/// `AttachmentTextPreview` at `4dcaca7`): file
+/// glyph + name header with copy/expand/close,
+/// mono preview body, footer byte/truncated note;
+/// binary and failed read plainly, failed retries.
+/// The spoken line names each settled state.
+fn text_preview_overlay(s: &State, t: Tokens) -> Option<El> {
+    let preview = s.text_preview.as_ref()?;
+    let spoken = pasted_text::preview_spoken_line(&match &preview.state {
+        TextPreviewState::Loading => pasted_text::PreviewSpoken::Loading,
+        TextPreviewState::Failed => pasted_text::PreviewSpoken::Failed {
+            name: &preview.name,
+        },
+        TextPreviewState::Binary => pasted_text::PreviewSpoken::Binary {
+            name: &preview.name,
+        },
+        TextPreviewState::Text { .. } if preview.copied => pasted_text::PreviewSpoken::Copied {
+            name: &preview.name,
+        },
+        TextPreviewState::Text { note, .. } => pasted_text::PreviewSpoken::Ready {
+            name: &preview.name,
+            note,
+        },
+    });
+    let mut body = col()
+        .key("attachment-text-preview")
+        .radius(12.0)
+        .fill(t.content)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.18))
+        .child(spoken::announcer("attachment-text-announcer", spoken));
+    body = if preview.expanded {
+        body.w_full()
+    } else {
+        body.w(760.0)
+    };
+    let mut header = row()
+        .items_center()
+        .gap(6.0)
+        .padding(10.0)
+        .pl(14.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.wash(0.08))
+        .child({
+            let (glyph, color) = file_icons::paint_for_attachment(&preview.name, None, t);
+            icon(glyph, 15.0).color(color)
+        })
+        .child(
+            label(&preview.name, 14.0, 600.0, t.text)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        );
+    if matches!(preview.state, TextPreviewState::Text { .. }) {
+        header = header.child(
+            el().key("attachment-text-copy")
+                .role("button")
+                .label(
+                    if preview.copied {
+                        "Copied"
+                    } else {
+                        "Copy preview text"
+                    }
+                    .to_owned(),
+                )
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover(t.wash(0.07))
+                .on_press(|s: &mut State| copy_text_preview(s))
+                .child(if preview.copied {
+                    icon(&CHECK, 13.5).color(t.green)
+                } else {
+                    icon(&LAYERS, 13.5).color(t.dim(0.62))
+                }),
+        );
+    }
+    header = header
+        .child(
+            el().key("attachment-text-expand")
+                .role("button")
+                .label(
+                    if preview.expanded {
+                        "Restore size"
+                    } else {
+                        "Expand"
+                    }
+                    .to_owned(),
+                )
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover(t.wash(0.07))
+                .on_press(|s: &mut State| {
+                    if let Some(preview) = &mut s.text_preview {
+                        preview.expanded = !preview.expanded;
+                    }
+                })
+                .child(icon(&WINDOW, 13.5).color(t.dim(0.62))),
+        )
+        .child(
+            el().key("attachment-text-close")
+                .role("button")
+                .label("Close".to_owned())
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover(t.wash(0.07))
+                .on_press(|s: &mut State| s.text_preview = None)
+                .child(icon(&X, 12.0).color(t.dim(0.62))),
+        );
+    body = body.child(header);
+    body = body.child(match &preview.state {
+        TextPreviewState::Text { text, .. } => col()
+            .key("attachment-text-body")
+            .max_h(if preview.expanded { 900.0 } else { 480.0 })
+            .padding(12.0)
+            .child(
+                label(text, 13.0, 400.0, t.text)
+                    .font(font(13.0, 400.0).mono().lh(20.0))
+                    .wrap(),
+            )
+            .scroll(ScrollSpec::default())
+            .shrink()
+            .min_h(0.0),
+        TextPreviewState::Failed => col()
+            .padding(16.0)
+            .gap(10.0)
+            .child(label("Couldn't load this preview.", 13.0, 400.0, t.text))
+            .child(dialog_button(
+                "attachment-text-retry",
+                "Try again",
+                DialogButton::Secondary,
+                settings::On::Yes,
+                t,
+                |s: &mut State| fetch_text_preview(s),
+            )),
+        TextPreviewState::Binary => col().padding(16.0).child(label(
+            "This file doesn't look like text, so it can't preview.",
+            13.0,
+            400.0,
+            t.text,
+        )),
+        TextPreviewState::Loading => {
+            col()
+                .padding(16.0)
+                .child(label("Loading preview", 13.0, 400.0, t.dim(0.62)))
+        }
+    });
+    if let TextPreviewState::Text { note, .. } = &preview.state {
+        body = body.child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .padding(10.0)
+                .pl(14.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.wash(0.08))
+                .child(
+                    label(note, 12.0, 400.0, t.dim(0.55))
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                ),
+        );
+    }
+    Some(
+        col()
+            .key("attachment-text-preview-overlay")
             .w_full()
             .h_full()
             .center()
@@ -24403,6 +24728,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(overlay);
     }
     if let Some(overlay) = text_editor_overlay(s, t) {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = text_preview_overlay(s, t) {
         root = root.child(overlay);
     }
     if let Some(overlay) = queue_merge_overlay(s, t) {
@@ -35096,6 +35424,89 @@ mod tests {
             s.text_editor.as_ref().map(|e| e.error.as_str()),
             Some("This text is already attached.")
         );
+    }
+
+    #[test]
+    fn restored_chip_opens_read_only_preview_and_settles() {
+        // v1 AttachmentTextPreview read-only: a ready
+        // chip with no local text reads its bounded
+        // head; truncated, binary and failed settle
+        // plainly, stale answers drop.
+        let mut s = State::default();
+        s.attachments.push(Attachment {
+            key: 9,
+            name: "big.log".to_owned(),
+            image: false,
+            state: AttachState::Ready {
+                asset_id: "a-big".to_owned(),
+                media_type: "text/plain".to_owned(),
+                size: 3 * 1024 * 1024,
+            },
+            borrowed: true,
+            text: None,
+            hash: None,
+        });
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        open_text_preview(&mut s, 9);
+        assert!(matches!(
+            s.text_preview.as_ref().map(|p| &p.state),
+            Some(TextPreviewState::Loading)
+        ));
+        assert!(matches!(
+            commands_rx.try_recv().expect("head fetch queued"),
+            daemon::Command::AssetTextHead { asset_id } if asset_id == "a-big"
+        ));
+        // A stale asset's answer drops.
+        s.apply(daemon::Event::AssetTextHead {
+            asset_id: "a-other".to_owned(),
+            result: Some((b"nope".to_vec(), 4)),
+        });
+        assert!(matches!(
+            s.text_preview.as_ref().map(|p| &p.state),
+            Some(TextPreviewState::Loading)
+        ));
+        s.apply(daemon::Event::AssetTextHead {
+            asset_id: "a-big".to_owned(),
+            result: Some((vec![b'x'; pasted_text::TEXT_PREVIEW_BYTES], 3 * 1024 * 1024)),
+        });
+        assert!(matches!(
+            s.text_preview.as_ref().map(|p| &p.state),
+            Some(TextPreviewState::Text { note, .. })
+                if note == "Showing the first 256 KB of 3 MB."
+        ));
+        // Retry after a failure; binary settles as
+        // binary, never garbage text.
+        fetch_text_preview(&mut s);
+        let _ = commands_rx.try_recv().expect("retry queued");
+        s.apply(daemon::Event::AssetTextHead {
+            asset_id: "a-big".to_owned(),
+            result: None,
+        });
+        assert!(matches!(
+            s.text_preview.as_ref().map(|p| &p.state),
+            Some(TextPreviewState::Failed)
+        ));
+        fetch_text_preview(&mut s);
+        let _ = commands_rx.try_recv().expect("retry queued");
+        s.apply(daemon::Event::AssetTextHead {
+            asset_id: "a-big".to_owned(),
+            result: Some((vec![0x50, 0x4b, 0x00], 3)),
+        });
+        assert!(matches!(
+            s.text_preview.as_ref().map(|p| &p.state),
+            Some(TextPreviewState::Binary)
+        ));
+        // A local-text chip keeps the editor: no
+        // preview opens for it.
+        s.text_preview = None;
+        s.attachments[0].text = Some("local".to_owned());
+        open_text_preview(&mut s, 9);
+        assert!(s.text_preview.is_none());
     }
 
     #[test]

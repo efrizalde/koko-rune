@@ -522,13 +522,125 @@ pub fn can_save(has_saver: bool, dirty: bool, text: &str, busy: bool) -> bool {
     has_saver && dirty && !text.is_empty() && !busy
 }
 
+/// Bytes a text preview fetches at most (v1
+/// `TEXT_PREVIEW_BYTES`, `textPreview.ts`). Larger
+/// files preview their head and say so.
+pub const TEXT_PREVIEW_BYTES: usize = 256 * 1024;
+
+/// The `Range` header value a bounded preview fetch
+/// sends (v1 `textPreviewRange`).
+pub fn text_preview_range() -> String {
+    format!("bytes=0-{}", TEXT_PREVIEW_BYTES - 1)
+}
+
+/// How fetched bytes read as a preview (v1
+/// `TextPreview`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextPreview {
+    Text { text: String, truncated: bool },
+    Binary,
+}
+
+/// Read fetched bytes as preview text (v1
+/// `textPreviewOf`): truncated when fewer bytes
+/// were fetched than the file holds, lossy UTF-8
+/// cut at a character boundary so a partial fetch
+/// never ends in a replacement glyph, and bytes
+/// with NULs in their head are binary whatever the
+/// name claimed.
+pub fn text_preview_of(bytes: &[u8], total_size: u64) -> TextPreview {
+    let head = &bytes[..bytes.len().min(8192)];
+    if head.contains(&0) {
+        return TextPreview::Binary;
+    }
+    let truncated = u64::try_from(bytes.len()).unwrap_or(u64::MAX) < total_size;
+    let mut end = bytes.len();
+    if truncated {
+        // Back off a trailing partial UTF-8 sequence:
+        // count the continuation bytes at the end;
+        // drop the sequence only when its lead byte
+        // promises more of them than the fetch holds.
+        let mut continuations = 0;
+        while continuations < 3
+            && end > continuations
+            && bytes[end - continuations - 1] & 0xc0 == 0x80
+        {
+            continuations += 1;
+        }
+        if end > continuations {
+            let lead_index = end - continuations - 1;
+            let lead = bytes[lead_index];
+            let promised = if lead >= 0xf0 {
+                3
+            } else if lead >= 0xe0 {
+                2
+            } else if lead >= 0xc0 {
+                1
+            } else {
+                0
+            };
+            if continuations < promised {
+                end = lead_index;
+            }
+        } else if continuations > 0 {
+            end = 0;
+        }
+    }
+    TextPreview::Text {
+        text: String::from_utf8_lossy(&bytes[..end]).into_owned(),
+        truncated,
+    }
+}
+
+/// The note under a truncated preview (v1
+/// `truncatedNote`): what is shown of how much.
+pub fn truncated_note(shown_bytes: u64, total_size: u64) -> String {
+    format!(
+        "Showing the first {} of {}.",
+        format_bytes(shown_bytes),
+        format_bytes(total_size)
+    )
+}
+
+/// One settled preview state a screen reader hears
+/// (v1 `AttachmentPreviewState`,
+/// `attachmentPreviewSpoken.ts`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewSpoken<'a> {
+    Loading,
+    Ready { name: &'a str, note: &'a str },
+    Binary { name: &'a str },
+    Failed { name: &'a str },
+    Copied { name: &'a str },
+}
+
+/// The exact line for one preview state (v1
+/// `attachmentPreviewSpoken`): loading stays
+/// silent, the Working row carries its own label.
+pub fn preview_spoken_line(input: &PreviewSpoken<'_>) -> String {
+    match input {
+        PreviewSpoken::Loading => String::new(),
+        PreviewSpoken::Ready { name, note } => format!(
+            "Preview of {name} ready. {note}{}",
+            if note.ends_with('.') { "" } else { "." }
+        ),
+        PreviewSpoken::Binary { name } => {
+            format!("{name} doesn't look like text, so it can't preview.")
+        }
+        PreviewSpoken::Failed { name } => format!("Couldn't load the preview of {name}."),
+        PreviewSpoken::Copied { name } => format!("Preview text of {name} copied."),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        PasteSpoken, PasteSpokenQueue, PasteUploadSettled, already_attached_text, can_save,
-        content_hash, editable_attachment_text, editor_meta, format_bytes, is_pasted_text_name,
-        paste_inside_fenced_code, paste_keep_spoken, paste_meta, paste_preview, paste_spoken_line,
-        paste_upload_settled_spoken, pasted_text_name, validate_save,
+        PasteSpoken, PasteSpokenQueue, PasteUploadSettled, PreviewSpoken, TEXT_PREVIEW_BYTES,
+        TextPreview, already_attached_text, can_save, content_hash, editable_attachment_text,
+        editor_meta, format_bytes, is_pasted_text_name, paste_inside_fenced_code,
+        paste_keep_spoken, paste_meta, paste_preview, paste_spoken_line,
+        paste_upload_settled_spoken, pasted_text_name, preview_spoken_line, text_preview_of,
+        text_preview_range, truncated_note, validate_save,
     };
 
     #[test]
@@ -793,5 +905,97 @@ mod tests {
         // Suspending an idle queue changes nothing.
         let mut idle = PasteSpokenQueue::default();
         assert!(!idle.suspend("thread:a"));
+    }
+
+    #[test]
+    fn text_preview_reads_like_v1() {
+        // v1 `textPreview.test.ts` cases.
+        let body = "1\n00:00:01,000 --> 00:00:02,000\nHello\n".as_bytes();
+        assert_eq!(
+            text_preview_of(body, body.len() as u64),
+            TextPreview::Text {
+                text: "1\n00:00:01,000 --> 00:00:02,000\nHello\n".to_owned(),
+                truncated: false,
+            }
+        );
+        // A partial fetch is truncated and never ends
+        // mid-character.
+        let body = "héllo wörld, this is a longer line".as_bytes();
+        assert_eq!(
+            text_preview_of(&body[..2], body.len() as u64),
+            TextPreview::Text {
+                text: "h".to_owned(),
+                truncated: true,
+            }
+        );
+        assert_eq!(
+            text_preview_of(&body[..3], body.len() as u64),
+            TextPreview::Text {
+                text: "hé".to_owned(),
+                truncated: true,
+            }
+        );
+        // NULs are binary whatever the name claimed;
+        // malformed UTF-8 degrades to replacement
+        // glyphs, not a failure.
+        assert_eq!(
+            text_preview_of(&[0x50, 0x4b, 0x03, 0x04, 0x00, 0x00], 6),
+            TextPreview::Binary
+        );
+        assert_eq!(
+            text_preview_of(&[], 0),
+            TextPreview::Text {
+                text: String::new(),
+                truncated: false,
+            }
+        );
+        assert_eq!(
+            text_preview_of(&[0x61, 0xff, 0x62], 3),
+            TextPreview::Text {
+                text: "a\u{fffd}b".to_owned(),
+                truncated: false,
+            }
+        );
+        assert_eq!(
+            text_preview_range(),
+            format!("bytes=0-{}", TEXT_PREVIEW_BYTES - 1)
+        );
+        assert_eq!(format_bytes(1023 * 1024), "1023 KB");
+        assert_eq!(format_bytes(1024 * 1024 - 1), "1 MB");
+        assert_eq!(
+            truncated_note(TEXT_PREVIEW_BYTES as u64, 3 * 1024 * 1024),
+            "Showing the first 256 KB of 3 MB."
+        );
+    }
+
+    #[test]
+    fn preview_spoken_names_each_settled_state() {
+        assert_eq!(preview_spoken_line(&PreviewSpoken::Loading), "");
+        assert_eq!(
+            preview_spoken_line(&PreviewSpoken::Ready {
+                name: "notes.txt",
+                note: "12 KB",
+            }),
+            "Preview of notes.txt ready. 12 KB."
+        );
+        assert_eq!(
+            preview_spoken_line(&PreviewSpoken::Ready {
+                name: "big.log",
+                note: "Showing the first 256 KB of 3 MB.",
+            }),
+            "Preview of big.log ready. Showing the first 256 KB of 3 MB."
+        );
+        assert_eq!(
+            preview_spoken_line(&PreviewSpoken::Binary { name: "a.zip" }),
+            "a.zip doesn't look like text, so it can't preview."
+        );
+        assert_eq!(
+            preview_spoken_line(&PreviewSpoken::Failed { name: "a.txt" }),
+            "Couldn't load the preview of a.txt."
+        );
+        assert_eq!(
+            preview_spoken_line(&PreviewSpoken::Copied { name: "a.txt" }),
+            "Preview text of a.txt copied."
+        );
     }
 }
