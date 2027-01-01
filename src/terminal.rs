@@ -2778,6 +2778,25 @@ impl Grid {
         }
     }
 
+    /// A blank row in the erase style (v1
+    /// `blank(this.erase, this.cols, wrapped)`):
+    /// back-color-erase keeps only the pen's
+    /// background, and v1 `blank` materializes cells
+    /// only for a non-zero style, so with no
+    /// background set the row stays empty.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    fn erase_blank_row(&mut self, wrapped: bool) -> GridRow {
+        let mut row = self.blank_row(wrapped);
+        let pen = self.erase_pen();
+        if pen.bg.is_some() {
+            row.cells = vec![Cell::blank(pen); self.cols];
+        }
+        row
+    }
+
     fn new_buffer(&mut self) -> Buffer {
         let screen = (0..self.rows).map(|_| self.blank_row(false)).collect();
         Buffer {
@@ -2907,7 +2926,7 @@ impl Grid {
     )]
     fn scroll_region(&mut self, wrapped: bool) {
         let (top, bottom) = (self.top(), self.bottom());
-        let blank = self.blank_row(wrapped);
+        let blank = self.erase_blank_row(wrapped);
         if top == 0 {
             let removed = self.buf_mut().screen.remove(0);
             self.buf_mut().screen.insert(bottom, blank);
@@ -2955,7 +2974,7 @@ impl Grid {
         self.restrict_cursor();
         if self.y == self.top() {
             let (top, bottom) = (self.top(), self.bottom());
-            let blank = self.blank_row(false);
+            let blank = self.erase_blank_row(false);
             self.buf_mut().screen.remove(bottom);
             self.buf_mut().screen.insert(top, blank);
         } else {
@@ -2968,12 +2987,15 @@ impl Grid {
     /// scrollback (v1 CSI `S` splice).
     fn scroll_up_region(&mut self) {
         let (top, bottom) = (self.top(), self.bottom());
-        let blank = self.blank_row(false);
+        let blank = self.erase_blank_row(false);
         self.buf_mut().screen.remove(top);
         self.buf_mut().screen.insert(bottom, blank);
     }
 
     fn scroll_down_region(&mut self) {
+        // v1 CSI `T` inserts `blank(0, cols)`, not
+        // the erase style CSI `S` uses: the row
+        // stays empty even with a background set.
         let (top, bottom) = (self.top(), self.bottom());
         let blank = self.blank_row(false);
         self.buf_mut().screen.remove(bottom);
@@ -4585,7 +4607,7 @@ impl Session {
                     let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                     let bottom = self.grid.bottom();
                     for _ in 0..n {
-                        let blank = self.grid.blank_row(false);
+                        let blank = self.grid.erase_blank_row(false);
                         if final_byte == 'L' {
                             self.grid.buf_mut().screen.remove(bottom);
                             let y = self.grid.y;
@@ -9122,5 +9144,62 @@ mod tests {
         assert_eq!((session.grid.buf().top, session.grid.buf().bottom), (0, 3));
         session.push_bytes(b"\x1b[?1049l");
         assert_eq!(session.grid.buf().screen[0].text(), "keep");
+    }
+
+    #[test]
+    fn erase_blank_rows_carry_background_like_v1() {
+        // v1 `blank(this.erase, cols)`: scrollRegion,
+        // RI, CSI `S` and IL/DL insert a row of
+        // erase-style cells (background only, no
+        // other pen attributes); CSI `T` inserts
+        // `blank(0, cols)` and stays empty; with no
+        // background the erase style is 0 and v1
+        // `blank` materializes no cells at all.
+        let erase_pen = Pen {
+            bg: Some(TermColor::Indexed(1)),
+            ..Pen::default()
+        };
+        // (sequence after the armed pen, row the
+        // blank lands on, filled with erase cells?)
+        let cases: &[(&[u8], usize, bool)] = &[
+            (b"\n\n\n\n", 3, true), // line-feed scroll
+            (b"\x1bM", 0, true),    // reverse index
+            (b"\x1b[S", 3, true),   // scroll up
+            (b"\x1b[T", 0, false),  // scroll down: style 0
+            (b"\x1b[L", 0, true),   // insert lines
+            (b"\x1b[M", 3, true),   // delete lines
+        ];
+        for (sequence, at, filled) in cases {
+            let mut session = Session::new(Info {
+                cols: 5,
+                rows: 4,
+                ..info("term-1")
+            });
+            // Red background + bold: only the
+            // background may ride into the blank row.
+            session.push_bytes(b"\x1b[41;1m");
+            session.push_bytes(sequence);
+            let row = &session.grid.buf().screen[*at];
+            if *filled {
+                assert_eq!(row.cells.len(), 5, "{sequence:?}");
+                assert!(
+                    row.cells
+                        .iter()
+                        .all(|cell| cell.text.is_empty() && cell.pen == erase_pen),
+                    "{sequence:?}"
+                );
+            } else {
+                assert!(row.cells.is_empty(), "{sequence:?}");
+            }
+        }
+        // No background set: the scrolled-in row is
+        // empty, exactly as v1 `blank(0, cols)`.
+        let mut session = Session::new(Info {
+            cols: 5,
+            rows: 4,
+            ..info("term-1")
+        });
+        session.push_bytes(b"\x1b[S");
+        assert!(session.grid.buf().screen[3].cells.is_empty());
     }
 }
