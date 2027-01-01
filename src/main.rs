@@ -104,6 +104,7 @@ mod projects;
 // Protocol delta recognition (a29d4c6); pub keeps the
 // not-yet-surfaced shapes out of the dead-code gate
 // until their UI lanes consume them.
+mod paste_rich;
 mod pasted_text;
 pub mod protocol;
 mod pull_follow;
@@ -4760,9 +4761,35 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
     // covers exactly this paste; files and images
     // still attach, as v1 tries those first.
     let inline = std::mem::take(&mut s.paste_inline_pending);
+    // An ordinary paste reads both clipboard
+    // flavors so links come back as Markdown (v1
+    // `pasteText` + `restorePastedLinks`); with
+    // Shift the plain text lands as-is. The
+    // restored text is what every step below
+    // reads, as v1's `edit` insert is: the
+    // prompt-link check, the secret scan (through
+    // the draft edit), and the large-paste scan.
+    let restored = if inline {
+        None
+    } else {
+        paste_rich::restore_pasted_links(content.text(), content.html())
+    };
+    let text: &str = restored.as_deref().unwrap_or_else(|| content.text());
+    // Landing inline: a restored paste inserts its
+    // Markdown here (the editor would paste the
+    // plain flavor); a plain paste stays the
+    // editor's own insert.
+    let land_inline = |s: &mut State| {
+        if restored.is_some() {
+            s.draft.insert(text);
+            true
+        } else {
+            false
+        }
+    };
     // A pasted prompt link opens as a prefilled draft
     // (never sent), like following the link itself.
-    if let Some(link) = features::parse_prompt_link(content.text()) {
+    if let Some(link) = features::parse_prompt_link(text) {
         open_prompt_link(s, link);
         return true;
     }
@@ -4786,8 +4813,8 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
     let sel_end = s.draft.anchor.max(s.draft.focus).min(s.draft.text.len());
     let before = format!("{}{}", &s.draft.text[..sel_start], &s.draft.text[sel_end..]);
     if !inline
-        && content.text().len() >= LARGE_PASTE_BYTES
-        && secret::find_secret(content.text()).is_none()
+        && text.len() >= LARGE_PASTE_BYTES
+        && secret::find_secret(text).is_none()
         && !pasted_text::paste_inside_fenced_code(&before, sel_start)
     {
         // The same text already attached or still
@@ -4801,15 +4828,15 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
         // carries no hash in v1, so its text pasted
         // large still converts. A failed chip holds
         // nothing, so it never matches.
-        let hash = pasted_text::content_hash(content.text().as_bytes());
+        let hash = pasted_text::content_hash(text.as_bytes());
         let duplicate = s.attachments.iter().find(|att| {
             !matches!(att.state, AttachState::Failed(_))
                 && (att.hash.as_deref() == Some(hash.as_str())
                     || (pasted_text::is_pasted_text_name(&att.name)
-                        && (att.text.as_deref() == Some(content.text())
+                        && (att.text.as_deref() == Some(text)
                             || s.paste_conversions
                                 .iter()
-                                .any(|(k, text, _)| *k == att.key && text == content.text()))))
+                                .any(|(k, tracked, _)| *k == att.key && tracked == text))))
         });
         if let Some(att) = duplicate {
             let (key, name) = (att.key, att.name.clone());
@@ -4835,7 +4862,7 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
         // names, the cancelled chip's included.
         if s.cancelled_pastes
             .iter()
-            .any(|(_, _, text)| text == content.text())
+            .any(|(_, _, tracked)| tracked == text)
         {
             let name = pasted_text::pasted_text_name(
                 s.attachments
@@ -4844,12 +4871,12 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
                     .chain(s.cancelled_pastes.iter().map(|(_, name, _)| name.as_str())),
             );
             s.rest.notice = Some(pasted_text::already_attached_text(&name));
-            return false;
+            return land_inline(s);
         }
         // v1 `pastedTextName`: a second large paste
         // gets its own name, never a colliding chip.
         let name = pasted_text::pasted_text_name(s.attachments.iter().map(|att| att.name.as_str()));
-        attach_bytes(s, name, content.text().as_bytes().to_vec());
+        attach_bytes(s, name, text.as_bytes().to_vec());
         // A conversion that cannot even start its
         // upload (no daemon, over the size cap)
         // stays inline, named (v1 `addPastedText`
@@ -4861,7 +4888,7 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
             let reason = reason.clone();
             s.attachments.pop();
             s.rest.notice = Some(reason);
-            return false;
+            return land_inline(s);
         }
         // Conversion is never silent (v1
         // `PasteNotice`): the notice stays until
@@ -4873,12 +4900,11 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
         if let Some(att) = s.attachments.last_mut() {
             att.hash = Some(hash);
             s.paste_notices.push(att.key);
-            s.paste_conversions
-                .push((att.key, content.text().to_owned(), 1));
+            s.paste_conversions.push((att.key, text.to_owned(), 1));
         }
         return true;
     }
-    false
+    land_inline(s)
 }
 
 /// Chip title: pasted content is named for how it arrived
@@ -31167,6 +31193,65 @@ mod tests {
         ));
         assert_eq!(s.attachments.len(), 2);
         assert!(!s.paste_inline_pending, "flag taken even when attaching");
+    }
+
+    #[test]
+    fn rich_paste_restores_links_as_markdown() {
+        // v1 `pasteText`: an ordinary paste reads
+        // both flavors and links come back as
+        // Markdown; Shift pastes the plain flavor
+        // as-is, and flavors that disagree paste
+        // plain (the editor's own insert).
+        let mut s = State::default();
+        let html = "<p>Read <a href=\"https://example.com/guide\">the guide</a> today.</p>";
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new("Read the guide today.").with_html(html)
+        ));
+        assert_eq!(
+            s.draft.text,
+            "Read [the guide](https://example.com/guide) today."
+        );
+        // Shift: plain flavor, editor's insert.
+        s.paste_inline_pending = true;
+        assert!(!paste_into_composer(
+            &mut s,
+            &ClipboardContent::new("Read the guide today.").with_html(html)
+        ));
+        assert_eq!(
+            s.draft.text,
+            "Read [the guide](https://example.com/guide) today."
+        );
+        // Disagreeing flavors: plain, not taken.
+        assert!(!paste_into_composer(
+            &mut s,
+            &ClipboardContent::new("Something else").with_html(html)
+        ));
+        // A large rich paste converts with the
+        // Markdown inside the chip (v1's large scan
+        // reads the inserted text).
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        let filler = "word ".repeat(LARGE_PASTE_BYTES / 5);
+        let plain = format!("{filler}the guide");
+        let rich = format!("<p>{filler}<a href=\"https://example.com/guide\">the guide</a></p>");
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new(plain).with_html(rich)
+        ));
+        assert_eq!(s.attachments.len(), 1);
+        assert!(
+            s.attachments[0]
+                .text
+                .as_deref()
+                .is_some_and(|text| text.ends_with("[the guide](https://example.com/guide)")),
+            "chip carries the restored Markdown"
+        );
+        let _ = commands_rx.try_recv();
     }
 
     #[test]
