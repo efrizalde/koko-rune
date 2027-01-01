@@ -3573,7 +3573,7 @@ pub fn activity_section(
 /// oldest. Returns row indices into `stamps`.
 pub fn settled_by_stamp(stamps: &[i64]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..stamps.len()).collect();
-    order.sort_by(|&a, &b| stamps[b].cmp(stamps[a]));
+    order.sort_by(|&a, &b| stamps[b].cmp(&stamps[a]));
     order
 }
 
