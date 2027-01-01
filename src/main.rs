@@ -11750,17 +11750,6 @@ struct RevealPlan {
     ancestors: Vec<String>,
 }
 
-impl RevealPlan {
-    fn opens(&self) -> bool {
-        self.project.is_some()
-            || self.recents
-            || self.group.is_some()
-            || self.show_all.is_some()
-            || self.activity_section.is_some()
-            || !self.ancestors.is_empty()
-    }
-}
-
 fn reveal_plan(s: &State) -> Option<RevealPlan> {
     if s.new_chat || s.rest.palette_open || s.rest.page != rest::Page::Home {
         return None;
@@ -29189,7 +29178,6 @@ mod tests {
         s.projects[1].collapsed = true;
         let plan = reveal_plan(&s).expect("in scope");
         assert_eq!(plan.project, Some(0));
-        assert!(plan.opens());
         reveal_current(&mut s);
         assert!(!s.projects[0].collapsed && s.projects[1].collapsed);
         assert_eq!(s.projects_ui.reveal_scroll, Some((false, 2)));
