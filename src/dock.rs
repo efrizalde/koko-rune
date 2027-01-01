@@ -203,6 +203,9 @@ glyphs! {
     FEATHER = r#"<path d="M20 4c-6 0-12 6-13.5 13.5L4 20l2.5-2.5C14 16 20 10 20 4Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M20 4C14 10 9 15 4 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#;
     GLOBE = r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
     NOTE_ADD = r#"<path d="M6 3h8l4 4v14H6Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M14 3v4h4M12 11v6M9 14h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    // v1 `renameTitle` = `edit-03` artwork
+    // (actionGlyphs.ts): the title pencil.
+    RENAME_TITLE = r#"<path d="M3.78181 16.3092L3 21L7.69086 20.2182C8.50544 20.0825 9.25725 19.6956 9.84119 19.1116L20.4198 8.53288C21.1934 7.75922 21.1934 6.5049 20.4197 5.73126L18.2687 3.58024C17.495 2.80658 16.2406 2.80659 15.4669 3.58027L4.88841 14.159C4.30447 14.7429 3.91757 15.4947 3.78181 16.3092Z" stroke-linecap="round" stroke-linejoin="round" fill="currentColor" opacity="0.34" stroke="none"/><path d="M3.78181 16.3092L3 21L7.69086 20.2182C8.50544 20.0825 9.25725 19.6956 9.84119 19.1116L20.4198 8.53288C21.1934 7.75922 21.1934 6.5049 20.4197 5.73126L18.2687 3.58024C17.495 2.80658 16.2406 2.80659 15.4669 3.58027L4.88841 14.159C4.30447 14.7429 3.91757 15.4947 3.78181 16.3092Z" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke="currentColor" stroke-width="2.66"/><path d="M14 6L18 10" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke="currentColor" stroke-width="2.66"/>"#;
 }
 
 /// One dock tab. `File` is the seeded webhook.rs document tab
@@ -1241,6 +1244,18 @@ struct LinkDetail {
     linked: Vec<u64>,
 }
 
+/// Title rename being typed (v1 `Title`): the draft,
+/// the refusal that keeps the field open, and the last
+/// text the tick saw (typing clears the refusal).
+struct PrTitleEdit {
+    /// Draft title.
+    edit: TextEdit,
+    /// Why the last save was refused, when it was.
+    field_error: Option<String>,
+    /// Draft at the last tick.
+    seen: String,
+}
+
 /// Published-reports state for the open pull request
 /// (v1 `Reports` at `4dcaca7`): the list is read once
 /// per head commit, a report only when opened, nothing
@@ -1590,6 +1605,19 @@ pub struct Dock {
     pr_comment_error: Option<String>,
     /// Optimistic comment id counter (v1 `pendingIds`).
     pr_comment_seq: u64,
+    /// Title rename in progress (v1 `Title` editing
+    /// state); boxed, Dock rides inside State.
+    pr_title_edit: Option<Box<PrTitleEdit>>,
+    /// Rename refusal shown under the title (v1
+    /// `renameError`); beginning a new edit dismisses
+    /// the copy it names below.
+    pr_rename_error: Option<String>,
+    /// Refusal dismissed by the last edit begin (v1
+    /// `dismissedError`).
+    pr_rename_dismissed: Option<String>,
+    /// A rename call is in flight (v1 submitting guard:
+    /// a second rename is refused).
+    pr_rename_busy: bool,
     artifacts: Load<Vec<ArtifactRow>>,
     artifacts_next: Option<i64>,
     artifacts_busy: bool,
@@ -1832,6 +1860,10 @@ impl Default for Dock {
             pr_comment_drafts: Vec::new(),
             pr_comment_error: None,
             pr_comment_seq: 0,
+            pr_title_edit: None,
+            pr_rename_error: None,
+            pr_rename_dismissed: None,
+            pr_rename_busy: false,
             artifacts: Load::Idle,
             artifacts_next: None,
             artifacts_busy: false,
@@ -4286,6 +4318,9 @@ impl Dock {
         self.pr_head_copied = false;
         self.pr_reports = None;
         self.pr_comment_error = None;
+        self.pr_title_edit = None;
+        self.pr_rename_error = None;
+        self.pr_rename_dismissed = None;
         // Comment draft kept per pull request (v1
         // CommentBox `readDraft` on open).
         let draft = self
@@ -4529,6 +4564,99 @@ impl Dock {
         });
     }
 
+    /// Pencil press (v1 `Title.begin`): the draft starts
+    /// from the fetched title and the standing refusal
+    /// is dismissed. Only when the daemon said this
+    /// account may rename.
+    fn begin_pr_title_rename(&mut self) {
+        let Some(title) = self
+            .pr_detail
+            .data()
+            .filter(|fetched| fetched.can_rename)
+            .map(|fetched| fetched.title.clone())
+        else {
+            return;
+        };
+        if self.seeded || self.links_detail.as_ref().is_none_or(|detail| detail.issue) {
+            return;
+        }
+        self.pr_rename_dismissed.clone_from(&self.pr_rename_error);
+        self.pr_title_edit = Some(Box::new(PrTitleEdit {
+            seen: title.clone(),
+            edit: TextEdit::new(&title),
+            field_error: None,
+        }));
+    }
+
+    /// Escape (v1 `cancel`): the field closes, nothing
+    /// is sent.
+    fn cancel_pr_title_rename(&mut self) {
+        self.pr_title_edit = None;
+    }
+
+    /// Show `title` as the open pull request's title:
+    /// the fetched detail and the row snapshot move
+    /// together (v1 optimistic detail + onChanged).
+    fn set_pr_title(&mut self, title: &str) {
+        if let Some(fetched) = match &mut self.pr_detail {
+            Load::Ready(fetched) => Some(fetched),
+            Load::Loading(data) | Load::Failed(_, data) => data.as_mut(),
+            Load::Idle => None,
+        } {
+            title.clone_into(&mut fetched.title);
+        }
+        if let Some(detail) = &mut self.links_detail {
+            title.clone_into(&mut detail.title);
+        }
+    }
+
+    /// Enter or blur (v1 `save`): a refused title keeps
+    /// the field open with the reason; an unchanged one
+    /// closes with no request; a changed one shows at
+    /// once and posts the rename, unless one is already
+    /// in flight (v1 submitting guard).
+    fn save_pr_title_rename(&mut self) {
+        let Some(edit) = &self.pr_title_edit else {
+            return;
+        };
+        let Some((current, url)) = self
+            .pr_detail
+            .data()
+            .map(|fetched| (fetched.title.clone(), fetched.url.clone()))
+        else {
+            self.pr_title_edit = None;
+            return;
+        };
+        let draft = edit.edit.text.clone();
+        match check_title(&draft, title_limit(&url), pr_request_name(&url)) {
+            Err(error) => {
+                if let Some(edit) = &mut self.pr_title_edit {
+                    edit.field_error = Some(error);
+                }
+            }
+            Ok(title) => {
+                self.pr_title_edit = None;
+                if title == current || self.pr_rename_busy {
+                    return;
+                }
+                let Some(detail) = &self.links_detail else {
+                    return;
+                };
+                let (number, repo) = (detail.number, detail.repo.clone());
+                self.pr_rename_busy = true;
+                self.pr_rename_error = None;
+                self.set_pr_title(&title);
+                self.queue(DockFetch::PullRename {
+                    project_id: self.project_id.clone(),
+                    number,
+                    repo,
+                    title,
+                    previous: current,
+                });
+            }
+        }
+    }
+
     /// The detail read landed a head: read its published
     /// reports once (v1 `Reports` effect on
     /// project/repo/headSha). A head already listed or
@@ -4647,6 +4775,9 @@ impl Dock {
         self.pr_checks_expanded = false;
         self.pr_head_copied = false;
         self.pr_reports = None;
+        self.pr_title_edit = None;
+        self.pr_rename_error = None;
+        self.pr_rename_dismissed = None;
     }
 
     /// Read `pulls.views` once, live only (v1 persist
@@ -4950,6 +5081,14 @@ impl Dock {
         }
         if self.pr_comment.text != self.pr_comment_seen {
             self.sync_pr_comment_draft();
+        }
+        // Typing in the title field clears its refusal
+        // (v1 `onChange`).
+        if let Some(edit) = &mut self.pr_title_edit
+            && edit.edit.text != edit.seen
+        {
+            edit.seen.clone_from(&edit.edit.text);
+            edit.field_error = None;
         }
         self.tick_editor(now);
         // Note editor autosave (v1 session: 500ms debounce,
@@ -5709,6 +5848,50 @@ impl Dock {
                         self.sync_pr_comment_draft();
                     }
                     self.pr_comment_error = Some(reason);
+                }
+            }
+            (
+                DockFetch::PullRename {
+                    project_id, number, ..
+                },
+                Ok(DockData::PullRename),
+            ) => {
+                // v1 `rename` accept: refetch the detail
+                // (another client may have renamed
+                // meanwhile); the optimistic title stands
+                // until it lands.
+                self.pr_rename_busy = false;
+                if *project_id == self.project_id
+                    && self
+                        .links_detail
+                        .as_ref()
+                        .is_some_and(|open| !open.issue && open.number == *number)
+                {
+                    self.queue_pr_detail();
+                }
+            }
+            (
+                DockFetch::PullRename {
+                    project_id,
+                    number,
+                    previous,
+                    ..
+                },
+                Err(reason),
+            ) => {
+                // v1 `rename` refusal: roll back to the
+                // old title and show the reason under it.
+                // A detail switched away since is left
+                // alone (its own title/error stand).
+                self.pr_rename_busy = false;
+                if *project_id == self.project_id
+                    && self
+                        .links_detail
+                        .as_ref()
+                        .is_some_and(|open| !open.issue && open.number == *number)
+                {
+                    self.set_pr_title(previous);
+                    self.pr_rename_error = Some(reason);
                 }
             }
             (
@@ -17785,6 +17968,47 @@ fn pr_host_word(url: &str) -> &'static str {
     }
 }
 
+/// Host title limit (v1 `titleLimit`): GitHub takes
+/// 256 characters, GitLab and Bitbucket Cloud 255.
+fn title_limit(url: &str) -> usize {
+    if is_gitlab_merge_request(url) || url.starts_with("https://bitbucket.org/") {
+        255
+    } else {
+        256
+    }
+}
+
+/// A rename as it will be sent (v1 `checkTitle`):
+/// trimmed, non-empty, one line, within the host
+/// limit. Refused here, no request.
+fn check_title(raw: &str, limit: usize, noun: &str) -> Result<String, String> {
+    let title = raw.trim();
+    if title.is_empty() {
+        return Err("Write a title before saving.".to_owned());
+    }
+    if title.contains(['\n', '\r']) {
+        return Err(format!("Keep the {noun} title on one line."));
+    }
+    if title.chars().count() > limit {
+        return Err(format!(
+            "Keep the {noun} title to {limit} characters or fewer."
+        ));
+    }
+    Ok(title.to_owned())
+}
+
+/// A host refusal in words (v1 `actionFailure`): the
+/// `Error:` prefix drops, the sentence ends with a
+/// period.
+fn action_failure(error: &str) -> String {
+    let message = error.strip_prefix("Error:").unwrap_or(error).trim();
+    if message.ends_with(['.', '!', '?']) {
+        message.to_owned()
+    } else {
+        format!("{message}.")
+    }
+}
+
 /// Bucket ink (v1 `BUCKET_TONE`): danger, warning
 /// amber, success, neutral wash for skipped.
 fn check_bucket_color(bucket: CheckBucket, t: Tokens) -> Color {
@@ -17941,9 +18165,9 @@ fn pr_checks_section(dock: &Dock, fetched: &PrDetail, t: Tokens) -> El {
 /// row snapshot at once, then `github.pr.detail` state /
 /// body / checks and the `github.pr.page` timeline for
 /// a live pull request. Follow + Open-in-browser ride
-/// here (v1 detail menu verbs); diff/files, merge /
-/// review actions and rename stay owed
-/// (docs/dockpr-r59.md).
+/// here (v1 detail menu verbs), rename beside the
+/// title when permitted; diff/files and merge /
+/// review actions stay owed (docs/dockpr-r59.md).
 fn link_detail_pane(
     dock: &Dock,
     detail: &LinkDetail,
@@ -18007,6 +18231,114 @@ fn link_detail_pane(
     if let (Some(additions), Some(deletions)) = (detail.additions, detail.deletions) {
         meta.push(format!("+{additions} \u{2212}{deletions}"));
     }
+    // Title with its rename pencil (v1 `Title`): the
+    // pencil shows only when the daemon said this
+    // account may rename; editing swaps the title for
+    // a field at the same place, Enter/blur saves,
+    // Escape cancels, a refusal reads under it.
+    let noun = pr_request_name(&url);
+    let can_rename =
+        !detail.issue && !dock.seeded && fetched.is_some_and(|fetched| fetched.can_rename);
+    let shown_error = match &dock.pr_title_edit {
+        Some(edit) => edit.field_error.clone(),
+        None => dock
+            .pr_rename_error
+            .as_ref()
+            .filter(|error| Some(*error) != dock.pr_rename_dismissed.as_ref())
+            .map(|error| action_failure(error)),
+    };
+    let mut title_block = col().key("dock-link-title").gap(4.0);
+    if let Some(edit) = &dock.pr_title_edit {
+        let invalid = edit.field_error.is_some();
+        title_block = title_block.child(
+            row().gap(6.0).child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(28.0)
+                    .items_center()
+                    .px(8.0)
+                    .radius(8.0)
+                    .fill(field_fill(t))
+                    .border(1.0, if invalid { t.red } else { t.wash(0.10) })
+                    .child(
+                        text_input(&edit.edit, font(16.0, 600.0).lh(22.0))
+                            .single_line()
+                            .key("dock-link-title-input")
+                            .label(if noun == "merge request" {
+                                "Merge request title"
+                            } else {
+                                "Pull request title"
+                            })
+                            .color(t.text)
+                            .on_edit(|s: &mut State| {
+                                &mut s
+                                    .dock
+                                    .pr_title_edit
+                                    .get_or_insert_with(|| {
+                                        Box::new(PrTitleEdit {
+                                            edit: TextEdit::default(),
+                                            field_error: None,
+                                            seen: String::new(),
+                                        })
+                                    })
+                                    .edit
+                            })
+                            .on_submit(|s: &mut State, tx: &mut rune::Tx| {
+                                s.dock.save_pr_title_rename();
+                                if s.dock.pr_title_edit.is_none() {
+                                    tx.focus("dock-link-title-rename", false);
+                                }
+                            })
+                            .on_focus_change(|s: &mut State, focused, _: &mut rune::Tx| {
+                                if !focused {
+                                    s.dock.save_pr_title_rename();
+                                }
+                            })
+                            .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
+                                if ev.key == Key::Escape {
+                                    s.dock.cancel_pr_title_rename();
+                                    tx.focus("dock-link-title-rename", false);
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            ),
+        );
+    } else {
+        let mut title_row = row()
+            .gap(6.0)
+            .child(label(title, 16.0, 600.0, t.text).wrap().grow(1.0));
+        if can_rename {
+            title_row = title_row.child(
+                col().pt(2.0).child(
+                    row()
+                        .key("dock-link-title-rename")
+                        .role("button")
+                        .label(format!("Rename {noun} title"))
+                        .size(24.0, 24.0)
+                        .radius(7.0)
+                        .center()
+                        .hover(t.wash(0.06))
+                        .press_fill(t.wash(0.09))
+                        .on_press(|s: &mut State| s.dock.begin_pr_title_rename())
+                        .child(icon(&RENAME_TITLE, 14.0).color(t.dim(0.62))),
+                ),
+            );
+        }
+        title_block = title_block.child(title_row);
+    }
+    if let Some(error) = shown_error {
+        title_block = title_block.child(
+            label(&error, 12.5, 400.0, t.red)
+                .key("dock-link-title-error")
+                .wrap(),
+        );
+    }
     let mut body = col()
         .key("dock-link-detail")
         .grow(1.0)
@@ -18022,7 +18354,7 @@ fn link_detail_pane(
             ButtonKind::Ghost,
             |s: &mut State| s.dock.close_link_detail(),
         )))
-        .child(label(title, 16.0, 600.0, t.text).wrap());
+        .child(title_block);
     if fetched.is_some_and(|fetched| fetched.state.eq_ignore_ascii_case("MERGED")) {
         // v1 `StatePill` merged: purple ink on a 12% purple
         // wash, h20 radius6 (Heading.tsx, #2439).
@@ -21135,6 +21467,157 @@ mod tests {
         // Empty draft never posts.
         dock.pr_comment = TextEdit::new("   ");
         dock.send_pr_comment();
+        assert!(dock.take_pending().is_empty());
+    }
+
+    #[test]
+    fn pr_title_rename_check_optimistic_and_rollback_follow_v1() {
+        // v1 model.test rename arm + Heading Title +
+        // useReview.rename.
+        assert_eq!(
+            check_title("  Fix the thing  ", 256, "pull request"),
+            Ok("Fix the thing".to_owned())
+        );
+        assert!(check_title(&"\u{e9}".repeat(256), 256, "pull request").is_ok());
+        assert_eq!(
+            check_title("   ", 256, "pull request"),
+            Err("Write a title before saving.".to_owned())
+        );
+        assert!(check_title("two\nlines", 256, "pull request").is_err());
+        assert_eq!(
+            check_title(&"\u{e9}".repeat(257), 256, "pull request"),
+            Err("Keep the pull request title to 256 characters or fewer.".to_owned())
+        );
+        assert!(check_title(&"x".repeat(256), 255, "merge request").is_err());
+        assert_eq!(title_limit("https://github.com/acme/api/pull/1"), 256);
+        assert_eq!(
+            title_limit("https://gitlab.com/acme/api/-/merge_requests/1"),
+            255
+        );
+        assert_eq!(
+            title_limit("https://bitbucket.org/acme/api/pull-requests/1"),
+            255
+        );
+        assert_eq!(action_failure("Error: no access"), "no access.");
+        assert_eq!(action_failure("Already done!"), "Already done!");
+
+        let mut dock = live_dock();
+        dock.take_pending();
+        dock.open_link_detail(LinkDetail {
+            issue: false,
+            number: 7,
+            title: "Retry".into(),
+            url: "https://github.com/acme/api/pull/7".into(),
+            repo: None,
+            author: String::new(),
+            head: String::new(),
+            base: String::new(),
+            reason: String::new(),
+            additions: None,
+            deletions: None,
+            labels: Vec::new(),
+            linked: Vec::new(),
+        });
+        dock.take_pending();
+        let detail_fetch = DockFetch::PullDetail {
+            project_id: "p1".into(),
+            number: 7,
+            repo: None,
+        };
+        // Read-only viewer: no edit begins.
+        dock.apply(
+            &detail_fetch,
+            Ok(DockData::PullDetail(Box::new(PrDetail {
+                title: "Retry".into(),
+                url: "https://github.com/acme/api/pull/7".into(),
+                ..PrDetail::default()
+            }))),
+        );
+        dock.take_pending();
+        dock.begin_pr_title_rename();
+        assert!(dock.pr_title_edit.is_none());
+        // Permitted: draft starts from the fetched title.
+        dock.apply(
+            &detail_fetch,
+            Ok(DockData::PullDetail(Box::new(PrDetail {
+                title: "Retry".into(),
+                url: "https://github.com/acme/api/pull/7".into(),
+                can_rename: true,
+                ..PrDetail::default()
+            }))),
+        );
+        dock.take_pending();
+        dock.begin_pr_title_rename();
+        let edit = dock.pr_title_edit.as_ref().expect("editing");
+        assert_eq!(edit.edit.text, "Retry");
+        // Refused save keeps the field open, no request.
+        dock.pr_title_edit.as_mut().expect("editing").edit = TextEdit::new("  ");
+        dock.save_pr_title_rename();
+        assert_eq!(
+            dock.pr_title_edit
+                .as_ref()
+                .and_then(|edit| edit.field_error.as_deref()),
+            Some("Write a title before saving.")
+        );
+        assert!(dock.take_pending().is_empty());
+        // Unchanged closes with no request.
+        dock.pr_title_edit.as_mut().expect("editing").edit = TextEdit::new(" Retry ");
+        dock.save_pr_title_rename();
+        assert!(dock.pr_title_edit.is_none());
+        assert!(dock.take_pending().is_empty());
+        // Changed shows at once and posts the rename.
+        dock.begin_pr_title_rename();
+        dock.pr_title_edit.as_mut().expect("editing").edit = TextEdit::new("  Retry harder  ");
+        dock.save_pr_title_rename();
+        let rename = DockFetch::PullRename {
+            project_id: "p1".into(),
+            number: 7,
+            repo: None,
+            title: "Retry harder".into(),
+            previous: "Retry".into(),
+        };
+        assert_eq!(dock.take_pending(), vec![rename.clone()]);
+        assert_eq!(
+            dock.pr_detail.data().map(|fetched| fetched.title.as_str()),
+            Some("Retry harder")
+        );
+        assert_eq!(
+            dock.links_detail.as_ref().map(|open| open.title.as_str()),
+            Some("Retry harder")
+        );
+        // A second rename in flight is refused.
+        dock.begin_pr_title_rename();
+        dock.pr_title_edit.as_mut().expect("editing").edit = TextEdit::new("Again");
+        dock.save_pr_title_rename();
+        assert!(dock.take_pending().is_empty());
+        assert_eq!(
+            dock.pr_detail.data().map(|fetched| fetched.title.as_str()),
+            Some("Retry harder")
+        );
+        // Refusal rolls back and names the reason.
+        dock.apply(&rename, Err("Error: title locked".into()));
+        assert!(!dock.pr_rename_busy);
+        assert_eq!(
+            dock.pr_detail.data().map(|fetched| fetched.title.as_str()),
+            Some("Retry")
+        );
+        assert_eq!(dock.pr_rename_error.as_deref(), Some("Error: title locked"));
+        // Accept refetches the detail.
+        dock.begin_pr_title_rename();
+        assert_eq!(
+            dock.pr_rename_dismissed.as_deref(),
+            Some("Error: title locked")
+        );
+        dock.pr_title_edit.as_mut().expect("editing").edit = TextEdit::new("Retry harder");
+        dock.save_pr_title_rename();
+        assert_eq!(dock.take_pending(), vec![rename.clone()]);
+        dock.apply(&rename, Ok(DockData::PullRename));
+        assert!(!dock.pr_rename_busy);
+        assert_eq!(dock.take_pending(), vec![detail_fetch]);
+        // Escape cancels with no request.
+        dock.begin_pr_title_rename();
+        dock.cancel_pr_title_rename();
+        assert!(dock.pr_title_edit.is_none());
         assert!(dock.take_pending().is_empty());
     }
 

@@ -413,6 +413,23 @@ pub enum DockFetch {
         /// Optimistic row id (`pending:N`, v1).
         pending_id: String,
     },
+    /// Rename the title (`github.pr.action`
+    /// `{action: "rename", title}`, v1 `useReview`
+    /// `rename`): `previous` is the title the settle
+    /// rolls back to on refusal.
+    PullRename {
+        /// Owning project.
+        project_id: String,
+        /// Pull-request number.
+        number: u64,
+        /// Group member path, when the row named one.
+        repo: Option<String>,
+        /// New title, trimmed and checked (v1
+        /// `checkTitle`).
+        title: String,
+        /// Title shown before the optimistic swap.
+        previous: String,
+    },
     /// Artifacts list page (`threads.artifacts.list`).
     Artifacts {
         /// Thread whose artifact receipts are read.
@@ -1578,6 +1595,10 @@ pub struct PrDetail {
     /// Creation time (`pull_request.created_at`), when
     /// reported; gates the timeline's opening row.
     pub created_at: String,
+    /// This account may rename the title (v1
+    /// `viewer.can_rename`); the pencil shows only
+    /// then, a read-only viewer sees none.
+    pub can_rename: bool,
 }
 
 /// One inline comment on a review (v1
@@ -2084,6 +2105,9 @@ pub enum DockData {
     /// Timeline comment posted (`github.pr.action`
     /// comment; v1 keeps the optimistic row as-is).
     PullComment,
+    /// Title renamed (`github.pr.action` rename; v1
+    /// refetches the detail after the host accepts).
+    PullRename,
     /// Report artifacts / one artifact's report files
     /// (`github.actions.artifacts`).
     PullReports(ReportsAnswer),
@@ -4639,6 +4663,9 @@ pub fn parse_pr_detail(result: &Value) -> Option<PrDetail> {
             }),
         author: str_field(pr, "author").to_owned(),
         created_at: str_field(pr, "created_at").to_owned(),
+        can_rename: result
+            .get("viewer")
+            .is_some_and(|viewer| bool_field(viewer, "can_rename")),
     })
 }
 
@@ -5641,6 +5668,7 @@ mod tests {
                 "checks_summary": {"total": 9, "passed": 5,
                     "failed": 1, "pending": 2, "skipped": 1}},
             "merge_state_status": "DIRTY", "head_sha": "abc1234def",
+            "viewer": {"can_rename": true},
             "comment_count": 3, "body": "Why.\n\nHow.",
             "reviewers": ["bo", "", "cy"], "changed_files": 4,
             "reviews": [{"login": "cy", "state": "APPROVED"},
@@ -5661,6 +5689,9 @@ mod tests {
         }))
         .expect("detail shape");
         assert!(detail.draft && detail.merge_state == "DIRTY");
+        // v1 canRenameTitle: only an explicit true shows
+        // the pencil; absent viewer reads read-only.
+        assert!(detail.can_rename);
         assert_eq!(detail.comment_count, Some(3));
         assert_eq!(detail.body, "Why.\n\nHow.");
         // v1 reviewerRows: most pressing first, a later
@@ -5706,6 +5737,7 @@ mod tests {
         }))
         .expect("detail shape");
         assert_eq!(partial.timeline_counts, None);
+        assert!(!partial.can_rename);
         // Opening row: synthesized from author +
         // created_at (v1 Timeline); no created_at, no row.
         let opened = detail.opened_event(7).expect("opening row");

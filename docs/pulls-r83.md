@@ -54,7 +54,10 @@ refused by the submitting guard.
   rolls both back and shows the reason under the
   title until the next edit begins.
 
-Named deviations: no ghProblem/problemLine kind on
+Named deviations: the field does not autofocus (no
+autofocus substrate on this surface; the pencil press
+opens it, a click focuses); no ghProblem/problemLine
+kind on
 this surface, so a refusal shows the daemon's words
 through `actionFailure` only (cf. r82 comment box);
 the list row behind the detail refreshes on the next
