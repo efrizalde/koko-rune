@@ -6091,6 +6091,9 @@ struct PaletteItem {
     space_tile: Option<(String, u32, u32)>,
     /// Thread rows only; see `PaletteThreadIcon`.
     thread_icon: Option<PaletteThreadIcon>,
+    /// Archived thread rows only: paints v1's Archived
+    /// pill ahead of the project/time meta.
+    archived: bool,
     action: PaletteAction,
 }
 
@@ -6930,6 +6933,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                         Some((space_initials(&space.name), fill, ink))
                     },
                     thread_icon: None,
+                    archived: false,
                     action: PaletteAction::SwitchSpace(space.id.clone()),
                 };
                 if let Some((_, item)) = palette_ranked(&query, item) {
@@ -6955,6 +6959,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                     snippet: String::new(),
                     space_tile: None,
                     thread_icon: None,
+                    archived: false,
                     action: PaletteAction::RenameSpace,
                 };
                 if let Some((_, item)) = palette_ranked(&query, item) {
@@ -6979,6 +6984,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             snippet: String::new(),
             space_tile: None,
             thread_icon: None,
+            archived: false,
             action,
         };
         if !archived_tab && let Some((_, item)) = palette_ranked(&query, item) {
@@ -7009,12 +7015,19 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 // palette `inSpace`); the flat index still
                 // advances past them.
                 if s.project_in_space(p) {
+                    // v1 `projectName`: free chat names
+                    // itself, never the project row's name.
+                    let project = if p.id == crate::daemon::FREE_CHAT_PROJECT_ID {
+                        "Free chat".to_owned()
+                    } else {
+                        p.name.clone()
+                    };
                     active.push(PaletteItem {
                         group: "Threads",
                         label: th.title.clone(),
                         highlights: query.label_ranges(&th.title),
-                        keywords: format!("{} {}", th.title, p.name),
-                        meta: p.name.clone(),
+                        keywords: format!("{} {project}", th.title),
+                        meta: project,
                         updated_at: th.updated_at.clone(),
                         keys: &[],
                         glyph: &MARK,
@@ -7023,6 +7036,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                         snippet: String::new(),
                         space_tile: None,
                         thread_icon: Some(palette_thread_icon(th)),
+                        archived: false,
                         action: PaletteAction::Thread(idx),
                     });
                 }
@@ -7031,15 +7045,14 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         }
         for th in &s.recents {
             local_ids.push(th.id.clone());
-            // Recents are free chats: no project name, so
-            // keywords are the title alone (meta "Recents"
-            // is a section label, not a project).
+            // Recents are free chats: v1 `projectName`
+            // reads "Free chat" in meta and keywords.
             active.push(PaletteItem {
                 group: "Threads",
                 label: th.title.clone(),
                 highlights: query.label_ranges(&th.title),
-                keywords: th.title.clone(),
-                meta: "Recents".to_owned(),
+                keywords: format!("{} Free chat", th.title),
+                meta: "Free chat".to_owned(),
                 updated_at: th.updated_at.clone(),
                 keys: &[],
                 glyph: &MARK,
@@ -7048,6 +7061,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 snippet: String::new(),
                 space_tile: None,
                 thread_icon: Some(palette_thread_icon(th)),
+                archived: false,
                 action: PaletteAction::Thread(idx),
             });
             idx += 1;
@@ -7138,6 +7152,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                         } else {
                             PaletteThreadIcon::Provider(row.provider_kind.clone())
                         }),
+                        archived: false,
                         action: PaletteAction::HistoryThread(row.id.clone(), jump),
                     };
                     // v1 `activePaletteThreads` puts the hit
@@ -7214,6 +7229,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                     snippet: row.snippet.clone().unwrap_or_default(),
                     space_tile: None,
                     thread_icon: None,
+                    archived: true,
                     action: PaletteAction::HistoryThread(
                         row.id.clone(),
                         row.jump_target(&s.rest.palette_query.text),
@@ -7289,6 +7305,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 snippet: String::new(),
                 space_tile: None,
                 thread_icon: None,
+                archived: false,
                 action,
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -7324,6 +7341,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                     snippet: String::new(),
                     space_tile: None,
                     thread_icon: None,
+                    archived: false,
                     action: PaletteAction::Note {
                         id: note.id.clone(),
                         title: note.title.clone(),
@@ -7369,6 +7387,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 snippet: String::new(),
                 space_tile: None,
                 thread_icon: None,
+                archived: false,
                 action: PaletteAction::Task(i),
             })
             .collect();
@@ -7401,6 +7420,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 snippet: String::new(),
                 space_tile: None,
                 thread_icon: None,
+                archived: false,
                 action: PaletteAction::Project(i),
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -7438,6 +7458,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             snippet: String::new(),
             space_tile: None,
             thread_icon: None,
+            archived: false,
             action: PaletteAction::ToggleTheme,
         };
         if let Some((_, item)) = palette_ranked(&query, item) {
@@ -7469,6 +7490,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 snippet: String::new(),
                 space_tile: None,
                 thread_icon: None,
+                archived: false,
                 action: PaletteAction::SelectTheme(def.id),
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -7490,6 +7512,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 snippet: String::new(),
                 space_tile: None,
                 thread_icon: None,
+                archived: false,
                 action: PaletteAction::ClearBackground,
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -11336,6 +11359,20 @@ fn palette_spoken(
     }
 }
 
+/// Thread-row trailing meta (v1 `threadItems` /
+/// archived `meta`): the Archived pill on archived
+/// rows, then the project name and `relativeTime` of
+/// last activity. Other groups keep their plain meta.
+fn palette_thread_meta(item: &PaletteItem, now_secs: i64) -> Option<(bool, &str, String)> {
+    (item.group == "Threads").then(|| {
+        (
+            item.archived,
+            item.meta.as_str(),
+            relative_when(&item.updated_at, now_secs),
+        )
+    })
+}
+
 fn palette(s: &State, t: Tokens) -> El {
     let items = palette_items(s);
     let tab = match s.rest.palette_tab {
@@ -11520,10 +11557,40 @@ fn palette(s: &State, t: Tokens) -> El {
                             .truncate(),
                         )
                 })
-                .child(if item.keys.is_empty() {
-                    label(&item.meta, 12.0, 400.0, t.dim(0.55)).truncate()
-                } else {
+                .child(if !item.keys.is_empty() {
                     palette_kbd(item.keys, t)
+                } else if let Some((archived, project, when)) =
+                    palette_thread_meta(item, crate::daemon::now_unix())
+                {
+                    // v1 meta: Archived pill (18 tall, radius
+                    // 9, hairline border), project right-set
+                    // in 96 at 12, relative time right-set
+                    // in 40 at 10, all muted(0.79).
+                    let mut meta = row().items_center().gap(8.0);
+                    if archived {
+                        meta = meta.child(
+                            el().h(18.0)
+                                .px(6.0)
+                                .center()
+                                .radius(9.0)
+                                .border(1.0, t.border_light())
+                                .child(label("Archived", 10.0, 400.0, t.muted(0.79))),
+                        );
+                    }
+                    meta.child(
+                        row()
+                            .w(96.0)
+                            .justify_end()
+                            .child(label(project, 12.0, 400.0, t.muted(0.79)).truncate()),
+                    )
+                    .child(
+                        row()
+                            .w(40.0)
+                            .justify_end()
+                            .child(label(&when, 10.0, 400.0, t.muted(0.79))),
+                    )
+                } else {
+                    label(&item.meta, 12.0, 400.0, t.dim(0.55)).truncate()
                 }),
         );
     }
@@ -26679,6 +26746,79 @@ mod tests {
             .expect("archived row");
         assert!(archived.thread_icon.is_none());
         assert!(std::ptr::eq(archived.glyph, &ARCHIVE));
+    }
+
+    #[test]
+    fn palette_thread_rows_carry_v1_trailing_meta() {
+        // v1 threadItems meta: project name (free chat
+        // names itself) + relativeTime(updated_at);
+        // archived rows lead with the Archived pill.
+        let mut state = State::default();
+        state.rest.open_palette();
+        state.projects.truncate(1);
+        state.projects[0].threads.truncate(1);
+        state.projects[0].threads[0].title = "project one".to_owned();
+        state.projects[0].threads[0].updated_at = "2026-12-09T09:00:00Z".to_owned();
+        state.recents.truncate(1);
+        state.recents[0].title = "recent one".to_owned();
+        state.recents[0].updated_at = "2026-12-09T09:00:00Z".to_owned();
+        let project_name = state.projects[0].name.clone();
+        let items = palette_items(&state);
+        let meta_of = |label: &str| {
+            let item = items
+                .iter()
+                .find(|i| i.group == "Threads" && i.label == label)
+                .unwrap_or_else(|| panic!("{label} row"));
+            // 2026-12-09T12:00:00Z: three hours on.
+            let at = rfc3339_secs("2026-12-09T12:00:00Z").expect("stamp");
+            let (archived, project, when) =
+                palette_thread_meta(item, at).expect("thread meta");
+            (archived, project.to_owned(), when, item.keywords.clone())
+        };
+        assert_eq!(
+            meta_of("project one"),
+            (false, project_name.clone(), "3h".to_owned(), format!("project one {project_name}"))
+        );
+        assert_eq!(
+            meta_of("recent one"),
+            (
+                false,
+                "Free chat".to_owned(),
+                "3h".to_owned(),
+                "recent one Free chat".to_owned()
+            )
+        );
+        // Suggested rows carry no thread meta.
+        assert!(
+            items
+                .iter()
+                .filter(|i| i.group == "Suggested")
+                .all(|i| palette_thread_meta(i, 0).is_none())
+        );
+        // Archived rows flag the pill, same project/time.
+        state.rest.palette_tab = PaletteTab::Archived;
+        state.rest.archived_key = Some(String::new());
+        state.rest.archived = Load::Ready(vec![HistoryRow {
+            id: "arch-1".to_owned(),
+            project_id: crate::daemon::FREE_CHAT_PROJECT_ID.to_owned(),
+            title: "archived one".to_owned(),
+            updated_at: "2026-12-09T09:00:00Z".to_owned(),
+            provider_kind: String::new(),
+            running: false,
+            matched_seq: None,
+            matched_item_id: None,
+            snippet: None,
+        }]);
+        let items = palette_items(&state);
+        let archived = items
+            .iter()
+            .find(|i| i.label == "archived one")
+            .expect("archived row");
+        let at = rfc3339_secs("2026-12-09T12:00:00Z").expect("stamp");
+        assert_eq!(
+            palette_thread_meta(archived, at),
+            Some((true, "Free chat", "3h".to_owned()))
+        );
     }
 
     #[test]
