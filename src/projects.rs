@@ -2908,6 +2908,25 @@ pub fn child_pending_badge(th: &crate::Thread, signals: Signals) -> Option<&'sta
     signals.badge(th)
 }
 
+/// Whether a nested child wears its machine's glyph
+/// badge (v1 `ChildRow` at 4dcaca7:
+/// `machineGlyph = machineName && machineId ?
+/// glyphOfMachine(machineId) : undefined`, painted
+/// after the title/pending badge): a connected
+/// remote machine only — local, offline-cached and
+/// unknown-machine children paint none, and a
+/// lone-machine network shows no glyph at all
+/// (v1 `showMachineGlyph`, as on root rows). The
+/// badge itself is the root rows' shared
+/// `machine_badge` paint.
+pub fn child_machine_badge_visible(s: &State, th: &crate::Thread) -> bool {
+    let Some(machine_id) = th.machine_id.as_deref() else {
+        return false;
+    };
+    crate::merged::show_machine_glyph(s.rest.machines.len(), machine_id, s.local_machine())
+        && crate::remote_machine_name(s, th).is_some()
+}
+
 /// Whether a settled row/header paints dim (v1
 /// `rows.tsx` at 4dcaca7: `ThreadRow`/`ChildRow`
 /// `dim = settle === 'reopen' && !selected &&
@@ -3527,6 +3546,14 @@ fn child_row(
     // 500 amber, shrink 0).
     if let Some(badge) = child_pending_badge(th, s.projects_ui.signals(&th.id)) {
         row_ = row_.child(label(badge, 10.0, 500.0, amber_text(t)).truncate());
+    }
+    // v1: a child another machine runs wears that
+    // machine's glyph after the title (and pending
+    // badge), before the trailing result/Dismiss.
+    if child_machine_badge_visible(s, th)
+        && let Some(badge) = crate::machine_badge(s, th, t)
+    {
+        row_ = row_.child(badge);
     }
     if reveal {
         // v1 `dismissChild`: record once, select
@@ -5869,6 +5896,52 @@ mod tests {
         // only on the cue hover reveal.
         assert_eq!(activity_project_ink(false), ActivityProjectInk::Secondary);
         assert_eq!(activity_project_ink(true), ActivityProjectInk::Revealed);
+    }
+
+    #[test]
+    fn child_machine_badge_only_for_connected_remote() {
+        // v1 ChildRow at 4dcaca7: the machine glyph
+        // paints only when the child's machine is a
+        // connected remote in a multi-machine network.
+        let machine = |id: &str, local: bool, online: bool| crate::rest::Machine {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            detail: String::new(),
+            status: String::new(),
+            online,
+            local,
+            paused: false,
+            version: None,
+            update: None,
+            update_progress: false,
+            online_ratio_7d: None,
+        };
+        let mut s = State::default();
+        s.rest.machines = vec![
+            machine("m-self", true, true),
+            machine("m-studio", false, true),
+            machine("m-off", false, false),
+        ];
+        let mut th = s.projects[0].threads[0].clone();
+        th.parent_thread_id = Some("root".to_owned());
+        assert!(!child_machine_badge_visible(&s, &th), "no machine");
+        th.machine_id = Some("m-studio".to_owned());
+        assert!(child_machine_badge_visible(&s, &th), "connected remote");
+        th.machine_id = Some("m-self".to_owned());
+        assert!(!child_machine_badge_visible(&s, &th), "local");
+        th.machine_id = Some("m-off".to_owned());
+        assert!(!child_machine_badge_visible(&s, &th), "offline");
+        th.machine_id = Some("m-gone".to_owned());
+        assert!(!child_machine_badge_visible(&s, &th), "unknown");
+        th.machine_id = Some("m-studio".to_owned());
+        th.machine_offline = true;
+        assert!(!child_machine_badge_visible(&s, &th), "cached offline row");
+        th.machine_offline = false;
+        s.rest.machines.truncate(1);
+        s.rest.machines.push(machine("m-studio", false, true));
+        assert!(child_machine_badge_visible(&s, &th), "two machines");
+        s.rest.machines.remove(0);
+        assert!(!child_machine_badge_visible(&s, &th), "lone machine");
     }
 
     #[test]
