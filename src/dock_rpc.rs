@@ -285,6 +285,29 @@ pub enum DockFetch {
         /// the root folder's miss is remembered (#479).
         explicit: bool,
     },
+    /// Explorer text search, one batch
+    /// (`files.search_content`, v1 Explorer text mode):
+    /// capped batches chained by `cursor` until done,
+    /// the 1000-match cap, or Stop. `run` names the
+    /// search generation; a newer query, toggle, mode
+    /// switch, or Stop supersedes it and its late
+    /// batches drop.
+    ContentSearch {
+        /// Owning project.
+        project_id: String,
+        /// Thread the panel belongs to (v1 `panel`).
+        thread_id: String,
+        /// Search text, trimmed.
+        query: String,
+        /// Match case (v1 `case_sensitive`).
+        case_sensitive: bool,
+        /// Whole word only (v1 `whole_word`).
+        whole_word: bool,
+        /// Next-batch cursor; `None` = first batch.
+        cursor: Option<String>,
+        /// Search generation (see above).
+        run: u64,
+    },
     /// Editor tab content (`files.read`).
     File {
         /// Owning project.
@@ -2012,6 +2035,19 @@ pub enum DockData {
     /// folder's miss window (#479): the painted results
     /// stand, nothing settles over them.
     SearchSkipped,
+    /// One text-search batch (`files.search_content`).
+    ContentSearch {
+        /// Search generation the batch belongs to.
+        run: u64,
+        /// Matches in this batch, daemon order.
+        matches: Vec<ContentMatch>,
+        /// Cursor for the next batch; `None` = done.
+        next_cursor: Option<String>,
+        /// Binary files skipped in this batch.
+        skipped_binary: u64,
+        /// Oversized files skipped in this batch.
+        skipped_large: u64,
+    },
     /// Editor file content.
     File(FileData),
     /// Editor save landed (`files.write` result).
@@ -3945,6 +3981,73 @@ pub fn parse_search(result: &Value) -> Vec<String> {
     str_list(result, "files")
 }
 
+/// One text-search hit (v1 `FileContentMatch`):
+/// `match_start`/`match_end` are UTF-16 code-unit
+/// offsets into `text`, as the daemon reports them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentMatch {
+    /// Path relative to the project root.
+    pub path: String,
+    /// 1-based line number.
+    pub line: u64,
+    /// The matching line, trimmed and clipped around
+    /// the match when long.
+    pub text: String,
+    /// Match start in `text`, UTF-16 code units.
+    pub match_start: usize,
+    /// Match end in `text`, UTF-16 code units.
+    pub match_end: usize,
+}
+
+impl ContentMatch {
+    /// Byte range of the match in `text`, for span
+    /// paint: the UTF-16 offsets converted, clamped to
+    /// char boundaries (a stale or split offset lands
+    /// on the nearest boundary, never mid-char).
+    pub fn match_bytes(&self) -> (usize, usize) {
+        let byte = |units: usize| {
+            let mut seen = 0;
+            for (at, ch) in self.text.char_indices() {
+                if seen >= units {
+                    return at;
+                }
+                seen += ch.len_utf16();
+            }
+            self.text.len()
+        };
+        let start = byte(self.match_start);
+        (start, byte(self.match_end).max(start))
+    }
+}
+
+/// Parses one `files.search_content` batch (v1
+/// `FilesSearchContentResult`); the run generation is
+/// the caller's, echoed into the settle.
+pub fn parse_content_search(result: &Value, run: u64) -> DockData {
+    let matches = result
+        .get("matches")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|row| ContentMatch {
+                    path: str_field(row, "path").to_owned(),
+                    line: u64_field(row, "line"),
+                    text: str_field(row, "text").to_owned(),
+                    match_start: usize::try_from(u64_field(row, "match_start")).unwrap_or(0),
+                    match_end: usize::try_from(u64_field(row, "match_end")).unwrap_or(0),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    DockData::ContentSearch {
+        run,
+        matches,
+        next_cursor: opt_str(result, "next_cursor"),
+        skipped_binary: u64_field(result, "skipped_binary"),
+        skipped_large: u64_field(result, "skipped_large"),
+    }
+}
+
 /// Parses `files.read`.
 pub fn parse_file(result: &Value) -> FileData {
     FileData {
@@ -5091,6 +5194,42 @@ pub fn relative_time(iso: &str, now_secs: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn content_search_batch_parses_and_match_bytes_convert_utf16() {
+        use super::{DockData, parse_content_search};
+        use serde_json::json;
+        // Match offsets are UTF-16 units: the emoji is
+        // two units but four bytes, so "needle" sits at
+        // units 3..9 and bytes 5..11.
+        let data = parse_content_search(
+            &json!({
+                "matches": [{
+                    "path": "src/lib.rs", "line": 7,
+                    "text": "\u{1f980} needle here",
+                    "match_start": 3, "match_end": 9,
+                }],
+                "next_cursor": "c2", "total_files": 1,
+                "skipped_binary": 2,
+            }),
+            41,
+        );
+        let DockData::ContentSearch {
+            run,
+            matches,
+            next_cursor,
+            skipped_binary,
+            skipped_large,
+        } = data
+        else {
+            panic!("content batch");
+        };
+        assert_eq!(run, 41);
+        assert_eq!(next_cursor.as_deref(), Some("c2"));
+        assert_eq!((skipped_binary, skipped_large), (2, 0));
+        assert_eq!(matches[0].match_bytes(), (5, 11));
+        assert_eq!(&matches[0].text[5..11], "needle");
+    }
+
     #[test]
     fn git_stash_identity_guard_model() {
         use serde_json::json;

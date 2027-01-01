@@ -32,9 +32,9 @@ use serde_json::{Value, json};
 use crate::dock_rpc::{
     BlobOutcome, BlobSide, BlobWant, ChangesData, DockData, DockFetch, EDITABLE_BYTES, GitAction,
     GitRow, HISTORY_PAGE, LINKS_LIMIT, LinksKind, git_notice, parse_artifacts, parse_blob_meta,
-    parse_branches, parse_diff, parse_file, parse_file_saved, parse_find_patch, parse_git,
-    parse_history, parse_issues, parse_note, parse_notes, parse_pulls, parse_search, parse_tree,
-    parse_turns, publish_prompt,
+    parse_branches, parse_content_search, parse_diff, parse_file, parse_file_saved,
+    parse_find_patch, parse_git, parse_history, parse_issues, parse_note, parse_notes, parse_pulls,
+    parse_search, parse_tree, parse_turns, publish_prompt,
 };
 use crate::machines_rpc::{
     MachineAction, MachineOutcome, NetworkStatus, parse_network_changed, parse_outcome,
@@ -5748,6 +5748,33 @@ impl Client<'_> {
                     )?
                     .map(|result| DockData::Search(parse_search(&result)))
                 }
+            }
+            DockFetch::ContentSearch {
+                project_id,
+                thread_id,
+                query,
+                case_sensitive,
+                whole_word,
+                cursor,
+                run,
+            } => {
+                // v1 Explorer text mode params: batches of
+                // 100 chained by cursor, the panel naming
+                // the thread so the daemon can supersede a
+                // stale run; `cursor` rides only when set.
+                let mut params = json!({
+                    "project_id": project_id,
+                    "query": query,
+                    "case_sensitive": case_sensitive,
+                    "whole_word": whole_word,
+                    "limit": 100,
+                    "panel": format!("explorer-content:{thread_id}"),
+                });
+                if let Some(cursor) = cursor {
+                    params["cursor"] = json!(cursor);
+                }
+                self.call_rpc("files.search_content", params)?
+                    .map(|result| parse_content_search(&result, *run))
             }
             DockFetch::File {
                 project_id,
