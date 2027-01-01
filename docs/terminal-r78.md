@@ -42,11 +42,14 @@ overwrite orphans a full-pen blank).
 
 ## Verification
 
-- `cargo fmt` on the touched file; targeted
-  test run after push (see lane report). Full
-  gates in CI (1.5 shared CPUs, 12 lanes
-  compiling in parallel). No parity snap: cell
-  style state, no paint change.
+- `cargo fmt` on the touched file, clean.
+  Targeted test attempted after push but did
+  not finish locally (load ~17, 12 lanes
+  compiling on 1.5 shared CPUs; stopped in
+  dependency compilation, no error seen) —
+  the test is in the tree for CI, the heavy
+  gate. No parity snap: cell style state, no
+  paint change.
 
 ## Left (named, not hidden)
 
