@@ -24914,13 +24914,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     } else {
         dock::Link::Offline
     };
-    let mut changed =
-        clicks_changed
-            || peek_changed
-            || scroll_changed
-            || paste_spoken_changed
-            || copied_changed
-            || retry_changed;
+    let mut changed = clicks_changed
+        || peek_changed
+        || scroll_changed
+        || paste_spoken_changed
+        || copied_changed
+        || retry_changed;
     changed |= s.dock.set_context(
         &thread_id,
         &project_id,

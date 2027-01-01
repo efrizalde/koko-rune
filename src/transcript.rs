@@ -9909,9 +9909,7 @@ fn retry_positive_int(value: Option<&serde_json::Value>) -> Option<i64> {
 /// `retry`, either way the harness's own names;
 /// the outer record is the fallback. Only fields
 /// actually reported are used.
-fn retry_fields(
-    data: Option<&serde_json::Value>,
-) -> (Option<i64>, Option<i64>, Option<i64>) {
+fn retry_fields(data: Option<&serde_json::Value>) -> (Option<i64>, Option<i64>, Option<i64>) {
     let record = |value: Option<&serde_json::Value>| value.filter(|v| v.is_object());
     let inner = record(data.and_then(|d| d.get("api_retry")))
         .or_else(|| record(data.and_then(|d| d.get("retry"))))
@@ -10277,11 +10275,8 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                     if let Some(turn) = turns.last_mut() {
                         turn.retry_notice = text.to_owned();
                         turn.retry_at_ms = at_ms;
-                        (
-                            turn.retry_delay_ms,
-                            turn.retry_attempt,
-                            turn.retry_max,
-                        ) = retry_fields(entry.get("data"));
+                        (turn.retry_delay_ms, turn.retry_attempt, turn.retry_max) =
+                            retry_fields(entry.get("data"));
                         turn.retry_shown.clear();
                         turn.retry_turn_id = entry
                             .get("turn_id")
@@ -11202,20 +11197,43 @@ mod tests {
             retry_max: Some(10),
             ..Turn::default()
         };
-        assert!(retry_notice_text(&turn, start, true).contains("Retrying in 13 s (attempt 3 of 10)."));
-        assert!(retry_notice_text(&turn, start + 5_000, true).contains("Retrying in 8 s (attempt 3 of 10)."));
-        assert!(retry_notice_text(&turn, start + 12_400, true).contains("Retrying now (attempt 3 of 10)."));
+        assert!(
+            retry_notice_text(&turn, start, true).contains("Retrying in 13 s (attempt 3 of 10).")
+        );
+        assert!(
+            retry_notice_text(&turn, start + 5_000, true)
+                .contains("Retrying in 8 s (attempt 3 of 10).")
+        );
+        assert!(
+            retry_notice_text(&turn, start + 12_400, true)
+                .contains("Retrying now (attempt 3 of 10).")
+        );
         assert_eq!(retry_remaining_ms(&turn, start + 12_400, true), Some(0));
-        assert_eq!(retry_remaining_ms(&turn, start - 60_000, true), Some(12_400));
+        assert_eq!(
+            retry_remaining_ms(&turn, start - 60_000, true),
+            Some(12_400)
+        );
         assert_eq!(retry_remaining_ms(&turn, start + 5_000, false), None);
-        assert_eq!(retry_notice_text(&turn, start + 60_000, false), turn.retry_notice);
-        let absurd = Turn { retry_delay_ms: Some(999_999_999), ..turn.clone() };
+        assert_eq!(
+            retry_notice_text(&turn, start + 60_000, false),
+            turn.retry_notice
+        );
+        let absurd = Turn {
+            retry_delay_ms: Some(999_999_999),
+            ..turn.clone()
+        };
         assert_eq!(retry_remaining_ms(&absurd, start, true), None);
         assert_eq!(retry_notice_text(&absurd, start, true), absurd.retry_notice);
         // A wait just under a minute reads in minutes.
-        let minute = Turn { retry_delay_ms: Some(59_500), ..turn.clone() };
+        let minute = Turn {
+            retry_delay_ms: Some(59_500),
+            ..turn.clone()
+        };
         assert!(retry_notice_text(&minute, start, true).contains("Retrying in 1 min"));
-        let under = Turn { retry_delay_ms: Some(59_000), ..turn };
+        let under = Turn {
+            retry_delay_ms: Some(59_000),
+            ..turn
+        };
         assert!(retry_notice_text(&under, start, true).contains("Retrying in 59 s"));
     }
 
@@ -11243,7 +11261,10 @@ mod tests {
             retry_at_ms: start,
             ..Turn::default()
         };
-        assert_eq!(retry_notice_text(&bare, start + 5_000, true), "retrying (provider error)");
+        assert_eq!(
+            retry_notice_text(&bare, start + 5_000, true),
+            "retrying (provider error)"
+        );
         let woman = "\u{1F469}\u{200D}\u{1F4BB}";
         let long = Turn {
             retry_notice: format!("{}{woman}{}\nsecond line", "a".repeat(178), "b".repeat(20)),
