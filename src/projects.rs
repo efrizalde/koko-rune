@@ -1106,14 +1106,6 @@ impl Ui {
         }
     }
 
-    /// This row's manual mark as the row model reads
-    /// it (see [`Mark`]).
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "v1-shaped flag parameter; an enum would only rename it"
-    )]
-    /// One thread's live signals (v1 nav `activity` /
-    /// `pending` reads); an unlisted id reads none.
     /// Settled threads of one project still on the
     /// daemon (v1 `omitted[projectId] ?? 0`).
     pub fn omitted_count(&self, project_id: &str) -> u64 {
@@ -1123,6 +1115,8 @@ impl Ui {
             .map_or(0, |(_, count)| *count)
     }
 
+    /// One thread's live signals (v1 nav `activity` /
+    /// `pending` reads); an unlisted id reads none.
     pub fn signals(&self, id: &str) -> Signals {
         if id.is_empty() {
             return Signals::default();
@@ -1155,6 +1149,12 @@ impl Ui {
         }
     }
 
+    /// This row's manual mark as the row model reads
+    /// it (see [`Mark`]).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     pub fn settled_mark(&self, th: &crate::Thread, mentioned: bool) -> Mark {
         match self.settled_marks.get(&th.id) {
             Some(mark) => Mark {
