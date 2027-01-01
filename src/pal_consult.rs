@@ -767,6 +767,7 @@ pub fn row_el(s: &State, consultation: &Consultation, t: Tokens) -> El {
                 &consultation.text,
                 t,
                 &s.details_open,
+                &s.copied_at,
             )
             .w_full(),
         );

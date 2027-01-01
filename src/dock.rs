@@ -11693,7 +11693,12 @@ const DIFF_ROW_CAP: usize = 600;
 /// holds only its file and paints no strip/filter/find
 /// (v1 `!path` guards). Rich-Markdown and binary-meta
 /// previews paint in the cards; image compare is owed.
-fn diff_pane(dock: &Dock, details: &crate::transcript::DetailsOpen, t: Tokens) -> El {
+fn diff_pane(
+    dock: &Dock,
+    details: &crate::transcript::DetailsOpen,
+    copied: &crate::transcript::CopiedAt,
+    t: Tokens,
+) -> El {
     if dock.thread_id.is_empty() {
         return dock_empty(
             "dock-diff-empty",
@@ -11891,7 +11896,7 @@ fn diff_pane(dock: &Dock, details: &crate::transcript::DetailsOpen, t: Tokens) -
     };
     let mut list = col().key("diff-tab-list").w_full().pt(2.0);
     for file in &files {
-        list = list.child(diff_file_card(dock, file, details, t));
+        list = list.child(diff_file_card(dock, file, details, copied, t));
     }
     pane.child(
         col()
@@ -11946,6 +11951,7 @@ fn diff_file_card(
     dock: &Dock,
     file: &ChangeRow,
     details: &crate::transcript::DetailsOpen,
+    copied: &crate::transcript::CopiedAt,
     t: Tokens,
 ) -> El {
     let open = dock.diff_card_open(file);
@@ -12055,7 +12061,7 @@ fn diff_file_card(
         return card.child(binary_diff_body(dock, file, t));
     }
     if show_preview {
-        card = card.child(markdown_diff_body(dock, file, details, t));
+        card = card.child(markdown_diff_body(dock, file, details, copied, t));
         // Queued comments still show in Preview; the
         // Comment start row is Source-only (v1).
         let ready = dock.diff_view.patches.iter().any(|(kept, state)| {
@@ -12164,6 +12170,7 @@ fn markdown_diff_body(
     dock: &Dock,
     file: &ChangeRow,
     details: &crate::transcript::DetailsOpen,
+    copied: &crate::transcript::CopiedAt,
     t: Tokens,
 ) -> El {
     let load = dock
@@ -12209,6 +12216,7 @@ fn markdown_diff_body(
                     source,
                     t,
                     details,
+                    copied,
                 ))
             }
         }
@@ -15066,7 +15074,12 @@ fn archive_listing_view(dock: &Dock, listing: &ArchiveListing, size: u64, t: Tok
         .child(rows.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
-fn editor_pane(dock: &Dock, details: &crate::transcript::DetailsOpen, t: Tokens) -> El {
+fn editor_pane(
+    dock: &Dock,
+    details: &crate::transcript::DetailsOpen,
+    copied: &crate::transcript::CopiedAt,
+    t: Tokens,
+) -> El {
     let breadcrumb = editor_breadcrumb(&dock.file_path);
     let buffer = dock.buffer.as_ref().filter(|_| !dock.seeded);
     let name = dock
@@ -15441,6 +15454,7 @@ fn editor_pane(dock: &Dock, details: &crate::transcript::DetailsOpen, t: Tokens)
             access,
             conflicted.into(),
             details,
+            copied,
             t,
         ));
     }
@@ -16177,6 +16191,7 @@ fn markdown_preview(
     access: FmAccess,
     conflicted: On,
     details: &crate::transcript::DetailsOpen,
+    copied: &crate::transcript::CopiedAt,
     t: Tokens,
 ) -> El {
     let doc = front_matter::split(source);
@@ -16228,10 +16243,12 @@ fn markdown_preview(
                             text,
                             t,
                             details,
+                            copied,
                         ));
                     }
                     Segment::Task(item) => {
-                        section_el = section_el.child(md_task_row(ordinal, item, details, t));
+                        section_el =
+                            section_el.child(md_task_row(ordinal, item, details, copied, t));
                         ordinal += 1;
                     }
                 }
@@ -16242,6 +16259,7 @@ fn markdown_preview(
                 &section.text,
                 t,
                 details,
+                copied,
             ));
         }
         doc_el = doc_el.child(section_el);
@@ -16310,6 +16328,7 @@ fn md_task_row(
     ordinal: usize,
     item: &markdown_preview::TaskItem,
     details: &crate::transcript::DetailsOpen,
+    copied: &crate::transcript::CopiedAt,
     t: Tokens,
 ) -> El {
     let checked = item.checked;
@@ -16360,6 +16379,7 @@ fn md_task_row(
                 &inline_label_source(&item.label),
                 label_tokens,
                 details,
+                copied,
             )
             .grow(1.0)
             .shrink()
@@ -17491,7 +17511,13 @@ fn issue_row(
 /// Rune has no daemon image fetch yet, so a card names
 /// the image and opens an http(s) source in the browser
 /// instead of painting pixels — owed, docs/refs-44e1640.md).
-fn pr_markdown(key: &str, src: &str, details: &crate::transcript::DetailsOpen, t: Tokens) -> El {
+fn pr_markdown(
+    key: &str,
+    src: &str,
+    details: &crate::transcript::DetailsOpen,
+    copied: &crate::transcript::CopiedAt,
+    t: Tokens,
+) -> El {
     let mut body =
         col()
             .key(key.to_owned())
@@ -17502,6 +17528,7 @@ fn pr_markdown(key: &str, src: &str, details: &crate::transcript::DetailsOpen, t
                 src,
                 t,
                 details,
+                copied,
             ));
     for (index, image) in markdown_preview::table_images(src).into_iter().enumerate() {
         let name = if image.alt.trim().is_empty() {
@@ -17545,6 +17572,7 @@ fn pr_markdown(key: &str, src: &str, details: &crate::transcript::DetailsOpen, t
 fn pr_reports_section(
     dock: &Dock,
     details: &crate::transcript::DetailsOpen,
+    copied: &crate::transcript::CopiedAt,
     t: Tokens,
 ) -> Option<El> {
     let reports = dock.pr_reports.as_ref()?;
@@ -17636,7 +17664,7 @@ fn pr_reports_section(
             }
             Some(files) => {
                 for file in files {
-                    detail = detail.child(pr_report_file(reports, file, details, t));
+                    detail = detail.child(pr_report_file(reports, file, details, copied, t));
                 }
             }
             None => {}
@@ -17653,6 +17681,7 @@ fn pr_report_file(
     reports: &PrReports,
     file: &ReportFile,
     details: &crate::transcript::DetailsOpen,
+    copied: &crate::transcript::CopiedAt,
     t: Tokens,
 ) -> El {
     let open = reports.open_path.as_deref() == Some(file.path.as_str());
@@ -17733,6 +17762,7 @@ fn pr_report_file(
             &format!("dock-pr-report-markdown-{}", file.path),
             &cap_report_headings(&file.content),
             details,
+            copied,
             t,
         )));
     }
@@ -18484,6 +18514,7 @@ fn link_detail_pane(
     detail: &LinkDetail,
     follow: &crate::pull_follow::Follow,
     details: &crate::transcript::DetailsOpen,
+    copied: &crate::transcript::CopiedAt,
     t: Tokens,
 ) -> El {
     let fetched = dock.pr_detail.data();
@@ -18779,11 +18810,12 @@ fn link_detail_pane(
                     description
                 },
                 details,
+                copied,
                 t,
             ));
             // Published reports under the description
             // (v1 Summary + Reports); no reports, no section.
-            if let Some(section) = pr_reports_section(dock, details, t) {
+            if let Some(section) = pr_reports_section(dock, details, copied, t) {
                 body = body.child(section);
             }
             // Inspector rows (v1 Sidebar `Details`):
@@ -18875,7 +18907,7 @@ fn link_detail_pane(
             }
             if !fetched.head_sha.is_empty() {
                 let short: String = fetched.head_sha.chars().take(7).collect();
-                let copied = dock.pr_head_copied;
+                let head_copied = dock.pr_head_copied;
                 let head_sha = fetched.head_sha.clone();
                 body = body.child(pr_inspector_row(
                     "Head",
@@ -18890,7 +18922,11 @@ fn link_detail_pane(
                             row()
                                 .key("dock-link-detail-head-copy")
                                 .role("button")
-                                .label(if copied { "Copied" } else { "Copy head commit" })
+                                .label(if head_copied {
+                                    "Copied"
+                                } else {
+                                    "Copy head commit"
+                                })
                                 .items_center()
                                 .gap(4.0)
                                 .px(4.0)
@@ -18903,11 +18939,11 @@ fn link_detail_pane(
                                     }
                                 })
                                 .child(
-                                    icon(if copied { &CHECK } else { &COPY }, 12.0)
-                                        .color(if copied { t.green } else { t.dim(0.62) }),
+                                    icon(if head_copied { &CHECK } else { &COPY }, 12.0)
+                                        .color(if head_copied { t.green } else { t.dim(0.62) }),
                                 )
                                 .child(label(
-                                    if copied { "Copied" } else { "Copy" },
+                                    if head_copied { "Copied" } else { "Copy" },
                                     12.0,
                                     400.0,
                                     t.dim(0.62),
@@ -19129,6 +19165,7 @@ fn link_detail_pane(
                                     &format!("dock-link-timeline-body-{}", event.id),
                                     shown,
                                     details,
+                                    copied,
                                     t,
                                 ));
                                 if preview.is_some() {
@@ -19168,6 +19205,7 @@ fn link_detail_pane(
                                             &format!("dock-link-timeline-inline-{}-{at}", event.id),
                                             inline.body.trim(),
                                             details,
+                                            copied,
                                             t,
                                         ));
                                     }
@@ -19290,10 +19328,11 @@ fn links_pane(
     dock: &Dock,
     follow: &crate::pull_follow::Follow,
     details: &crate::transcript::DetailsOpen,
+    copied: &crate::transcript::CopiedAt,
     t: Tokens,
 ) -> El {
     if let Some(detail) = &dock.links_detail {
-        return link_detail_pane(dock, detail, follow, details, t);
+        return link_detail_pane(dock, detail, follow, details, copied, t);
     }
     let project = &dock.project_name;
     let noun = if dock.links_kind == 0 {
@@ -20726,15 +20765,16 @@ pub fn view(
     dock: &Dock,
     follow: &crate::pull_follow::Follow,
     details: &crate::transcript::DetailsOpen,
+    copied: &crate::transcript::CopiedAt,
     t: Tokens,
 ) -> El {
     let pane = match dock.active {
         None => empty_pane(dock, t),
         Some(Tab::Changes) => changes_pane(dock, t),
-        Some(Tab::Diff) => diff_pane(dock, details, t),
+        Some(Tab::Diff) => diff_pane(dock, details, copied, t),
         Some(Tab::Explorer) => explorer_pane(dock, t),
-        Some(Tab::File) => editor_pane(dock, details, t),
-        Some(Tab::Links) => links_pane(dock, follow, details, t),
+        Some(Tab::File) => editor_pane(dock, details, copied, t),
+        Some(Tab::Links) => links_pane(dock, follow, details, copied, t),
         Some(Tab::Artifacts) => artifacts_pane(dock, t),
         Some(Tab::Notes) => notes_pane(dock, t),
         Some(Tab::AgentBrowser) => {

@@ -3468,16 +3468,24 @@ fn table(
 /// Markdown document body for the dock file preview
 /// (v1 `MarkdownPreview` rows, GAP 10): same block subset
 /// as transcript prose, no find painting.
-pub(crate) fn markdown_el(key: &str, src: &str, t: Tokens, details: &DetailsOpen) -> El {
+pub(crate) fn markdown_el(
+    key: &str,
+    src: &str,
+    t: Tokens,
+    details: &DetailsOpen,
+    copied: &CopiedAt,
+) -> El {
     let mut body = col().key(key.to_owned()).gap(10.0).w_full();
     let mut find = None;
     for block in parse_blocks(src) {
-        // v1 renders the same `DetailsBlock` in preview
-        // surfaces (dock file/PR markdown, Pal consult)
-        // as in the transcript, so its toggle presses
-        // there too, on the shared reader state. Code
-        // wrap/expand and copy flash still carry no
-        // preview state (owed, docs/transcript-r84.md).
+        // v1 renders the same `DetailsBlock` and code
+        // fences in preview surfaces (dock file/PR
+        // markdown, Pal consult) as in the transcript,
+        // so the details toggle presses there too and
+        // a code copy flashes its check there, both on
+        // the shared reader state. Code wrap/expand
+        // still carry no preview state (owed,
+        // docs/transcript-r85.md).
         body = body.child(block_el(
             &block,
             t,
@@ -3486,7 +3494,7 @@ pub(crate) fn markdown_el(key: &str, src: &str, t: Tokens, details: &DetailsOpen
             None,
             None,
             None,
-            None,
+            Some(copied),
         ));
     }
     body
@@ -10915,9 +10923,39 @@ mod tests {
         // The preview entry point builds with that state
         // (closed, open-default, and reader-opened).
         let t = Tokens::of(crate::Mode::Light);
-        let _ = markdown_el("preview", src, t, &state);
+        let copied = CopiedAt::new();
+        let _ = markdown_el("preview", src, t, &state, &copied);
         state.insert(details_key("More", "Hidden body."), true);
-        let _ = markdown_el("preview", src, t, &state);
+        let _ = markdown_el("preview", src, t, &state, &copied);
+    }
+
+    #[test]
+    fn preview_copy_flash_shares_reader_state() {
+        // Preview surfaces render through `markdown_el`
+        // with the shared copy-flash stamps, so a code
+        // fence copied there paints its green check for
+        // the hold and then the copy glyph again (v1
+        // `CopyAction`, same fence as the transcript).
+        // The press already stamped the shared state;
+        // before r85 preview paint never read it.
+        let src = "```rust\nlet x = 1;\n```";
+        let key = format!("copy:{}", code_key("rust", "let x = 1;"));
+        let mut copied = CopiedAt::new();
+        assert!(!is_copied(Some(&copied), &key));
+        copied.insert(key.clone(), (epoch_now_ms(), COPIED_FLASH_MS));
+        assert!(is_copied(Some(&copied), &key));
+        assert!(!is_copied(Some(&copied), "copy:other"));
+        // The preview entry point builds flashed and
+        // at rest; an expired stamp reads unflashed.
+        let t = Tokens::of(crate::Mode::Light);
+        let details = DetailsOpen::new();
+        let _ = markdown_el("preview", src, t, &details, &copied);
+        copied.insert(
+            key.clone(),
+            (epoch_now_ms() - COPIED_FLASH_MS, COPIED_FLASH_MS),
+        );
+        assert!(!is_copied(Some(&copied), &key));
+        let _ = markdown_el("preview", src, t, &details, &copied);
     }
 
     #[test]
