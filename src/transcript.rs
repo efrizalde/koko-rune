@@ -152,6 +152,46 @@ pub struct TurnFailure {
     pub problem: Option<TurnProblem>,
 }
 
+/// A problem-row fix this app can run (v1 action ids
+/// `use_another_account` / `choose_model`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProblemFix {
+    /// Add-account sheet for the thread's agent.
+    AnotherAccount,
+    /// The composer's model picker.
+    ChooseModel,
+}
+
+impl ProblemFix {
+    /// Button words (v1 action labels).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AnotherAccount => "Use another account",
+            Self::ChooseModel => "Choose another model",
+        }
+    }
+}
+
+/// Harness kind to the tool word problems name as
+/// their subject (v1 `providerTool`).
+fn tool_of(provider_kind: &str) -> &str {
+    match provider_kind {
+        "claude-code" => "claude",
+        "grok-build" => "grok",
+        other => other,
+    }
+}
+
+/// Use-another-account only where the account sheet
+/// knows the agent (v1 `useAnotherAccount.available`:
+/// no known provider, no button).
+fn account_fix(provider_kind: &str) -> Option<ProblemFix> {
+    crate::features::SIGN_IN_KINDS
+        .contains(&provider_kind)
+        .then_some(ProblemFix::AnotherAccount)
+}
+
 impl TurnFailure {
     /// Decode `error`/`problem` off one transcript entry;
     /// `error_key` is `error` on a summary, `text` on a
@@ -200,17 +240,42 @@ impl TurnFailure {
         (!detail.is_empty()).then_some(detail)
     }
 
+    /// The fix button this failure can run here (v1
+    /// `describeTurnFailure` action/secondary through
+    /// `problems/props.ts`: an action that cannot run
+    /// is left out and the second one then leads).
+    /// Sign in stays out until the thread's provider
+    /// instance is decoded (it would add an account,
+    /// not re-sign the running one), Try again until
+    /// the exact resend parts are stored, and Update
+    /// agent until an update sheet exists; those arms
+    /// paint no button rather than a wrong one.
+    /// `read_only` is a subagent thread (v1 drops
+    /// choose-model there).
+    #[must_use]
+    pub fn fix(&self, provider_kind: &str, read_only: bool) -> Option<ProblemFix> {
+        let problem = self.problem.as_ref()?;
+        let tool = tool_of(provider_kind);
+        let subject = problem.subject.as_deref();
+        // Signed-out's v1 secondary; it leads while
+        // sign-in cannot run.
+        let account_arm = (problem.kind == "signed_out" && subject == Some(tool))
+            || (problem.kind == "permission" && subject == Some("rate_limit"));
+        if account_arm {
+            account_fix(provider_kind)
+        } else if problem.kind == "not_found" && subject == Some(tool) && !read_only {
+            Some(ProblemFix::ChooseModel)
+        } else {
+            None
+        }
+    }
+
     /// Headline + body for the turn's problem row (v1
-    /// `describeTurnFailure` copy arms, desktop wording;
-    /// the fix buttons are owed, docs/delegation-r67.md).
+    /// `describeTurnFailure` copy arms, desktop wording).
     /// `provider_kind` is the thread's harness kind.
     #[must_use]
     pub fn view(&self, provider_kind: &str) -> (String, String) {
-        let tool = match provider_kind {
-            "claude-code" => "claude",
-            "grok-build" => "grok",
-            other => other,
-        };
+        let tool = tool_of(provider_kind);
         let label = match tool {
             "claude" => "Claude Code",
             "codex" => "Codex",
@@ -4438,10 +4503,12 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
         // under the answer (flush ProblemRow geometry as
         // pals_memory's card); a limit body leads with
         // the reset time the daemon named (4dcaca7).
-        let provider = s
-            .thread_at(s.selected)
-            .map_or("", |th| th.provider_kind.as_str());
+        let thread = s.thread_at(s.selected);
+        let provider = thread.map_or("", |th| th.provider_kind.as_str());
+        let read_only = thread.is_some_and(|th| th.subagent);
         let (title, body) = failure.view(provider);
+        let fix = failure.fix(provider, read_only);
+        let provider = provider.to_owned();
         let mut card = col()
             .key(format!("turn-problem-{idx}"))
             .gap(6.0)
@@ -4454,39 +4521,82 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
             .border(1.0, t.border_light())
             .child(label(&title, 13.0, 600.0, t.text))
             .child(label(&body, 13.0, 400.0, t.dim(0.75)).wrap());
-        // Show details disclosure (v1 `useDetails`, r80):
-        // ghost toggle under the words, then the mono
-        // detail box with its copy button. No detail, no
-        // toggle. Open state rides `details_open` keyed
-        // by content, like markdown details blocks.
-        if let Some(detail) = failure.detail() {
-            let key = content_key("turn-problem", &failure.error, detail);
-            let open = s.details_open.get(&key).copied().unwrap_or(false);
-            card = card.child(
-                row()
-                    .key(format!("turn-problem-details-{idx}"))
-                    .role("button")
-                    .label(if open { "Hide details" } else { "Show details" }.to_owned())
-                    .items_center()
-                    .gap(4.0)
-                    .px(8.0)
-                    .py(4.0)
-                    .radius(6.0)
-                    .hover(t.wash(0.05))
-                    .on_press(move |s: &mut State| {
-                        s.details_open.insert(key.clone(), !open);
-                    })
-                    .child(label(
-                        if open { "Hide details" } else { "Show details" },
-                        12.5,
-                        500.0,
-                        t.dim(0.75),
-                    ))
-                    .child(
-                        icon(if open { &crate::CHEV_D } else { &crate::CHEV_R }, 11.0)
-                            .color(t.dim(0.75)),
-                    ),
-            );
+        // Fix + Show details on one row (v1 ProblemRow:
+        // primary fix, then the ghost toggle; r80/r82).
+        // No detail, no toggle. Open state rides
+        // `details_open` keyed by content, like markdown
+        // details blocks.
+        let detail = failure.detail();
+        let detail_key = detail.map(|detail| content_key("turn-problem", &failure.error, detail));
+        let open = detail_key
+            .as_ref()
+            .and_then(|key| s.details_open.get(key).copied())
+            .unwrap_or(false);
+        if fix.is_some() || detail.is_some() {
+            let mut actions = row().items_center().gap(6.0);
+            if let Some(fix) = fix {
+                // Kit Button sm primary (Direction C):
+                // h24, px8, radius 8, accent tint, 12/600.
+                actions = actions.child(
+                    row()
+                        .key(format!("turn-problem-fix-{idx}"))
+                        .role("button")
+                        .label(fix.label().to_owned())
+                        .h(24.0)
+                        .items_center()
+                        .px(8.0)
+                        .radius(8.0)
+                        .fill(t.accent().alpha(if t.dark { 0.16 } else { 0.11 }))
+                        .hover(t.accent().alpha(if t.dark { 0.21 } else { 0.16 }))
+                        .on_press(move |s: &mut State| match fix {
+                            ProblemFix::AnotherAccount => {
+                                s.features.open_account_sheet(
+                                    Some(provider.clone()),
+                                    None,
+                                    false,
+                                    None,
+                                );
+                            }
+                            ProblemFix::ChooseModel => {
+                                s.picker_agent = s.agent;
+                                s.picker_open = true;
+                                s.perm_open = false;
+                                s.interaction_open = false;
+                            }
+                        })
+                        .child(label(fix.label(), 12.0, 600.0, t.accent_fg())),
+                );
+            }
+            if let Some(key) = detail_key {
+                actions = actions.child(
+                    row()
+                        .key(format!("turn-problem-details-{idx}"))
+                        .role("button")
+                        .label(if open { "Hide details" } else { "Show details" }.to_owned())
+                        .items_center()
+                        .gap(4.0)
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(6.0)
+                        .hover(t.wash(0.05))
+                        .on_press(move |s: &mut State| {
+                            s.details_open.insert(key.clone(), !open);
+                        })
+                        .child(label(
+                            if open { "Hide details" } else { "Show details" },
+                            12.5,
+                            500.0,
+                            t.dim(0.75),
+                        ))
+                        .child(
+                            icon(if open { &crate::CHEV_D } else { &crate::CHEV_R }, 11.0)
+                                .color(t.dim(0.75)),
+                        ),
+                );
+            }
+            card = card.child(actions);
+        }
+        if let Some(detail) = detail {
             if open {
                 let copy_text = detail.to_owned();
                 // Report a problem inside the box (v1
@@ -12187,6 +12297,47 @@ mod tests {
                    "stop_reason":"completed","duration_ms":60000}),
         ]);
         assert!(!turns[0].failed);
+    }
+
+    #[test]
+    fn problem_fix_arms_match_runnable_v1_actions() {
+        let failure = |kind: &str, subject: &str| TurnFailure {
+            error: "boom".to_owned(),
+            problem: Some(TurnProblem {
+                kind: kind.to_owned(),
+                subject: Some(subject.to_owned()),
+                ..TurnProblem::default()
+            }),
+        };
+        // Rate limit and signed-out lead with the
+        // account sheet where the agent has sign-in;
+        // an agent without one paints no button.
+        assert_eq!(
+            failure("permission", "rate_limit").fix("claude-code", false),
+            Some(ProblemFix::AnotherAccount)
+        );
+        assert_eq!(
+            failure("signed_out", "claude").fix("claude-code", false),
+            Some(ProblemFix::AnotherAccount)
+        );
+        assert_eq!(failure("permission", "rate_limit").fix("pi", false), None);
+        assert_eq!(
+            failure("signed_out", "codex").fix("claude-code", false),
+            None
+        );
+        // Model fix opens the picker, never on a
+        // subagent (read-only) thread.
+        assert_eq!(
+            failure("not_found", "codex").fix("codex", false),
+            Some(ProblemFix::ChooseModel)
+        );
+        assert_eq!(failure("not_found", "codex").fix("codex", true), None);
+        // Arms whose fix cannot run here yet paint none.
+        assert_eq!(failure("offline", "network").fix("codex", false), None);
+        assert_eq!(failure("update_needed", "codex").fix("codex", false), None);
+        assert_eq!(TurnFailure::default().fix("codex", false), None);
+        assert_eq!(ProblemFix::AnotherAccount.label(), "Use another account");
+        assert_eq!(ProblemFix::ChooseModel.label(), "Choose another model");
     }
 
     #[test]
