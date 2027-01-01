@@ -327,13 +327,17 @@ impl PasteSpokenQueue {
                 self.shown_identity = identity.to_owned();
                 true
             }
-            Some(claimed_at) if !entry.delivered && now - claimed_at >= 0.05 => {
+            // The frame clock is f64 seconds, so a
+            // 50ms/150ms boundary can land a hair
+            // under (0.21 - 0.16 < 0.05); the epsilon
+            // keeps the line on its scheduled tick.
+            Some(claimed_at) if !entry.delivered && now - claimed_at >= 0.05 - 1e-9 => {
                 entry.delivered = true;
                 self.shown = entry.line.clone();
                 self.shown_identity = identity.to_owned();
                 true
             }
-            Some(claimed_at) if entry.delivered && now - claimed_at >= 0.15 => {
+            Some(claimed_at) if entry.delivered && now - claimed_at >= 0.15 - 1e-9 => {
                 drop(self.entries.remove(head));
                 true
             }

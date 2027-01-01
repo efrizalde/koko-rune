@@ -4721,15 +4721,17 @@ const LARGE_PASTE_BYTES: usize = 4 * 1024;
 /// pastes, inline when Shift rides it. Rune reports
 /// the primary modifier as `mods.cmd` on every
 /// platform (Ctrl off macOS, as `agent_browser`
-/// notes); the other command key (Super off macOS,
-/// Ctrl on it) and Alt (AltGr text off macOS) keep
-/// the press from counting as a paste.
+/// notes), and on macOS `mods.logo` repeats that
+/// same Command key, so only off macOS does logo
+/// mean the other command key (Super); Ctrl on
+/// macOS and Alt (AltGr text off macOS) keep the
+/// press from counting as a paste.
 fn paste_chord_inline(ev: &KeyEvent) -> Option<bool> {
     let mods = ev.mods;
     (ev.is_command('v')
         && mods.cmd
         && !mods.alt
-        && !mods.logo
+        && (cfg!(target_os = "macos") || !mods.logo)
         && !(cfg!(target_os = "macos") && mods.ctrl))
         .then_some(mods.shift)
 }
@@ -12873,6 +12875,13 @@ fn settle_paste_conversion(
     if s.attachments.iter().any(|att| att.key == key) {
         let reason = reason.clone();
         finish_paste_notice_quiet(s, key, PasteNoticeAction::Inline);
+        // The upload already settled — this restore
+        // is not a user cancellation awaiting its
+        // settle, so the cancelled entry the inline
+        // path records for a still-uploading chip
+        // must not linger and block a re-paste of
+        // the same text forever.
+        s.cancelled_pastes.retain(|(k, _, _)| *k != key);
         s.rest.notice = Some(reason);
         offer_paste_spoken(s, &pasted_text::PasteSpoken::Restored);
         true
@@ -30953,12 +30962,18 @@ mod tests {
         // the draft (no chip, no duplicate feedback);
         // files and images still attach, and the
         // flag covers exactly one paste.
+        // Rune reports a primary-modifier letter as
+        // `Key::Command`, never `Key::Text`, and the
+        // literal key rides along: Ctrl off macOS,
+        // logo (Command) on it.
         let chord = |mods: rune::Mods| KeyEvent {
-            key: Key::Text("v".into()),
+            key: Key::Command('v'),
             mods,
         };
         let primary = rune::Mods {
             cmd: true,
+            ctrl: !cfg!(target_os = "macos"),
+            logo: cfg!(target_os = "macos"),
             ..rune::Mods::default()
         };
         assert_eq!(paste_chord_inline(&chord(primary)), Some(false));
@@ -30969,7 +30984,9 @@ mod tests {
             })),
             Some(true)
         );
-        // Alt (AltGr text) and Super are not pastes.
+        // Alt (AltGr text) is not a paste, and
+        // neither is the other command key riding
+        // along (Super off macOS, Ctrl on it).
         assert_eq!(
             paste_chord_inline(&chord(rune::Mods {
                 alt: true,
@@ -30980,6 +30997,7 @@ mod tests {
         );
         assert_eq!(
             paste_chord_inline(&chord(rune::Mods {
+                ctrl: true,
                 logo: true,
                 ..primary
             })),
