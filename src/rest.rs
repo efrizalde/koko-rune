@@ -6682,8 +6682,11 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             PaletteAction::OpenMachines,
         ),
         (
+            // v1 hardcodes these caps (`kbd(['⌘', ','])`),
+            // not the rebound/platform chord, so they
+            // spell ⌘ on every platform.
             "Settings",
-            &[],
+            &["\u{2318}", ","],
             &GEAR,
             0x0070_B8F3,
             PaletteAction::OpenSettings,
@@ -7180,9 +7183,11 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 PaletteAction::NewNote,
             ),
             (
+                // v1 hardcodes `kbd(['⌘', '⇧', 'N'])` here
+                // too, ⌘ on every platform (see Settings).
                 "Capture note\u{2026}",
                 "quick note capture jot write notes",
-                &["Ctrl", "Shift", "N"],
+                &["\u{2318}", "\u{21e7}", "N"],
                 &PENCIL,
                 PaletteAction::CaptureNote,
             ),
@@ -26491,6 +26496,15 @@ mod tests {
             .map(|i| i.label.as_str())
             .collect();
         assert_eq!(notes, ["New note", "Capture note\u{2026}", "Open Notes"]);
+        // v1 hardcodes the Settings/Capture caps as
+        // ⌘, / ⌘⇧N on every platform, not the platform
+        // chord spelling the other rows use.
+        let keys_of = |label: &str| items.iter().find(|i| i.label == label).expect("row").keys;
+        assert_eq!(keys_of("Settings"), ["\u{2318}", ","]);
+        assert_eq!(
+            keys_of("Capture note\u{2026}"),
+            ["\u{2318}", "\u{21e7}", "N"]
+        );
         let tasks: Vec<&PaletteItem> = items.iter().filter(|i| i.group == "Tasks").collect();
         assert_eq!(tasks[0].label, "newer task");
         assert_eq!(tasks[0].keywords, "TSK-2 TSK 2 Running");
