@@ -12383,7 +12383,6 @@ fn startup_failed(s: &State, t: Tokens, failure: &startup_recovery::Failure) -> 
                     "Show details"
                 })
                 .px(8.0)
-                .py(4.0)
                 .radius(6.0)
                 .hover(t.wash(0.05))
                 .on_press(|s: &mut State| s.startup_details = !s.startup_details)
@@ -34585,7 +34584,7 @@ mod tests {
         };
         let mut state = State::default();
         seed_queued_tray(&mut state, Mode::Light);
-        state.projects[0].id = "p1".to_owned();
+        state.projects[1].id = "p1".to_owned();
         if let Some(thread) = state.thread_at_mut(state.selected) {
             thread.branch = Some("feat/a".to_owned());
             thread.worktree_path = None;

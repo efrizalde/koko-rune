@@ -182,9 +182,10 @@ impl Reads {
             // The interval keeps its cadence whether or
             // not this beat could read (v1 setInterval +
             // visibility check inside).
-            while self.next_tick_ms <= now_ms {
-                self.next_tick_ms = self.next_tick_ms.saturating_add(REFRESH_MS);
-            }
+            let beats = (now_ms - self.next_tick_ms) / REFRESH_MS + 1;
+            self.next_tick_ms = self
+                .next_tick_ms
+                .saturating_add(beats.saturating_mul(REFRESH_MS));
             if visible {
                 return self.read(&watch.project_id, true, now_ms);
             }
