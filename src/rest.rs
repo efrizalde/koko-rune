@@ -5939,17 +5939,24 @@ fn find_btn(
     disabled: bool,
     on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
 ) -> El {
-    el().key(key.to_owned())
-        .role("button")
-        .label(name.to_owned())
-        .disabled(disabled)
-        .size(28.0, 28.0)
-        .radius(9.0)
-        .center()
-        .hover(t.wash(0.06))
-        .press_fill(t.wash(0.09))
-        .on_press(on_press)
-        .child(icon(glyph, 16.0).color(color))
+    // v1 IconButton keyboard stop, dropped while
+    // disabled (tabIndex -1, no ring).
+    crate::kit_keyboard_stop(
+        el().key(key.to_owned())
+            .role("button")
+            .label(name.to_owned())
+            .disabled(disabled)
+            .size(28.0, 28.0)
+            .radius(9.0)
+            .center()
+            .hover(t.wash(0.06))
+            .press_fill(t.wash(0.09))
+            .on_press(on_press)
+            .child(icon(glyph, 16.0).color(color)),
+        t,
+        !disabled,
+        false,
+    )
 }
 
 /// Keyboard cap (v1 kit Kbd): 18 tall, radius 5, 11px.
@@ -11885,7 +11892,9 @@ fn find_bar(s: &State, t: Tokens) -> El {
         let mut results = col().key("thread-find-results").max_h(320.0).pr(2.0);
         for (i, hit) in rows.iter().take(shown).enumerate() {
             let active = i == s.rest.find_index.min(rows.len() - 1);
-            results = results.child(
+            // v1 result row: role button, tabIndex 0,
+            // Enter/Space jump like a click.
+            results = results.child(crate::kit_keyboard_stop(
                 col()
                     .key(format!("thread-find-result-{i}"))
                     .role("button")
@@ -11928,7 +11937,10 @@ fn find_bar(s: &State, t: Tokens) -> El {
                             .font(font(12.0, 400.0).lh(16.0))
                             .truncate(),
                     ),
-            );
+                t,
+                true,
+                false,
+            ));
         }
         if more_shown || more_loaded {
             let more_label = if s.rest.find_paging {
@@ -11943,7 +11955,12 @@ fn find_bar(s: &State, t: Tokens) -> El {
             } else {
                 "Show more results".to_owned()
             };
-            results = results.child(
+            // v1 more row: role button, tabIndex 0.
+            // Its keyboard handler is not the click:
+            // Enter/Space reveal the next page, or
+            // load more without raising the cap once
+            // every loaded hit already shows.
+            results = results.child(crate::kit_keyboard_stop(
                 row()
                     .key("thread-find-more")
                     .role("button")
@@ -11962,8 +11979,27 @@ fn find_bar(s: &State, t: Tokens) -> El {
                             s.rest.queue_find(offset);
                         }
                     })
+                    .on_key(move |s: &mut State, ev: &KeyEvent, _tx: &mut rune::Tx| {
+                        let activate = ev.key == Key::Enter
+                            || matches!(&ev.key, Key::Text(text) if text == " ");
+                        if !activate {
+                            return false;
+                        }
+                        if more_shown {
+                            s.rest.find_render_cap += FIND_RENDER_PAGE;
+                        } else {
+                            let offset = s.rest.find_hits_offset
+                                + u64::try_from(s.rest.find.data().map_or(0, |p| p.hits.len()))
+                                    .unwrap_or(u64::MAX);
+                            s.rest.queue_find(offset);
+                        }
+                        true
+                    })
                     .child(label(&more_label, 12.0, 400.0, t.accent_fg())),
-            );
+                t,
+                true,
+                false,
+            ));
         }
         panel = panel.child(results.scroll(ScrollSpec::default()).shrink().min_h(0.0));
     }
@@ -14474,17 +14510,24 @@ pub fn terminal_view(s: &State, t: Tokens, reduced_motion: bool) -> El {
         // font 12, radius 8.
         let find_btn =
             |key: &str, text: &str, name: &str, on_press: fn(&mut State, &mut rune::Tx)| {
-                row()
-                    .key(key.to_owned())
-                    .role("button")
-                    .label(name.to_owned())
-                    .h(24.0)
-                    .items_center()
-                    .px(8.0)
-                    .radius(8.0)
-                    .hover(t.wash(0.05))
-                    .on_press(on_press)
-                    .child(label(text, 12.0, 400.0, t.dim(0.8)))
+                // v1 ghost kit Buttons: keyboard stops,
+                // Enter/Space step, kit focus ring.
+                crate::kit_keyboard_stop(
+                    row()
+                        .key(key.to_owned())
+                        .role("button")
+                        .label(name.to_owned())
+                        .h(24.0)
+                        .items_center()
+                        .px(8.0)
+                        .radius(8.0)
+                        .hover(t.wash(0.05))
+                        .on_press(on_press)
+                        .child(label(text, 12.0, 400.0, t.dim(0.8))),
+                    t,
+                    true,
+                    false,
+                )
             };
         // Kit field.bg at rest (ink .04 light / .06
         // dark), shell focus/hover states over it, as

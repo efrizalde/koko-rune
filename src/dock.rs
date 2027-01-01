@@ -12937,20 +12937,27 @@ fn find_option_btn(
     if active {
         btn = btn.checked(true);
     }
-    btn.size(28.0, 28.0)
-        .radius(9.0)
-        .center()
-        .fill(if active { tint } else { Color::TRANSPARENT })
-        .hover(if active { tint } else { t.wash(0.06) })
-        .press_fill(if active { tint } else { t.wash(0.09) })
-        .on_press(move |s: &mut State| {
-            s.dock.toggle_file_find_option(match key {
-                "file-find-case" => "case",
-                "file-find-word" => "word",
-                _ => "regex",
-            });
-        })
-        .child(glyph)
+    // v1 IconButton keyboard stop: never disabled,
+    // Enter/Space toggle, kit focus ring.
+    crate::kit_keyboard_stop(
+        btn.size(28.0, 28.0)
+            .radius(9.0)
+            .center()
+            .fill(if active { tint } else { Color::TRANSPARENT })
+            .hover(if active { tint } else { t.wash(0.06) })
+            .press_fill(if active { tint } else { t.wash(0.09) })
+            .on_press(move |s: &mut State| {
+                s.dock.toggle_file_find_option(match key {
+                    "file-find-case" => "case",
+                    "file-find-word" => "word",
+                    _ => "regex",
+                });
+            })
+            .child(glyph),
+        t,
+        true,
+        false,
+    )
 }
 
 /// One find-bar icon button (v1 kit IconButton):
@@ -12970,17 +12977,24 @@ fn find_icon_btn(
     disabled: bool,
     on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
 ) -> El {
-    el().key(key.to_owned())
-        .role("button")
-        .label(name.to_owned())
-        .disabled(disabled)
-        .size(28.0, 28.0)
-        .radius(9.0)
-        .center()
-        .hover(t.wash(0.06))
-        .press_fill(t.wash(0.09))
-        .on_press(on_press)
-        .child(icon(glyph, 16.0).color(color))
+    // v1 IconButton keyboard stop, dropped while
+    // disabled (tabIndex -1, no ring).
+    crate::kit_keyboard_stop(
+        el().key(key.to_owned())
+            .role("button")
+            .label(name.to_owned())
+            .disabled(disabled)
+            .size(28.0, 28.0)
+            .radius(9.0)
+            .center()
+            .hover(t.wash(0.06))
+            .press_fill(t.wash(0.09))
+            .on_press(on_press)
+            .child(icon(glyph, 16.0).color(color)),
+        t,
+        !disabled,
+        false,
+    )
 }
 
 /// Find/replace bar over the editable buffer (v1
@@ -13293,27 +13307,43 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                                 .shrink(),
                         ),
                 )
-                .child(button(
-                    "file-replace-one",
-                    "Replace",
+                // v1 kit Buttons: keyboard stops while
+                // matches stand, disabled (no stop)
+                // with none; the primary's ring sits
+                // 2px out, the ghost's touches.
+                .child(crate::kit_keyboard_stop(
+                    button(
+                        "file-replace-one",
+                        "Replace",
+                        t,
+                        if find.count > 0 {
+                            ButtonKind::Primary
+                        } else {
+                            ButtonKind::Disabled
+                        },
+                        |s: &mut State| s.dock.replace_file_match(),
+                    )
+                    .disabled(find.count == 0),
                     t,
-                    if find.count > 0 {
-                        ButtonKind::Primary
-                    } else {
-                        ButtonKind::Disabled
-                    },
-                    |s: &mut State| s.dock.replace_file_match(),
+                    find.count > 0,
+                    true,
                 ))
-                .child(button(
-                    "file-replace-all",
-                    "Replace all",
+                .child(crate::kit_keyboard_stop(
+                    button(
+                        "file-replace-all",
+                        "Replace all",
+                        t,
+                        if find.count > 0 {
+                            ButtonKind::Ghost
+                        } else {
+                            ButtonKind::Disabled
+                        },
+                        |s: &mut State| s.dock.replace_all_file_matches(),
+                    )
+                    .disabled(find.count == 0),
                     t,
-                    if find.count > 0 {
-                        ButtonKind::Ghost
-                    } else {
-                        ButtonKind::Disabled
-                    },
-                    |s: &mut State| s.dock.replace_all_file_matches(),
+                    find.count > 0,
+                    false,
                 )),
         );
     }
@@ -21500,6 +21530,26 @@ mod tests {
             assert_eq!(popover.fill, t.popover_field);
             let popover_focused = crate::field_shell(t, t.popover_field, true, false);
             assert_eq!(popover_focused.fill, accent(t).alpha(0.07));
+        }
+    }
+
+    #[test]
+    fn kit_focus_ring_matches_controls() {
+        // v1 controls.ts `focus: acc(0.85)`;
+        // focusOutline.ts: 2px, offset 0, or 2px out
+        // on an accent-filled (primary) control.
+        for t in [
+            Tokens::of(crate::Mode::Dark),
+            Tokens::of(crate::Mode::Light),
+        ] {
+            assert_eq!(
+                crate::kit_focus_ring(t, false),
+                (2.0, 0.0, accent(t).alpha(0.85))
+            );
+            assert_eq!(
+                crate::kit_focus_ring(t, true),
+                (2.0, 2.0, accent(t).alpha(0.85))
+            );
         }
     }
 
