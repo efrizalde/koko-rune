@@ -131,6 +131,7 @@ mod ssh_host_keys;
 mod startup_recovery;
 mod stash;
 mod storage_rpc;
+mod stray_typing;
 mod syntax_palette;
 mod terminal;
 mod text;
@@ -4793,6 +4794,89 @@ fn paste_chord_inline(ev: &KeyEvent) -> Option<bool> {
         && (cfg!(target_os = "macos") || !mods.logo)
         && !(cfg!(target_os = "macos") && mods.ctrl))
         .then_some(mods.shift)
+}
+
+/// Stray typing and paste (v1 #255,
+/// `composer/strayTyping.ts` + `Composer.tsx` at
+/// `4dcaca7`): with focus on a non-editable surface
+/// (the transcript, the sidebar), printable typing
+/// and the paste chord — Shift included — land in
+/// the composer instead of going nowhere. Runs after
+/// `rest::key`, so every surface that already claims
+/// a key (menus' type-ahead, the secret catcher,
+/// chords) keeps it; the guard snapshot then stands
+/// the redirect down for the rest. Rune has one
+/// composer and no panes, and no read-only composer
+/// or transcript-selection state, so those v1 guards
+/// read clear here; a focused file editor is a text
+/// field, covered by `Tx::text_focused`.
+fn stray_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let paste = paste_chord_inline(ev);
+    let char = match paste {
+        Some(_) => None,
+        None => stray_typing::stray_char(ev, tx.key_base(), cfg!(target_os = "macos")),
+    };
+    if paste.is_none() && char.is_none() {
+        return false;
+    }
+    let env = stray_typing::Env {
+        read_only: false,
+        pane_focused: true,
+        pane_frozen: false,
+        chat_tab_active: true,
+        page_home: composer_mounted(s),
+        settings_open: s.settings.open,
+        palette_open: s.rest.palette_open,
+        nav_overlay_open: s.sessions.open || s.rest.find_open,
+        kit_overlay_open: s.text_editor.is_some() || s.edit_menu.is_some(),
+        dialog_open: s.rest.dialog.is_some(),
+        menu_open: s.add_menu_open
+            || s.delivery_menu_open
+            || s.features.thread_menu_open
+            || s.rest.machine_menu_open,
+        picker_open: s.picker_open || s.perm_open || s.interaction_open,
+        terminal_focused: s.rest.term_focused || s.features.login_term_focused,
+        file_editor_focused: false,
+        editable_focused: tx.text_focused(),
+        card_focused: false,
+        fullscreen_open: s.image_viewer.is_some() || s.output_view.is_some(),
+        secret_catch: !s.secret_queue.is_empty(),
+        completion_open: skill_menu(s).is_some() || pal_menu(s).is_some(),
+        selection_active: false,
+    };
+    let kind = if paste.is_some() {
+        stray_typing::Kind::Paste
+    } else {
+        stray_typing::Kind::Type
+    };
+    if !stray_typing::stray_allowed(&env, kind) {
+        return false;
+    }
+    if let Some(char) = char {
+        // v1 inserts at the draft selection and
+        // leaves focus where it is; the next stray
+        // key redirects the same way.
+        s.draft.insert(&char.to_string());
+        return true;
+    }
+    // Paste: focus first so the caret shows where
+    // the paste will land, then the composer's own
+    // intake (files/images attach, a large paste
+    // chips, Shift stays inline). A plain small
+    // paste is the editor's own insert when focused,
+    // so here it lands in the draft directly; the
+    // secret scan reads the draft edit as usual.
+    s.paste_inline_pending = paste.unwrap_or(false);
+    tx.focus("composer-editor", false);
+    tx.read_clipboard(|s: &mut State, content: &ClipboardContent, _tx: &mut Tx| {
+        if !paste_into_composer(s, content) {
+            let text = content.text().to_owned();
+            if !text.is_empty() {
+                s.draft.insert(&text);
+            }
+        }
+    });
+    true
 }
 
 fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
@@ -24195,7 +24279,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s.features.export = None;
                 return true;
             }
-            rest::key(s, ev, tx)
+            rest::key(s, ev, tx) || stray_key(s, ev, tx)
         })
         .on_window_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
             s.window_focused = focused;
@@ -32030,6 +32114,68 @@ mod tests {
         ));
         assert_eq!(s.attachments.len(), 2);
         assert!(!s.paste_inline_pending, "flag taken even when attaching");
+    }
+
+    #[test]
+    fn stray_typing_and_shift_paste_land_in_the_composer() {
+        // v1 #255: typing with focus off the composer
+        // inserts into the draft; space and chords
+        // stay with the focused surface, and a guard
+        // (palette, settings, terminal) stands the
+        // redirect down. The paste chord claims the
+        // key and remembers Shift for the intake.
+        let mut s = State::default();
+        s.conn = daemon::Conn::Connected;
+        let mut tx = Tx::default();
+        let text = |c: &str| KeyEvent {
+            key: Key::Text(c.to_owned()),
+            mods: rune::Mods::default(),
+        };
+        assert!(stray_key(&mut s, &text("h"), &mut tx));
+        assert!(stray_key(&mut s, &text("i"), &mut tx));
+        assert_eq!(s.draft.text, "hi");
+        assert!(!stray_key(&mut s, &text(" "), &mut tx), "space never stray");
+        s.rest.palette_open = true;
+        assert!(!stray_key(&mut s, &text("x"), &mut tx), "palette owns keys");
+        s.rest.palette_open = false;
+        s.rest.term_focused = true;
+        assert!(
+            !stray_key(&mut s, &text("x"), &mut tx),
+            "terminal owns keys"
+        );
+        s.rest.term_focused = false;
+        s.settings.open = true;
+        assert!(
+            !stray_key(&mut s, &text("x"), &mut tx),
+            "settings owns keys"
+        );
+        s.settings.open = false;
+        assert_eq!(s.draft.text, "hi");
+        // Shift+paste through the redirect: claimed,
+        // inline remembered for the clipboard intake
+        // (which a default Tx never delivers here).
+        let chord = KeyEvent {
+            key: Key::Command('v'),
+            mods: rune::Mods {
+                cmd: true,
+                ctrl: !cfg!(target_os = "macos"),
+                logo: cfg!(target_os = "macos"),
+                shift: true,
+                ..rune::Mods::default()
+            },
+        };
+        assert!(stray_key(&mut s, &chord, &mut tx));
+        assert!(s.paste_inline_pending, "shift paste stays inline");
+        // A plain paste chord clears the flag again.
+        let plain = KeyEvent {
+            mods: rune::Mods {
+                shift: false,
+                ..chord.mods
+            },
+            ..chord
+        };
+        assert!(stray_key(&mut s, &plain, &mut tx));
+        assert!(!s.paste_inline_pending);
     }
 
     #[test]
