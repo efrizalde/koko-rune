@@ -64,8 +64,13 @@ none (existing dock behaviour, not this slice).
 
 ## Verification
 
-Pending in this lane; results in the lane report and
-branch CI. Parity vs `4dcaca7` refs not measured in
+`rustfmt --edition 2024` applied to both touched
+files. Targeted `CARGO_BUILD_JOBS=2 cargo test
+pr_detail_parse_and_issues_paging` timed out at 1500s
+still compiling dependencies on the shared box (no
+errors in the log) — no local pass claimed; branch CI
+runs 53148784281 / 53150393682 queued at push gate
+clippy/test. Parity vs `4dcaca7` refs not measured in
 this lane (seeded detail paints no fetched inspector
 rows).
 
