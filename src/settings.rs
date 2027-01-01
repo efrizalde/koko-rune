@@ -3937,6 +3937,36 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
         options.push(("Submit".to_owned(), "submit_value".to_owned()));
         options.push(("Decline".to_owned(), "decline".to_owned()));
         (title, String::new(), false, options)
+    } else if tool == "mcp_elicitation"
+        && input.get("mode").and_then(serde_json::Value::as_str) == Some("url")
+    {
+        // MCP URL elicitation (v1 UserInputPanel `isUrl`):
+        // the well carries the URL and its instruction,
+        // finishing submits `{action: "accept"}` with no
+        // content, Decline denies at once — no note field.
+        // Rows stand in for v1's hint-row buttons, as on
+        // the ui_select form.
+        let title = if get("summary").is_empty() {
+            "Input needed".to_owned()
+        } else {
+            get("summary").to_owned()
+        };
+        let url = input
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        (
+            title,
+            format!("{url}\nComplete the request in your browser, then continue."),
+            false,
+            vec![
+                (
+                    "I\u{2019}ve finished".to_owned(),
+                    "submit_elicitation_url".to_owned(),
+                ),
+                ("Decline".to_owned(), "decline".to_owned()),
+            ],
+        )
     } else {
         (
             if get("summary").is_empty() {
@@ -4153,7 +4183,14 @@ pub fn name_request_agent(request: &mut Request, provider: &str) {
 /// returns to the composer), prompt cards keep their
 /// own buttons.
 fn decline_opens_note(front: &Request) -> bool {
-    !front.custom
+    // A URL elicitation declines plainly (v1 form
+    // Decline); the connector elicitation sharing the
+    // tool name keeps its note, so key on the row kind.
+    !front
+        .options
+        .iter()
+        .any(|(_, kind)| kind == "submit_elicitation_url")
+        && !front.custom
         && !is_question_tool(&front.tool)
         && !matches!(
             front.tool.as_str(),
@@ -10617,6 +10654,12 @@ impl Settings {
             "submit_confirm" => (
                 "submit".to_owned(),
                 Some(serde_json::json!({ "confirmed": true })),
+            ),
+            // URL elicitation finish (v1 `send` with
+            // `isUrl`): accept, no content rides along.
+            "submit_elicitation_url" => (
+                "submit".to_owned(),
+                Some(serde_json::json!({ "action": "accept" })),
             ),
             "submit_not_confirm" => (
                 "submit".to_owned(),
@@ -27120,6 +27163,7 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
         cancel_locked,
         send_locked,
         select,
+        url_form,
     ) = {
         let st = &s.settings;
         if !st.requests_open
@@ -27156,6 +27200,10 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
             request_cancel_locked(st, front),
             request_send_locked(st, front),
             front.tool == "ui_select",
+            front
+                .options
+                .iter()
+                .any(|(_, kind)| kind == "submit_elicitation_url"),
         )
     };
     // Expand shortcut (v1 ExpandLink "or press cmd-E").
@@ -27239,6 +27287,12 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
             // value at once (v1 form `onKey` Enter ->
             // `send` when a value stands), engaged or
             // not; no value, no send.
+            // A URL elicitation's Return finishes at
+            // once (v1 form `onKey` Enter -> `send`).
+            if url_form {
+                crate::answer_request(s, 0);
+                return true;
+            }
             if select {
                 s.settings.sync_request_custom();
                 if s.settings.request_custom.text.is_empty() || count < 2 {
@@ -32166,6 +32220,83 @@ mod tests {
             st.outbox,
             vec![Out::Respond {
                 id: "p1".to_owned(),
+                decision: "deny".to_owned(),
+                response: None,
+                reason: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn url_elicitation_answers_like_v1() {
+        // MCP URL mode (v1 UserInputPanel `isUrl`): URL
+        // well, finish submits `{action: "accept"}` with
+        // no content, Decline denies plainly, Return
+        // finishes unengaged; never a generic approval.
+        let card = request_from_approval(
+            &serde_json::json!({
+                "id": "u1", "tool_name": "mcp_elicitation",
+                "summary": "Sign in to continue",
+                "input": {"mode": "url", "url": "https://example.com/auth",
+                    "message": "ignored"},
+            }),
+            "/seed",
+        );
+        assert_eq!(card.title, "Sign in to continue");
+        assert_eq!(
+            card.well,
+            "https://example.com/auth\nComplete the request in your browser, then continue."
+        );
+        assert!(!card.mono_well && !card.custom);
+        assert_eq!(
+            card.options,
+            vec![
+                (
+                    "I\u{2019}ve finished".to_owned(),
+                    "submit_elicitation_url".to_owned(),
+                ),
+                ("Decline".to_owned(), "decline".to_owned()),
+            ]
+        );
+        assert!(!decline_opens_note(&card));
+        // No summary falls back to v1's "Input needed".
+        let bare = request_from_approval(
+            &serde_json::json!({
+                "id": "u2", "tool_name": "mcp_elicitation",
+                "input": {"mode": "url", "url": "https://example.com"},
+            }),
+            "/seed",
+        );
+        assert_eq!(bare.title, "Input needed");
+        // Return finishes without engagement.
+        let mut s = State::default();
+        s.settings.requests = vec![card.clone()];
+        s.settings.requests_open = true;
+        let enter = rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::NONE,
+        };
+        assert!(request_key(&mut s, &enter));
+        assert_eq!(
+            s.settings.outbox,
+            vec![Out::Respond {
+                id: "u1".to_owned(),
+                decision: "submit".to_owned(),
+                response: Some(serde_json::json!({"action": "accept"})),
+                reason: None,
+            }]
+        );
+        // Decline denies at once, plainly.
+        let mut st = Settings {
+            requests: vec![card],
+            requests_open: true,
+            ..Settings::default()
+        };
+        assert!(st.answer(1).is_none());
+        assert_eq!(
+            st.outbox,
+            vec![Out::Respond {
+                id: "u1".to_owned(),
                 decision: "deny".to_owned(),
                 response: None,
                 reason: None,
