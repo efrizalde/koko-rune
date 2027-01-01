@@ -56,9 +56,14 @@ snaps, plus v1 source at the pin
 
 ## Verification
 
-Pending in lane: fmt, clippy, touched tests,
-seeded snaps eye-checked vs the 4dcaca7 refs,
-Δ8 compare for the four v052 frames.
+`cargo fmt --check` clean; `ohmyrust audit`
+0 errors. Local clippy/test/snap builds blocked
+by disk quota (os error 122) on this VM, and CI
+run 53133686218 was still queued behind the r82
+swarm at lane end — clippy/test verdict, seeded
+snaps eye-check and Δ8 for the four v052 frames
+are owed from that run's artifact. No parity
+number claimed in this lane.
 
 ## Remaining (exact)
 
