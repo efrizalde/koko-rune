@@ -10212,7 +10212,7 @@ pub(crate) fn remote_machine_name(s: &State, th: &Thread) -> Option<String> {
 /// `None` for local and
 /// offline rows and lone-machine networks (v1
 /// `showMachineGlyph` + `connectedRemoteNames`).
-fn machine_badge(s: &State, th: &Thread, t: Tokens) -> Option<El> {
+pub(crate) fn machine_badge(s: &State, th: &Thread, t: Tokens) -> Option<El> {
     let machine_id = th.machine_id.as_deref()?;
     if !merged::show_machine_glyph(s.rest.machines.len(), machine_id, s.local_machine()) {
         return None;
