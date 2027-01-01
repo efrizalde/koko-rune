@@ -4455,8 +4455,11 @@ mod tests {
             !settled_grouped(th, false, None, now, false),
             "fresh failure"
         );
-        assert!(settled_grouped(th, false, Some(5), now), "dismissed");
-        assert!(!settled_grouped(th, false, Some(4), now), "newer events");
+        assert!(settled_grouped(th, false, Some(5), now, false), "dismissed");
+        assert!(
+            !settled_grouped(th, false, Some(4), now, false),
+            "newer events"
+        );
         th.updated_at = "2026-12-31T08:00:00Z".to_owned();
         assert!(
             settled_grouped(th, false, None, now, false),
@@ -6087,12 +6090,12 @@ mod tests {
         assert_eq!(capped_rows(&[true, false], false), (vec![0, 1], 0));
         // Snoozed leaves only the plain list, never
         // while awaiting approval (v1 buildRows).
-        assert!(snoozed_grouped(true, false, false, false));
-        assert!(!snoozed_grouped(true, true, false, false));
-        assert!(!snoozed_grouped(true, false, true, false));
+        assert!(snoozed_grouped(true, false, false, false, false));
+        assert!(!snoozed_grouped(true, true, false, false, false));
+        assert!(!snoozed_grouped(true, false, true, false, false));
         assert!(!snoozed_grouped(false, false, false, false, false));
         // The coordinator never groups, snoozed or not.
-        assert!(!snoozed_grouped(true, false, false, true));
+        assert!(!snoozed_grouped(true, false, false, true, false));
         // Soonest wake first, indefinite last, then
         // most recent (v1 compareSnoozed).
         let order = snoozed_order(&[
