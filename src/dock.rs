@@ -11656,7 +11656,7 @@ const DIFF_ROW_CAP: usize = 600;
 /// holds only its file and paints no strip/filter/find
 /// (v1 `!path` guards). Rich-Markdown and binary-meta
 /// previews paint in the cards; image compare is owed.
-fn diff_pane(dock: &Dock, t: Tokens) -> El {
+fn diff_pane(dock: &Dock, details: &crate::transcript::DetailsOpen, t: Tokens) -> El {
     if dock.thread_id.is_empty() {
         return dock_empty(
             "dock-diff-empty",
@@ -11854,7 +11854,7 @@ fn diff_pane(dock: &Dock, t: Tokens) -> El {
     };
     let mut list = col().key("diff-tab-list").w_full().pt(2.0);
     for file in &files {
-        list = list.child(diff_file_card(dock, file, t));
+        list = list.child(diff_file_card(dock, file, details, t));
     }
     pane.child(
         col()
@@ -11905,7 +11905,12 @@ fn diff_pane(dock: &Dock, t: Tokens) -> El {
 /// Hunk stage/unstage rides the hunk headers in
 /// split/word layouts and labelled rows above the body
 /// otherwise (v1 `HunkActionRows`).
-fn diff_file_card(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
+fn diff_file_card(
+    dock: &Dock,
+    file: &ChangeRow,
+    details: &crate::transcript::DetailsOpen,
+    t: Tokens,
+) -> El {
     let open = dock.diff_card_open(file);
     let (name, folder) = match file.path.rsplit_once('/') {
         Some((folder, name)) => (name, folder),
@@ -12013,7 +12018,7 @@ fn diff_file_card(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
         return card.child(binary_diff_body(dock, file, t));
     }
     if show_preview {
-        card = card.child(markdown_diff_body(dock, file, t));
+        card = card.child(markdown_diff_body(dock, file, details, t));
         // Queued comments still show in Preview; the
         // Comment start row is Source-only (v1).
         let ready = dock.diff_view.patches.iter().any(|(kept, state)| {
@@ -12118,7 +12123,12 @@ fn diff_file_card(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
 /// rendered document at the after revision, the last
 /// version for a deleted file; a preview that cannot
 /// load says so and leaves Source as the way in.
-fn markdown_diff_body(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
+fn markdown_diff_body(
+    dock: &Dock,
+    file: &ChangeRow,
+    details: &crate::transcript::DetailsOpen,
+    t: Tokens,
+) -> El {
     let load = dock
         .diff_view
         .blobs
@@ -12161,6 +12171,7 @@ fn markdown_diff_body(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
                     &format!("dock-markdown-doc-{}", file.path),
                     source,
                     t,
+                    details,
                 ))
             }
         }
@@ -14996,7 +15007,7 @@ fn archive_listing_view(dock: &Dock, listing: &ArchiveListing, size: u64, t: Tok
         .child(rows.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
-fn editor_pane(dock: &Dock, t: Tokens) -> El {
+fn editor_pane(dock: &Dock, details: &crate::transcript::DetailsOpen, t: Tokens) -> El {
     let breadcrumb = editor_breadcrumb(&dock.file_path);
     let buffer = dock.buffer.as_ref().filter(|_| !dock.seeded);
     let name = dock
@@ -15368,6 +15379,7 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
             &source,
             access,
             conflicted.into(),
+            details,
             t,
         ));
     }
@@ -16098,7 +16110,14 @@ fn rtf_preview(source: &str, t: Tokens) -> El {
 /// 538px here, past v1's 500px narrow cutoff, so the rail
 /// always fits; selection/Select-All claim stays owed
 /// (docs/owed-md-outline.md).
-fn markdown_preview(dock: &Dock, source: &str, access: FmAccess, conflicted: On, t: Tokens) -> El {
+fn markdown_preview(
+    dock: &Dock,
+    source: &str,
+    access: FmAccess,
+    conflicted: On,
+    details: &crate::transcript::DetailsOpen,
+    t: Tokens,
+) -> El {
     let doc = front_matter::split(source);
     let body = doc.as_ref().map_or(source, |doc| doc.body.as_str());
     let (headings, sections) = markdown_preview::split_sections(body);
@@ -16147,10 +16166,11 @@ fn markdown_preview(dock: &Dock, source: &str, access: FmAccess, conflicted: On,
                             &format!("md-prose-{ordinal}"),
                             text,
                             t,
+                            details,
                         ));
                     }
                     Segment::Task(item) => {
-                        section_el = section_el.child(md_task_row(ordinal, item, t));
+                        section_el = section_el.child(md_task_row(ordinal, item, details, t));
                         ordinal += 1;
                     }
                 }
@@ -16160,6 +16180,7 @@ fn markdown_preview(dock: &Dock, source: &str, access: FmAccess, conflicted: On,
                 &format!("md-prose-{}", section.heading.map_or(0, |i| i + 1)),
                 &section.text,
                 t,
+                details,
             ));
         }
         doc_el = doc_el.child(section_el);
@@ -16224,7 +16245,12 @@ fn inline_label_source(label: &str) -> String {
 /// One task line (v1 `renderTask`): checkbox, ordered
 /// marker when written, inline label (secondary ink once
 /// checked).
-fn md_task_row(ordinal: usize, item: &markdown_preview::TaskItem, t: Tokens) -> El {
+fn md_task_row(
+    ordinal: usize,
+    item: &markdown_preview::TaskItem,
+    details: &crate::transcript::DetailsOpen,
+    t: Tokens,
+) -> El {
     let checked = item.checked;
     let mut row_el = row()
         .key(format!("md-task-row-{ordinal}"))
@@ -16272,6 +16298,7 @@ fn md_task_row(ordinal: usize, item: &markdown_preview::TaskItem, t: Tokens) -> 
                 &format!("md-task-label-{ordinal}"),
                 &inline_label_source(&item.label),
                 label_tokens,
+                details,
             )
             .grow(1.0)
             .shrink()
@@ -17403,12 +17430,18 @@ fn issue_row(
 /// Rune has no daemon image fetch yet, so a card names
 /// the image and opens an http(s) source in the browser
 /// instead of painting pixels — owed, docs/refs-44e1640.md).
-fn pr_markdown(key: &str, src: &str, t: Tokens) -> El {
-    let mut body = col()
-        .key(key.to_owned())
-        .w_full()
-        .gap(6.0)
-        .child(crate::transcript::markdown_el(&format!("{key}-md"), src, t));
+fn pr_markdown(key: &str, src: &str, details: &crate::transcript::DetailsOpen, t: Tokens) -> El {
+    let mut body =
+        col()
+            .key(key.to_owned())
+            .w_full()
+            .gap(6.0)
+            .child(crate::transcript::markdown_el(
+                &format!("{key}-md"),
+                src,
+                t,
+                details,
+            ));
     for (index, image) in markdown_preview::table_images(src).into_iter().enumerate() {
         let name = if image.alt.trim().is_empty() {
             "Image".to_owned()
@@ -17448,7 +17481,11 @@ fn pr_markdown(key: &str, src: &str, t: Tokens) -> El {
 /// capped; HTML opens as source text only, never
 /// rendered. While one artifact reads, other rows are
 /// marked disabled instead of taking a dead click.
-fn pr_reports_section(dock: &Dock, t: Tokens) -> Option<El> {
+fn pr_reports_section(
+    dock: &Dock,
+    details: &crate::transcript::DetailsOpen,
+    t: Tokens,
+) -> Option<El> {
     let reports = dock.pr_reports.as_ref()?;
     let artifacts = reports.artifacts.as_ref().filter(|rows| !rows.is_empty())?;
     let mut section = col()
@@ -17538,7 +17575,7 @@ fn pr_reports_section(dock: &Dock, t: Tokens) -> Option<El> {
             }
             Some(files) => {
                 for file in files {
-                    detail = detail.child(pr_report_file(reports, file, t));
+                    detail = detail.child(pr_report_file(reports, file, details, t));
                 }
             }
             None => {}
@@ -17551,7 +17588,12 @@ fn pr_reports_section(dock: &Dock, t: Tokens) -> Option<El> {
 /// One report file row + its opened body (v1 `Reports`
 /// file leg): too-large named, HTML source in a mono
 /// well, Markdown rendered with capped headings.
-fn pr_report_file(reports: &PrReports, file: &ReportFile, t: Tokens) -> El {
+fn pr_report_file(
+    reports: &PrReports,
+    file: &ReportFile,
+    details: &crate::transcript::DetailsOpen,
+    t: Tokens,
+) -> El {
     let open = reports.open_path.as_deref() == Some(file.path.as_str());
     let path = file.path.clone();
     let mut body = col().child(
@@ -17629,6 +17671,7 @@ fn pr_report_file(reports: &PrReports, file: &ReportFile, t: Tokens) -> El {
         body = body.child(col().pl(20.0).pb(10.0).child(pr_markdown(
             &format!("dock-pr-report-markdown-{}", file.path),
             &cap_report_headings(&file.content),
+            details,
             t,
         )));
     }
@@ -18379,6 +18422,7 @@ fn link_detail_pane(
     dock: &Dock,
     detail: &LinkDetail,
     follow: &crate::pull_follow::Follow,
+    details: &crate::transcript::DetailsOpen,
     t: Tokens,
 ) -> El {
     let fetched = dock.pr_detail.data();
@@ -18673,11 +18717,12 @@ fn link_detail_pane(
                 } else {
                     description
                 },
+                details,
                 t,
             ));
             // Published reports under the description
             // (v1 Summary + Reports); no reports, no section.
-            if let Some(section) = pr_reports_section(dock, t) {
+            if let Some(section) = pr_reports_section(dock, details, t) {
                 body = body.child(section);
             }
             // Inspector rows (v1 Sidebar `Details`):
@@ -19022,6 +19067,7 @@ fn link_detail_pane(
                                 body = body.child(pr_markdown(
                                     &format!("dock-link-timeline-body-{}", event.id),
                                     shown,
+                                    details,
                                     t,
                                 ));
                                 if preview.is_some() {
@@ -19060,6 +19106,7 @@ fn link_detail_pane(
                                         body = body.child(pr_markdown(
                                             &format!("dock-link-timeline-inline-{}-{at}", event.id),
                                             inline.body.trim(),
+                                            details,
                                             t,
                                         ));
                                     }
@@ -19178,9 +19225,14 @@ fn link_detail_pane(
     body.scroll(ScrollSpec::default())
 }
 
-fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El {
+fn links_pane(
+    dock: &Dock,
+    follow: &crate::pull_follow::Follow,
+    details: &crate::transcript::DetailsOpen,
+    t: Tokens,
+) -> El {
     if let Some(detail) = &dock.links_detail {
-        return link_detail_pane(dock, detail, follow, t);
+        return link_detail_pane(dock, detail, follow, details, t);
     }
     let project = &dock.project_name;
     let noun = if dock.links_kind == 0 {
@@ -20609,14 +20661,19 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
 
 /// The dock column: tab strip + active pane, 538 wide, content
 /// fill, left hairline, right card radius (v1 DockShell).
-pub fn view(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El {
+pub fn view(
+    dock: &Dock,
+    follow: &crate::pull_follow::Follow,
+    details: &crate::transcript::DetailsOpen,
+    t: Tokens,
+) -> El {
     let pane = match dock.active {
         None => empty_pane(dock, t),
         Some(Tab::Changes) => changes_pane(dock, t),
-        Some(Tab::Diff) => diff_pane(dock, t),
+        Some(Tab::Diff) => diff_pane(dock, details, t),
         Some(Tab::Explorer) => explorer_pane(dock, t),
-        Some(Tab::File) => editor_pane(dock, t),
-        Some(Tab::Links) => links_pane(dock, follow, t),
+        Some(Tab::File) => editor_pane(dock, details, t),
+        Some(Tab::Links) => links_pane(dock, follow, details, t),
         Some(Tab::Artifacts) => artifacts_pane(dock, t),
         Some(Tab::Notes) => notes_pane(dock, t),
         Some(Tab::AgentBrowser) => {

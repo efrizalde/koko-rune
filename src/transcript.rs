@@ -3457,14 +3457,26 @@ fn table(
 /// Markdown document body for the dock file preview
 /// (v1 `MarkdownPreview` rows, GAP 10): same block subset
 /// as transcript prose, no find painting.
-pub(crate) fn markdown_el(key: &str, src: &str, t: Tokens) -> El {
+pub(crate) fn markdown_el(key: &str, src: &str, t: Tokens, details: &DetailsOpen) -> El {
     let mut body = col().key(key.to_owned()).gap(10.0).w_full();
     let mut find = None;
     for block in parse_blocks(src) {
-        // No row state in the preview surfaces: a
-        // details block paints its `open` default and
-        // its toggle carries no press there.
-        body = body.child(block_el(&block, t, &mut find, None, None, None, None, None));
+        // v1 renders the same `DetailsBlock` in preview
+        // surfaces (dock file/PR markdown, Pal consult)
+        // as in the transcript, so its toggle presses
+        // there too, on the shared reader state. Code
+        // wrap/expand and copy flash still carry no
+        // preview state (owed, docs/transcript-r84.md).
+        body = body.child(block_el(
+            &block,
+            t,
+            &mut find,
+            Some(details),
+            None,
+            None,
+            None,
+            None,
+        ));
     }
     body
 }
@@ -3593,15 +3605,24 @@ fn details_key(summary: &str, body: &str) -> String {
     content_key("details", summary, body)
 }
 
+/// Whether a details block paints open: the reader's
+/// stored toggle wins over the `open` attribute
+/// default, on every surface carrying the state.
+fn details_expanded(details: Option<&DetailsOpen>, key: &str, open: bool) -> bool {
+    details
+        .and_then(|state| state.get(key))
+        .copied()
+        .unwrap_or(open)
+}
+
 /// A `<details>` disclosure (v1 `DetailsBlock`,
 /// markdown.tsx at 4dcaca7): CODE-radius shell,
 /// borderLight rim, ink 0.025 well; toggle row pl10
 /// pr12 py7 gap6, 14px muted chevron, summary 14/500
 /// full ink; open body pl/pr12 pt2 pb10 re-parsed as
 /// markdown at the 10.4 block margin. Pressing the
-/// toggle flips the reader state when the surface
-/// carries one (the transcript; previews paint the
-/// default only).
+/// toggle flips the reader state; every surface
+/// carries one now (transcript and previews alike).
 #[expect(
     clippy::fn_params_excessive_bools,
     clippy::too_many_arguments,
@@ -3620,10 +3641,7 @@ fn details_block(
     copied: Option<&CopiedAt>,
 ) -> El {
     let key = details_key(summary, body);
-    let expanded = details
-        .and_then(|state| state.get(&key))
-        .copied()
-        .unwrap_or(open);
+    let expanded = details_expanded(details, &key, open);
     let chevron: &'static Icon = if expanded {
         &crate::CHEV_D
     } else {
@@ -3655,7 +3673,7 @@ fn details_block(
     }
     // v1 disclosure is a native keyboard stop:
     // Tab reaches it, Enter/Space flip it, ring on
-    // keyboard focus; previews stay out of Tab order.
+    // keyboard focus, in previews as in transcript.
     let toggle = crate::kit_keyboard_stop(toggle, t, toggle_enabled, false);
     let mut shell = col()
         .key("details-block")
@@ -10834,6 +10852,33 @@ mod tests {
         assert!(details_open_tag("    <details>").is_none());
         assert!(!details_is_open(" data-opened=\"1\""));
         assert!(details_is_open(" open=\"\""));
+    }
+
+    #[test]
+    fn preview_details_toggle_shares_reader_state() {
+        // Preview surfaces (dock markdown, PR bodies, Pal
+        // consult) render through `markdown_el` with the
+        // shared reader state, so a stored toggle wins
+        // over the `open` default there exactly as in
+        // the transcript (v1 same `DetailsBlock`).
+        let src = "<details>\n<summary>More</summary>\n\nHidden body.\n\n</details>";
+        let key = details_key("More", "Hidden body.");
+        let mut state = DetailsOpen::new();
+        assert!(!details_expanded(Some(&state), &key, false));
+        state.insert(key.clone(), true);
+        assert!(details_expanded(Some(&state), &key, false));
+        state.insert(key, false);
+        assert!(!details_expanded(
+            Some(&state),
+            &details_key("More", "Hidden body."),
+            true
+        ));
+        // The preview entry point builds with that state
+        // (closed, open-default, and reader-opened).
+        let t = Tokens::of(crate::Mode::Light);
+        let _ = markdown_el("preview", src, t, &state);
+        state.insert(details_key("More", "Hidden body."), true);
+        let _ = markdown_el("preview", src, t, &state);
     }
 
     #[test]
