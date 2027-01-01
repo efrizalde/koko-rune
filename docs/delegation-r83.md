@@ -49,12 +49,6 @@ was never decoded.
   ghost toggle on one row, as v1 `ProblemRow` flush.
   A lone secondary leads as primary (v1
   `variant={primary ? 'secondary' : 'primary'}`).
-- **Paint**: primary kit Button sm primary beside
-  the secondary kit Button sm secondary (h24, px8,
-  radius 8, wash fill, 12/500) and the Show details
-  ghost toggle on one row, as v1 `ProblemRow` flush.
-  A lone secondary leads as primary (v1
-  `variant={primary ? 'secondary' : 'primary'}`).
 - **Press**: Sign in opens the account sheet for
   the thread's kind with its instance (empty
   instance omits it, as v1's falsy instance adds an

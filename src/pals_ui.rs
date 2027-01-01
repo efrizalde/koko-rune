@@ -9789,6 +9789,7 @@ mod tests {
             worktree_path: None,
             updated_at: String::new(),
             provider_kind: "claude-code".to_owned(),
+            provider_instance: String::new(),
             interaction_mode: String::new(),
             problem: None,
             comparison_group_id: None,

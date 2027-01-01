@@ -713,6 +713,7 @@ mod tests {
             worktree_path: None,
             updated_at: updated_at.to_owned(),
             provider_kind: String::new(),
+            provider_instance: String::new(),
             interaction_mode: String::new(),
             problem: None,
             comparison_group_id: None,
