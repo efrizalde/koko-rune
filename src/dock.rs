@@ -38,10 +38,11 @@ use crate::dock_rpc::{
     format_byte_delta, format_bytes, format_hex_rows, git_write_blocker, group_checks,
     hide_whitespace_only, hunk_patch, hunk_stageable, issue_matches, line_range_patch,
     next_file_selection, parse_hex, parse_patch_rows, patch_copy_verdict, picked_rows,
-    prune_file_selection, pull_matches, relative_time, repo_label, report_artifact_label,
-    report_file_label, report_kind_word, report_size, save_conflicted, save_convert_encoding,
-    selected_batch_paths, selection_blocker_line, set_all_diff_files_open, sort_linked_pulls,
-    staging_blocker, title_from_text, toggle_diff_file_open, whitespace_hidden_label,
+    pr_relative_time, prune_file_selection, pull_matches, relative_time, repo_label,
+    report_artifact_label, report_file_label, report_kind_word, report_size, save_conflicted,
+    save_convert_encoding, selected_batch_paths, selection_blocker_line, set_all_diff_files_open,
+    sort_linked_pulls, staging_blocker, title_from_text, toggle_diff_file_open,
+    whitespace_hidden_label,
 };
 use crate::file_preview::{
     CellSelection, HtmlBlock, PreviewKind, SortDir, TABLE_PAGE_ROWS, parse_html_preview,
@@ -15897,6 +15898,20 @@ fn timeline_items(events: &[TimelineEvent], filter: TimelineFilter) -> Vec<Timel
     items
 }
 
+/// Timeline headline row (v1 TimelineRow): author +
+/// verb left, the relative time right in tertiary ink;
+/// an unparsable stamp paints no time, as in v1.
+fn timeline_headline(text: &str, ink: Color, created_at: &str, t: Tokens) -> El {
+    let mut head = row()
+        .gap(6.0)
+        .child(label(text, 12.0, 500.0, ink).wrap().grow(1.0));
+    let when = pr_relative_time(created_at, now_secs());
+    if !when.is_empty() {
+        head = head.child(label(&when, 12.0, 400.0, t.dim(0.62)));
+    }
+    head
+}
+
 /// Filter chip counts (v1 `filterCounts`): the detail's
 /// `timeline_counts` when it arrived (it covers events
 /// not loaded yet), else what is held. All is comments +
@@ -16523,15 +16538,12 @@ fn link_detail_pane(
                     } else {
                         &opened.author
                     };
-                    body = body.child(
-                        label(
-                            &format!("{author} {}", opened.headline()),
-                            12.0,
-                            500.0,
-                            t.text,
-                        )
-                        .wrap(),
-                    );
+                    body = body.child(timeline_headline(
+                        &format!("{author} {}", opened.headline()),
+                        t.text,
+                        &opened.created_at,
+                        t,
+                    ));
                 }
                 let items = timeline_items(&timeline.events, dock.pr_timeline_filter);
                 if items.is_empty() && opened.is_none() && !dock.pr_timeline.loading() {
@@ -16555,9 +16567,15 @@ fn link_detail_pane(
                             } else {
                                 format!("pushed {} commits", commits.len())
                             };
-                            body = body.child(
-                                label(&format!("{author} {verb}"), 12.0, 500.0, t.text).wrap(),
-                            );
+                            // Push time is the first commit's
+                            // (v1 `timelineItems`).
+                            let when = commits.first().map_or("", |c| c.created_at.as_str());
+                            body = body.child(timeline_headline(
+                                &format!("{author} {verb}"),
+                                t.text,
+                                when,
+                                t,
+                            ));
                             // v1 `CommitList`: at most six
                             // rows, then "and N more".
                             for commit in commits.iter().take(6) {
@@ -16597,7 +16615,12 @@ fn link_detail_pane(
                             } else {
                                 t.text
                             };
-                            body = body.child(label(&headline, 12.0, 500.0, headline_ink).wrap());
+                            body = body.child(timeline_headline(
+                                &headline,
+                                headline_ink,
+                                &event.created_at,
+                                t,
+                            ));
                             if !event.body.trim().is_empty() {
                                 body = body.child(pr_markdown(
                                     &format!("dock-link-timeline-body-{}", event.id),
