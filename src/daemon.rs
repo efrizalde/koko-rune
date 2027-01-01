@@ -267,6 +267,10 @@ pub struct ThreadRow {
     /// Snoozed with no deadline (wire
     /// `snoozed_indefinitely`).
     pub snoozed_indefinitely: bool,
+    /// Deadline wake marker (wire `snooze_woke_at`):
+    /// the snooze ended at this stamp; one reminder
+    /// per marker (v1 `noteSnoozeWake`).
+    pub snooze_woke_at: Option<String>,
     /// Folder the thread works in (wire `cwd`); Copy
     /// reference names it (v1 `threadCopyReference`).
     pub cwd: String,
@@ -2381,6 +2385,10 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         .get("snoozed_indefinitely")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
+                    snooze_woke_at: {
+                        let woke = str_field(row, "snooze_woke_at").trim();
+                        (!woke.is_empty()).then(|| woke.to_owned())
+                    },
                     cwd: str_field(row, "cwd").to_owned(),
                     model: str_field(row, "model").to_owned(),
                     archived: str_field(row, "status").trim() == "archived",

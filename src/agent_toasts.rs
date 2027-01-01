@@ -971,6 +971,32 @@ impl Toasts {
         });
     }
 
+    /// Paint one snooze-deadline reminder (v1
+    /// `toast("Snooze ended: {title}", {duration:
+    /// 8000, action: Open})`): same stack, 8s, the
+    /// wake marker rides the toast id so one snooze
+    /// paints at most once. No body line, like v1.
+    pub fn show_snooze_wake(&mut self, thread_id: &str, title: &str, woke_at: &str) {
+        let id = format!("snooze-woke:{thread_id}:{woke_at}");
+        self.visible.retain(|t| t.id != id);
+        self.visible.push(Toast {
+            id,
+            thread_id: thread_id.to_owned(),
+            title: format!(
+                "Snooze ended: {}",
+                if title.trim().is_empty() {
+                    "Untitled"
+                } else {
+                    title
+                }
+            ),
+            body: String::new(),
+            kind: Kind::Done,
+            approval_id: None,
+            remaining: Some(8.0),
+        });
+    }
+
     pub fn dismiss(&mut self, id: &str) {
         self.visible.retain(|t| t.id != id);
         self.clear_hover_if_empty();

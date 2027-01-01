@@ -229,6 +229,27 @@ pub fn add_reminder(reminders: &mut Vec<MentionReminder>, reminder: MentionRemin
     }
 }
 
+/// Note one deadline wake (v1 `noteSnoozeWake`'s
+/// guard): true only the first time this thread's
+/// `snooze_woke_at` marker is seen, however many list
+/// reads or restarts carry it; a later snooze's new
+/// marker notes again. The caller reminds (unread +
+/// toast) on true, unless the thread is selected.
+pub fn note_snooze_wake(
+    seen: &mut std::collections::BTreeMap<String, String>,
+    thread_id: &str,
+    woke_at: &str,
+) -> bool {
+    if thread_id.is_empty()
+        || woke_at.is_empty()
+        || seen.get(thread_id).is_some_and(|kept| kept == woke_at)
+    {
+        return false;
+    }
+    seen.insert(thread_id.to_owned(), woke_at.to_owned());
+    true
+}
+
 /// Settle one reminder (viewed or dismissed); an absent
 /// id is a no-op (v1 `settleMentionReminder`).
 pub fn settle_reminder(reminders: &mut Vec<MentionReminder>, id: &str) {
@@ -433,6 +454,17 @@ mod tests {
         assert!(list.is_empty());
         let ordered = ordered(&[reminder("g1", 1), reminder("g1", 3), reminder("g1", 2)]);
         assert_eq!(ordered[0].message_id, "m3", "newest first");
+    }
+
+    #[test]
+    fn snooze_wake_notes_once_per_marker() {
+        let mut seen = std::collections::BTreeMap::new();
+        assert!(note_snooze_wake(&mut seen, "t1", "2027-01-01T09:00:00Z"));
+        assert!(!note_snooze_wake(&mut seen, "t1", "2027-01-01T09:00:00Z"));
+        // A later snooze's marker reminds again; blanks never do.
+        assert!(note_snooze_wake(&mut seen, "t1", "2027-01-02T09:00:00Z"));
+        assert!(!note_snooze_wake(&mut seen, "", "2027-01-02T09:00:00Z"));
+        assert!(!note_snooze_wake(&mut seen, "t2", ""));
     }
 
     #[test]

@@ -890,6 +890,10 @@ struct Thread {
     /// Snoozed with no deadline (wire
     /// `snoozed_indefinitely`).
     snoozed_indefinitely: bool,
+    /// Deadline wake marker (wire `snooze_woke_at`);
+    /// the wake scan in `apply_lists` reminds once
+    /// per marker (v1 `noteSnoozeWake`).
+    snooze_woke_at: Option<String>,
     /// Folder the thread works in (wire `cwd`); Copy
     /// reference names it.
     cwd: String,
@@ -1062,6 +1066,7 @@ impl From<&SeedThread> for Thread {
             snoozed: false,
             snoozed_until: None,
             snoozed_indefinitely: false,
+            snooze_woke_at: None,
             cwd: String::new(),
             model: String::new(),
             machine_id: None,
@@ -8142,6 +8147,7 @@ impl State {
                 snoozed: t.snoozed,
                 snoozed_until: t.snoozed_until.clone(),
                 snoozed_indefinitely: t.snoozed_indefinitely,
+                snooze_woke_at: t.snooze_woke_at.clone(),
                 cwd: t.cwd.clone(),
                 model: t.model.clone(),
                 machine_id: t.machine_id.clone(),
@@ -8466,6 +8472,73 @@ impl State {
                 }
                 None if lists.complete => self.pending_select = None,
                 None => {}
+            }
+        }
+        // Snooze deadline wakes (v1 `followSnoozeWakes`
+        // + `noteSnoozeWake`): every listed thread
+        // carrying a `snooze_woke_at` marker reminds
+        // once per snooze — unread + 8s toast, OS post
+        // while unfocused — however many list reads or
+        // restarts see it (`snoozeWokeSeen` persists).
+        // The exact selected thread (id + machine)
+        // records the marker silently; a remote wake
+        // keeps toast + unread only, no OS post (v1
+        // `snoozeWakeOsNotice`). The user's own
+        // reminder, so agent-notification switches do
+        // not gate it.
+        {
+            let selected = (!self.new_chat)
+                .then(|| self.thread_at(self.selected))
+                .flatten()
+                .map(|th| (th.id.clone(), th.machine_id.clone()));
+            let wakes: Vec<(String, String, Option<String>, String)> = all_threads
+                .iter()
+                .filter_map(|t| {
+                    t.snooze_woke_at
+                        .clone()
+                        .map(|woke| (t.id.clone(), t.title.clone(), t.machine_id.clone(), woke))
+                })
+                .collect();
+            for (id, title, machine_id, woke) in wakes {
+                if !attention::note_snooze_wake(&mut self.projects_ui.snooze_woke_seen, &id, &woke)
+                {
+                    continue;
+                }
+                if selected.as_ref().is_some_and(|(sel_id, sel_machine)| {
+                    *sel_id == id && *sel_machine == machine_id
+                }) {
+                    continue;
+                }
+                for th in self
+                    .projects
+                    .iter_mut()
+                    .flat_map(|p| &mut p.threads)
+                    .chain(&mut self.recents)
+                    .filter(|th| {
+                        th.id == id
+                            && th.machine_id == machine_id
+                            && th.snooze_woke_at.as_deref() == Some(woke.as_str())
+                    })
+                {
+                    th.unread = true;
+                }
+                if machine_id.is_none() {
+                    self.projects_ui.automatic_unread.insert(id.clone());
+                    if !self.window_focused {
+                        notify::post(&notify::Announce {
+                            notice: String::new(),
+                            id: format!("snooze-woke:{id}:{woke}"),
+                            title: if title.trim().is_empty() {
+                                "Untitled".to_owned()
+                            } else {
+                                title.clone()
+                            },
+                            body: "Snooze ended".to_owned(),
+                            group: id.clone(),
+                        });
+                    }
+                }
+                self.toasts.show_snooze_wake(&id, &title, &woke);
             }
         }
         // First-run gate (v1 `useOnboardingGate`): lists
@@ -16179,11 +16252,13 @@ fn toast_stack(s: &State, t: Tokens) -> Option<El> {
         } else {
             "Open thread"
         };
-        let text = col()
+        let mut text = col()
             .grow(1.0)
             .gap(2.0)
-            .child(label(&toast.title, 13.0, 500.0, t.text).truncate())
-            .child(label(&toast.body, 13.0, 400.0, t.text));
+            .child(label(&toast.title, 13.0, 500.0, t.text).truncate());
+        if !toast.body.is_empty() {
+            text = text.child(label(&toast.body, 13.0, 400.0, t.text));
+        }
         let card = row()
             .key(format!("toast-{}", toast.id))
             .role("status")
@@ -23928,6 +24003,26 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             let terminal_id = rest.rsplit_once(':').map_or(rest, |(term, _)| term);
             open_terminal_by_id(s, terminal_id);
             clicks_changed = true;
+        } else if let Some(rest) = id.strip_prefix("snooze-woke:") {
+            // snooze-woke:<thread>:<woke_at>; the stamp
+            // carries colons, so the thread is the known
+            // id the rest starts with.
+            let thread_id = s
+                .projects
+                .iter()
+                .flat_map(|p| p.threads.iter())
+                .chain(s.recents.iter())
+                .map(|th| th.id.clone())
+                .find(|tid| {
+                    !tid.is_empty()
+                        && rest
+                            .strip_prefix(tid.as_str())
+                            .is_some_and(|tail| tail.starts_with(':'))
+                });
+            if let Some(thread_id) = thread_id {
+                open_thread_by_id(s, &thread_id);
+                clicks_changed = true;
+            }
         } else if let Some(rest) = id.strip_prefix("agent:") {
             // agent:<thread>:<seq>; a click on an older post
             // reports its group, which is the thread id.
@@ -25632,6 +25727,7 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             snoozed: false,
             snoozed_until: None,
             snoozed_indefinitely: false,
+            snooze_woke_at: None,
             cwd: String::new(),
             model: String::new(),
             machine_id: None,
@@ -30604,6 +30700,7 @@ mod tests {
                     snoozed: false,
                     snoozed_until: None,
                     snoozed_indefinitely: false,
+                    snooze_woke_at: None,
                     cwd: String::new(),
                     model: String::new(),
                     archived: false,
@@ -30646,6 +30743,7 @@ mod tests {
                     snoozed: false,
                     snoozed_until: None,
                     snoozed_indefinitely: false,
+                    snooze_woke_at: None,
                     cwd: String::new(),
                     model: String::new(),
                     archived: false,
@@ -30688,6 +30786,7 @@ mod tests {
                     snoozed: false,
                     snoozed_until: None,
                     snoozed_indefinitely: false,
+                    snooze_woke_at: None,
                     cwd: String::new(),
                     model: String::new(),
                     archived: false,
@@ -30853,6 +30952,7 @@ mod tests {
             snoozed: false,
             snoozed_until: None,
             snoozed_indefinitely: false,
+            snooze_woke_at: None,
             cwd: String::new(),
             model: String::new(),
             archived: false,
@@ -30905,6 +31005,103 @@ mod tests {
     }
 
     #[test]
+    fn snooze_wake_reminds_once_and_selected_stays_silent() {
+        // v1 `noteSnoozeWake`: a deadline wake marks
+        // unread + toasts once per marker; the selected
+        // thread records it silently; a later snooze's
+        // marker reminds again.
+        let lists = |threads: Vec<daemon::ThreadRow>| {
+            daemon::Event::Lists(Box::new(daemon::Lists {
+                projects: vec![daemon::ProjectRow {
+                    id: "p1".to_owned(),
+                    name: "Live".to_owned(),
+                    path: "/repos/live".to_owned(),
+                    checkout_machines: Some(Vec::new()),
+                    space_id: None,
+                    group: false,
+                    is_git: false,
+                    repo: None,
+                    repos: Vec::new(),
+                }],
+                threads,
+                archived_projects: Vec::new(),
+                head_seq: 1,
+                complete: true,
+                remote: Vec::new(),
+            }))
+        };
+        let row = |id: &str, woke: &str| daemon::ThreadRow {
+            id: id.to_owned(),
+            project_id: "p1".to_owned(),
+            title: id.to_owned(),
+            pinned: false,
+            failed: false,
+            pending: false,
+            running: false,
+            settled: false,
+            snoozed: false,
+            snoozed_until: None,
+            snoozed_indefinitely: false,
+            snooze_woke_at: Some(woke.to_owned()),
+            cwd: String::new(),
+            model: String::new(),
+            archived: false,
+            child: false,
+            parent_thread_id: None,
+            delegation: false,
+            subagent: false,
+            machine_id: None,
+            own_project_id: None,
+            own_project_name: None,
+            machine_offline: false,
+            last_seen_at: None,
+            origin: None,
+            worktree_branch: None,
+            worktree_path: None,
+            updated_at: String::new(),
+            provider_kind: String::new(),
+            interaction_mode: String::new(),
+            problem: None,
+            comparison_group_id: None,
+            created_at: String::new(),
+            inbound: false,
+            last_seq: 0,
+            group_members: false,
+            tags: Vec::new(),
+            recap: None,
+            next_turn_label: None,
+            coordinator_project_id: None,
+            keep_out_of_older: false,
+        };
+        let mut s = State::default();
+        // t1 lands selected: its wake is silent. t2's
+        // wake marks unread and toasts for 8s.
+        s.apply(lists(vec![
+            row("t1", "2027-01-01T09:00:00Z"),
+            row("t2", "2027-01-01T09:00:00Z"),
+        ]));
+        assert!(!s.projects[0].threads[0].unread, "selected stays read");
+        assert!(s.projects[0].threads[1].unread, "wake marks unread");
+        assert!(s.projects_ui.automatic_unread.contains("t2"));
+        assert_eq!(s.toasts.visible.len(), 1);
+        assert_eq!(s.toasts.visible[0].title, "Snooze ended: t2");
+        assert_eq!(s.toasts.visible[0].remaining, Some(8.0));
+        assert_eq!(s.projects_ui.snooze_woke_seen.len(), 2);
+        // Same markers on the next list read: no repeat.
+        s.apply(lists(vec![
+            row("t1", "2027-01-01T09:00:00Z"),
+            row("t2", "2027-01-01T09:00:00Z"),
+        ]));
+        assert_eq!(s.toasts.visible.len(), 1, "once per snooze");
+        // A later snooze of t2 carries a new marker.
+        s.apply(lists(vec![
+            row("t1", "2027-01-01T09:00:00Z"),
+            row("t2", "2027-01-02T09:00:00Z"),
+        ]));
+        assert_eq!(s.toasts.visible.len(), 2, "new marker reminds again");
+    }
+
+    #[test]
     fn migrate_and_handoff_select_the_created_thread() {
         // v1 handOff/migrateThread insert the created
         // thread and `selectThread(created.id)`; here
@@ -30942,6 +31139,7 @@ mod tests {
             snoozed: false,
             snoozed_until: None,
             snoozed_indefinitely: false,
+            snooze_woke_at: None,
             cwd: String::new(),
             model: String::new(),
             archived: false,
@@ -31050,6 +31248,7 @@ mod tests {
             snoozed: coordinator,
             snoozed_until: None,
             snoozed_indefinitely: coordinator,
+            snooze_woke_at: None,
             cwd: String::new(),
             model: String::new(),
             archived: false,
@@ -31151,6 +31350,7 @@ mod tests {
             snoozed: false,
             snoozed_until: None,
             snoozed_indefinitely: false,
+            snooze_woke_at: None,
             cwd: String::new(),
             model: String::new(),
             archived: false,
@@ -31280,6 +31480,7 @@ mod tests {
             snoozed: false,
             snoozed_until: None,
             snoozed_indefinitely: false,
+            snooze_woke_at: None,
             cwd: String::new(),
             model: String::new(),
             archived: false,
@@ -31447,6 +31648,7 @@ mod tests {
             snoozed: false,
             snoozed_until: None,
             snoozed_indefinitely: false,
+            snooze_woke_at: None,
             cwd: String::new(),
             model: String::new(),
             archived: false,
