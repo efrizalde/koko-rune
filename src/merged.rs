@@ -44,6 +44,9 @@ pub struct MachineLists {
     pub projects: Vec<ProjectRow>,
     /// Its `threads.list` rows, daemon order.
     pub threads: Vec<ThreadRow>,
+    /// Its live signals by thread id (v1 remote
+    /// activity maps, `nav/remoteLive.ts`).
+    pub signals: Vec<(String, crate::projects::Signals)>,
     /// Unreachable: these are the last cached copies.
     pub offline: bool,
     /// When the cached copy was last read, ms; only
@@ -68,6 +71,10 @@ pub struct MergedLists {
     /// the delegating thread, so they nest under it
     /// wherever it lives.
     pub children: Vec<ThreadRow>,
+    /// Other machines' live signals, machine order;
+    /// the caller folds them under the local read's
+    /// (v1 `withRemote`: a local id wins).
+    pub signals: Vec<(String, crate::projects::Signals)>,
 }
 
 /// One machine's copy of a logical project.
@@ -426,6 +433,10 @@ pub fn merge_lists(
         projects,
         threads,
         children,
+        signals: remotes
+            .iter()
+            .flat_map(|remote| remote.signals.iter().cloned())
+            .collect(),
     }
 }
 
@@ -724,6 +735,7 @@ mod tests {
             machine_id: "vps".to_owned(),
             projects,
             threads,
+            signals: Vec::new(),
             offline: false,
             last_seen_at: None,
         }

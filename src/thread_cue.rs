@@ -8,9 +8,7 @@
 //! Honest gaps: Rune's sidebar is fixed 256px, so the
 //! wide (>=320px) side-by-side layout is modelled and
 //! tested but never painted until the sidebar resizes;
-//! Rune carries no pending-request kind, so the badge
-//! reads v1's no-detail "Pending" (never "Pending
-//! approval"/"Needs input"); no keyboard row cursor
+//! no keyboard row cursor
 //! exists yet, so the peek's instant-on-focus path is
 //! modelled only; Rune reports no click count, so the
 //! double press is timed here (400ms) instead of read
@@ -282,13 +280,18 @@ pub(crate) fn should_show_peek(facts: PeekFacts<'_>) -> bool {
         || facts.title.chars().count() > PEEK_TITLE_LENGTH_HINT
 }
 
-/// The cue one thread row paints, from row state alone
-/// (v1 rows.tsx cue inputs): pending badge, snooze wake
-/// words, visible recap, compare label.
-pub(crate) fn cue_for_thread(th: &Thread, now_secs: i64) -> Option<RowCue> {
-    // Rune has no pending kind signal: v1
-    // `pendingBadge` with no own request reads "Pending".
-    let badge = (th.status == Status::Pending).then_some("Pending");
+/// The cue one thread row paints (v1 rows.tsx cue
+/// inputs): pending badge (own wait, or a delegated
+/// agent's), snooze wake words, visible recap,
+/// compare label. Background working activity
+/// suppresses the recap like a running turn (v1
+/// `activity === 'working'`).
+pub(crate) fn cue_for_thread(
+    th: &Thread,
+    signals: crate::projects::Signals,
+    now_secs: i64,
+) -> Option<RowCue> {
+    let badge = signals.badge(th);
     let wake = th
         .snoozed
         .then(|| crate::rest::wake_label(crate::rest::WakeUntil::of(th), now_secs))
@@ -296,7 +299,11 @@ pub(crate) fn cue_for_thread(th: &Thread, now_secs: i64) -> Option<RowCue> {
     let recap_full = visible_recap_line(
         th.recap.as_ref(),
         th.unread || badge.is_some() || th.status == Status::Failed,
-        badge.is_some() || th.snoozed || th.problem.is_some() || th.status == Status::Running,
+        badge.is_some()
+            || th.snoozed
+            || th.problem.is_some()
+            || th.status == Status::Running
+            || signals.activity == Some(crate::projects::ActivityState::Working),
     );
     row_attention_cue(
         badge,
@@ -558,7 +565,11 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
     {
         return None;
     }
-    let cue = cue_for_thread(th, crate::daemon::now_unix());
+    let cue = cue_for_thread(
+        th,
+        crate::projects::Signals::default(),
+        crate::daemon::now_unix(),
+    );
     let problem = th.problem.map(crate::daemon::ThreadProblem::label);
     let full_status = cue
         .as_ref()

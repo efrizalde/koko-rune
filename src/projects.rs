@@ -41,6 +41,13 @@ static PIN_FILLED: rune::Icon = glyph(
     r#"<path d=\"M14.5 3.5a2.8 2.8 0 0 1 4 4L13 13l-4-4Z\" fill=\"currentColor\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linejoin=\"round\"/><path d=\"m9.5 14.5-4.5 4.5M7 10l7 7\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\"/>"#,
 );
 
+/// v1 `statusMonitoring` (nav/glyphs.ts `radar-02`):
+/// the monitoring state's radar sweep.
+pub(crate) static RADAR: rune::Icon = glyph(
+    "status-monitoring",
+    r#"<path d="M12 12 19.5 4.5M12 5a7 7 0 1 0 7 7M12 8.5a3.5 3.5 0 1 0 3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/>"#,
+);
+
 /// v1 `A.dismissThread` (motion/actionGlyphs.ts):
 /// the Line set `archive-x`, stroke 1.75.
 static DISMISS_CHILD: rune::Icon = glyph(
@@ -61,6 +68,82 @@ pub enum Filter {
     All,
     Pinned,
     Working,
+}
+
+/// v1 `ThreadActivityState` (`threads.list` activity
+/// summary `state`): background work the thread's own
+/// status word does not carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityState {
+    Working,
+    Monitoring,
+}
+
+/// v1 `PendingRequestKind`: what a waiting request
+/// asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingKind {
+    Approval,
+    Question,
+}
+
+impl PendingKind {
+    /// v1 `pendingBadge` words for this kind.
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Approval => "Pending approval",
+            Self::Question => "Needs input",
+        }
+    }
+}
+
+/// v1 `ThreadPending`: what the thread's own waiting
+/// request asks for, and what its delegated agents
+/// wait on. At least one leg is always set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pending {
+    pub own: Option<PendingKind>,
+    pub child: Option<PendingKind>,
+}
+
+/// One thread's live signals from the last list read
+/// (v1 nav `activity` + `pending` at 4dcaca7).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Signals {
+    pub activity: Option<ActivityState>,
+    pub pending: Option<Pending>,
+}
+
+impl Signals {
+    /// Any waiting request, own or delegated (v1
+    /// `nav.pending[id]` presence).
+    pub fn waiting(self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// A delegated descendant waits (v1
+    /// `pending[id]?.child`): the blocked claim.
+    pub fn child_waiting(self) -> bool {
+        self.pending.is_some_and(|pending| pending.child.is_some())
+    }
+
+    /// v1 `pendingBadge(status, pending)`: an
+    /// awaiting-approval row names its own wait
+    /// ("Pending" while the daemon names no kind);
+    /// otherwise a waiting delegated agent names its.
+    pub fn badge(self, th: &crate::Thread) -> Option<&'static str> {
+        if th.status == Status::Pending {
+            Some(
+                self.pending
+                    .and_then(|pending| pending.own)
+                    .map_or("Pending", PendingKind::badge),
+            )
+        } else {
+            self.pending
+                .and_then(|pending| pending.child)
+                .map(PendingKind::badge)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -435,6 +518,14 @@ pub struct Ui {
     /// Manual settled marks by thread id (see
     /// [`SettledMark`]).
     pub settled_marks: std::collections::BTreeMap<String, SettledMark>,
+    /// Live activity per thread id (v1 nav `activity`,
+    /// from `threads.list` summaries; session-only,
+    /// replaced whole on each list read, local rows
+    /// winning an id another machine also lists).
+    pub activity: std::collections::HashMap<String, ActivityState>,
+    /// Waiting requests per thread id (v1 nav
+    /// `pending`, same read and merge as `activity`).
+    pub pending: std::collections::HashMap<String, Pending>,
     /// Finished-unseen marks by thread id (v1 nav
     /// `automaticUnread`, persisted as prefs `unread`):
     /// the relaunch record rows seed from in
@@ -636,16 +727,18 @@ impl Ui {
     }
 }
 
-/// v1 filter semantics over local statuses
-/// (`threadMatchesFilter`): Pinned keeps pinned
-/// threads; Working keeps running and
-/// awaiting-approval ones (activity
-/// working/monitoring has no local signal yet).
-pub fn thread_visible(status: Status, filter: Filter) -> bool {
+/// v1 filter semantics (`threadMatchesFilter`):
+/// Pinned keeps pinned threads; Working keeps
+/// running and awaiting-approval ones plus any
+/// thread with background activity (working or
+/// monitoring), whatever its status word.
+pub fn thread_visible(status: Status, filter: Filter, activity: Option<ActivityState>) -> bool {
     match filter {
         Filter::All => true,
         Filter::Pinned => status == Status::Pinned,
-        Filter::Working => matches!(status, Status::Running | Status::Pending),
+        Filter::Working => {
+            matches!(status, Status::Running | Status::Pending) || activity.is_some()
+        }
     }
 }
 
@@ -1009,6 +1102,40 @@ impl Ui {
         clippy::fn_params_excessive_bools,
         reason = "v1-shaped flag parameter; an enum would only rename it"
     )]
+    /// One thread's live signals (v1 nav `activity` /
+    /// `pending` reads); an unlisted id reads none.
+    pub fn signals(&self, id: &str) -> Signals {
+        if id.is_empty() {
+            return Signals::default();
+        }
+        Signals {
+            activity: self.activity.get(id).copied(),
+            pending: self.pending.get(id).copied(),
+        }
+    }
+
+    /// Replace the live signals from one list read
+    /// (v1 `activityMaps` + `withRemote`): the local
+    /// daemon's summaries first, other machines'
+    /// filling only ids the local read did not name,
+    /// so a remote thread sharing a local id never
+    /// shows the local thread's state or vice versa.
+    pub fn set_signals(&mut self, local: &[(String, Signals)], remote: &[(String, Signals)]) {
+        self.activity.clear();
+        self.pending.clear();
+        for (id, signals) in local.iter().chain(remote) {
+            if id.is_empty() {
+                continue;
+            }
+            if let Some(state) = signals.activity {
+                self.activity.entry(id.clone()).or_insert(state);
+            }
+            if let Some(pending) = signals.pending {
+                self.pending.entry(id.clone()).or_insert(pending);
+            }
+        }
+    }
+
     pub fn settled_mark(&self, th: &crate::Thread, mentioned: bool) -> Mark {
         match self.settled_marks.get(&th.id) {
             Some(mark) => Mark {
@@ -1107,7 +1234,9 @@ fn is_pinned(th: &crate::Thread) -> bool {
 /// bell is on, only while it needs attention (v1
 /// `buildRows` `shown` set: both narrow together).
 pub fn shown(th: &crate::Thread, ui: &Ui) -> bool {
-    (thread_visible(th.status, ui.filter) || (ui.filter == Filter::Pinned && is_pinned(th)))
+    let signals = ui.signals(&th.id);
+    (thread_visible(th.status, ui.filter, signals.activity)
+        || (ui.filter == Filter::Pinned && is_pinned(th)))
         && ui
             .agent
             .as_deref()
@@ -1121,6 +1250,7 @@ pub fn shown(th: &crate::Thread, ui: &Ui) -> bool {
                 th,
                 crate::daemon::now_unix(),
                 ui.dismissals.get(&th.id).copied(),
+                signals.child_waiting(),
             )
             .is_some()
             // v1 `buildRows`: the bell's shown set also
@@ -1305,9 +1435,11 @@ pub fn capped_rows(top_level: &[bool], show_all: bool) -> (Vec<usize>, usize) {
 
 /// Whether a thread leaves the plain list for its
 /// project's Snoozed disclosure (v1 `buildRows`):
-/// snoozed and not awaiting approval, and only on
-/// the plain list — a filter or the bell lists
-/// every match flat. The coordinator never groups.
+/// snoozed and not awaiting approval, with no
+/// waiting request of its own or a delegated
+/// agent's, and only on the plain list — a filter
+/// or the bell lists every match flat. The
+/// coordinator never groups.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "v1-shaped flag parameter; an enum would only rename it"
@@ -1317,8 +1449,9 @@ pub fn snoozed_grouped(
     awaiting_approval: bool,
     filtering: bool,
     coordinator: bool,
+    waiting: bool,
 ) -> bool {
-    snoozed && !awaiting_approval && !filtering && !coordinator
+    snoozed && !awaiting_approval && !filtering && !coordinator && !waiting
 }
 
 /// Whether a settled thread leaves the plain list for
@@ -1334,9 +1467,9 @@ pub fn snoozed_grouped(
 /// leg entirely. A snoozed row claims no attention
 /// until it wakes, so its done/failed claim does not
 /// hold it out (Snoozed grouping still wins where it
-/// applies). The pending-request signal has no local
-/// field yet; awaiting-approval status covers its own
-/// leg. `dismissed` is the `last_seq` the reader waved
+/// applies). Any waiting request (own or a delegated
+/// agent's) holds the row out too (v1 `inOlder`
+/// `signals.pending`). `dismissed` is the `last_seq` the reader waved
 /// the thread off at; `now` is unix seconds.
 #[expect(
     clippy::fn_params_excessive_bools,
@@ -1347,8 +1480,15 @@ pub fn settled_grouped(
     mentioned: bool,
     dismissed: Option<i64>,
     now: i64,
+    waiting: bool,
 ) -> bool {
-    if !th.settled || th.coordinator() || is_pinned(th) || th.keep_out_of_older || mentioned {
+    if waiting
+        || !th.settled
+        || th.coordinator()
+        || is_pinned(th)
+        || th.keep_out_of_older
+        || mentioned
+    {
         return false;
     }
     match th.status {
@@ -2126,7 +2266,16 @@ pub enum RowForm {
 
 #[cfg(test)]
 pub fn hover_second(th: &crate::Thread, form: RowForm) -> HoverSecond {
-    hover_second_busy(th, form, false, false, None, false, Mark::default())
+    hover_second_busy(
+        th,
+        form,
+        false,
+        false,
+        None,
+        false,
+        Mark::default(),
+        Signals::default(),
+    )
 }
 
 /// Whether the row model stamps `settle: 'reopen'`
@@ -2151,6 +2300,10 @@ pub fn hover_second(th: &crate::Thread, form: RowForm) -> HoverSecond {
     clippy::fn_params_excessive_bools,
     reason = "v1-shaped flag parameter; an enum would only rename it"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "v1 row-model inputs; a struct would only rename them"
+)]
 pub fn reopen_stamp(
     th: &crate::Thread,
     form: RowForm,
@@ -2159,16 +2312,24 @@ pub fn reopen_stamp(
     dismissed: Option<i64>,
     flat: bool,
     mark: Mark,
+    signals: Signals,
 ) -> bool {
     match form {
         RowForm::Projects => {
             (flat || !th.snoozed)
                 && (mark.present
                     || (!flat
-                        && settled_grouped(th, mentioned, dismissed, crate::daemon::now_unix())))
+                        && settled_grouped(
+                            th,
+                            mentioned,
+                            dismissed,
+                            crate::daemon::now_unix(),
+                            signals.waiting(),
+                        )))
         }
         RowForm::Activity => {
-            activity_section(th, mentioned, busy, dismissed, mark) == ActivitySection::Settled
+            activity_section(th, mentioned, busy, dismissed, mark, signals)
+                == ActivitySection::Settled
         }
         RowForm::Recents => th.settled || mark.present,
     }
@@ -2187,10 +2348,17 @@ pub fn reopen_stamp(
 /// a settled coordinator falls through to Archive);
 /// Activity's `canSettle` has no coordinator check
 /// but does refuse a mentioned row, where Projects
-/// `settleOf` does not.
+/// `settleOf` does not. A waiting request or
+/// background activity refuses Settle in every view
+/// (v1 `canSettle` `!pending && !activity`), falling
+/// through to Archive outside Activity.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "v1 row-model inputs; a struct would only rename them"
 )]
 pub fn hover_second_busy(
     th: &crate::Thread,
@@ -2200,14 +2368,19 @@ pub fn hover_second_busy(
     dismissed: Option<i64>,
     flat: bool,
     mark: Mark,
+    signals: Signals,
 ) -> HoverSecond {
     if th.snoozed {
         HoverSecond::Wake
     } else if form == RowForm::Projects && th.coordinator() {
         HoverSecond::Archive
-    } else if reopen_stamp(th, form, busy, mentioned, dismissed, flat, mark) {
+    } else if reopen_stamp(th, form, busy, mentioned, dismissed, flat, mark, signals) {
         HoverSecond::Reopen
-    } else if busy || matches!(th.status, Status::Running | Status::Pending) {
+    } else if busy
+        || signals.waiting()
+        || signals.activity.is_some()
+        || matches!(th.status, Status::Running | Status::Pending)
+    {
         match form {
             RowForm::Activity => HoverSecond::None,
             RowForm::Projects | RowForm::Recents => HoverSecond::Archive,
@@ -2261,6 +2434,7 @@ pub struct HoverStamp {
     pub dismissed: Option<i64>,
     pub flat: bool,
     pub mark: Mark,
+    pub signals: Signals,
 }
 
 /// Hover reveal cluster (v1 `Reveal` in `TRAILING`):
@@ -2294,6 +2468,7 @@ pub fn hover_actions(
         stamp.dismissed,
         stamp.flat,
         stamp.mark,
+        stamp.signals,
     ) {
         HoverSecond::Wake => cluster.child(hover_button(
             format!("wake-{id}"),
@@ -2331,33 +2506,61 @@ pub fn hover_actions(
     cluster
 }
 
-/// Resting status glyph on an Activity row (v1
-/// `StatusGlyph`, 52d4680 `sidebar/rows.tsx`):
-/// pending, working, failed, unread, then the pin
-/// of a pinned thread. Monitoring has no local
-/// signal yet, as in the Projects rows.
+/// Resting status glyph on a thread row (v1
+/// `StatusGlyph` at 4dcaca7): pending (a waiting
+/// delegated agent paints it too, v1 passes the
+/// badge's status), working (status or background
+/// activity), failed, monitoring, unread, then the
+/// pin of a pinned thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusGlyph {
     Pending,
     Working,
     Failed,
+    Monitoring,
     Unread,
     Pinned,
 }
 
-pub fn status_glyph(th: &crate::Thread) -> Option<StatusGlyph> {
-    match th.status {
-        Status::Pending => Some(StatusGlyph::Pending),
-        Status::Running => Some(StatusGlyph::Working),
+pub fn status_glyph(th: &crate::Thread, signals: Signals) -> Option<StatusGlyph> {
+    if th.status == Status::Pending || signals.child_waiting() {
+        Some(StatusGlyph::Pending)
+    } else if th.status == Status::Running || signals.activity == Some(ActivityState::Working) {
+        Some(StatusGlyph::Working)
+    } else if th.problem.is_some() || th.status == Status::Failed {
         // Damaged paints the failed octagon even when
         // the status word is archived/pinned (main
         // thread_row, v1 9f61367).
-        _ if th.problem.is_some() => Some(StatusGlyph::Failed),
-        Status::Failed => Some(StatusGlyph::Failed),
-        _ if th.unread => Some(StatusGlyph::Unread),
-        _ if is_pinned(th) => Some(StatusGlyph::Pinned),
-        _ => None,
+        Some(StatusGlyph::Failed)
+    } else if signals.activity == Some(ActivityState::Monitoring) {
+        Some(StatusGlyph::Monitoring)
+    } else if th.unread {
+        Some(StatusGlyph::Unread)
+    } else if is_pinned(th) {
+        Some(StatusGlyph::Pinned)
+    } else {
+        None
     }
+}
+
+/// v1 `CollapsedStatus`: the one glyph a folded
+/// project header keeps — awaiting-approval (own
+/// status or a waiting delegated agent) first, then
+/// working, else the first background activity in
+/// list order (monitoring). `None` paints nothing.
+pub fn collapsed_glyph(rows: &[(Status, Signals)]) -> Option<StatusGlyph> {
+    let mut signal = None;
+    for (status, signals) in rows {
+        if *status == Status::Pending || signals.child_waiting() {
+            return Some(StatusGlyph::Pending);
+        }
+        if *status == Status::Running || signals.activity == Some(ActivityState::Working) {
+            signal = Some(StatusGlyph::Working);
+        } else if signal.is_none() && signals.activity == Some(ActivityState::Monitoring) {
+            signal = Some(StatusGlyph::Monitoring);
+        }
+    }
+    signal
 }
 
 /// The glyph itself, 15px box, same artwork/ink as
@@ -2373,12 +2576,13 @@ fn amber_text(t: Tokens) -> Color {
     }
 }
 
-fn status_glyph_el(glyph: StatusGlyph, t: Tokens) -> El {
+pub fn status_glyph_el(glyph: StatusGlyph, t: Tokens) -> El {
     let amber = amber_text(t);
     let (art, words) = match glyph {
         StatusGlyph::Pending => (icon(&HOURGLASS, 13.0).color(amber), "Pending approval"),
         StatusGlyph::Working => (working_mark_el(working_mark(false), t), "Working"),
         StatusGlyph::Failed => (icon(&ALERT, 13.0).color(t.red), "Failed"),
+        StatusGlyph::Monitoring => (icon(&RADAR, 13.0).color(t.muted(0.75)), "Monitoring"),
         StatusGlyph::Unread => (
             icon(&MAIL, 13.0).color(hue(if t.dark { 0x00E0_F9AA } else { 0x0052_6D28 })),
             "Unread",
@@ -2528,15 +2732,13 @@ pub fn can_dismiss_child(th: &crate::Thread, selected: bool, child_count: usize)
 
 /// A nested child's pending badge (v1 `ChildRow`
 /// `pendingBadge` at 4dcaca7): an awaiting-approval
-/// child names its wait beside the title — "Pending"
-/// while no own-request kind is recorded locally
-/// (the same approximation as the root cue; v1's
-/// "Needs input"/"Pending approval" and the
-/// pending-child leg need that signal). A waiting
-/// child is working (`rowPhase` waiting), so it also
-/// paints no result glyph: the check is for done.
-pub fn child_pending_badge(th: &crate::Thread) -> Option<&'static str> {
-    (th.status == Status::Pending).then_some("Pending")
+/// child names its own wait beside the title, a
+/// child whose delegated agent waits names that
+/// wait. A waiting child is working (`rowPhase`
+/// waiting), so it also paints no result glyph:
+/// the check is for done.
+pub fn child_pending_badge(th: &crate::Thread, signals: Signals) -> Option<&'static str> {
+    signals.badge(th)
 }
 
 /// The root a nested child attaches under (v1
@@ -3061,10 +3263,12 @@ fn child_row(
         .key(format!("thread-{idx}"))
         .opacity(if th.machine_offline { 0.5 } else { 1.0 })
         .role("button")
-        .label(match child_pending_badge(th) {
-            Some(badge) => format!("{title}, {badge}"),
-            None => title.to_owned(),
-        })
+        .label(
+            match child_pending_badge(th, s.projects_ui.signals(&th.id)) {
+                Some(badge) => format!("{title}, {badge}"),
+                None => title.to_owned(),
+            },
+        )
         .a11y_selected(selected)
         .h(28.0)
         .w_full()
@@ -3118,7 +3322,7 @@ fn child_row(
     // v1: one trailing label, never squeezed out by a
     // long title — the title truncates first (10px
     // 500 amber, shrink 0).
-    if let Some(badge) = child_pending_badge(th) {
+    if let Some(badge) = child_pending_badge(th, s.projects_ui.signals(&th.id)) {
         row_ = row_.child(label(badge, 10.0, 500.0, amber_text(t)).truncate());
     }
     if reveal {
@@ -3211,6 +3415,7 @@ fn activity_row(
     // undim, and a settled-but-exempt Active row never
     // dims.
     let mark = s.projects_ui.settled_mark(th, mentioned);
+    let signals = s.projects_ui.signals(&th.id);
     let dim = reopen_stamp(
         th,
         RowForm::Activity,
@@ -3219,6 +3424,7 @@ fn activity_row(
         dismissed,
         false,
         mark,
+        signals,
     ) && !selected
         && s.projects_ui.hover_thread != Some(idx)
         && s.rest.rename_thread != Some(idx);
@@ -3229,7 +3435,7 @@ fn activity_row(
     // `activitySubtitleMode`): narrow sidebar, so Line 2
     // is the cue at rest and cross-reveals the project
     // line on hover.
-    let cue = crate::thread_cue::cue_for_thread(th, now_secs());
+    let cue = crate::thread_cue::cue_for_thread(th, signals, now_secs());
     let mentions = crate::thread_cue::mention_count(s, th);
     let hovered = s.projects_ui.hover_thread == Some(idx);
     let renaming = s.rest.rename_thread == Some(idx);
@@ -3376,7 +3582,7 @@ fn activity_row(
     // the time and hovering never squeezes it; the
     // row's own pr(8) is part of the reserve.
     let reserve = activity_trailing_reserve(
-        status_glyph(th).is_some() || is_pinned(th),
+        status_glyph(th, signals).is_some() || is_pinned(th),
         hover_second_busy(
             th,
             RowForm::Activity,
@@ -3385,6 +3591,7 @@ fn activity_row(
             dismissed,
             false,
             mark,
+            signals,
         ) != HoverSecond::None,
     ) - 8.0;
     let trailing = if hovered && !renaming {
@@ -3398,6 +3605,7 @@ fn activity_row(
                 dismissed,
                 flat: false,
                 mark,
+                signals,
             },
             t,
         )
@@ -3411,7 +3619,7 @@ fn activity_row(
                 if dim { settled_ink } else { t.dim(0.52) },
             ));
         }
-        if let Some(glyph) = status_glyph(th) {
+        if let Some(glyph) = status_glyph(th, signals) {
             resting = resting.child(status_glyph_el(glyph, t));
         }
         resting
@@ -3573,11 +3781,17 @@ pub enum ActivitySection {
 /// it groups even a coordinator or never-auto-settle
 /// row the reader settled by hand, whom the
 /// `inOlder` leg exempts) or that leg
-/// (`settled_grouped`). The pending/activity signals
-/// have no local field yet.
+/// (`settled_grouped`). A waiting request blocks
+/// (Active, and no Snoozed fold), background
+/// activity works (Working; a failed root with
+/// activity is blocked-active, as with `busy`).
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "v1 model port; bool fields mirror v1"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "v1 row-model inputs; a struct would only rename them"
 )]
 pub fn activity_section(
     th: &crate::Thread,
@@ -3585,17 +3799,27 @@ pub fn activity_section(
     busy: bool,
     dismissed: Option<i64>,
     mark: Mark,
+    signals: Signals,
 ) -> ActivitySection {
-    if th.snoozed && th.status != Status::Pending && !mentioned {
+    if th.snoozed && th.status != Status::Pending && !signals.waiting() && !mentioned {
         ActivitySection::Snoozed
     } else if is_pinned(th) {
         ActivitySection::Pinned
-    } else if th.status == Status::Pending || (th.status == Status::Failed && busy) {
+    } else if th.status == Status::Pending
+        || signals.waiting()
+        || (th.status == Status::Failed && (busy || signals.activity.is_some()))
+    {
         ActivitySection::Active
-    } else if th.status == Status::Running || busy {
+    } else if th.status == Status::Running || busy || signals.activity.is_some() {
         ActivitySection::Working
     } else if mark.at.is_some()
-        || settled_grouped(th, mentioned, dismissed, crate::daemon::now_unix())
+        || settled_grouped(
+            th,
+            mentioned,
+            dismissed,
+            crate::daemon::now_unix(),
+            signals.waiting(),
+        )
     {
         ActivitySection::Settled
     } else {
@@ -3675,6 +3899,7 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
             busy,
             s.projects_ui.dismissals.get(&th.id).copied(),
             s.projects_ui.settled_mark(th, mentioned),
+            s.projects_ui.signals(&th.id),
         ) {
             ActivitySection::Pinned => pinned.push((idx, th, project)),
             ActivitySection::Active => active.push((idx, th, project)),
@@ -4142,28 +4367,34 @@ mod tests {
         th.keep_out_of_older = false;
         th.coordinator_project_id = None;
         th.settled = false;
-        assert!(!settled_grouped(th, false, None, now));
+        assert!(!settled_grouped(th, false, None, now, false));
         th.settled = true;
-        assert!(settled_grouped(th, false, None, now));
-        assert!(!settled_grouped(th, true, None, now), "mention");
+        assert!(settled_grouped(th, false, None, now, false));
+        assert!(!settled_grouped(th, true, None, now, false), "mention");
         th.unread = true;
-        assert!(!settled_grouped(th, false, None, now), "unread");
+        assert!(!settled_grouped(th, false, None, now, false), "unread");
         th.snoozed = true;
-        assert!(settled_grouped(th, false, None, now), "snoozed claim");
+        assert!(
+            settled_grouped(th, false, None, now, false),
+            "snoozed claim"
+        );
         th.snoozed = false;
         th.unread = false;
         th.pinned = true;
-        assert!(!settled_grouped(th, false, None, now), "pinned");
+        assert!(!settled_grouped(th, false, None, now, false), "pinned");
         th.pinned = false;
         th.keep_out_of_older = true;
-        assert!(!settled_grouped(th, false, None, now), "never auto-settle");
+        assert!(
+            !settled_grouped(th, false, None, now, false),
+            "never auto-settle"
+        );
         th.keep_out_of_older = false;
         th.coordinator_project_id = Some("p1".to_owned());
-        assert!(!settled_grouped(th, false, None, now), "coordinator");
+        assert!(!settled_grouped(th, false, None, now, false), "coordinator");
         th.coordinator_project_id = None;
         for status in [Status::Running, Status::Pending] {
             th.status = status;
-            assert!(!settled_grouped(th, false, None, now), "{status:?}");
+            assert!(!settled_grouped(th, false, None, now, false), "{status:?}");
         }
         // Failed: fresh claim holds it out, expiry at
         // four hours or a covering dismissal groups it,
@@ -4171,23 +4402,32 @@ mod tests {
         th.status = Status::Failed;
         th.updated_at = "2026-12-31T09:00:00Z".to_owned();
         th.last_seq = 5;
-        assert!(!settled_grouped(th, false, None, now), "fresh failure");
+        assert!(
+            !settled_grouped(th, false, None, now, false),
+            "fresh failure"
+        );
         assert!(settled_grouped(th, false, Some(5), now), "dismissed");
         assert!(!settled_grouped(th, false, Some(4), now), "newer events");
         th.updated_at = "2026-12-31T08:00:00Z".to_owned();
-        assert!(settled_grouped(th, false, None, now), "claim expired");
+        assert!(
+            settled_grouped(th, false, None, now, false),
+            "claim expired"
+        );
         th.updated_at = "junk".to_owned();
-        assert!(!settled_grouped(th, false, None, now), "unreadable stamp");
+        assert!(
+            !settled_grouped(th, false, None, now, false),
+            "unreadable stamp"
+        );
         // Activity reads the same leg: a mentioned or
         // coordinator settled row is Active, not Settled.
         th.status = Status::Idle;
         assert_eq!(
-            activity_section(th, true, false, None, Mark::default()),
+            activity_section(th, true, false, None, Mark::default(), Signals::default()),
             ActivitySection::Active
         );
         th.coordinator_project_id = Some("p1".to_owned());
         assert_eq!(
-            activity_section(th, false, false, None, Mark::default()),
+            activity_section(th, false, false, None, Mark::default(), Signals::default()),
             ActivitySection::Active
         );
     }
@@ -4227,7 +4467,7 @@ mod tests {
             }
         );
         assert_eq!(
-            activity_section(th, false, false, None, mark),
+            activity_section(th, false, false, None, mark, Signals::default()),
             ActivitySection::Settled,
             "never-auto-settle settles by hand in Activity"
         );
@@ -4238,7 +4478,8 @@ mod tests {
             false,
             None,
             true,
-            mark
+            mark,
+            Signals::default()
         ));
         assert!(reopen_stamp(
             th,
@@ -4247,7 +4488,8 @@ mod tests {
             false,
             None,
             false,
-            mark
+            mark,
+            Signals::default()
         ));
         // Mentioned or attention-filtered: not live.
         assert_eq!(ui.settled_mark(th, true).at, None);
@@ -4261,7 +4503,7 @@ mod tests {
         let stale = ui.settled_mark(th, false);
         assert_eq!(stale.at, None);
         assert_eq!(
-            activity_section(th, false, false, None, stale),
+            activity_section(th, false, false, None, stale, Signals::default()),
             ActivitySection::Active
         );
         assert!(reopen_stamp(
@@ -4271,7 +4513,8 @@ mod tests {
             false,
             None,
             false,
-            stale
+            stale,
+            Signals::default()
         ));
         // Prefs round-trip; junk marks drop.
         let doc = prefs_json(&ui);
@@ -4379,7 +4622,8 @@ mod tests {
             false,
             None,
             false,
-            Mark::default()
+            Mark::default(),
+            Signals::default()
         ));
         th.keep_out_of_older = false;
         th.unread = true;
@@ -4397,7 +4641,8 @@ mod tests {
                 true,
                 None,
                 false,
-                Mark::default()
+                Mark::default(),
+                Signals::default()
             ),
             HoverSecond::Settle,
             "mentioned settles in Projects"
@@ -4410,7 +4655,8 @@ mod tests {
                 true,
                 None,
                 false,
-                Mark::default()
+                Mark::default(),
+                Signals::default()
             ),
             HoverSecond::None,
             "mentioned refused in Activity"
@@ -4423,7 +4669,8 @@ mod tests {
                 false,
                 None,
                 true,
-                Mark::default()
+                Mark::default(),
+                Signals::default()
             ),
             HoverSecond::Settle,
             "flat filter list"
@@ -4435,7 +4682,8 @@ mod tests {
             false,
             None,
             false,
-            Mark::default()
+            Mark::default(),
+            Signals::default()
         ));
         assert!(reopen_stamp(
             th,
@@ -4444,7 +4692,8 @@ mod tests {
             false,
             None,
             false,
-            Mark::default()
+            Mark::default(),
+            Signals::default()
         ));
     }
 
@@ -4457,17 +4706,167 @@ mod tests {
         th.status = Status::Idle;
         th.pinned = false;
         th.unread = false;
-        assert_eq!(status_glyph(th), None);
+        assert_eq!(status_glyph(th, Signals::default()), None);
         th.pinned = true;
-        assert_eq!(status_glyph(th), Some(StatusGlyph::Pinned));
+        assert_eq!(
+            status_glyph(th, Signals::default()),
+            Some(StatusGlyph::Pinned)
+        );
         th.unread = true;
-        assert_eq!(status_glyph(th), Some(StatusGlyph::Unread));
+        assert_eq!(
+            status_glyph(th, Signals::default()),
+            Some(StatusGlyph::Unread)
+        );
         th.status = Status::Failed;
-        assert_eq!(status_glyph(th), Some(StatusGlyph::Failed));
+        assert_eq!(
+            status_glyph(th, Signals::default()),
+            Some(StatusGlyph::Failed)
+        );
         th.status = Status::Running;
-        assert_eq!(status_glyph(th), Some(StatusGlyph::Working));
+        assert_eq!(
+            status_glyph(th, Signals::default()),
+            Some(StatusGlyph::Working)
+        );
         th.status = Status::Pending;
-        assert_eq!(status_glyph(th), Some(StatusGlyph::Pending));
+        assert_eq!(
+            status_glyph(th, Signals::default()),
+            Some(StatusGlyph::Pending)
+        );
+    }
+
+    #[test]
+    fn live_signals_match_v1_activity_and_pending() {
+        // v1 nav `activity`/`pending` at 4dcaca7:
+        // background activity works and passes the
+        // Working filter; a waiting request blocks,
+        // holds the row out of Snoozed/Settled, and
+        // refuses Settle; badge/glyph/collapsed words
+        // follow `pendingBadge`/`StatusGlyph`.
+        let mut s = State::default();
+        let th = &mut s.projects[0].threads[0];
+        th.id = "t-live".to_owned();
+        th.status = Status::Idle;
+        th.pinned = false;
+        th.unread = false;
+        th.settled = true;
+        th.coordinator_project_id = None;
+        th.keep_out_of_older = false;
+        let th = &s.projects[0].threads[0];
+        let monitoring = Signals {
+            activity: Some(ActivityState::Monitoring),
+            pending: None,
+        };
+        let working = Signals {
+            activity: Some(ActivityState::Working),
+            pending: None,
+        };
+        let child_waiting = Signals {
+            activity: None,
+            pending: Some(Pending {
+                own: None,
+                child: Some(PendingKind::Question),
+            }),
+        };
+        let section =
+            |signals: Signals| activity_section(th, false, false, None, Mark::default(), signals);
+        assert_eq!(section(Signals::default()), ActivitySection::Settled);
+        assert_eq!(section(monitoring), ActivitySection::Working);
+        assert_eq!(section(child_waiting), ActivitySection::Active);
+        assert!(thread_visible(
+            Status::Idle,
+            Filter::Working,
+            monitoring.activity
+        ));
+        assert!(!thread_visible(Status::Idle, Filter::Working, None));
+        // Waiting holds grouping out; activity alone
+        // does not (v1 `inOlder` reads pending only).
+        assert!(!settled_grouped(th, false, None, 0, true));
+        assert!(settled_grouped(th, false, None, 0, false));
+        assert!(!snoozed_grouped(true, false, false, false, true));
+        // Settle refused while active/waiting. In
+        // Projects a settled row with activity still
+        // groups (v1 `inOlder` reads no activity), so
+        // it reopens; a waiting row is held out and
+        // falls through to Archive. Activity: nothing.
+        for (signals, projects_hover) in [
+            (monitoring, HoverSecond::Reopen),
+            (working, HoverSecond::Reopen),
+            (child_waiting, HoverSecond::Archive),
+        ] {
+            assert_eq!(
+                hover_second_busy(
+                    th,
+                    RowForm::Projects,
+                    false,
+                    false,
+                    None,
+                    false,
+                    Mark::default(),
+                    signals
+                ),
+                projects_hover
+            );
+            assert_eq!(
+                hover_second_busy(
+                    th,
+                    RowForm::Activity,
+                    false,
+                    false,
+                    None,
+                    false,
+                    Mark::default(),
+                    signals
+                ),
+                HoverSecond::None
+            );
+        }
+        // Glyph + badge precedence.
+        assert_eq!(status_glyph(th, monitoring), Some(StatusGlyph::Monitoring));
+        assert_eq!(status_glyph(th, working), Some(StatusGlyph::Working));
+        assert_eq!(status_glyph(th, child_waiting), Some(StatusGlyph::Pending));
+        assert_eq!(child_waiting.badge(th), Some("Needs input"));
+        let own_waiting = Signals {
+            activity: None,
+            pending: Some(Pending {
+                own: Some(PendingKind::Approval),
+                child: Some(PendingKind::Question),
+            }),
+        };
+        assert_eq!(
+            own_waiting.badge(th),
+            Some("Needs input"),
+            "child leg off-status"
+        );
+        let mut pending_th = th.clone();
+        pending_th.status = Status::Pending;
+        assert_eq!(own_waiting.badge(&pending_th), Some("Pending approval"));
+        assert_eq!(Signals::default().badge(&pending_th), Some("Pending"));
+        // Collapsed header: pending > working >
+        // monitoring, first activity otherwise.
+        assert_eq!(
+            collapsed_glyph(&[(Status::Idle, monitoring), (Status::Idle, working)]),
+            Some(StatusGlyph::Working)
+        );
+        assert_eq!(
+            collapsed_glyph(&[
+                (Status::Running, Signals::default()),
+                (Status::Idle, child_waiting)
+            ]),
+            Some(StatusGlyph::Pending)
+        );
+        assert_eq!(collapsed_glyph(&[(Status::Idle, Signals::default())]), None);
+        // Merge: local id wins, remote fills the rest.
+        let mut ui = Ui::default();
+        ui.set_signals(
+            &[("t-live".to_owned(), monitoring)],
+            &[
+                ("t-live".to_owned(), working),
+                ("t-remote".to_owned(), working),
+            ],
+        );
+        assert_eq!(ui.signals("t-live"), monitoring);
+        assert_eq!(ui.signals("t-remote"), working);
+        assert_eq!(ui.signals(""), Signals::default());
     }
 
     #[test]
@@ -4546,7 +4945,7 @@ mod tests {
         assert!(!child_working(&s.projects[0].threads[1]));
         let root = &s.projects[0].threads[0];
         assert_eq!(
-            activity_section(root, false, true, None, Mark::default()),
+            activity_section(root, false, true, None, Mark::default(), Signals::default()),
             ActivitySection::Working
         );
         assert_eq!(
@@ -4557,7 +4956,8 @@ mod tests {
                 false,
                 None,
                 false,
-                Mark::default()
+                Mark::default(),
+                Signals::default()
             ),
             HoverSecond::None
         );
@@ -4572,7 +4972,8 @@ mod tests {
                 false,
                 None,
                 false,
-                Mark::default()
+                Mark::default(),
+                Signals::default()
             ),
             HoverSecond::Archive
         );
@@ -4584,7 +4985,8 @@ mod tests {
                 false,
                 true,
                 None,
-                Mark::default()
+                Mark::default(),
+                Signals::default()
             ),
             ActivitySection::Active
         );
@@ -4596,7 +4998,8 @@ mod tests {
                 false,
                 true,
                 None,
-                Mark::default()
+                Mark::default(),
+                Signals::default()
             ),
             ActivitySection::Working
         );
@@ -4607,7 +5010,8 @@ mod tests {
                 false,
                 true,
                 None,
-                Mark::default()
+                Mark::default(),
+                Signals::default()
             ),
             ActivitySection::Snoozed
         );
@@ -5063,7 +5467,7 @@ mod tests {
         // finished one carries no badge (and the
         // waiting one paints no done check, since
         // `child_working` gates the result glyph).
-        assert_eq!(child_pending_badge(th), None, "idle");
+        assert_eq!(child_pending_badge(th, Signals::default()), None, "idle");
         for (status, badge) in [
             (Status::Pending, Some("Pending")),
             (Status::Running, None),
@@ -5071,7 +5475,11 @@ mod tests {
         ] {
             let mut th = th.clone();
             th.status = status;
-            assert_eq!(child_pending_badge(&th), badge, "{status:?}");
+            assert_eq!(
+                child_pending_badge(&th, Signals::default()),
+                badge,
+                "{status:?}"
+            );
         }
     }
 
@@ -5333,10 +5741,10 @@ mod tests {
     fn working_filter_and_prefs_match_v1() {
         // v1 threadMatchesFilter: awaiting-approval
         // is working; failed/idle are not.
-        assert!(thread_visible(Status::Running, Filter::Working));
-        assert!(thread_visible(Status::Pending, Filter::Working));
-        assert!(!thread_visible(Status::Failed, Filter::Working));
-        assert!(!thread_visible(Status::Idle, Filter::Working));
+        assert!(thread_visible(Status::Running, Filter::Working, None));
+        assert!(thread_visible(Status::Pending, Filter::Working, None));
+        assert!(!thread_visible(Status::Failed, Filter::Working, None));
+        assert!(!thread_visible(Status::Idle, Filter::Working, None));
         // Prefs round-trip; invalid filter fields
         // read back as no filter (readSidebarFilter),
         // a missing tag reads as no tag.
@@ -5619,7 +6027,7 @@ mod tests {
         assert!(snoozed_grouped(true, false, false, false));
         assert!(!snoozed_grouped(true, true, false, false));
         assert!(!snoozed_grouped(true, false, true, false));
-        assert!(!snoozed_grouped(false, false, false, false));
+        assert!(!snoozed_grouped(false, false, false, false, false));
         // The coordinator never groups, snoozed or not.
         assert!(!snoozed_grouped(true, false, false, true));
         // Soonest wake first, indefinite last, then
@@ -5675,7 +6083,8 @@ mod tests {
                 false,
                 false,
                 None,
-                Mark::default()
+                Mark::default(),
+                Signals::default()
             ),
             ActivitySection::Snoozed
         );
@@ -5685,7 +6094,8 @@ mod tests {
                 true,
                 false,
                 None,
-                Mark::default()
+                Mark::default(),
+                Signals::default()
             ),
             ActivitySection::Active
         );
@@ -5698,7 +6108,8 @@ mod tests {
                 true,
                 false,
                 None,
-                Mark::default()
+                Mark::default(),
+                Signals::default()
             ),
             ActivitySection::Pinned
         );
@@ -5710,7 +6121,8 @@ mod tests {
                 false,
                 false,
                 None,
-                Mark::default()
+                Mark::default(),
+                Signals::default()
             ),
             ActivitySection::Active
         );
