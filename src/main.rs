@@ -853,6 +853,12 @@ glyphs! {
     WORKFLOW_Q = r#"<path d="M21.5 12 A9.5 9.5 0 1 1 2.5 12 A9.5 9.5 0 1 1 21.5 12 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 8 L14 14 L8 16 L10 10 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#;
     // Interaction modes (#111): v1 list-todo / bug-01.
     PLAN_MODE = r#"<path d="m3.5 6 1.8 1.8L9 4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 6.5H21M12.5 12H21M12.5 17.5H21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="m3.5 11.5 1.8 1.8L9 9.5M3.5 17l1.8 1.8L9 15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    // v1 ActivityToggle queueIcon (16 viewBox, stroke
+    // 1.5) rescaled to the 24 viewBox.
+    QUEUE_LINES = r#"<path d="M3 4.5h18M3 12h15M3 19.5h9" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round"/>"#;
+    // v1 completion skill glyph (`G.skill`,
+    // mortarboard-01): cap diamond, head band, tassel.
+    SKILL_CAP = r#"<path d="M12 4 22 9 12 14 2 9Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"/><path d="M6.5 11.5V16c0 1.7 2.5 3 5.5 3s5.5-1.3 5.5-3v-4.5M22 9v6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#;
     DEBUG_MODE = r#"<path d="M8 8a4 4 0 0 1 8 0v7a4 4 0 0 1-8 0Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M12 8v11M8 12H4.5M20 12h-3.5M8.5 6 5.5 3.5M15.5 6l3-2.5M8 17.5l-3.5 2M16 17.5l3.5 2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
 }
 
@@ -3029,8 +3035,18 @@ fn pal_menu_el(s: &State, t: Tokens) -> Option<El> {
                     .key(format!("pal-completion-attached-{i}")),
             );
         }
-        if active || attached {
-            row_el = row_el.fill(t.wash(if active { 0.08 } else { 0.05 }));
+        // v1 row fills: attached carries the selected
+        // tint (controls optionSelected, accent 0.12;
+        // primary.hover 0.16/0.21 while active), the
+        // plain active row is buttonSecondary.
+        if attached {
+            row_el = row_el.fill(t.accent().alpha(if active {
+                if t.dark { 0.21 } else { 0.16 }
+            } else {
+                0.12
+            }));
+        } else if active {
+            row_el = row_el.fill(t.wash(if t.dark { 0.075 } else { 0.05 }));
         }
         menu = menu.child(row_el);
     }
@@ -13407,31 +13423,68 @@ fn attachments_row(s: &State, t: Tokens) -> El {
     row_
 }
 
-/// The real composer: v1 b482d8f attached shape. Editor pill
-/// (add, TextEdit editor, send) over the footer strip; the
-/// right tab carries permission / effort / model chips.
+/// v1 `ActivityToggle` (composer/ActivitySlot.tsx at
+/// 4dcaca7): the tray's toggle rides in the composer
+/// footer (or the single row), one queue glyph + count
+/// per kind present — Rune's tray carries queued rows
+/// only, so one pair paints. Open carries the hover
+/// fill at rest; the tip names the summary. `None`
+/// when no queued rows stand on this thread.
+fn activity_toggle(s: &State, t: Tokens) -> Option<El> {
+    let f = &s.features;
+    if f.queued.is_empty() || f.queued_thread != current_thread_id(s) {
+        return None;
+    }
+    let paused = f.queued.iter().filter(|q| q.paused).count();
+    let summary = features::queued_summary(f.queued.len(), paused, f.queued_hold.as_ref());
+    let open = f.tray_open.unwrap_or(f.queued.len() <= 7);
+    Some(
+        row()
+            .key("composer-tray-toggle")
+            .role("button")
+            .label(summary.clone())
+            .help(format!("{summary} \u{b7} Enter"))
+            .help_side(rune::Side::Top)
+            .a11y_selected(open)
+            .h(26.0)
+            .items_center()
+            .gap(8.0)
+            .px(6.0)
+            .radius(6.0)
+            .fill(if open {
+                t.wash(if t.dark { 0.075 } else { 0.05 })
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(t.wash(if t.dark { 0.075 } else { 0.05 }))
+            .on_press(move |s: &mut State| {
+                let now_open = s.features.tray_open.unwrap_or(s.features.queued.len() <= 7);
+                s.features.tray_open = Some(!now_open);
+            })
+            .child(
+                row()
+                    .items_center()
+                    .gap(4.0)
+                    .child(icon(&QUEUE_LINES, 14.0).color(t.dim(0.62)))
+                    .child(label(&f.queued.len().to_string(), 12.0, 400.0, t.text)),
+            ),
+    )
+}
+
 /// Queued follow-ups tray above the composer (v1
-/// ComposerTray queued section at a29d4c6). Header
-/// summary toggles the body; rows are 28px with a 16px
-/// glyph column. Row actions stay hidden at rest
-/// across single, attached and multi-row queues
-/// (0bd4050, superseding the 8f381e6 at-rest Steer
-/// and the lone-row pin): resting rows show metadata
-/// only, and hover or keyboard focus reveals edit,
-/// move, merge, pause and remove as icon buttons
-/// beside a labelled Steer pill on the right edge
-/// while the running turn can take a steer. A paused
-/// row, or a turn that cannot steer, omits Steer and
-/// keeps the same reveal for its remaining actions.
-/// Subagent/task/helper sections are owed elsewhere.
+/// ComposerTray queued section). Rows are 28px with
+/// a 16px glyph column; actions stay hidden at rest
+/// (0bd4050) and hover or keyboard focus reveals
+/// edit, move, merge, pause and remove beside a
+/// labelled Steer pill while the running turn can
+/// take a steer. Subagent/task/helper sections are
+/// owed elsewhere.
 fn queued_tray(s: &State, t: Tokens) -> El {
     let f = &s.features;
     if f.queued.is_empty() || f.queued_thread != current_thread_id(s) {
         return el().size(0.0, 0.0);
     }
     let thread_id = f.queued_thread.clone();
-    let paused = f.queued.iter().filter(|q| q.paused).count();
-    let summary = features::queued_summary(f.queued.len(), paused, f.queued_hold.as_ref());
     let open = f.tray_open.unwrap_or(f.queued.len() <= 7);
     let running = s
         .thread_at(s.selected)
@@ -13488,53 +13541,24 @@ fn queued_tray(s: &State, t: Tokens) -> El {
                 .and_then(|row| row.version.clone());
             features::pal_queue_note(&pal.name, status, &kind, version.as_deref())
         });
-    let pal_joins = current_pal(s).is_some() && s.features.pal_queue_join_supported;
+    // v1 compact tray (4dcaca7 ActivitySlot): a normal
+    // thread publishes the toggle to the composer
+    // footer/single row, so the stack card paints no
+    // summary header; the header only stands in when a
+    // blocking card or read-only view takes the
+    // composer, a state this call path never reaches.
+    // Closed, the body collapses away entirely and
+    // only the footer toggle remains.
+    if !open && f.queue_error.is_none() && pal_note.is_none() {
+        return el().size(0.0, 0.0);
+    }
     let mut card = col()
         .key("composer-tray")
         .w_full()
-        .mb(8.0)
+        .mb(6.0)
         .radius(12.0)
         .fill(t.composer)
-        .border(1.0, t.wash(0.08))
-        .child(
-            // v1 TrayHeader at 4dcaca7: 36 header, hairline
-            // under it while open, the toggle itself a 28
-            // hover row inset 4, summary 13 in full text ink.
-            row()
-                .h(36.0)
-                .items_center()
-                .border_sides(
-                    [0.0, 0.0, if open { 1.0 } else { 0.0 }, 0.0],
-                    t.border_light(),
-                )
-                .child(
-                    row()
-                        .key("composer-tray-toggle")
-                        .role("button")
-                        .label(format!(
-                            "{summary}. {} details",
-                            if open { "Hide" } else { "Show" }
-                        ))
-                        .a11y_selected(open)
-                        .h(28.0)
-                        .grow(1.0)
-                        .mx(4.0)
-                        .items_center()
-                        .gap(8.0)
-                        .pl(10.0)
-                        .pr(8.0)
-                        .radius(8.0)
-                        .hover(t.wash(0.045))
-                        .on_press(move |s: &mut State| {
-                            let now_open =
-                                s.features.tray_open.unwrap_or(s.features.queued.len() <= 7);
-                            s.features.tray_open = Some(!now_open);
-                        })
-                        .child(icon(&CLOCK_Q, 14.0).color(t.dim(0.5)))
-                        .child(label(&summary, 13.0, 500.0, t.text).grow(1.0))
-                        .child(icon(if open { &CHEV_U } else { &CHEV_D }, 12.0).color(t.dim(0.45))),
-                ),
-        );
+        .border(1.0, t.wash(0.08));
     if let Some(error) = &f.queue_error {
         card = card.child(
             label(error, 12.0, 400.0, t.red)
@@ -13562,7 +13586,7 @@ fn queued_tray(s: &State, t: Tokens) -> El {
         body = body.child(
             row()
                 .key("composer-tray-label-queued")
-                .h(28.0)
+                .h(29.0)
                 .items_center()
                 .gap(8.0)
                 .pl(6.0)
@@ -13596,16 +13620,12 @@ fn queued_tray(s: &State, t: Tokens) -> El {
                         .child(label("Resume", 13.0, 500.0, t.text)),
                 ),
         );
-    } else if f.queued.len() > 1 && !pal_joins {
-        // A joining Pal's rows carry their own reason:
-        // no "Queued" heading (v1 unlabelled section).
-        body = body.child(
-            label("Queued", 12.0, 600.0, t.dim(0.45))
-                .key("composer-tray-label-queued")
-                .pl(6.0)
-                .h(22.0)
-                .pt(4.0),
-        );
+    } else {
+        // Queued-only with no hold is unlabelled in v1
+        // (ComposerTray `unlabelled`): a 6px spacer
+        // stands where the section label would, and a
+        // joining Pal's rows carry their own reason.
+        body = body.child(el().h(6.0));
     }
     let count = f.queued.len();
     for (at, item) in f.queued.iter().enumerate() {
@@ -14080,9 +14100,11 @@ fn queued_row(
         })
         .child(glyph_el)
         .child(
+            // v1 Title shrinks beside its meta (Paused
+            // sits right after the words), never grows
+            // across the row.
             label(&text, 13.0, 400.0, t.dim(0.88))
                 .key("queued-preview")
-                .grow(1.0)
                 .shrink()
                 .truncate(),
         );
@@ -14121,6 +14143,7 @@ fn queued_row(
     // column under an opacity-0 wrapper, so v1's
     // 100ms out-fade in place (and the trailing
     // count's counter-fade) stay owed.
+    row_ = row_.child(el().grow(1.0));
     let (reveal_opacity, reveal_slide, reveal_secs) = queued_reveal_motion(if reveal {
         QueuedReveal::Shown
     } else {
@@ -14833,10 +14856,33 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             .size(30.0, 30.0)
             .radius(15.0)
             .center()
-            .fill(if ready { t.text } else { t.wash(0.037) })
-            .hover(if ready { t.dim(0.85) } else { t.wash(0.06) })
+            // v1 controls `send` tone (kit/controls.ts
+            // at 4dcaca7): deep green on light, the lime
+            // accent on dark; disabled is ink 0.035.
+            .fill(if ready {
+                if t.dark { t.accent() } else { hue(0x0035_543F) }
+            } else {
+                t.wash(0.037)
+            })
+            .hover(if ready {
+                if t.dark {
+                    t.accent().alpha(0.88)
+                } else {
+                    hue(0x0035_543F).alpha(0.88)
+                }
+            } else {
+                t.wash(0.06)
+            })
             .on_press(send)
-            .child(icon(&ARROW_UP, 16.0).color(if ready { t.composer } else { t.dim(0.55) }));
+            .child(icon(&ARROW_UP, 16.0).color(if ready {
+                if t.dark {
+                    hue(0x0019_2C1C)
+                } else {
+                    hue(0x00F6_FCF4)
+                }
+            } else {
+                t.dim(0.55)
+            }));
         // v1 SendButton running: the round button is
         // Stop (destructive wash, stop square), not
         // send; queue/steer submits from Enter beside
@@ -14886,6 +14932,14 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     } else {
         (send_cluster, el().size(0.0, 0.0))
     };
+    // v1 single row carries FooterActivity between
+    // the editor and submit; a zero placeholder would
+    // eat a gap, so absent toggles cancel theirs.
+    let pill_activity = if single_row {
+        activity_toggle(s, t).unwrap_or_else(|| el().size(0.0, 0.0).ml(-6.0))
+    } else {
+        el().size(0.0, 0.0).ml(-6.0)
+    };
     let pill = pill.child(
         row()
             .key("composer-editor-row")
@@ -14895,6 +14949,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             .child(pill_add)
             .child(editor)
             .child(delivery_pill)
+            .child(pill_activity)
             .child(pill_send),
     );
     let permission_chip = chip(
@@ -15240,6 +15295,12 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                         t.pack(0x006C_B4EE)
                     }),
                 ),
+        )
+        .child(
+            // v1 ComposerFooter left cluster: interaction,
+            // FooterActivity, stash. Absent cancels gap.
+            activity_toggle(s, t)
+                .unwrap_or_else(|| el().size(0.0, 0.0).ml(if legacy { -4.0 } else { -14.0 })),
         )
         .child({
             // Goal chip (v1): flag + goal text only
@@ -16159,17 +16220,40 @@ fn skill_menu_el(s: &State, t: Tokens) -> Option<El> {
     } else {
         (422.0, 736.0, 700.0)
     };
-    // Ten 36px rows + the 6px list padding (v1
-    // listMax 402 with a section label; skill
-    // rows carry none here).
-    let visible = rows.len().min(10);
+    // v1 CompletionList: grouped section labels
+    // (Skills, then Other agents for a skill with a
+    // home) over 36px rows, list capped at 402
+    // (listMax) inside the 6px padding. Label boxes
+    // are SECTION_LABEL: first 4+21+4, later 10+21+4.
+    let section_of = |skill: &skill_text::Skill| {
+        if skill.other_agent {
+            "Other agents"
+        } else {
+            "Skills"
+        }
+    };
+    let label_h = |first: bool| if first { 29.0 } else { 35.0 };
+    let mut visible = rows.len().min(10);
+    let menu_h = |count: usize| {
+        let mut h = 12.0;
+        let mut prev: Option<&str> = None;
+        for skill in rows.iter().take(count) {
+            let section = section_of(skill);
+            if prev != Some(section) {
+                h += label_h(prev.is_none());
+                prev = Some(section);
+            }
+            h += 36.0;
+        }
+        h
+    };
+    while visible > 1 && menu_h(visible) > 402.0 {
+        visible -= 1;
+    }
     let height = if rows.is_empty() {
         48.0
     } else {
-        #[expect(clippy::cast_precision_loss, reason = "visible rows capped at ten")]
-        {
-            visible as f32 * 36.0 + 12.0
-        }
+        menu_h(visible)
     };
     let mut menu = col()
         .key("completion")
@@ -16203,8 +16287,23 @@ fn skill_menu_el(s: &State, t: Tokens) -> Option<El> {
     let first = index
         .saturating_sub(9)
         .min(rows.len().saturating_sub(visible));
+    let mut prev_section: Option<&str> = None;
     for (offset, skill) in rows.iter().skip(first).take(visible).enumerate() {
         let i = first + offset;
+        let section = section_of(skill);
+        if prev_section != Some(section) {
+            let first_label = prev_section.is_none() && first == 0;
+            menu = menu.child(
+                row()
+                    .key(format!("completion-section-{section}"))
+                    .h(label_h(first_label))
+                    .items_center()
+                    .px(10.0)
+                    .pt(if first_label { 2.0 } else { 6.0 })
+                    .child(label(section, 13.0, 500.0, t.muted(0.6))),
+            );
+            prev_section = Some(section);
+        }
         let active = i == index;
         let token = format!("${}", skill.name);
         let attached = s
@@ -16237,7 +16336,7 @@ fn skill_menu_el(s: &State, t: Tokens) -> Option<El> {
             .child(
                 el().size(16.0, 16.0)
                     .center()
-                    .child(icon(&SPARKLE, 16.0).color(if active { t.text } else { t.dim(0.85) })),
+                    .child(icon(&SKILL_CAP, 16.0).color(if active { t.text } else { t.dim(0.85) })),
             )
             .child(label(&skill.title(), 13.0, 400.0, t.text).truncate());
         if let Some(description) = &skill.description
@@ -16271,8 +16370,18 @@ fn skill_menu_el(s: &State, t: Tokens) -> Option<El> {
                     .key(format!("completion-attached-{i}")),
             );
         }
-        if active || attached {
-            row_el = row_el.fill(t.wash(if active { 0.08 } else { 0.05 }));
+        // v1 row fills: attached carries the selected
+        // tint (controls optionSelected, accent 0.12;
+        // primary.hover 0.16/0.21 while active), the
+        // plain active row is buttonSecondary.
+        if attached {
+            row_el = row_el.fill(t.accent().alpha(if active {
+                if t.dark { 0.21 } else { 0.16 }
+            } else {
+                0.12
+            }));
+        } else if active {
+            row_el = row_el.fill(t.wash(if t.dark { 0.075 } else { 0.05 }));
         }
         menu = menu.child(row_el);
     }
@@ -26954,13 +27063,35 @@ fn seed_rail_usage(s: &mut State, mode: Mode) {
 /// running Claude turn, third paused — at rest every
 /// row shows metadata only (0bd4050); hover/focus
 /// reveals the actions and the Steer pill.
+/// The v052 capture enables Group by worktree before
+/// the queued/skill frames (tools/refs/capture-v052.ts),
+/// so both clusters stand open in those refs; the
+/// Rune scenes seed the same sidebar. Alpha's retry
+/// rows and Beta's offline rows carry the stamps the
+/// fakedaemon answers v1 (xtask seed_v052).
+fn seed_worktree_groups(s: &mut State) {
+    s.projects_ui.group_by_worktree = true;
+    for th in &mut s.projects[0].threads[1..] {
+        th.worktree_branch = Some("koko/retry-backoff".to_owned());
+        th.worktree_path = Some("/seed/worktrees/retry-backoff".to_owned());
+    }
+    for th in &mut s.projects[1].threads[..2] {
+        th.worktree_branch = Some("koko/offline-queue".to_owned());
+        th.worktree_path = Some("/seed/worktrees/offline-queue".to_owned());
+    }
+}
+
 fn seed_queued_tray(s: &mut State, mode: Mode) {
-    seed_transcript(s, mode, transcript::Slice::Work);
+    // The capture frames the fixture thread at its
+    // transcript tail, idle, with the queue above its
+    // composer (no running turn, no Stop): the same
+    // thread the skill frame then types into.
+    seed_transcript(s, mode, transcript::Slice::Tail);
+    seed_worktree_groups(s);
     s.agent = 1;
     s.open_thread = "seed-thread".to_owned();
     if let Some(thread) = s.thread_at_mut(s.selected) {
         thread.id = "seed-thread".to_owned();
-        thread.status = Status::Running;
     }
     let item = |id: &str, text: &str, paused: bool| features::QueuedItem {
         id: id.to_owned(),
@@ -27296,7 +27427,10 @@ fn seed_usage_profile(s: &mut State, mode: Mode) {
 /// scene is the capture target for the next refs
 /// round, like the r55 new-surface scenes.
 fn seed_skill_insert(s: &mut State, mode: Mode) {
-    seed_transcript(s, mode, transcript::Slice::Tail);
+    // Same framed thread as the queued capture, queue
+    // still standing (its toggle rides the single row
+    // beside Send in the ref), then the draft typed.
+    seed_queued_tray(s, mode);
     // $review already stands in the draft (attached
     // check); the trailing bare $ lists everything.
     s.draft = TextEdit::new("Review this with $review, then $");
@@ -34236,9 +34370,22 @@ mod tests {
         };
         let mut state = State::default();
         seed_queued_tray(&mut state, Mode::Light);
+        // Steer needs the running turn the capture
+        // frame does not carry.
+        if let Some(thread) = state.thread_at_mut(state.selected) {
+            thread.status = Status::Running;
+        }
         let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
         rt.frame(0.0);
         assert!(rt.find("queued-steer-c").is_none(), "paused row: no Steer");
+        assert!(
+            rt.find("composer-tray-toggle").is_some(),
+            "footer activity toggle paints"
+        );
+        assert!(
+            rt.find("composer-tray-label-queued").is_none(),
+            "queued-only tray is unlabelled"
+        );
         // At rest the actions sit mounted out of
         // layout past the right edge; hover brings
         // them into the right column.
@@ -34280,6 +34427,9 @@ mod tests {
         // probe the lone row from a clean seed.
         let mut state = State::default();
         seed_queued_tray(&mut state, Mode::Light);
+        if let Some(thread) = state.thread_at_mut(state.selected) {
+            thread.status = Status::Running;
+        }
         state.features.queued.retain(|q| q.id == "b");
         let env = Env {
             system_dark: false,
@@ -35344,6 +35494,18 @@ mod tests {
         assert!(
             rt.find("completion-attached-2").is_some(),
             "attached check paints"
+        );
+        assert!(
+            rt.find("completion-section-Skills").is_some(),
+            "Skills section label paints"
+        );
+        assert!(
+            rt.find("completion-section-Other agents").is_some(),
+            "Other agents section label paints"
+        );
+        assert!(
+            rt.find("composer-tray-toggle").is_some(),
+            "queued toggle rides the single row"
         );
         assert!(rt.find("completion-empty").is_none());
         let mut state = State::default();
