@@ -1005,6 +1005,10 @@ impl Ui {
 
     /// This row's manual mark as the row model reads
     /// it (see [`Mark`]).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     pub fn settled_mark(&self, th: &crate::Thread, mentioned: bool) -> Mark {
         match self.settled_marks.get(&th.id) {
             Some(mark) => Mark {
@@ -1025,7 +1029,9 @@ impl Ui {
         }
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |span| span.as_millis() as i64);
+            .map_or(0, |span| {
+                i64::try_from(span.as_millis()).unwrap_or(i64::MAX)
+            });
         self.settled_marks
             .insert(id.to_owned(), SettledMark { seq, at });
     }

@@ -31898,12 +31898,14 @@ mod tests {
             keep_out_of_older: false,
             older_at: String::new(),
         };
-        let mut s = State::default();
         // t1 is the selected row: its wake is silent.
         // (The seed selection index clamps onto t2 in a
         // two-row list, so name the pick explicitly.)
         // t2's wake marks unread and toasts for 8s.
-        s.selected = 0;
+        let mut s = State {
+            selected: 0,
+            ..State::default()
+        };
         s.apply(lists(vec![
             row("t1", "2027-01-01T09:00:00Z"),
             row("t2", "2027-01-01T09:00:00Z"),

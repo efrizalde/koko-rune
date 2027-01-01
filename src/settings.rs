@@ -12316,6 +12316,10 @@ fn select_disabled(key: &str, value: &str, t: Tokens) -> El {
 /// popover is open the arrows move its highlight
 /// instead (the global select keys in rest.rs), so
 /// the trigger leg stands down then.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn select_trigger_arrow(key: &rune::Key, menu_open: bool) -> bool {
     !menu_open && matches!(key, rune::Key::Down | rune::Key::Up)
 }
