@@ -7936,7 +7936,9 @@ mod tests {
         out(&mut term, b"\x1bc");
         let session = term.active_session().unwrap();
         assert!(!session.focus_reporting);
-        assert_eq!(session.label(), "alpha-service", "title reset to cwd");
+        // v1 `fullReset` leaves the title standing
+        // (r70, c90d53b); only modes/grid reset.
+        assert_eq!(session.label(), "~/koko", "title stands across RIS");
         // Shell-executable titles shorten (v1 title.ts).
         assert_eq!(short_title(r"C:\WINDOWS\system32\cmd.exe"), "cmd");
         assert_eq!(short_title("Administrator: pwsh.exe"), "PowerShell");
@@ -8796,10 +8798,15 @@ mod tests {
         );
         session.push_bytes(b"\x1b[r");
         // CSI S scrolls the screen, not into scrollback.
+        // Cursor is homed, so the legacy `lines` view
+        // (rows above the cursor) is empty and the
+        // scrolled-up row is the cursor row/`partial`.
         let mut session = Session::new(info("term-1"));
         session.push_bytes(b"one\r\ntwo\r\nthree\x1b[1;1H\x1b[S");
         assert!(session.grid.history.is_empty());
-        assert_eq!(session.lines[0], "two");
+        assert_eq!(session.grid.buf().screen[0].text(), "two");
+        assert_eq!(session.grid.buf().screen[1].text(), "three");
+        assert_eq!(session.partial, "two");
         // Soft reset keeps newline mode (v1 softReset).
         session.push_bytes(b"\x1b[20h\x1b[!p");
         assert!(session.grid.newline);
@@ -9071,7 +9078,13 @@ mod tests {
         // CSI completes: LF moves, SGR still lands, and
         // a DSR after an in-CSI LF reports the new row.
         let session = run(b"ab\x1b[31\nmc");
-        assert_eq!(row(&session, 1), "  c");
+        // LF keeps column 2, so `c` lands at (1, 2)
+        // behind two blank cells. `GridRow::text` is
+        // the legacy lines view and skips leading
+        // unwritten blanks, so probe the cells.
+        let cells = &session.grid.buf().screen[1].cells;
+        assert!(cells[..2].iter().all(|cell| cell.text.is_empty()));
+        assert_eq!(cells[2].text, "c");
         assert_eq!(fg(&session, 1, 2), Some(TermColor::Indexed(1)));
         assert_eq!(run(b"\x1b[6\nn").pending_reply, b"\x1b[2;1R".to_vec());
         // ESC inside CSI cancels it; ESC inside OSC
@@ -9125,7 +9138,13 @@ mod tests {
         // Dispatch key is prefix+intermediates+final:
         // ?J erases, !p soft-resets with a parameter,
         // DA answers only parameter 0, ESC Z is inert.
-        assert_eq!(row(&run(b"ab\x1b[?2Jc"), 0), "  c");
+        // ?J erases but keeps the cursor at column 2,
+        // so `c` lands behind two blank cells (same
+        // leading-blank probe caveat as above).
+        let session = run(b"ab\x1b[?2Jc");
+        let cells = &session.grid.buf().screen[0].cells;
+        assert!(cells[..2].iter().all(|cell| cell.text.is_empty()));
+        assert_eq!(cells[2].text, "c");
         let session = run(b"\x1b[31m\x1b[1!pc");
         assert_eq!(fg(&session, 0, 0), None);
         assert!(run(b"\x1b[1c").pending_reply.is_empty());
@@ -9344,11 +9363,24 @@ mod tests {
         assert_eq!(session(b"\x1b[Z").grid.x, 10);
         assert_eq!(session(b"\x1b[3Z").grid.x, 10);
         // ICH/DCH/ECH restrict to the last column
-        // and act there; the cursor stays put.
-        for tail in [&b"\x1b[@"[..], b"\x1b[P", b"\x1b[X"] {
+        // and act there; the cursor stays put. ICH
+        // materializes its inserted blank cell;
+        // DCH/ECH with no erase background leave the
+        // row sparse (v1 `blank(0, cols)` makes no
+        // cells), so no trailing blank cell exists.
+        for (tail, text, cells) in [
+            (&b"\x1b[@"[..], "012345678 ", 10),
+            (b"\x1b[P", "012345678", 9),
+            (b"\x1b[X", "012345678", 9),
+        ] {
             let acted = session(tail);
             assert_eq!(acted.grid.x, 9, "{tail:?}");
-            assert_eq!(acted.grid.buf().screen[0].text(), "012345678 ");
+            let row = &acted.grid.buf().screen[0];
+            assert_eq!(row.text(), text, "{tail:?}");
+            assert_eq!(row.cells.len(), cells, "{tail:?}");
+            if cells == 10 {
+                assert!(row.cells[9].text.is_empty(), "{tail:?}");
+            }
         }
         // HTS in pending wrap sets tabs[cols], not
         // tabs[cols - 1]; CSI g clears tabs[cols]
