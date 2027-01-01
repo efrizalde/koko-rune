@@ -504,6 +504,7 @@ pub struct Turn {
     /// `max_retries`), for the gained suffix when
     /// the words state no wait of their own.
     pub retry_attempt: Option<i64>,
+    /// Reported attempt cap (v1 `max_retries`).
     pub retry_max: Option<i64>,
     /// Last retry line the poll tick saw painted;
     /// the tick reports a change when the live
@@ -2135,6 +2136,9 @@ fn retry_one_line(text: &str) -> String {
 fn retry_stated_wait(text: &str) -> Option<std::ops::Range<usize>> {
     let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
     for (at, _) in text.match_indices("etrying ") {
+        if at == 0 {
+            continue;
+        }
         let start = at - 1;
         if !matches!(text.as_bytes()[start], b'R' | b'r')
             || (start > 0 && word(text.as_bytes()[start - 1]))
@@ -9898,6 +9902,10 @@ fn prompt_token(part: &serde_json::Value, seen: &mut Vec<(String, String)>) -> S
 
 /// A positive integer field, as v1 `positiveInt`:
 /// only a whole number above zero counts.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "range-checked to a positive whole number well inside i64"
+)]
 fn retry_positive_int(value: Option<&serde_json::Value>) -> Option<i64> {
     let number = value?.as_f64()?;
     (number.fract() == 0.0 && number > 0.0 && number <= 9.0e15).then_some(number as i64)
@@ -9909,6 +9917,10 @@ fn retry_positive_int(value: Option<&serde_json::Value>) -> Option<i64> {
 /// `retry`, either way the harness's own names;
 /// the outer record is the fallback. Only fields
 /// actually reported are used.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "delay clamped to 9e15 ms, well inside i64"
+)]
 fn retry_fields(data: Option<&serde_json::Value>) -> (Option<i64>, Option<i64>, Option<i64>) {
     let record = |value: Option<&serde_json::Value>| value.filter(|v| v.is_object());
     let inner = record(data.and_then(|d| d.get("api_retry")))
