@@ -59,11 +59,18 @@ const JS_SPACE: &str = "\\t\\n\\x0B\\x0C\\r \\u{a0}\\u{1680}\\u{2000}-\\u{200a}\
 /// where Rust also matches before a trailing `\n`;
 /// `[]` is JS's empty class and `[^]` its any-char
 /// class; `\cX` is a control escape. `None` is a
-/// pattern JS rejects (a range touching a class
-/// escape, under the `u` flag) that the rewrite would
-/// otherwise accept. Lookaround, backreferences, and
-/// other JS-only syntax still fail to compile here and
-/// surface as `Bad pattern`, as before.
+/// pattern JS rejects under the `u` flag that the
+/// rewrite would otherwise accept: a range touching
+/// a class escape, a Rust-only escape (`\a`, `\z`,
+/// `\-` outside a class, `\pL`, …), a Rust-only group
+/// (`(?i)`, `(?P<name>)`), or a lone `]`/`}`. The
+/// other direction too: `\/` is a JS identity escape
+/// Rust rejects, `[` inside a class is a JS literal
+/// (not Rust's nested/POSIX class), and `&&` inside a
+/// class is two literal `&`s, not Rust intersection.
+/// Lookaround, backreferences, and other JS-only
+/// syntax still fail to compile here and surface as
+/// `Bad pattern`, as before.
 fn js_pattern(query: &str) -> Option<String> {
     let mut out = String::with_capacity(query.len());
     let mut chars = query.chars().peekable();
@@ -75,6 +82,11 @@ fn js_pattern(query: &str) -> Option<String> {
     // either side of a class escape is a JS error.
     let mut prev_class_escape = false;
     let mut prev_range_dash = false;
+    // The last class item was an unescaped `&`, or the
+    // scan is inside a `{…}` quantifier (so its `}` is
+    // not a lone one).
+    let mut prev_amp = false;
+    let mut in_quantifier = false;
     while let Some(ch) = chars.next() {
         match ch {
             '\\' => {
@@ -84,6 +96,32 @@ fn js_pattern(query: &str) -> Option<String> {
                 };
                 let class_escape = matches!(esc, 'd' | 'D' | 'w' | 'W' | 's' | 'S');
                 if in_class && class_escape && prev_range_dash {
+                    return None;
+                }
+                // JS `u`-flag identity escapes are the
+                // syntax characters plus `/` (and `-`
+                // inside a class); the named escapes are
+                // the letters below (`\B`, `\k`, and
+                // digit backreferences only outside a
+                // class). Anything else — Rust's `\a`,
+                // `\e`, `\z`, `\A`, `\h`, … — is a JS
+                // error. `\0` takes no digit after it,
+                // `\p`/`\P` need `{…}` (Rust's `\pL` is
+                // not JS), and `\x` takes two hex digits
+                // (not Rust's `\x{…}`).
+                let named = if in_class {
+                    "dDswWSbfnrtv0cxupP"
+                } else {
+                    "dDswWSbBfnrtv0cxupPk123456789"
+                };
+                let syntax = "^$\\.*+?()[]{}|/";
+                if !named.contains(esc) && !syntax.contains(esc) && !(in_class && esc == '-') {
+                    return None;
+                }
+                if (esc == '0' && chars.peek().is_some_and(char::is_ascii_digit))
+                    || (matches!(esc, 'p' | 'P') && chars.peek() != Some(&'{'))
+                    || (esc == 'x' && chars.peek() == Some(&'{'))
+                {
                     return None;
                 }
                 match (esc, in_class) {
@@ -105,6 +143,8 @@ fn js_pattern(query: &str) -> Option<String> {
                         let letter = chars.next().unwrap_or('A');
                         out.push_str(&format!("\\x{:02X}", u32::from(letter) % 32));
                     }
+                    // JS identity escape Rust rejects.
+                    ('/', _) => out.push('/'),
                     _ => {
                         out.push('\\');
                         out.push(esc);
@@ -112,6 +152,7 @@ fn js_pattern(query: &str) -> Option<String> {
                 }
                 prev_class_escape = in_class && class_escape;
                 prev_range_dash = false;
+                prev_amp = false;
                 class_first = false;
             }
             '[' if !in_class => {
@@ -147,8 +188,67 @@ fn js_pattern(query: &str) -> Option<String> {
                 }
                 prev_range_dash = !class_first && chars.peek() != Some(&']');
                 prev_class_escape = false;
+                prev_amp = false;
                 class_first = false;
                 out.push('-');
+            }
+            // `[` inside a class is a JS literal, not
+            // Rust's nested/POSIX class (`[[:alpha:]`
+            // is the set `[`, `:`, `a`, … in JS).
+            '[' if in_class => {
+                out.push_str("\\[");
+                prev_class_escape = false;
+                prev_range_dash = false;
+                prev_amp = false;
+                class_first = false;
+            }
+            // `&&` inside a class is two literal `&`s
+            // in JS, Rust's set intersection otherwise.
+            '&' if in_class => {
+                out.push_str(if prev_amp { "\\&" } else { "&" });
+                prev_amp = !prev_amp;
+                prev_class_escape = false;
+                prev_range_dash = false;
+                class_first = false;
+            }
+            // JS groups: `(?:`, `(?=`, `(?!`, `(?<…`.
+            // Rust's `(?i)`, `(?i:…)`, `(?P<name>)` are
+            // JS errors. A JS named group rewrites to
+            // Rust's `(?P<name>` spelling, the one this
+            // `regex` build accepts; lookbehind
+            // `(?<=`/`(?<!` passes through and still
+            // fails to compile.
+            '(' if !in_class => {
+                let mut look = chars.clone();
+                let second = look.next();
+                let third = look.next();
+                if second == Some('?') && !matches!(third, Some(':' | '=' | '!' | '<')) {
+                    return None;
+                }
+                if second == Some('?')
+                    && third == Some('<')
+                    && !matches!(look.next(), Some('=' | '!'))
+                {
+                    chars.next();
+                    chars.next();
+                    out.push_str("(?P<");
+                } else {
+                    out.push('(');
+                }
+            }
+            // Lone `]`/`}` are JS errors under `u`;
+            // Rust reads both as literals.
+            ']' if !in_class => return None,
+            '{' if !in_class => {
+                in_quantifier = true;
+                out.push('{');
+            }
+            '}' if !in_class => {
+                if !in_quantifier {
+                    return None;
+                }
+                in_quantifier = false;
+                out.push('}');
             }
             '.' if !in_class => out.push_str("[^\\n\\r\\u{2028}\\u{2029}]"),
             '$' if !in_class => out.push_str("\\z"),
@@ -159,6 +259,7 @@ fn js_pattern(query: &str) -> Option<String> {
                 }
                 prev_class_escape = false;
                 prev_range_dash = false;
+                prev_amp = false;
                 out.push(ch);
             }
         }
@@ -505,6 +606,58 @@ mod tests {
         );
         // Plain mode is untouched: the query is literal.
         assert_eq!(find_matches(r"a\d", r"\d", PLAIN, MAX_MATCHES).0.len(), 1);
+    }
+
+    #[test]
+    fn regex_mode_validity_matches_js_u_flag() {
+        let regex = FindOptions {
+            regex: true,
+            ..PLAIN
+        };
+        let count = |text: &str, query: &str| find_matches(text, query, regex, MAX_MATCHES).0.len();
+        // JS identity escape Rust rejects; `\-` is
+        // class-only in JS.
+        assert_eq!(count("a/b", r"a\/b"), 1);
+        assert_eq!(count("-", r"[\-]"), 1);
+        // `[` in a class is a JS literal set member,
+        // not a POSIX class; `&&` is two literal `&`s,
+        // not Rust set intersection.
+        assert_eq!(count("[a:x", "[[:alpha:]"), 3);
+        assert_eq!(count("&ab", "[a&&b]"), 3);
+        // JS groups and property escapes still work.
+        assert_eq!(count("a", "(?:a)"), 1);
+        assert_eq!(count("a", "(?<n>a)"), 1);
+        assert_eq!(count("a1", r"\p{L}"), 1);
+        assert_eq!(count("aa", "a{2}"), 1);
+        // Rust-only syntax is a JS `Bad pattern`, not
+        // a match: escapes, inline flags, `(?P<…>)`,
+        // `\pL`, `\x{…}`, `\0` before a digit, lone
+        // `]`/`}`, and class-only misuse.
+        for query in [
+            r"\a",
+            r"\e",
+            r"\Afoo",
+            r"foo\z",
+            r"\-",
+            r"\ ",
+            r"(?i)foo",
+            r"(?s).",
+            r"(?P<n>a)",
+            r"\pL",
+            r"\x{41}",
+            r"\01",
+            "[[:alpha:]]",
+            "a]",
+            "a}",
+            r"[\B]",
+            r"[\1]",
+        ] {
+            assert_eq!(
+                find_matches("a", query, regex, MAX_MATCHES),
+                (Vec::new(), Some("Bad pattern")),
+                "{query}"
+            );
+        }
     }
 
     #[test]
