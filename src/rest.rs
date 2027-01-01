@@ -26907,6 +26907,8 @@ mod tests {
         state.rest.open_palette();
         state.projects.truncate(1);
         state.projects[0].threads.truncate(2);
+        state.projects[0].threads[0].id = "thread-a".to_owned();
+        state.projects[0].threads[1].id = "thread-b".to_owned();
         state.selected = 1;
         let open_id = state.projects[0].threads[1].id.clone();
         let items = palette_items(&state);
