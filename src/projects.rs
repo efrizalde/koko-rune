@@ -1994,16 +1994,24 @@ pub fn hover_second(th: &crate::Thread, form: RowForm) -> HoverSecond {
     hover_second_busy(th, form, false)
 }
 
-/// `hover_second` with v1 `activityRows` `canSettle`:
-/// a root whose delegated child is still working
-/// offers no Settle in Activity (the pin stays).
+/// `hover_second` with v1 `canSettle` (`activityRows`
+/// and `buildRows` `settleOf`/`busy` at 4dcaca7): a
+/// root whose direct delegated child is still working
+/// offers no Settle in any view — Activity leaves the
+/// pin alone, Projects/Recents fall through to Archive
+/// as v1 `rows.tsx` does when no settle stamp rides
+/// the row. Snoozed (Wake) and settled (Reopen) win
+/// first, as in v1.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "v1-shaped flag parameter; an enum would only rename it"
 )]
 pub fn hover_second_busy(th: &crate::Thread, form: RowForm, busy: bool) -> HoverSecond {
-    if busy && form == RowForm::Activity && !th.snoozed && !th.settled {
-        return HoverSecond::None;
+    if busy && !th.snoozed && !th.settled {
+        return match form {
+            RowForm::Activity => HoverSecond::None,
+            RowForm::Projects => HoverSecond::Archive,
+        };
     }
     if th.snoozed {
         HoverSecond::Wake
@@ -2055,8 +2063,12 @@ fn hover_button(
 /// pin/unpin, then the `hover_second` action, each
 /// a 24px button with a 15px glyph. Presses ride the
 /// same rest actions as the context menu.
-pub fn hover_actions(idx: usize, th: &crate::Thread, form: RowForm, t: Tokens) -> El {
-    hover_actions_busy(idx, th, form, false, t)
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
+pub fn hover_actions(idx: usize, th: &crate::Thread, form: RowForm, busy: bool, t: Tokens) -> El {
+    hover_actions_busy(idx, th, form, busy, t)
 }
 
 #[expect(
@@ -2333,7 +2345,11 @@ pub fn child_root_id(
 /// `last` and `rails` are the tree-connector facts
 /// (v1 `flatTree`): no later sibling at this depth,
 /// and a bit per outer level whose stem runs on
-/// past this row.
+/// past this row. `busy` is v1 `buildRows`
+/// `busyRoots`/`busy`: a direct child of this row
+/// is still working, so the row offers no Settle
+/// (a working grandchild marks its own parent,
+/// not this row).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NestedRow {
     pub idx: usize,
@@ -2342,6 +2358,7 @@ pub struct NestedRow {
     pub open: bool,
     pub last: bool,
     pub rails: u32,
+    pub busy: bool,
 }
 
 /// A root's nested branch (v1 `activityRows` +
@@ -2408,6 +2425,9 @@ pub fn activity_children(
                     open,
                     last: true,
                     rails: 0,
+                    busy: direct(&th.id, children)
+                        .iter()
+                        .any(|(_, kid)| child_working(kid)),
                 });
             }
             walk(
@@ -2429,6 +2449,9 @@ pub fn activity_children(
         open,
         last: true,
         rails: 0,
+        busy: direct(root_id, children)
+            .iter()
+            .any(|(_, th)| child_working(th)),
     };
     let mut rows = Vec::new();
     if root.child_count > 0 {
@@ -2508,6 +2531,7 @@ pub fn project_nested_rows(
                 open: true,
                 last: true,
                 rails: 0,
+                busy: false,
             });
             continue;
         }
@@ -2575,6 +2599,7 @@ pub fn recents_nested_rows(
                 open: true,
                 last: true,
                 rails: 0,
+                busy: false,
             });
             continue;
         }
@@ -3521,6 +3546,7 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
                         open: true,
                         last: true,
                         rails: 0,
+                        busy: false,
                     },
                     Vec::new(),
                 )
@@ -3959,9 +3985,12 @@ mod tests {
             hover_second_busy(root, RowForm::Activity, true),
             HoverSecond::None
         );
+        // Projects/Recents: no settle stamp while a
+        // direct child works, so hover falls through
+        // to Archive (v1 `buildRows` + `rows.tsx`).
         assert_eq!(
             hover_second_busy(root, RowForm::Projects, true),
-            HoverSecond::Settle
+            HoverSecond::Archive
         );
         let root = &mut s.projects[0].threads[0];
         root.status = Status::Failed;
@@ -3989,6 +4018,49 @@ mod tests {
             .filter(|(_, th)| is_nested_child(th))
             .collect();
         assert_eq!(child_root_id(&s.projects[0].threads[2], &children), None);
+    }
+
+    #[test]
+    fn busy_marks_direct_parent_only() {
+        // v1 `buildRows` at 4dcaca7: `busyRoots`/`busy`
+        // collect the working child's `parent_thread_id`
+        // only, so a working grandchild blocks its own
+        // parent's Settle, not the root's; the root
+        // blocks once its direct child works.
+        let mut s = State::default();
+        let extra = s.projects[0].threads[1].clone();
+        s.projects[0].threads.push(extra);
+        s.projects[0].threads[0].id = "root-1".to_owned();
+        for (at, id, parent, status) in [
+            (1, "child-1", "root-1", Status::Idle),
+            (2, "grand-1", "child-1", Status::Running),
+        ] {
+            let th = &mut s.projects[0].threads[at];
+            th.id = id.to_owned();
+            th.parent_thread_id = Some(parent.to_owned());
+            th.machine_id = Some("vps".to_owned());
+            th.status = status;
+        }
+        let expanded = std::collections::HashMap::new();
+        let children: Vec<(usize, &crate::Thread)> = s.projects[0]
+            .threads
+            .iter()
+            .enumerate()
+            .filter(|(_, th)| is_nested_child(th))
+            .collect();
+        let (root, rows) = activity_children(0, "root-1", &children, &expanded);
+        assert!(!root.busy, "grandchild alone does not busy the root");
+        assert!(rows[0].busy, "the working child's parent is busy");
+        drop(children);
+        s.projects[0].threads[1].status = Status::Pending;
+        let children: Vec<(usize, &crate::Thread)> = s.projects[0]
+            .threads
+            .iter()
+            .enumerate()
+            .filter(|(_, th)| is_nested_child(th))
+            .collect();
+        let (root, _) = activity_children(0, "root-1", &children, &expanded);
+        assert!(root.busy, "a working direct child busies the root");
     }
 
     #[test]
@@ -4030,7 +4102,8 @@ mod tests {
                 child_count: 2,
                 open: true,
                 last: true,
-                rails: 0
+                rails: 0,
+                busy: false
             }
         );
         // Connector facts (v1 `flatTree`): child-1 has
@@ -4046,7 +4119,8 @@ mod tests {
                     child_count: 1,
                     open: true,
                     last: false,
-                    rails: 0
+                    rails: 0,
+                    busy: false
                 },
                 NestedRow {
                     idx: 2,
@@ -4054,7 +4128,8 @@ mod tests {
                     child_count: 0,
                     open: true,
                     last: true,
-                    rails: 1
+                    rails: 1,
+                    busy: false
                 },
                 NestedRow {
                     idx: 3,
@@ -4062,7 +4137,8 @@ mod tests {
                     child_count: 0,
                     open: true,
                     last: true,
-                    rails: 0
+                    rails: 0,
+                    busy: false
                 },
             ]
         );
@@ -4293,6 +4369,7 @@ mod tests {
             open,
             last,
             rails,
+            busy: false,
         };
         let piece = |left, top, width, height, border, elbow| TreeSegment {
             left,

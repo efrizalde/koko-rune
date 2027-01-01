@@ -10417,11 +10417,14 @@ fn thread_row(
     }
     if hovered {
         // v1 reveal: the resting glyph swaps for pin +
-        // archive/wake (Projects view).
+        // archive/wake (Projects view); a root with a
+        // working direct child offers Archive, not
+        // Settle (v1 `buildRows` busy, r77).
         row_.child(projects::hover_actions(
             idx,
             th,
             projects::RowForm::Projects,
+            nested.is_some_and(|nested| nested.busy),
             t,
         ))
     } else {
