@@ -1526,8 +1526,11 @@ struct SelRow {
     wrapped: bool,
 }
 
-/// xterm.js's default `wordSeparator` (v1 selection.ts).
-const WORD_SEPARATORS: &str = " ()[]{}'\",`";
+/// xterm.js's default `wordSeparator` (v1
+/// selection.ts `WORD_SEPARATORS`, backslash
+/// included: a Windows path double-clicks one
+/// segment, not the whole path).
+const WORD_SEPARATORS: &str = " ()[]{}\\\',\"`";
 
 /// Whether PTY bytes are live output or replayed
 /// scrollback (v1 `write(text, replay)`); replay
@@ -9464,6 +9467,22 @@ mod tests {
             live.windows(7).any(|w| w == b"\x1b[4;2$y"),
             "ANSI DECRQM reset: {live:?}"
         );
+    }
+
+    #[test]
+    fn word_selection_backslash_separator_matches_v1() {
+        // v1 selection.ts WORD_SEPARATORS includes the
+        // backslash, so a double click in a Windows
+        // path takes one segment (and the backslash
+        // alone selects itself, like any separator).
+        let mut session = Session::new(info("term-1"));
+        session.push_bytes(br"C:\Users\grope\koko-rune");
+        session.select_cell(0, 5, true, false, 2, false);
+        assert_eq!(session.selected_text(), "Users");
+        session.select_cell(0, 2, true, false, 2, false);
+        assert_eq!(session.selected_text(), "\\");
+        session.select_cell(0, 11, true, false, 2, false);
+        assert_eq!(session.selected_text(), "grope");
     }
 
     #[test]
