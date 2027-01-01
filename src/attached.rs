@@ -9,10 +9,6 @@
 /// size is unknown and unchecked), NUL bytes mean it
 /// is not text, and the bytes must be valid UTF-8
 /// with a leading BOM kept as U+FEFF.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "ported guard; text-preview edit surface wires it")
-)]
 pub fn editable_attachment_text(bytes: &[u8], expected_size: u64) -> Result<String, String> {
     if expected_size != 0 && bytes.len() as u64 != expected_size {
         return Err("The full file could not be loaded. Try again.".to_owned());

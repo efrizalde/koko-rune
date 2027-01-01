@@ -977,6 +977,16 @@ pub enum Event {
         /// Head bytes + full size, or `None`.
         result: Option<(Vec<u8>, u64)>,
     },
+    /// An attachment's full bytes settled (`GET
+    /// /assets/{id}`, v1 `assetBytes`): the whole
+    /// upload for Edit copy, or `None` when it
+    /// cannot be read.
+    AssetBytes {
+        /// Asset the preview names (stale-drop key).
+        asset_id: String,
+        /// Full bytes, or `None`.
+        result: Option<Vec<u8>>,
+    },
     /// A thread's resolved target: `threads.target.get` on
     /// open (`from_set` false) or the `threads.target.set`
     /// settle (`from_set` true), or the failure line.
@@ -1309,6 +1319,13 @@ pub enum Command {
     /// the read-only preview.
     AssetTextHead {
         /// Asset to read the head of.
+        asset_id: String,
+    },
+    /// Fetch one attachment's full bytes (`GET
+    /// /assets/{id}`, v1 `assetBytes`) for Edit
+    /// copy from the text preview.
+    AssetBytes {
+        /// Asset to read whole.
         asset_id: String,
     },
     /// Switch model/effort inside an existing thread
@@ -5429,6 +5446,17 @@ impl Client<'_> {
                 });
                 Ok(())
             }
+            Command::AssetBytes { asset_id } => {
+                // Own thread like the head fetch.
+                let endpoint = self.endpoint.clone();
+                let events = self.events.clone();
+                let waker = self.waker.clone();
+                std::thread::spawn(move || {
+                    let result = fetch_asset_bytes(&endpoint, &asset_id);
+                    let _ = emit(&events, &waker, Event::AssetBytes { asset_id, result });
+                });
+                Ok(())
+            }
             Command::SetTarget(req) => {
                 self.in_flight = Some(InFlight::Target(req.thread_id.clone()));
                 let answered = self.call_rpc("threads.target.set", target_params(&req))?;
@@ -7292,14 +7320,26 @@ fn fetch_asset_text_head(endpoint: &Endpoint, asset_id: &str) -> Option<(Vec<u8>
     parse_asset_text_head_response(&raw)
 }
 
-/// Parses the preview-head response: any 2xx body
-/// (chunked decoded, short body refused), capped
-/// at the preview bound; the full size is the
-/// `Content-Range` total when it names one, else
-/// the bytes in hand (v1).
-fn parse_asset_text_head_response(raw: &[u8]) -> Option<(Vec<u8>, u64)> {
+/// An upload's full bytes (v1 `assetBytes`): the
+/// whole `GET /assets/{id}` body, no Range, or
+/// `None` when the upload cannot be read.
+fn fetch_asset_bytes(endpoint: &Endpoint, asset_id: &str) -> Option<Vec<u8>> {
+    let suffix = format!("/assets/{}", percent_encode(asset_id));
+    let target = http_target(&endpoint.ws_url, &suffix).ok()?;
+    let head = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        target.path, target.host_header, endpoint.token,
+    );
+    let raw = http_exchange(&target, "asset", head.as_bytes()).ok()?;
+    parse_asset_bytes_response(&raw)
+}
+
+/// The body of a 2xx asset response (chunked
+/// decoded, short body against `Content-Length`
+/// refused), with its head for `Content-Range`.
+fn asset_response_body(raw: &[u8]) -> Option<(String, Vec<u8>)> {
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = String::from_utf8_lossy(&raw[..split]);
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
     let status: u16 = head.split_whitespace().nth(1)?.parse().ok()?;
     if !(200..300).contains(&status) {
         return None;
@@ -7325,6 +7365,21 @@ fn parse_asset_text_head_response(raw: &[u8]) -> Option<(Vec<u8>, u64)> {
         }
         body = &body[..declared];
     }
+    Some((head, body.to_vec()))
+}
+
+/// Parses the full-bytes response: any 2xx body
+/// whole (v1 `assetBytes`).
+fn parse_asset_bytes_response(raw: &[u8]) -> Option<Vec<u8>> {
+    asset_response_body(raw).map(|(_, body)| body)
+}
+
+/// Parses the preview-head response: the body
+/// capped at the preview bound; the full size is
+/// the `Content-Range` total when it names one,
+/// else the bytes in hand (v1).
+fn parse_asset_text_head_response(raw: &[u8]) -> Option<(Vec<u8>, u64)> {
+    let (head, body) = asset_response_body(raw)?;
     let range_total = head.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         name.trim()
@@ -9640,6 +9695,29 @@ mod tests {
         );
         assert_eq!(
             parse_asset_text_head_response(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort"),
+            None
+        );
+    }
+
+    #[test]
+    fn asset_bytes_parse_reads_whole_body() {
+        // v1 `assetBytes`: the full body uncapped
+        // (past the preview bound included); a
+        // refusal or short body is no bytes at all.
+        let big = vec![b'x'; crate::pasted_text::TEXT_PREVIEW_BYTES + 7];
+        let mut raw =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", big.len()).into_bytes();
+        raw.extend_from_slice(&big);
+        assert_eq!(parse_asset_bytes_response(&raw), Some(big));
+        assert_eq!(
+            parse_asset_bytes_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+            ),
+            Some(b"hello".to_vec())
+        );
+        assert_eq!(parse_asset_bytes_response(b"HTTP/1.1 404 No\r\n\r\n"), None);
+        assert_eq!(
+            parse_asset_bytes_response(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort"),
             None
         );
     }
