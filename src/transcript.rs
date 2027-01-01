@@ -4132,13 +4132,7 @@ fn work_fold(
                 .child(icon(&crate::CHEV_R, 11.0).color(t.dim(if t.dark { 0.38 } else { 0.32 })))
                 .child(label(&turn.work_summary, 13.5, 400.0, t.dim(0.68))),
         );
-        members = members.child(member_rows(
-            &turn.tools,
-            t,
-            find,
-            Tense::Settled,
-            copied,
-        ));
+        members = members.child(member_rows(&turn.tools, t, find, Tense::Settled, copied));
         fold = fold.child(members);
     }
     fold.child(el().h(1.0).w_full().fill(t.border_light()).mt(6.0))
@@ -4509,9 +4503,10 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
             .child(el().h(14.0))
             .child(live_work(turn, idx, s, t, find));
     } else if !turn.worked.is_empty() || !turn.tools.is_empty() {
-        col_el = col_el
-            .child(el().h(14.0))
-            .child(work_fold(turn, idx, t, find, Some(&s.copied_at)));
+        col_el =
+            col_el
+                .child(el().h(14.0))
+                .child(work_fold(turn, idx, t, find, Some(&s.copied_at)));
     }
     let blocks = parse_blocks(&turn.assistant);
     // Slice framing at 4dcaca7: palette/find/projects refs
