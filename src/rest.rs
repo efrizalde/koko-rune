@@ -10596,7 +10596,18 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             }
         }
     }
-    if s.settings.open && s.settings.select_menu.is_some() {
+    if (s.settings.open
+        || (s.settings.schedule_editor.is_some()
+            && matches!(
+                s.settings.select_menu,
+                Some(
+                    crate::settings::SelectMenu::ScheduleThread
+                        | crate::settings::SelectMenu::ScheduleDelivery
+                        | crate::settings::SelectMenu::ScheduleMissed
+                )
+            )))
+        && s.settings.select_menu.is_some()
+    {
         // Select popover (v1 kit Select keyboard):
         // Escape/Tab close, arrows/Home/End move the
         // highlight clamped, Enter/Space pick,

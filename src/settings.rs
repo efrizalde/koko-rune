@@ -5205,6 +5205,46 @@ const PAIR_EXPIRY: [(u64, &str); 5] = [
     (2592000, "In 30 days"),
 ];
 
+/// v1 ScheduleEditor More-options MenuChips: wire
+/// value, label, detail line under it in the menu.
+const SCHEDULE_THREAD: [(&str, &str, &str); 3] = [
+    (
+        "new_each",
+        "Starts a new thread",
+        "Each run is its own thread you can open.",
+    ),
+    (
+        "continue",
+        "Adds to one thread",
+        "Every run continues the same conversation.",
+    ),
+    (
+        "fresh_session",
+        "Adds to one thread, new session",
+        "Every run starts fresh, without the earlier runs\u{2019} context.",
+    ),
+];
+const SCHEDULE_DELIVERY: [(&str, &str, &str); 2] = [
+    (
+        "queue",
+        "Queue",
+        "Wait behind the turn in progress, then run.",
+    ),
+    (
+        "steer_or_start",
+        "Steer or start",
+        "Join the running turn when it is safe; otherwise queue and show Queued until delivered.",
+    ),
+];
+const SCHEDULE_MISSED: [(&str, &str, &str); 2] = [
+    (
+        "run_once",
+        "Run once when possible",
+        "Runs missed while this computer was off become one late run.",
+    ),
+    ("skip", "Skip that run", "Wait for the next time instead."),
+];
+
 fn pair_elevated(role: usize) -> bool {
     role >= 2
 }
@@ -7205,6 +7245,12 @@ pub enum SelectMenu {
     GlobalNotes,
     /// Pair-a-device dialog > Access expires.
     PairExpiry,
+    /// Schedule editor > More options > Each run.
+    ScheduleThread,
+    /// Schedule editor > More options > If busy.
+    ScheduleDelivery,
+    /// Schedule editor > More options > If it can't run.
+    ScheduleMissed,
     /// Projects > Project picker (dynamic options).
     #[cfg_attr(
         not(test),
@@ -7276,6 +7322,9 @@ impl SelectMenu {
             Self::AcpIdleLimit => ACP_IDLE_LIMIT_CHOICES.len(),
             Self::GlobalNotes => 2,
             Self::PairExpiry => PAIR_EXPIRY.len(),
+            Self::ScheduleThread => SCHEDULE_THREAD.len(),
+            Self::ScheduleDelivery => SCHEDULE_DELIVERY.len(),
+            Self::ScheduleMissed => SCHEDULE_MISSED.len(),
             // Dynamic menus carry their options in
             // `Settings::select_options`; see
             // `select_len`.
@@ -7345,6 +7394,9 @@ impl SelectMenu {
             Self::AcpIdleLimit => "settings-acp-idle-limit",
             Self::GlobalNotes => "settings-global-notes",
             Self::PairExpiry => "pairing-expiry",
+            Self::ScheduleThread => "schedule-thread",
+            Self::ScheduleDelivery => "schedule-delivery",
+            Self::ScheduleMissed => "schedule-missed",
             _ => "",
         }
     }
@@ -7397,6 +7449,38 @@ impl Settings {
         }
     }
 
+    /// Index of the editor draft's current choice in
+    /// one schedule MenuChip table; an absent/unknown
+    /// value highlights the first option, as its
+    /// trigger label already painted.
+    fn schedule_choice(&self, key: &str, choices: &[(&str, &str, &str)]) -> usize {
+        let current = self
+            .schedule_editor
+            .as_ref()
+            .and_then(|editor| editor.draft.get(key))
+            .and_then(serde_json::Value::as_str);
+        current
+            .and_then(|value| choices.iter().position(|(wire, _, _)| *wire == value))
+            .unwrap_or(0)
+    }
+
+    /// Whether the open schedule is shared/locked
+    /// (v1 `locked`): the form shows it, edits refuse.
+    fn schedule_locked(&self) -> bool {
+        let Some(id) = self
+            .schedule_editor
+            .as_ref()
+            .and_then(|editor| editor.id.as_ref())
+        else {
+            return false;
+        };
+        self.schedules
+            .iter()
+            .find(|row| &row.id == id)
+            .and_then(|row| serde_json::from_str::<serde_json::Value>(&row.raw).ok())
+            .is_some_and(|schedule| schedule.get("repo").is_some_and(|repo| !repo.is_null()))
+    }
+
     /// Trigger press (v1 Select onClick): opens the
     /// popover highlighting the selected option, or
     /// closes it when already open on this trigger.
@@ -7424,6 +7508,9 @@ impl Settings {
                 .pair
                 .as_ref()
                 .map_or(0, |pair| pair.expiry.min(PAIR_EXPIRY.len() - 1)),
+            SelectMenu::ScheduleThread => self.schedule_choice("thread_policy", &SCHEDULE_THREAD),
+            SelectMenu::ScheduleDelivery => self.schedule_choice("delivery", &SCHEDULE_DELIVERY),
+            SelectMenu::ScheduleMissed => self.schedule_choice("missed", &SCHEDULE_MISSED),
             // Dynamic menus open through
             // `toggle_dynamic_select_menu` only.
             _ => self.select_selected,
@@ -7473,6 +7560,18 @@ impl Settings {
                 "Separate per environment".to_owned(),
             ],
             SelectMenu::PairExpiry => PAIR_EXPIRY.iter().map(|(_, l)| (*l).to_owned()).collect(),
+            SelectMenu::ScheduleThread => SCHEDULE_THREAD
+                .iter()
+                .map(|(_, l, _)| (*l).to_owned())
+                .collect(),
+            SelectMenu::ScheduleDelivery => SCHEDULE_DELIVERY
+                .iter()
+                .map(|(_, l, _)| (*l).to_owned())
+                .collect(),
+            SelectMenu::ScheduleMissed => SCHEDULE_MISSED
+                .iter()
+                .map(|(_, l, _)| (*l).to_owned())
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -7626,6 +7725,24 @@ impl Settings {
                 // rides `access.pairing.create`.
                 if let Some(pair) = &mut self.pair {
                     pair.expiry = index;
+                }
+            }
+            SelectMenu::ScheduleThread
+            | SelectMenu::ScheduleDelivery
+            | SelectMenu::ScheduleMissed => {
+                // Draft form state only (v1 MenuChip
+                // onChange -> patch); a locked shared
+                // schedule refuses, as schedule_patch did.
+                let (key, choices): (&str, &[(&str, &str, &str)]) = match menu {
+                    SelectMenu::ScheduleThread => ("thread_policy", &SCHEDULE_THREAD),
+                    SelectMenu::ScheduleDelivery => ("delivery", &SCHEDULE_DELIVERY),
+                    _ => ("missed", &SCHEDULE_MISSED),
+                };
+                if !self.schedule_locked()
+                    && let Some(editor) = &mut self.schedule_editor
+                {
+                    editor.draft[key] = serde_json::json!(choices[index].0);
+                    editor.error = None;
                 }
             }
             SelectMenu::ProjectPick => {
@@ -13095,7 +13212,7 @@ pub(crate) fn switch(key: &str, on: On, t: Tokens, on_press: impl Fn(&mut State)
 /// Select trigger (v1 SelectTrigger): control fill, 14 label,
 /// 12 chevron at 50%. Settings triggers open the kit Select
 /// popover (`select_menu_view`); the remaining cycle-on-press
-/// callers are the schedule editor's selects.
+/// callers are the schedule editor's other selects.
 pub(crate) fn select(
     key: &str,
     value: &str,
@@ -14516,9 +14633,16 @@ fn select_popup(st: &Settings, t: Tokens, options: &[String], selected: usize, w
 /// column, row pr 19.
 fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
     let menu = st.select_menu?;
-    // The pair dialog paints its own popover over
-    // its trigger; the pane anchor never serves it.
-    if menu == SelectMenu::PairExpiry {
+    // The pair dialog and schedule editor paint
+    // their own popovers over their triggers; the
+    // pane anchor never serves them.
+    if matches!(
+        menu,
+        SelectMenu::PairExpiry
+            | SelectMenu::ScheduleThread
+            | SelectMenu::ScheduleDelivery
+            | SelectMenu::ScheduleMissed
+    ) {
         return None;
     }
     // (options, selected, trigger width, insert index,
@@ -30330,20 +30454,7 @@ fn schedule_patch(s: &mut State, key: &str, value: serde_json::Value) {
 /// A shared schedule follows its repository file (v1
 /// `locked`): the form shows it, edits refuse.
 fn schedule_locked(s: &State) -> bool {
-    let Some(id) = s
-        .settings
-        .schedule_editor
-        .as_ref()
-        .and_then(|editor| editor.id.as_ref())
-    else {
-        return false;
-    };
-    s.settings
-        .schedules
-        .iter()
-        .find(|row| &row.id == id)
-        .and_then(|row| serde_json::from_str::<serde_json::Value>(&row.raw).ok())
-        .is_some_and(|schedule| schedule.get("repo").is_some_and(|repo| !repo.is_null()))
+    s.settings.schedule_locked()
 }
 
 fn schedule_segment_pick(s: &mut State, index: usize) {
@@ -30436,12 +30547,107 @@ fn schedule_time_picker(s: &State, slot: usize, t: Tokens) -> El {
         .child(column("minute", 60, minute, false))
 }
 
+/// One More-options MenuChip (v1 `MenuChip` over
+/// PickerMenu, side bottom, align start, detailed):
+/// the trigger opens a 300-wide menu under it, each
+/// option its label over a detail line, check on the
+/// current choice; an outside press closes without
+/// picking and returns focus to the trigger.
+fn schedule_menu_chip(
+    s: &State,
+    t: Tokens,
+    menu: SelectMenu,
+    choices: &[(&str, &str, &str)],
+    selected: usize,
+) -> El {
+    let st = &s.settings;
+    let key = menu.trigger_key();
+    let mut anchor = el().key(format!("{key}-anchor")).h(28.0).child(select(
+        key,
+        choices[selected].1,
+        t,
+        move |s: &mut State| s.settings.toggle_select_menu(menu),
+    ));
+    if st.select_menu != Some(menu) {
+        return anchor;
+    }
+    let mut popup = col()
+        .key(format!("{key}-menu"))
+        .w(300.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(10.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.08))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    for (i, (wire, label_text, detail)) in choices.iter().enumerate() {
+        let checked = i == selected;
+        popup = popup.child(
+            row()
+                .key(format!("{key}-{wire}"))
+                .role("menuitem")
+                .label((*label_text).to_owned())
+                .a11y_selected(checked)
+                .min_h(40.0)
+                .items_center()
+                .gap(8.0)
+                .px(10.0)
+                .py(4.0)
+                .radius(8.0)
+                .hover(t.wash(0.037))
+                .fill(if i == st.select_active {
+                    t.wash(0.037)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
+                    if hovered {
+                        s.settings.select_active = i;
+                    }
+                })
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.settings.select_active = i;
+                    pick_select_in(s, i);
+                    let trigger = s.settings.select_trigger.clone();
+                    if !trigger.is_empty() {
+                        tx.focus(trigger, true);
+                    }
+                })
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(1.0)
+                        .child(label(label_text, 13.0, 400.0, t.text).truncate())
+                        .child(label(detail, 12.0, 400.0, t.dim(0.62)).truncate()),
+                )
+                .child(if checked {
+                    icon(&CHECK, 12.0).color(t.text)
+                } else {
+                    el().size(12.0, 12.0)
+                }),
+        );
+    }
+    anchor = anchor
+        .child(
+            el().key(format!("{key}-scrim"))
+                .size(4000.0, 4000.0)
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.settings.select_menu = None;
+                    tx.focus(key, true);
+                })
+                .absolute(-2000.0, -2000.0),
+        )
+        .child(popup.absolute(0.0, 32.0));
+    anchor
+}
+
 /// The schedule editor page (v1 ScheduleEditor.tsx):
 /// name, summary, banners, prompt card, When card,
 /// runs-with card, More options, save row, past runs.
-/// Picker menus cycle on press in this build (the popover
-/// seam is owed repo-wide); values and wire shapes are
-/// v1's.
+/// The runs-with pickers still cycle on press (their
+/// popovers are owed); the More-options MenuChips open
+/// their detailed menus. Values and wire shapes are v1's.
 fn schedule_editor_view(s: &State, t: Tokens) -> El {
     let st = &s.settings;
     let Some(editor) = &st.schedule_editor else {
@@ -31561,66 +31767,39 @@ fn schedule_editor_view(s: &State, t: Tokens) -> El {
     );
     if more_shown {
         let policy = text(&draft, "thread_policy");
-        let policy_label = match policy.as_str() {
-            "continue" => "Adds to one thread",
-            "fresh_session" => "Adds to one thread, new session",
-            _ => "Starts a new thread",
-        };
-        let delivery = text(&draft, "delivery");
-        let missed = text(&draft, "missed");
         let mut more = col().key("schedule-more").gap(6.0).pt(8.0);
         more = more.child(schedule_form_row(
             "Each run",
-            select("schedule-thread", policy_label, t, {
-                let policy = policy.clone();
-                move |s: &mut State| {
-                    let next = match policy.as_str() {
-                        "new_each" => "continue",
-                        "continue" => "fresh_session",
-                        _ => "new_each",
-                    };
-                    schedule_patch(s, "thread_policy", serde_json::json!(next));
-                }
-            }),
+            schedule_menu_chip(
+                s,
+                t,
+                SelectMenu::ScheduleThread,
+                &SCHEDULE_THREAD,
+                st.schedule_choice("thread_policy", &SCHEDULE_THREAD),
+            ),
             t,
         ));
         if policy == "continue" {
             more = more.child(schedule_form_row(
                 "If busy",
-                select(
-                    "schedule-delivery",
-                    if delivery == "steer_or_start" {
-                        "Steer or start"
-                    } else {
-                        "Queue"
-                    },
+                schedule_menu_chip(
+                    s,
                     t,
-                    move |s: &mut State| {
-                        let next = if delivery == "steer_or_start" {
-                            "queue"
-                        } else {
-                            "steer_or_start"
-                        };
-                        schedule_patch(s, "delivery", serde_json::json!(next));
-                    },
+                    SelectMenu::ScheduleDelivery,
+                    &SCHEDULE_DELIVERY,
+                    st.schedule_choice("delivery", &SCHEDULE_DELIVERY),
                 ),
                 t,
             ));
         }
         more = more.child(schedule_form_row(
             "If it can't run",
-            select(
-                "schedule-missed",
-                if missed == "skip" {
-                    "Skip that run"
-                } else {
-                    "Run once when possible"
-                },
+            schedule_menu_chip(
+                s,
                 t,
-                move |s: &mut State| {
-                    let next = if missed == "skip" { "run_once" } else { "skip" };
-                    schedule_patch(s, "missed", serde_json::json!(next));
-                },
+                SelectMenu::ScheduleMissed,
+                &SCHEDULE_MISSED,
+                st.schedule_choice("missed", &SCHEDULE_MISSED),
             ),
             t,
         ));
@@ -36065,6 +36244,61 @@ mod tests {
         st.toggle_select_menu(SelectMenu::PairExpiry);
         assert_eq!(st.select_menu, None);
         assert_eq!(st.pair.as_ref().map(|pair| pair.expiry), Some(0));
+    }
+
+    #[test]
+    fn schedule_menu_chips_pick_instead_of_cycling() {
+        let mut st = Settings::default();
+        st.schedule_editor = Some(ScheduleEditor {
+            id: None,
+            draft: serde_json::json!({
+                "thread_policy": "fresh_session",
+                "delivery": "steer_or_start",
+                "missed": "skip",
+            }),
+            saved: None,
+            preset: "weekdays".to_owned(),
+            more_open: true,
+            saving: false,
+            error: None,
+            preview: None,
+            confirming_delete: false,
+            time_picker_open: false,
+        });
+        // Each chip opens highlighting its current
+        // choice, labels served for type-ahead, and a
+        // pick writes the draft directly (no cycle lap,
+        // no daemon patch) and closes.
+        for (menu, active, pick, key, wire) in [
+            (
+                SelectMenu::ScheduleThread,
+                2,
+                0,
+                "thread_policy",
+                "new_each",
+            ),
+            (SelectMenu::ScheduleDelivery, 1, 0, "delivery", "queue"),
+            (SelectMenu::ScheduleMissed, 1, 0, "missed", "run_once"),
+        ] {
+            st.toggle_select_menu(menu);
+            assert_eq!(st.select_menu, Some(menu));
+            assert_eq!(st.select_active, active);
+            assert!(!st.select_labels().is_empty());
+            st.pick_select(pick);
+            assert_eq!(st.select_menu, None);
+            assert_eq!(
+                st.schedule_editor
+                    .as_ref()
+                    .and_then(|editor| editor.draft.get(key))
+                    .and_then(serde_json::Value::as_str),
+                Some(wire)
+            );
+        }
+        assert!(st.patches.is_empty());
+        // Re-pressing the trigger closes without a pick.
+        st.toggle_select_menu(SelectMenu::ScheduleThread);
+        st.toggle_select_menu(SelectMenu::ScheduleThread);
+        assert_eq!(st.select_menu, None);
     }
 
     #[test]
