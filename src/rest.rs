@@ -1995,10 +1995,18 @@ impl From<Vec<Space>> for PaletteOutcome {
 }
 
 /// One back-stack surface (thread + page flags).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NavEntry {
     /// Flat selected thread index.
     pub selected: usize,
+    /// Thread the surface showed (v1 `NavEntry` thread
+    /// arm): `Some` only on the home thread surface, so
+    /// validity can drop a deleted thread and landing
+    /// can follow the thread across list reorders.
+    /// `None` is a page/draft surface, always valid
+    /// here (v1 page arm; the draft project arm has
+    /// no project recorded to check).
+    pub thread_id: Option<String>,
     /// Rest page (Home/Tasks).
     pub page: Page,
     /// New-chat surface was showing.
@@ -6844,17 +6852,28 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         // (`canMoveNavHistory`); `go-forward` only when
         // forward history can move, never in Settings.
         // Entries naming the current surface cannot
-        // move (`go_back`/`go_forward` skip them), so a
-        // stack of only those paints no row.
+        // move (`go_back`/`go_forward` skip them), and
+        // neither can entries whose thread is gone
+        // (`isNavEntryValid`), so a stack of only those
+        // paints no row.
         let current = s.nav_entry();
         if matches!(action, PaletteAction::GoBack)
             && !s.settings.open
-            && !s.rest.nav_back.iter().any(|entry| *entry != current)
+            && !s
+                .rest
+                .nav_back
+                .iter()
+                .any(|entry| entry != &current && nav_entry_valid(s, entry))
         {
             continue;
         }
         if matches!(action, PaletteAction::GoForward)
-            && (s.settings.open || !s.rest.nav_forward.iter().any(|entry| *entry != current))
+            && (s.settings.open
+                || !s
+                    .rest
+                    .nav_forward
+                    .iter()
+                    .any(|entry| entry != &current && nav_entry_valid(s, entry)))
         {
             continue;
         }
@@ -8674,6 +8693,25 @@ pub(crate) fn move_project_to_space_undo(
     });
 }
 
+/// Whether a recorded surface can still be shown
+/// (v1 `isNavEntryValid`, `nav/history.ts`): a thread
+/// entry is valid while the lists have not loaded,
+/// while its thread is still listed (archived ones
+/// still open), or while it names a delegated child
+/// (v1 nav `children`, here `toast_children`); a
+/// deleted thread's entry is dropped. Page/draft
+/// entries carry no thread id and stay valid.
+fn nav_entry_valid(s: &State, entry: &NavEntry) -> bool {
+    let Some(id) = &entry.thread_id else {
+        return true;
+    };
+    let loaded = matches!(s.conn, crate::daemon::Conn::Connected)
+        && (!s.projects.is_empty() || s.thread_count() > 0);
+    !loaded
+        || s.toast_children.contains_key(id)
+        || (0..s.thread_count()).any(|idx| s.thread_at(idx).is_some_and(|th| &th.id == id))
+}
+
 /// Apply one history entry (back/forward share
 /// the surface restore).
 fn apply_nav(s: &mut State, entry: NavEntry) {
@@ -8684,7 +8722,18 @@ fn apply_nav(s: &mut State, entry: NavEntry) {
     if entry.new_chat && !s.new_chat {
         crate::enter_new_chat(s);
     }
-    s.selected = entry.selected.min(s.thread_count().saturating_sub(1));
+    // Land on the recorded thread itself, not the
+    // flat index it held when recorded: the lists
+    // reorder under a standing stack. The clamped
+    // index is the fallback while lists are unloaded
+    // (validity keeps those entries, as v1).
+    s.selected = entry
+        .thread_id
+        .as_deref()
+        .and_then(|id| {
+            (0..s.thread_count()).find(|&idx| s.thread_at(idx).is_some_and(|th| th.id == id))
+        })
+        .unwrap_or_else(|| entry.selected.min(s.thread_count().saturating_sub(1)));
     if !entry.new_chat && s.new_chat {
         crate::leave_new_chat(s);
     }
@@ -8713,7 +8762,9 @@ fn apply_nav(s: &mut State, entry: NavEntry) {
 /// Settings (v1 history). True when it moved.
 pub(crate) fn go_back(s: &mut State) -> bool {
     while let Some(entry) = s.rest.nav_back.pop() {
-        if entry == s.nav_entry() {
+        // Current-surface and deleted-thread entries
+        // cannot move (v1 `findNavTarget` skips both).
+        if entry == s.nav_entry() || !nav_entry_valid(s, &entry) {
             continue;
         }
         let leaving = s.nav_entry();
@@ -8736,7 +8787,7 @@ pub(crate) fn go_forward(s: &mut State) -> bool {
         return false;
     }
     while let Some(entry) = s.rest.nav_forward.pop() {
-        if entry == s.nav_entry() {
+        if entry == s.nav_entry() || !nav_entry_valid(s, &entry) {
             continue;
         }
         let leaving = s.nav_entry();
@@ -26309,6 +26360,53 @@ mod tests {
         s.settings.open = false;
         assert!(has(&s, "Go forward"));
         assert!(!has(&s, "Go back"));
+        // Deleted-thread entries cannot move (v1
+        // `isNavEntryValid`): once the lists load, a
+        // stack naming only a gone thread paints no
+        // row either way, and Back skips it to the
+        // older valid entry instead of landing on
+        // whatever thread took its flat index.
+        s.rest.nav_forward.clear();
+        s.conn = crate::daemon::Conn::Connected;
+        let mut gone = s.nav_entry();
+        gone.selected += 1;
+        gone.thread_id = Some("gone-thread".to_owned());
+        s.rest.nav_back.push(gone.clone());
+        s.rest.nav_forward.push(gone.clone());
+        assert!(!has(&s, "Go back"), "gone thread cannot move back");
+        assert!(!has(&s, "Go forward"), "gone thread cannot move forward");
+        s.rest.nav_forward.clear();
+        let mut valid = s.nav_entry();
+        valid.selected += 1;
+        valid.thread_id = s.thread_at(valid.selected).map(|th| th.id.clone());
+        let landing = valid.selected;
+        s.rest.nav_back.clear();
+        s.rest.nav_back.push(valid);
+        s.rest.nav_back.push(gone.clone());
+        assert!(has(&s, "Go back"), "older valid entry still moves");
+        assert!(go_back(&mut s));
+        assert_eq!(s.selected, landing);
+        assert!(s.rest.nav_back.is_empty(), "gone entry discarded");
+        // A delegated child entry stays valid though
+        // no flat thread lists it (v1 nav `children`),
+        // and before the lists load nothing is dropped.
+        let mut child = s.nav_entry();
+        child.selected += 1;
+        child.thread_id = Some("child-thread".to_owned());
+        s.toast_children.insert(
+            "child-thread".to_owned(),
+            crate::agent_toasts::Child {
+                title: "Child".to_owned(),
+                parent_thread_id: None,
+                delegation: true,
+            },
+        );
+        s.rest.nav_back.push(child);
+        assert!(has(&s, "Go back"), "child entry stays valid");
+        s.rest.nav_back.clear();
+        s.conn = crate::daemon::Conn::Connecting;
+        s.rest.nav_back.push(gone);
+        assert!(has(&s, "Go back"), "unloaded lists drop nothing");
     }
 
     #[test]
