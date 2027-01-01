@@ -8028,6 +8028,10 @@ impl State {
                 } else if settle_paste_conversion(self, key, &result) {
                     // A failed large-paste upload put
                     // its text back inline (v1).
+                } else if settle_parked_upload(self, key, &result) {
+                    // A file/image chip parked in
+                    // another draft settled there,
+                    // not in the open composer.
                 } else if let Some(att) = self.attachments.iter_mut().find(|a| a.key == key) {
                     // The daemon's refusal speaks verbatim
                     // (empty, pointer stub, too large, the
@@ -12561,35 +12565,7 @@ fn settle_paste_conversion(
             Ok(asset) => asset,
             Err(_) => return true,
         };
-        let media_type = if asset.media_type.is_empty() {
-            media_type_for(&name).to_owned()
-        } else {
-            asset.media_type.clone()
-        };
-        for (draft, chips) in &mut s.draft_attachments {
-            if *draft == identity
-                && let Some(att) = chips.iter_mut().find(|att| att.key == key)
-            {
-                att.state = AttachState::Ready {
-                    asset_id: asset.id.clone(),
-                    media_type: media_type.clone(),
-                    size: asset.size,
-                };
-            }
-        }
-        if let Some(stored) = s
-            .stored_drafts
-            .iter_mut()
-            .find(|draft| draft.key == identity)
-            && let Some(chip) = stored
-                .attachments
-                .iter_mut()
-                .find(|chip| chip.name == name && chip.asset_id.is_empty())
-        {
-            chip.asset_id.clone_from(&asset.id);
-            chip.media_type = media_type;
-            chip.size = asset.size;
-        }
+        land_parked_chip_ready(s, &identity, key, &name, asset);
         return true;
     };
     if s.attachments.iter().any(|att| att.key == key) {
@@ -12637,6 +12613,94 @@ fn settle_paste_conversion(
         }
         false
     }
+}
+
+/// Land a parked chip ready, stored copy
+/// included, or it rides uploading (then failed,
+/// across a restart) forever. The stored copy
+/// decides the image flag, as in the live settle:
+/// a resized/converted image is an image chip
+/// whatever the pick's name claimed.
+fn land_parked_chip_ready(
+    s: &mut State,
+    identity: &str,
+    key: u64,
+    name: &str,
+    asset: &daemon::AssetRow,
+) {
+    let media_type = if asset.media_type.is_empty() {
+        media_type_for(name).to_owned()
+    } else {
+        asset.media_type.clone()
+    };
+    for (draft, chips) in &mut s.draft_attachments {
+        if *draft == identity
+            && let Some(att) = chips.iter_mut().find(|att| att.key == key)
+        {
+            att.image = media_type.starts_with("image/");
+            att.state = AttachState::Ready {
+                asset_id: asset.id.clone(),
+                media_type: media_type.clone(),
+                size: asset.size,
+            };
+        }
+    }
+    if let Some(stored) = s
+        .stored_drafts
+        .iter_mut()
+        .find(|draft| draft.key == identity)
+        && let Some(chip) = stored
+            .attachments
+            .iter_mut()
+            .find(|chip| chip.name == name && chip.asset_id.is_empty())
+    {
+        chip.image = media_type.starts_with("image/");
+        chip.asset_id.clone_from(&asset.id);
+        chip.media_type = media_type;
+        chip.size = asset.size;
+    }
+}
+
+/// A non-paste upload (file/image chip) settled
+/// while its chip is parked in another draft:
+/// v1's upload closure writes its own composer's
+/// attachments even after a switch, so success
+/// lands the parked chip ready and failure marks
+/// it failed there — never a notice in the open
+/// draft, and never left uploading until return.
+/// The stored copy already rides name-only, so a
+/// failure restores failed across a restart with
+/// no further write; the refusal reason itself
+/// has no per-draft surface to land on (the same
+/// limit as a parked paste failure, r75).
+/// Returns whether a parked uploading chip took
+/// the settle.
+fn settle_parked_upload(
+    s: &mut State,
+    key: u64,
+    result: &Result<daemon::AssetRow, String>,
+) -> bool {
+    let Some((identity, name)) = s.draft_attachments.iter().find_map(|(draft, chips)| {
+        chips
+            .iter()
+            .find(|att| att.key == key && att.state == AttachState::Uploading)
+            .map(|att| (draft.clone(), att.name.clone()))
+    }) else {
+        return false;
+    };
+    match result {
+        Ok(asset) => land_parked_chip_ready(s, &identity, key, &name, asset),
+        Err(reason) => {
+            for (draft, chips) in &mut s.draft_attachments {
+                if *draft == identity
+                    && let Some(att) = chips.iter_mut().find(|att| att.key == key)
+                {
+                    att.state = AttachState::Failed(reason.clone());
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Append restored paste text to a parked draft,
@@ -30108,6 +30172,66 @@ mod tests {
             "asset-parked"
         );
         assert!(s.paste_conversions.is_empty());
+    }
+
+    #[test]
+    fn parked_file_upload_settle_lands_in_its_own_draft() {
+        // A file/image chip parked in another draft
+        // when its upload settles: success lands it
+        // ready (stored copy too, image flag from
+        // the stored media type), failure marks it
+        // failed there — the open draft hears no
+        // notice either way.
+        let uploading = |key: u64, name: &str| Attachment {
+            key,
+            name: name.into(),
+            image: false,
+            state: AttachState::Uploading,
+            borrowed: false,
+            text: None,
+        };
+        let mut s = State {
+            attachments: vec![uploading(41, "scan.bmp"), uploading(42, "notes.pdf")],
+            ..State::default()
+        };
+        drafts::keep(
+            &mut s.stored_drafts,
+            drafts::FREE_KEY,
+            "keep ",
+            &stored_attachments(&s),
+            None,
+        );
+        stash_draft_attachments(&mut s, drafts::FREE_KEY);
+        s.draft = TextEdit::new("open draft");
+        s.apply(daemon::Event::UploadSettled {
+            key: 41,
+            result: Ok(daemon::AssetRow {
+                id: "asset-scan".to_owned(),
+                name: "scan.bmp".to_owned(),
+                media_type: "image/png".to_owned(),
+                size: 99,
+            }),
+        });
+        s.apply(daemon::Event::UploadSettled {
+            key: 42,
+            result: Err("Upload failed (413)".to_owned()),
+        });
+        let parked = &s.draft_attachments[0].1;
+        assert!(parked[0].image, "converted image paints as image");
+        assert!(matches!(
+            &parked[0].state,
+            AttachState::Ready { asset_id, size: 99, .. } if asset_id == "asset-scan"
+        ));
+        assert_eq!(
+            parked[1].state,
+            AttachState::Failed("Upload failed (413)".to_owned())
+        );
+        let stored = drafts::attachments_for(&s.stored_drafts, drafts::FREE_KEY);
+        assert_eq!(stored[0].asset_id, "asset-scan");
+        assert!(stored[0].image);
+        assert!(stored[1].asset_id.is_empty(), "failure rides name-only");
+        assert_eq!(s.draft.text, "open draft", "open draft untouched");
+        assert!(s.rest.notice.is_none(), "no notice in the open draft");
     }
 
     #[test]
