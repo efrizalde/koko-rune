@@ -4715,16 +4715,30 @@ enum FixVariant {
 /// kit Button sm, primary variant for the lead fix,
 /// secondary beside it). `provider`/`instance` are the
 /// thread's own (v1 `thread.provider`).
-fn problem_fix_button(
-    idx: usize,
-    fix: ProblemFix,
-    variant: FixVariant,
+/// The thread a problem fix acts on: its provider,
+/// account instance, id, and the failed turn's exact
+/// user parts for a resend.
+#[derive(Clone)]
+struct FixTarget {
     provider: String,
     instance: String,
     thread_id: String,
     parts: Vec<serde_json::Value>,
+}
+
+fn problem_fix_button(
+    idx: usize,
+    fix: ProblemFix,
+    variant: FixVariant,
+    target: FixTarget,
     t: Tokens,
 ) -> El {
+    let FixTarget {
+        provider,
+        instance,
+        thread_id,
+        parts,
+    } = target;
     let button = row()
         .key(format!(
             "turn-problem-{}-{idx}",
@@ -5084,15 +5098,18 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
             // `variant={primary ? 'secondary' : 'primary'}`).
             let lead = fixes.0.or(fixes.1);
             let second = fixes.0.and(fixes.1);
+            let target = FixTarget {
+                provider,
+                instance,
+                thread_id,
+                parts: turn.user_parts.clone(),
+            };
             if let Some(fix) = lead {
                 actions = actions.child(problem_fix_button(
                     idx,
                     fix,
                     FixVariant::Primary,
-                    provider.clone(),
-                    instance.clone(),
-                    thread_id.clone(),
-                    turn.user_parts.clone(),
+                    target.clone(),
                     t,
                 ));
             }
@@ -5101,10 +5118,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
                     idx,
                     fix,
                     FixVariant::Secondary,
-                    provider,
-                    instance,
-                    thread_id,
-                    turn.user_parts.clone(),
+                    target,
                     t,
                 ));
             }
