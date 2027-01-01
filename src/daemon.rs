@@ -2755,6 +2755,10 @@ fn merge_list_rows(previous: Vec<ThreadRow>, changed: Vec<ThreadRow>) -> Vec<Thr
 /// or none; the others keep theirs (v1
 /// `mergeActivity`). A page clears nothing it did
 /// not name a summary for (`clear_missing` false).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn merge_list_signals(
     previous: Vec<(String, crate::projects::Signals)>,
     ids: &[String],

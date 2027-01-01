@@ -1853,7 +1853,7 @@ pub struct Request {
     /// (v1 `QuestionOption.preview`, Question.tsx
     /// `PreviewWell`): Markdown shown while its row is
     /// the cursor — beside the rows at card width
-    /// >= 640, else under the row. Empty string = no
+    /// 640 or wider, else under the row. Empty string = no
     /// preview; empty on every non-question card.
     pub option_previews: Vec<String>,
 }
@@ -11234,6 +11234,10 @@ impl Settings {
     /// only for the seeded storage scene, which paints
     /// the post-landing moment the v1 ref captured
     /// (2s after the click, tint already gone).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     pub fn aim_landing(&mut self, id: &str, tint: bool) {
         let Some(entry) = SEARCH_ENTRIES
             .iter()
@@ -11279,6 +11283,10 @@ impl Settings {
     /// focus it once the scroll has had its beat, light
     /// the tint, and clear the tint when it expires.
     /// Returns true while polling must continue.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "host reduced-motion flag from the view's Cx; an enum would only rename it"
+    )]
     pub fn tick_landing(&mut self, now: f64, reduced_motion: bool, tx: &mut rune::Tx) -> bool {
         if self.take_back_autofocus() {
             // Mount focus, no ring (v1 rows paint none);
@@ -11336,8 +11344,8 @@ const LANDING_TINT_SECS: f64 = 1.1;
 /// (v1 Section `lit` background transition): linear
 /// 0.2s in, full to the 700ms hold end, linear
 /// 0.4s out, gone at 1.1s.
+#[expect(clippy::cast_possible_truncation, reason = "alpha is 0..=1")]
 fn landing_tint_alpha(elapsed: f64) -> f32 {
-    #[expect(clippy::cast_possible_truncation, reason = "alpha is 0..=1")]
     let alpha = if elapsed < 0.2 {
         elapsed / 0.2
     } else if elapsed < 0.7 {
@@ -28035,8 +28043,7 @@ fn read_preview(preview: &str) -> OptionPreview {
                 let body = body.strip_suffix('\n').unwrap_or(body);
                 return OptionPreview {
                     language: Some(
-                        info.trim()
-                            .split_whitespace()
+                        info.split_whitespace()
                             .next()
                             .unwrap_or_default()
                             .to_owned(),
@@ -28061,6 +28068,10 @@ fn read_preview(preview: &str) -> OptionPreview {
 /// 12.5/18, code mono 11.5/17 — the card has no
 /// Markdown renderer yet, so the source text paints
 /// as v1's themes size it (owed, docs/requests-r84.md).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameters; an enum would only rename them"
+)]
 fn option_preview_well(preview: &str, pane: bool, expanded: bool, front_id: &str, t: Tokens) -> El {
     let read = read_preview(preview);
     let total = read.lines.len();

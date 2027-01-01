@@ -56,6 +56,10 @@ pub struct Mismatch {
 /// Whether the thread could show the notice at all,
 /// before reading the checkout's branch (v1
 /// `branchNoticeEligible`).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn eligible(facts: &Facts<'_>, remote: bool) -> bool {
     if remote || !facts.settled_status {
         return false;
@@ -74,6 +78,10 @@ pub fn eligible(facts: &Facts<'_>, remote: bool) -> bool {
 /// checkout's branch is unknown (detached or not a
 /// repository), or both branches match (v1
 /// `branchMismatch`).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn mismatch(facts: &Facts<'_>, current: Option<&str>, remote: bool) -> Option<Mismatch> {
     if !eligible(facts, remote) {
         return None;
@@ -160,6 +168,10 @@ impl Reads {
     /// caller sends exactly one read for it and settles
     /// through [`Reads::settle`] /
     /// [`Reads::settle_keep`].
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     pub fn poll(&mut self, watch: Option<Watch>, visible: bool, now_ms: u64) -> Option<String> {
         let became_visible = visible && !self.was_visible;
         self.was_visible = visible;
@@ -196,6 +208,10 @@ impl Reads {
     /// v1 `readCurrentBranch`'s cache gate: a fresh
     /// non-forced hit answers without a read, and one
     /// read in flight per project absorbs the rest.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     fn read(&mut self, project_id: &str, force: bool, now_ms: u64) -> Option<String> {
         if let Some((_, entry)) = self.entries.iter_mut().find(|(kept, _)| kept == project_id) {
             if entry.inflight {

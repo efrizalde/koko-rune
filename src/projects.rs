@@ -2777,6 +2777,10 @@ pub fn activity_row_title(th: &crate::Thread) -> &str {
 /// the subtitle, dimmed to 0.55 opacity with the
 /// row. The favicon plate v1 fetches per project
 /// has no local read yet; the folder stands in.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn activity_project_mark(group: bool) -> &'static rune::Icon {
     if group { &LAYERS } else { &FOLDER }
 }
@@ -2793,6 +2797,10 @@ pub enum ActivityProjectInk {
     Revealed,
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn activity_project_ink(has_cue: bool) -> ActivityProjectInk {
     if has_cue {
         ActivityProjectInk::Revealed
@@ -4057,10 +4065,6 @@ pub enum ActivitySection {
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "v1 model port; bool fields mirror v1"
-)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "v1 row-model inputs; a struct would only rename them"
 )]
 pub fn activity_section(
     th: &crate::Thread,

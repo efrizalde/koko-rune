@@ -279,6 +279,10 @@ impl TurnFailure {
     /// one. `read_only` is a subagent thread (v1 drops
     /// choose-model there).
     #[must_use]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     pub fn fixes(
         &self,
         provider_kind: &str,
@@ -3498,6 +3502,10 @@ pub(crate) type DetailsOpen = std::collections::HashMap<String, bool>;
 /// means unwrapped, the desktop default.
 pub(crate) type CodeWrap = std::collections::HashMap<String, bool>;
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "v1 paint inputs; a struct would only rename them"
+)]
 fn block_el(
     block: &Block,
     t: Tokens,
@@ -3615,6 +3623,10 @@ fn details_key(summary: &str, body: &str) -> String {
 /// Whether a details block paints open: the reader's
 /// stored toggle wins over the `open` attribute
 /// default, on every surface carrying the state.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn details_expanded(details: Option<&DetailsOpen>, key: &str, open: bool) -> bool {
     details
         .and_then(|state| state.get(key))
@@ -5051,110 +5063,109 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
             }
             card = card.child(actions);
         }
-        if let Some(detail) = detail {
-            if open {
-                let copy_text = detail.to_owned();
-                // v1 `useDetails`: pressing copy flips
-                // the glyph to a check labelled Copied
-                // for 1.5s (r81 owed; the timed repaint
-                // landed with the other copy buttons).
-                let copy_key = content_key("turn-problem-copy", &failure.error, detail);
-                let flashed = is_copied(Some(&s.copied_at), &copy_key);
-                // Report a problem inside the box (v1
-                // `onReport`, r81): ghost button under the
-                // detail, mt4 ml-4; the press composes the
-                // redacted draft from this view and opens
-                // the review sheet. Nothing leaves until
-                // the sheet confirms.
-                let report_kind = failure
-                    .problem
-                    .as_ref()
-                    .map(|problem| problem.kind.clone())
-                    .filter(|kind| !kind.is_empty())
-                    .unwrap_or_else(|| "internal".to_owned());
-                let report_subject = failure
-                    .problem
-                    .as_ref()
-                    .and_then(|problem| problem.subject.clone());
-                let report_title = title;
-                let report_detail = detail.to_owned();
-                let daemon_version = (!s.settings.daemon_version.is_empty())
-                    .then(|| s.settings.daemon_version.clone());
-                card = card.child(
-                    col()
-                        .key(format!("turn-problem-detail-{idx}"))
-                        .pl(10.0)
-                        .pr(4.0)
-                        .py(8.0)
-                        .radius(8.0)
-                        .border(1.0, t.border_light())
-                        .fill(t.wash(0.025))
-                        .child(
-                            row()
-                                .gap(4.0)
-                                .child(
-                                    label(detail, 12.0, 400.0, t.dim(0.8))
-                                        .font(font(12.0, 400.0).mono().lh(18.0))
-                                        .wrap()
-                                        .grow(1.0)
-                                        .shrink(),
-                                )
-                                .child(
-                                    el().size(24.0, 24.0)
-                                        .role("button")
-                                        .label(
-                                            if flashed { "Copied" } else { "Copy details" }
-                                                .to_owned(),
-                                        )
-                                        .radius(6.0)
-                                        .hover(t.wash(0.05))
-                                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                                            s.copied_at.insert(
-                                                copy_key.clone(),
-                                                (epoch_now_ms(), PROBLEM_COPIED_MS),
-                                            );
-                                            tx.copy(copy_text.clone());
-                                        })
-                                        // v1 IconButton sm: 14px glyph,
-                                        // iconSecondary in both states
-                                        // (no green, unlike CopyAction).
-                                        .child(
-                                            icon(if flashed { &CHECK } else { &COPY }, 14.0)
-                                                .color(t.dim(0.66)),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .key(format!("turn-problem-report-{idx}"))
-                                .role("button")
-                                .label("Report a problem".to_owned())
-                                .items_center()
-                                .mt(4.0)
-                                .ml(-4.0)
-                                .px(8.0)
-                                .py(4.0)
-                                .radius(6.0)
-                                .hover(t.wash(0.05))
-                                .on_press(move |s: &mut State| {
-                                    let (environment, names) = crate::report_dialog::local_context(
-                                        crate::whats_new::APP_VERSION,
-                                        daemon_version.clone(),
-                                    );
-                                    let draft = crate::report_dialog::build_problem_report(
-                                        &report_kind,
-                                        report_subject.as_deref(),
-                                        &report_title,
-                                        &report_detail,
-                                        &environment,
-                                        &names,
-                                    );
-                                    s.features.open_problem_report(draft, names);
-                                })
-                                .child(label("Report a problem", 12.5, 500.0, t.dim(0.75))),
-                        ),
-                );
-            }
+        if let Some(detail) = detail
+            && open
+        {
+            let copy_text = detail.to_owned();
+            // v1 `useDetails`: pressing copy flips
+            // the glyph to a check labelled Copied
+            // for 1.5s (r81 owed; the timed repaint
+            // landed with the other copy buttons).
+            let copy_key = content_key("turn-problem-copy", &failure.error, detail);
+            let flashed = is_copied(Some(&s.copied_at), &copy_key);
+            // Report a problem inside the box (v1
+            // `onReport`, r81): ghost button under the
+            // detail, mt4 ml-4; the press composes the
+            // redacted draft from this view and opens
+            // the review sheet. Nothing leaves until
+            // the sheet confirms.
+            let report_kind = failure
+                .problem
+                .as_ref()
+                .map(|problem| problem.kind.clone())
+                .filter(|kind| !kind.is_empty())
+                .unwrap_or_else(|| "internal".to_owned());
+            let report_subject = failure
+                .problem
+                .as_ref()
+                .and_then(|problem| problem.subject.clone());
+            let report_title = title;
+            let report_detail = detail.to_owned();
+            let daemon_version =
+                (!s.settings.daemon_version.is_empty()).then(|| s.settings.daemon_version.clone());
+            card = card.child(
+                col()
+                    .key(format!("turn-problem-detail-{idx}"))
+                    .pl(10.0)
+                    .pr(4.0)
+                    .py(8.0)
+                    .radius(8.0)
+                    .border(1.0, t.border_light())
+                    .fill(t.wash(0.025))
+                    .child(
+                        row()
+                            .gap(4.0)
+                            .child(
+                                label(detail, 12.0, 400.0, t.dim(0.8))
+                                    .font(font(12.0, 400.0).mono().lh(18.0))
+                                    .wrap()
+                                    .grow(1.0)
+                                    .shrink(),
+                            )
+                            .child(
+                                el().size(24.0, 24.0)
+                                    .role("button")
+                                    .label(
+                                        if flashed { "Copied" } else { "Copy details" }.to_owned(),
+                                    )
+                                    .radius(6.0)
+                                    .hover(t.wash(0.05))
+                                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                                        s.copied_at.insert(
+                                            copy_key.clone(),
+                                            (epoch_now_ms(), PROBLEM_COPIED_MS),
+                                        );
+                                        tx.copy(copy_text.clone());
+                                    })
+                                    // v1 IconButton sm: 14px glyph,
+                                    // iconSecondary in both states
+                                    // (no green, unlike CopyAction).
+                                    .child(
+                                        icon(if flashed { &CHECK } else { &COPY }, 14.0)
+                                            .color(t.dim(0.66)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .key(format!("turn-problem-report-{idx}"))
+                            .role("button")
+                            .label("Report a problem".to_owned())
+                            .items_center()
+                            .mt(4.0)
+                            .ml(-4.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .radius(6.0)
+                            .hover(t.wash(0.05))
+                            .on_press(move |s: &mut State| {
+                                let (environment, names) = crate::report_dialog::local_context(
+                                    crate::whats_new::APP_VERSION,
+                                    daemon_version.clone(),
+                                );
+                                let draft = crate::report_dialog::build_problem_report(
+                                    &report_kind,
+                                    report_subject.as_deref(),
+                                    &report_title,
+                                    &report_detail,
+                                    &environment,
+                                    &names,
+                                );
+                                s.features.open_problem_report(draft, names);
+                            })
+                            .child(label("Report a problem", 12.5, 500.0, t.dim(0.75))),
+                    ),
+            );
         }
         col_el = col_el.child(card);
     }

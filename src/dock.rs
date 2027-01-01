@@ -4197,6 +4197,10 @@ impl Dock {
     /// other mode's results clear at once and any
     /// streaming run is superseded; the tick starts
     /// whichever search the new mode wants.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     fn set_search_text(&mut self, text: bool) {
         if self.search_text == text {
             return;
@@ -13422,16 +13426,16 @@ fn content_results(dock: &Dock, t: Tokens) -> El {
             );
         }
         let (start, end) = m.match_bytes();
-        let spans = (end > start)
-            .then(|| {
-                vec![
-                    Span::new(start, end)
-                        .color(t.text)
-                        .weight(600.0)
-                        .bg(selected, 0.0),
-                ]
-            })
-            .unwrap_or_default();
+        let spans = if end > start {
+            vec![
+                Span::new(start, end)
+                    .color(t.text)
+                    .weight(600.0)
+                    .bg(selected, 0.0),
+            ]
+        } else {
+            Vec::new()
+        };
         let (path, line) = (m.path.clone(), m.line);
         list = list.child(crate::kit_keyboard_stop(
             row()

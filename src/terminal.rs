@@ -1871,7 +1871,7 @@ impl Utf8Decoder {
                 match kind {
                     2 if cp < 0x80 => start = start.saturating_sub(1),
                     3 if cp < 0x0800 || (0xd800..=0xdfff).contains(&cp) || cp == 0xfeff => {}
-                    4 if cp < 0x1_0000 || cp > 0x10_ffff => {}
+                    4 if !(0x1_0000..=0x10_ffff).contains(&cp) => {}
                     _ => push(&mut out, cp),
                 }
             }
@@ -1967,7 +1967,7 @@ impl Utf8Decoder {
                     | (u32::from(byte2 & 0x3f) << 12)
                     | (u32::from(byte3 & 0x3f) << 6)
                     | u32::from(byte4 & 0x3f);
-                if cp < 0x1_0000 || cp > 0x10_ffff {
+                if !(0x1_0000..=0x10_ffff).contains(&cp) {
                     continue;
                 }
                 push(&mut out, cp);

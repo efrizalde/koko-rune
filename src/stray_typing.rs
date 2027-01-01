@@ -30,6 +30,10 @@ use rune::{Key, KeyEvent};
 /// character in the text too. A bare Alt+letter
 /// whose character is the letter itself is a
 /// modifier chord, not text.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn stray_char(ev: &KeyEvent, key_base: Option<char>, mac: bool) -> Option<char> {
     let Key::Text(text) = &ev.key else {
         return None;
@@ -179,6 +183,7 @@ mod tests {
         )
     }
 
+    #[expect(clippy::fn_params_excessive_bools, reason = "test fixture flag")]
     fn char_of(text: &str, base: char, mods: Mods, mac: bool) -> Option<char> {
         let (event, base) = ev(text, Some(base), mods);
         stray_char(&event, base, mac)

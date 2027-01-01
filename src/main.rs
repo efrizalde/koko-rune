@@ -923,6 +923,10 @@ fn thread_status_label(th: &Thread, signals: projects::Signals) -> Option<&'stat
 /// failed claim until newer events pass it; a done
 /// claim is cleared by reading, never by dismissal
 /// (v1 `attentionKind` tail).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub(crate) fn attention_rank(
     th: &Thread,
     now: i64,
@@ -29276,8 +29280,10 @@ mod tests {
 
         // Collapsed Recents opens for a free chat; a
         // free chat past the Recents bound has no plan.
-        let mut s = State::default();
-        s.selected = 8;
+        let mut s = State {
+            selected: 8,
+            ..State::default()
+        };
         s.projects_ui.recents_collapsed = true;
         assert!(reveal_plan(&s).expect("in scope").recents);
         let mut s = State::default();
@@ -32124,8 +32130,10 @@ mod tests {
         // (palette, settings, terminal) stands the
         // redirect down. The paste chord claims the
         // key and remembers Shift for the intake.
-        let mut s = State::default();
-        s.conn = daemon::Conn::Connected;
+        let mut s = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
         let mut tx = Tx::default();
         let text = |c: &str| KeyEvent {
             key: Key::Text(c.to_owned()),
