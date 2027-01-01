@@ -8644,10 +8644,13 @@ mod tests {
                 .expect("client event within 10s")
         };
         // Bootstrap: connecting, info, lists, connected,
-        // workspace + notes notifications, providers, seq.
+        // then the turn_completed fold (seq, workspace,
+        // queue, agent toast) and notes.changed interleave
+        // with the providers/R4/tasks/spaces/machines
+        // settles, so drain past the old fixed count.
         let mut saw_workspace = false;
         let mut saw_notes = false;
-        for _ in 0..8 {
+        for _ in 0..16 {
             match next(&handle) {
                 Event::WorkspaceChanged { thread_id } => {
                     assert_eq!(thread_id, "t1");
