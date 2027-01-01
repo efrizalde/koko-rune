@@ -9147,6 +9147,12 @@ impl State {
             remote_children,
             selected_id.as_deref(),
         );
+        // This daemon's records of children on other
+        // machines lay over the nested rows (v1
+        // `withRemoteRecords`): a stale Working copy
+        // settles, a child the other list lacks gets
+        // its stand-in row under the local parent.
+        let mut all_threads = merged::apply_remote_records(all_threads, &lists.remote_records);
         // A child lists in its root's project (v1
         // children attach by parent, outside the
         // project lists): walk the parent chain so a
@@ -33305,6 +33311,7 @@ mod tests {
                     child: false,
                     parent_thread_id: None,
                     delegation: false,
+                    delegation_task_id: None,
                     subagent: false,
                     machine_id: Some("m-studio".to_owned()),
                     own_project_id: None,
@@ -33354,6 +33361,7 @@ mod tests {
                     child: false,
                     parent_thread_id: None,
                     delegation: false,
+                    delegation_task_id: None,
                     subagent: false,
                     machine_id: None,
                     own_project_id: None,
@@ -33403,6 +33411,7 @@ mod tests {
                     child: true,
                     parent_thread_id: None,
                     delegation: false,
+                    delegation_task_id: None,
                     subagent: false,
                     machine_id: None,
                     own_project_id: None,
@@ -33441,6 +33450,7 @@ mod tests {
             signals: Vec::new(),
             omitted: Vec::new(),
             cursor: false,
+            remote_records: Vec::new(),
         })));
         assert_eq!(s.projects.len(), 1);
         assert!(s.projects[0].archived);
@@ -33525,6 +33535,7 @@ mod tests {
             signals: Vec::new(),
             omitted: Vec::new(),
             cursor: false,
+            remote_records: Vec::new(),
         })));
         assert_eq!(s.projects.len(), 2);
         // Unmentioned projects paint alphabetically
@@ -33563,6 +33574,7 @@ mod tests {
                 signals: Vec::new(),
                 omitted: Vec::new(),
                 cursor: false,
+                remote_records: Vec::new(),
             }))
         };
         let row = |id: &str| daemon::ThreadRow {
@@ -33584,6 +33596,7 @@ mod tests {
             child: false,
             parent_thread_id: None,
             delegation: false,
+            delegation_task_id: None,
             subagent: false,
             machine_id: None,
             own_project_id: None,
@@ -33662,6 +33675,7 @@ mod tests {
                 signals: Vec::new(),
                 omitted: Vec::new(),
                 cursor: false,
+                remote_records: Vec::new(),
             }))
         };
         let row = |id: &str, woke: &str| daemon::ThreadRow {
@@ -33683,6 +33697,7 @@ mod tests {
             child: false,
             parent_thread_id: None,
             delegation: false,
+            delegation_task_id: None,
             subagent: false,
             machine_id: None,
             own_project_id: None,
@@ -33803,6 +33818,7 @@ mod tests {
                 signals: Vec::new(),
                 omitted: Vec::new(),
                 cursor: false,
+                remote_records: Vec::new(),
             }))
         };
         let row =
@@ -33825,6 +33841,7 @@ mod tests {
                 child: parent.is_some(),
                 parent_thread_id: parent,
                 delegation: false,
+                delegation_task_id: None,
                 subagent: false,
                 machine_id,
                 own_project_id: None,
@@ -33922,6 +33939,7 @@ mod tests {
                 signals: Vec::new(),
                 omitted: Vec::new(),
                 cursor: false,
+                remote_records: Vec::new(),
             }))
         };
         let row = |id: &str| daemon::ThreadRow {
@@ -33943,6 +33961,7 @@ mod tests {
             child: false,
             parent_thread_id: None,
             delegation: false,
+            delegation_task_id: None,
             subagent: false,
             machine_id: None,
             own_project_id: None,
@@ -34062,6 +34081,7 @@ mod tests {
             child: false,
             parent_thread_id: None,
             delegation: false,
+            delegation_task_id: None,
             subagent: false,
             machine_id: None,
             own_project_id: None,
@@ -34112,6 +34132,7 @@ mod tests {
             signals: Vec::new(),
             omitted: Vec::new(),
             cursor: false,
+            remote_records: Vec::new(),
         })));
         let ids: Vec<&str> = s.projects[0]
             .threads
@@ -34173,6 +34194,7 @@ mod tests {
             child: false,
             parent_thread_id: None,
             delegation: false,
+            delegation_task_id: None,
             subagent: false,
             machine_id: None,
             own_project_id: None,
@@ -34220,6 +34242,7 @@ mod tests {
             signals: Vec::new(),
             omitted: Vec::new(),
             cursor: false,
+            remote_records: Vec::new(),
         })));
         assert_eq!(s.projects.len(), 2, "same repo merges to one row");
         assert_eq!(
@@ -34318,6 +34341,7 @@ mod tests {
             child_completed_at: String::new(),
             parent_thread_id: None,
             delegation: false,
+            delegation_task_id: None,
             subagent: false,
             machine_id: None,
             own_project_id: None,
@@ -34372,6 +34396,7 @@ mod tests {
             signals: Vec::new(),
             omitted: Vec::new(),
             cursor: false,
+            remote_records: Vec::new(),
         })));
         let env = Env {
             system_dark: false,
@@ -34468,6 +34493,7 @@ mod tests {
             child: false,
             parent_thread_id: None,
             delegation: false,
+            delegation_task_id: None,
             subagent: false,
             machine_id: None,
             own_project_id: None,
@@ -34524,6 +34550,7 @@ mod tests {
             signals: Vec::new(),
             omitted: Vec::new(),
             cursor: false,
+            remote_records: Vec::new(),
         })));
         let ids: Vec<&str> = s.projects[0]
             .threads
@@ -34564,6 +34591,7 @@ mod tests {
             child: parent.is_some() || id == "orphan",
             parent_thread_id: parent.map(str::to_owned),
             delegation: false,
+            delegation_task_id: None,
             subagent: parent.is_some() || id == "orphan",
             machine_id: None,
             own_project_id: None,
@@ -34618,6 +34646,7 @@ mod tests {
             signals: Vec::new(),
             omitted: Vec::new(),
             cursor: false,
+            remote_records: Vec::new(),
         })));
         let ids: Vec<&str> = s.projects[0]
             .threads
@@ -34736,6 +34765,7 @@ mod tests {
             child: false,
             parent_thread_id: None,
             delegation: false,
+            delegation_task_id: None,
             subagent: false,
             machine_id: None,
             own_project_id: None,
@@ -34776,6 +34806,7 @@ mod tests {
             signals: Vec::new(),
             omitted: Vec::new(),
             cursor: false,
+            remote_records: Vec::new(),
         })));
         // Pal thread filtered out, open Pal not yanked,
         // running state feeds the composer + mark.

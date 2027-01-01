@@ -294,6 +294,11 @@ pub struct ThreadRow {
     /// Delegated background task (wire `delegation`
     /// present): desk-visible even when also a subagent.
     pub delegation: bool,
+    /// Delegation task id (wire `delegation.task_id`);
+    /// matches a child on another machine to this
+    /// daemon's record of it (v1 `withRemoteRecords`
+    /// by `task_id`). `None` on plain rows.
+    pub delegation_task_id: Option<String>,
     /// Native subagent child (wire `subagent` present):
     /// desk-hidden unless delegated (v1 filter).
     pub subagent: bool,
@@ -618,6 +623,264 @@ pub struct Lists {
     /// refreshes may ask `since_seq` and Show more may
     /// page. Absent on daemons without cursors.
     pub cursor: bool,
+    /// This daemon's records of its threads' children
+    /// on other machines (v1 `remoteDelegationStore`
+    /// beside the lists): the sidebar lays them over
+    /// the child set, so a stale copy still saying
+    /// Working settles and a child the other machine's
+    /// list lacks still has a row. Empty until a read
+    /// or notification lands one.
+    pub remote_records: Vec<RemoteChildRecord>,
+}
+
+/// One child on another machine as the delegating
+/// daemon records it (v1 `RemoteChild`, sidebar
+/// subset): read per parent (`delegations.remote_list`)
+/// and pushed whole on every change
+/// (`delegations.remote_changed`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteChildRecord {
+    /// Delegation task id; matches the listed child's
+    /// `delegation.task_id`.
+    pub task_id: String,
+    /// Delegating thread on this machine.
+    pub parent_thread_id: String,
+    /// Machine the child runs on.
+    pub target: String,
+    /// The child's thread id there; `None` until that
+    /// machine acknowledges it (no row to open yet).
+    pub remote_thread_id: Option<String>,
+    /// `pending`/`running`/`completed`/`failed`/
+    /// `cancelled`/`unreachable` (wire `state`).
+    pub state: String,
+    /// Stop asked for, target has not confirmed yet.
+    pub stop_requested: bool,
+    /// Child title as delegated.
+    pub title: String,
+    /// Harness kind, when named.
+    pub provider: Option<String>,
+    /// Model selector, when named.
+    pub model: Option<String>,
+    /// Delegation start (wire `info.started_at`).
+    pub started_at: String,
+    /// End stamp (wire `info.completed_at`).
+    pub completed_at: Option<String>,
+    /// `completed_at` is the target machine's own
+    /// clock, comparable with the listed copy's
+    /// `updated_at` (v1 `completed_at_from_target`).
+    pub completed_at_from_target: bool,
+    /// Record creation (wire `created_at`, ISO).
+    pub created_at: String,
+    /// Last record write (wire `updated_at`, ISO); an
+    /// older copy never replaces a newer one.
+    pub updated_at: String,
+}
+
+impl RemoteChildRecord {
+    /// Ended by this record (v1 `isRemoteChildSettled`):
+    /// finished, failed, stopped or disappeared.
+    pub fn settled(&self) -> bool {
+        !matches!(self.state.as_str(), "pending" | "running")
+    }
+
+    /// The delegation status word this state reports
+    /// (v1 `remoteDelegationStatus`).
+    pub fn status_word(&self) -> &'static str {
+        match self.state.as_str() {
+            "pending" | "running" => "running",
+            "completed" => "completed",
+            "cancelled" => "cancelled",
+            _ => "failed",
+        }
+    }
+}
+
+/// Parse one `RemoteChild`; a record naming no task
+/// or no parent carries nothing (v1 notification
+/// guard) and drops.
+fn parse_remote_record(row: &Value) -> Option<RemoteChildRecord> {
+    let task_id = str_field(row, "task_id").trim();
+    let parent = str_field(row, "parent_thread_id").trim();
+    if task_id.is_empty() || parent.is_empty() {
+        return None;
+    }
+    let word = |value: &Value, key: &str| {
+        let word = str_field(value, key).trim();
+        (!word.is_empty()).then(|| word.to_owned())
+    };
+    let info = row.get("info").unwrap_or(&Value::Null);
+    Some(RemoteChildRecord {
+        task_id: task_id.to_owned(),
+        parent_thread_id: parent.to_owned(),
+        target: str_field(row, "target").trim().to_owned(),
+        remote_thread_id: word(row, "remote_thread_id"),
+        state: str_field(row, "state").trim().to_owned(),
+        stop_requested: row
+            .get("stop_requested")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        title: str_field(row, "title").to_owned(),
+        provider: word(row, "provider"),
+        model: word(row, "model"),
+        started_at: str_field(info, "started_at").trim().to_owned(),
+        completed_at: word(info, "completed_at"),
+        completed_at_from_target: row
+            .get("completed_at_from_target")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        created_at: str_field(row, "created_at").trim().to_owned(),
+        updated_at: str_field(row, "updated_at").trim().to_owned(),
+    })
+}
+
+/// Whether stamp `a` is after stamp `b` (v1
+/// `Date.parse` comparison): unparseable stamps
+/// compare false, as `NaN` comparisons do.
+pub fn stamp_after(a: &str, b: &str) -> bool {
+    match (crate::rest::rfc3339_secs(a), crate::rest::rfc3339_secs(b)) {
+        (Some(a_secs), Some(b_secs)) => (a_secs, a) > (b_secs, b),
+        _ => false,
+    }
+}
+
+/// The records this daemon holds (v1
+/// `RemoteDelegationStore`): keyed by task, each
+/// stamped with a write version so a read sent
+/// before a notification cannot drop its record.
+/// Outlives a reconnect (the run loop carries it),
+/// so known parents re-read on the next connection.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteRecordStore {
+    records: Vec<(RemoteChildRecord, u64)>,
+    version: u64,
+}
+
+impl RemoteRecordStore {
+    /// Every record, write order.
+    pub fn list(&self) -> Vec<RemoteChildRecord> {
+        self.records
+            .iter()
+            .map(|(record, _)| record.clone())
+            .collect()
+    }
+
+    /// One task's record, when held.
+    pub fn get(&self, task_id: &str) -> Option<&RemoteChildRecord> {
+        self.records
+            .iter()
+            .find(|(record, _)| record.task_id == task_id)
+            .map(|(record, _)| record)
+    }
+
+    /// Parents records are known for, to re-read
+    /// after a reconnect.
+    pub fn parents(&self) -> Vec<String> {
+        let mut parents: Vec<String> = Vec::new();
+        for (record, _) in &self.records {
+            if !parents.contains(&record.parent_thread_id) {
+                parents.push(record.parent_thread_id.clone());
+            }
+        }
+        parents
+    }
+
+    /// A mark for a read sent now (`replace_parent`).
+    pub fn mark(&self) -> u64 {
+        self.version
+    }
+
+    /// One record (a notification): an older or
+    /// unchanged copy changes nothing. `None` =
+    /// unchanged; `Some(previous)` = written.
+    pub fn put(&mut self, record: RemoteChildRecord) -> Option<Option<RemoteChildRecord>> {
+        let at = self
+            .records
+            .iter()
+            .position(|(held, _)| held.task_id == record.task_id);
+        if let Some(at) = at {
+            let held = &self.records[at].0;
+            if stamp_after(&held.updated_at, &record.updated_at) || same_record(held, &record) {
+                return None;
+            }
+        }
+        self.version += 1;
+        let version = self.version;
+        let previous = match at {
+            Some(at) => Some(std::mem::replace(&mut self.records[at], (record, version)).0),
+            None => {
+                self.records.push((record, version));
+                None
+            }
+        };
+        Some(previous)
+    }
+
+    /// A full read of one parent's records, sent at
+    /// `since`: they replace what was known for it.
+    /// A record the daemon no longer has leaves,
+    /// unless a notification wrote it after the read
+    /// was sent. Returns whether anything changed
+    /// and the records whose target list should be
+    /// read again (appeared or ended, v1
+    /// `needsListRead`).
+    pub fn replace_parent(
+        &mut self,
+        parent: &str,
+        records: Vec<RemoteChildRecord>,
+        since: u64,
+    ) -> (bool, Vec<RemoteChildRecord>) {
+        let mut changed = false;
+        let held = self.records.len();
+        self.records.retain(|(record, written)| {
+            record.parent_thread_id != parent
+                || records.iter().any(|next| next.task_id == record.task_id)
+                || *written > since
+        });
+        changed |= self.records.len() != held;
+        let mut moved = Vec::new();
+        for record in records {
+            let current = self.get(&record.task_id).cloned();
+            if let Some(current) = &current
+                && (stamp_after(&current.updated_at, &record.updated_at)
+                    || same_record(current, &record))
+            {
+                continue;
+            }
+            if current
+                .as_ref()
+                .is_none_or(|current| needs_list_read(current, &record))
+            {
+                moved.push(record.clone());
+            }
+            self.version += 1;
+            let version = self.version;
+            match self
+                .records
+                .iter_mut()
+                .find(|(held, _)| held.task_id == record.task_id)
+            {
+                Some(slot) => *slot = (record, version),
+                None => self.records.push((record, version)),
+            }
+            changed = true;
+        }
+        (changed, moved)
+    }
+}
+
+/// Same record for sidebar purposes (v1 `same`).
+fn same_record(a: &RemoteChildRecord, b: &RemoteChildRecord) -> bool {
+    a.updated_at == b.updated_at
+        && a.state == b.state
+        && a.remote_thread_id == b.remote_thread_id
+        && a.stop_requested == b.stop_requested
+}
+
+/// A change the target's own list should show too:
+/// the child was made there, or ended (v1
+/// `needsListRead`). Progress alone is not.
+fn needs_list_read(previous: &RemoteChildRecord, next: &RemoteChildRecord) -> bool {
+    previous.state != next.state || previous.remote_thread_id != next.remote_thread_id
 }
 
 /// One model row from `providers.list` (`ProviderModel` subset).
@@ -2575,6 +2838,13 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         (!parent.is_empty()).then(|| parent.to_owned())
                     },
                     delegation: row.get("delegation").is_some_and(|v| !v.is_null()),
+                    delegation_task_id: row
+                        .get("delegation")
+                        .and_then(|info| info.get("task_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|task| !task.is_empty())
+                        .map(str::to_owned),
                     subagent: row.get("subagent").is_some_and(|v| !v.is_null()),
                     // No wire machine_id in v1 Thread; the
                     // federation merge tags it client-side.
@@ -2729,6 +2999,7 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
         cursor: threads
             .get("head_seq")
             .is_some_and(|value| !value.is_null()),
+        remote_records: Vec::new(),
     }
 }
 
@@ -3046,16 +3317,30 @@ fn remote_child_remove(cached: &mut crate::merged::MachineLists, id: &str) -> bo
 /// no runtime tasks of their parent, so they count in
 /// `active_children`, not `active_agents`.
 fn child_parents_of(threads: &Value) -> Vec<String> {
+    activity_parents_of(threads, false)
+}
+
+/// Parents with delegated children at work (v1
+/// `applyActivity` delegations ensure): their
+/// records say whether a child on another machine
+/// really still works.
+fn record_parents_of(threads: &Value) -> Vec<String> {
+    activity_parents_of(threads, true)
+}
+
+fn activity_parents_of(threads: &Value, children_only: bool) -> Vec<String> {
     threads
         .get("activity")
         .and_then(Value::as_array)
         .map(|rows| {
             rows.iter()
                 .filter(|row| {
-                    row.get("active_agents")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                        > 0
+                    (!children_only
+                        && row
+                            .get("active_agents")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                            > 0)
                         || row
                             .get("active_children")
                             .and_then(Value::as_u64)
@@ -3540,6 +3825,10 @@ fn run_loop(
     // Sends/uploads/refreshes queued while disconnected run
     // on the next session instead of being dropped.
     let mut pending: VecDeque<Command> = VecDeque::new();
+    // Records of children on other machines outlive
+    // a reconnect (v1 module store): known parents
+    // re-read on the next connection.
+    let mut records = RemoteRecordStore::default();
     loop {
         if !emit(
             events,
@@ -3564,6 +3853,7 @@ fn run_loop(
             &mut ever_connected,
             &mut open_thread,
             &mut pending,
+            &mut records,
         ) {
             End::Shutdown => return,
             End::Reconnect => backoff.reset(),
@@ -3848,6 +4138,25 @@ struct Client<'a> {
     /// these tasks route to their owner over the relay;
     /// a local-only read clears it.
     task_owners: Vec<(String, String, String)>,
+    /// This daemon's records of children on other
+    /// machines (v1 `remoteDelegationStore`); carried
+    /// across reconnects by the run loop.
+    records: RemoteRecordStore,
+    /// Parents whose records wait to load (v1
+    /// `RemoteDelegations.ensure`/`reread`): queued
+    /// from opening a thread, activity summaries,
+    /// listed working remote children and reconnect,
+    /// drained in the session loop once per parent
+    /// per connection.
+    record_loads: Vec<String>,
+    /// Parents read on this connection: notifications
+    /// keep them current, so `ensure` does not read
+    /// them again (v1 `read`).
+    record_read: HashSet<String>,
+    /// A daemon older than `delegations.remote_list`:
+    /// nothing to read until it reconnects or a
+    /// resync hint arrives (v1 `unsupported`).
+    record_unsupported: bool,
 }
 
 /// One relay connection to another machine's daemon
@@ -3919,6 +4228,11 @@ impl Client<'_> {
                         // owning machine read off its cache.
                         if self.local_thread(&id) {
                             self.queue_child_load(&id);
+                            // An open thread here reads what
+                            // its daemon records of its
+                            // children on other machines
+                            // (v1 `loadSelectedChildren`).
+                            self.queue_record_ensure(&id);
                         } else {
                             let machines: Vec<String> = self
                                 .remote_lists
@@ -3928,6 +4242,7 @@ impl Client<'_> {
                                 .collect();
                             if machines.is_empty() {
                                 self.queue_child_load(&id);
+                                self.queue_record_ensure(&id);
                             }
                             for machine in machines {
                                 self.queue_remote_child_load(&machine, &id);
@@ -4166,6 +4481,37 @@ impl Client<'_> {
                 }
                 if crate::agent_toasts::parse(event, "The agent", "").is_some() {
                     self.post(Event::Agent(Box::new(event.clone())))?;
+                }
+            }
+            "delegations.remote_changed" => {
+                // This daemon's record of a child on
+                // another machine changed (v1
+                // `RemoteDelegations`): fold it at
+                // once; a child made there or ended
+                // also re-reads that machine's lists.
+                if let Some(record) = parse_remote_record(params) {
+                    let target = record.target.clone();
+                    if let Some(previous) = self.records.put(record.clone()) {
+                        if previous
+                            .as_ref()
+                            .is_none_or(|previous| needs_list_read(previous, &record))
+                            && !target.is_empty()
+                        {
+                            self.remote_dirty.insert(target);
+                        }
+                        let lists = self.lists_from_cache();
+                        self.post(Event::Lists(Box::new(lists)))?;
+                    }
+                }
+            }
+            "delegations.remote_resync" => {
+                // Changes this connection was too slow
+                // to take were dropped: what the daemon
+                // records is read again (v1 resync).
+                self.record_unsupported = false;
+                self.record_read.clear();
+                for parent in self.records.parents() {
+                    self.queue_record_load(&parent);
                 }
             }
             "notes.changed" => {
@@ -5006,6 +5352,87 @@ impl Client<'_> {
         Ok(())
     }
 
+    /// Queue one parent's record read, once (v1
+    /// `RemoteDelegations.load` coalescing).
+    fn queue_record_load(&mut self, parent: &str) {
+        if !parent.is_empty() && !self.record_loads.iter().any(|held| held == parent) {
+            self.record_loads.push(parent.to_owned());
+        }
+    }
+
+    /// Read a parent's records once per connection
+    /// (v1 `ensure`), only while more than one
+    /// machine is known — or membership is not known
+    /// yet, when one read settles it. A known single
+    /// machine has no children elsewhere to record.
+    fn queue_record_ensure(&mut self, parent: &str) {
+        if self
+            .network
+            .as_ref()
+            .is_none_or(|status| status.machines.len() > 1)
+        {
+            self.queue_record_load(parent);
+        }
+    }
+
+    /// Load queued parents' records (v1
+    /// `delegations.remote_list` per parent): folded
+    /// into the store, posting the lists only when a
+    /// record changed, and re-reading a target
+    /// machine whose child appeared or ended. A
+    /// failed read keeps what was known and may be
+    /// asked again; an unknown-method answer marks
+    /// the daemon too old until reconnect/resync.
+    fn load_remote_records(&mut self) -> Result<(), End> {
+        let parents = std::mem::take(&mut self.record_loads);
+        if self.record_unsupported {
+            return Ok(());
+        }
+        let mut changed = false;
+        for parent in parents {
+            if !self.record_read.insert(parent.clone()) {
+                continue;
+            }
+            let since = self.records.mark();
+            let answer = self.call_rpc(
+                "delegations.remote_list",
+                json!({ "parent_thread_id": parent }),
+            )?;
+            match answer {
+                Ok(value) => {
+                    let records = value
+                        .get("children")
+                        .and_then(Value::as_array)
+                        .map(|rows| rows.iter().filter_map(parse_remote_record).collect())
+                        .unwrap_or_default();
+                    let (folded, moved) = self.records.replace_parent(&parent, records, since);
+                    changed |= folded;
+                    for record in moved {
+                        if !record.target.is_empty() {
+                            self.remote_dirty.insert(record.target);
+                        }
+                    }
+                }
+                Err(reason) => {
+                    self.record_read.remove(&parent);
+                    let lower = reason.to_lowercase();
+                    if lower.contains("-32601")
+                        || lower.contains("unknown method")
+                        || lower.contains("method not found")
+                    {
+                        self.record_unsupported = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if changed {
+            let lists = self.lists_from_cache();
+            self.post(Event::Lists(Box::new(lists)))?;
+        }
+        Ok(())
+    }
+
     fn fetch_lists(&mut self) -> Result<Lists, End> {
         self.fetch_lists_fallible()?.map_err(End::Retry)
     }
@@ -5052,6 +5479,9 @@ impl Client<'_> {
         for parent in child_parents_of(&threads) {
             self.queue_child_load(&parent);
         }
+        for parent in record_parents_of(&threads) {
+            self.queue_record_ensure(&parent);
+        }
         let answer = parse_lists(&projects, &threads);
         self.list_state.apply(&request, &answer);
         self.last_projects = answer.projects.clone();
@@ -5092,6 +5522,7 @@ impl Client<'_> {
             signals: self.list_state.signals.clone(),
             omitted: self.list_state.omitted.clone(),
             cursor: self.last_cursor,
+            remote_records: self.records.list(),
         }
     }
 
@@ -5236,6 +5667,32 @@ impl Client<'_> {
                 .position(|(id, _)| id == &cached.machine_id)
                 .unwrap_or(usize::MAX)
         });
+        // A listed child on another machine that
+        // still says it works: its parent's records
+        // say whether it really does (v1 children
+        // subscription in `live.ts`).
+        let working: Vec<String> = self
+            .remote_lists
+            .iter()
+            .flat_map(|cached| cached.threads.iter().chain(&cached.children))
+            .filter(|row| {
+                row.delegation
+                    && row.child_status == "running"
+                    && row
+                        .delegation_task_id
+                        .as_deref()
+                        .is_some_and(|task| self.records.get(task).is_none())
+            })
+            .filter_map(|row| {
+                row.origin
+                    .as_ref()
+                    .map(|origin| origin.thread_id.clone())
+                    .or_else(|| row.parent_thread_id.clone())
+            })
+            .collect();
+        for parent in working {
+            self.queue_record_ensure(&parent);
+        }
         if self.remote_lists != before {
             let lists = self.fetch_lists()?;
             self.last_seq = self.last_seq.max(lists.head_seq);
@@ -8265,6 +8722,7 @@ fn session(
     ever_connected: &mut bool,
     open_thread: &mut Option<String>,
     pending: &mut VecDeque<Command>,
+    records: &mut RemoteRecordStore,
 ) -> End {
     let endpoint = match fixed {
         Some(endpoint) => endpoint.clone(),
@@ -8307,6 +8765,16 @@ fn session(
     drop(tcp.set_read_timeout(Some(READ_TICK)));
     drop(tcp.set_nodelay(true));
 
+    // Connected or reconnected: what the daemon
+    // records may have changed while this app did
+    // not hear it (v1 `reread` on open, the open
+    // thread included).
+    let mut record_loads = records.parents();
+    if let Some(open) = open_thread
+        && !record_loads.contains(open)
+    {
+        record_loads.push(open.clone());
+    }
     let account = account_of(&endpoint);
     let mut client = Client {
         ws,
@@ -8361,6 +8829,10 @@ fn session(
         remote_child_loads: Vec::new(),
         remote_idle_turns: Vec::new(),
         task_owners: Vec::new(),
+        records: std::mem::take(records),
+        record_loads,
+        record_read: HashSet::new(),
+        record_unsupported: false,
     };
     let end = serve_session(&mut client, ever_connected);
     // The busy-waited RPC never answered: it may or may not
@@ -8533,6 +9005,7 @@ fn session(
     }
     *open_thread = client.open_thread.clone();
     *pending = std::mem::take(&mut client.pending);
+    *records = std::mem::take(&mut client.records);
     match end {
         Ok(()) => End::Shutdown,
         Err(end) => end,
@@ -8677,6 +9150,10 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
         }
         if !client.remote_child_loads.is_empty() {
             client.load_remote_children()?;
+            continue;
+        }
+        if !client.record_loads.is_empty() {
+            client.load_remote_records()?;
             continue;
         }
         if client.lists_dirty && client.last_refresh.elapsed() >= REFRESH_MIN_GAP {
@@ -9465,6 +9942,71 @@ mod tests {
         .remove(0);
         assert!(state.upsert_child(archived));
         assert!(state.children.is_empty());
+    }
+
+    #[test]
+    fn remote_record_store_matches_v1() {
+        // Parse: task/parent required, info clocks and
+        // the target-clock flag ride the record.
+        let record = |task: &str, state: &str, updated: &str| {
+            parse_remote_record(&json!({
+                "task_id": task, "parent_thread_id": "t1",
+                "target": "vps", "remote_thread_id": "kid",
+                "state": state, "title": "Kid",
+                "info": {"started_at": "2026-11-02T09:00:00Z",
+                         "completed_at": "2026-11-02T10:00:00Z"},
+                "completed_at_from_target": true,
+                "created_at": "2026-11-02T09:00:00Z",
+                "updated_at": updated,
+            }))
+            .expect("record parses")
+        };
+        assert!(parse_remote_record(&json!({"parent_thread_id": "t1"})).is_none());
+        let mut store = RemoteRecordStore::default();
+        // A notification writes; an older or unchanged
+        // copy changes nothing.
+        assert_eq!(
+            store.put(record("a", "running", "2026-11-02T09:05:00Z")),
+            Some(None)
+        );
+        assert!(
+            store
+                .put(record("a", "completed", "2026-11-02T09:01:00Z"))
+                .is_none()
+        );
+        assert!(
+            store
+                .put(record("a", "running", "2026-11-02T09:05:00Z"))
+                .is_none()
+        );
+        // A read sent before a notification cannot drop
+        // its record; one the daemon no longer has
+        // leaves on a later read, and an ended record
+        // asks for its target's lists again.
+        let since = store.mark();
+        assert!(
+            store
+                .put(record("b", "running", "2026-11-02T09:06:00Z"))
+                .is_some()
+        );
+        let (changed, moved) = store.replace_parent(
+            "t1",
+            vec![record("a", "completed", "2026-11-02T10:00:00Z")],
+            since,
+        );
+        assert!(changed);
+        assert_eq!(moved.len(), 1);
+        assert_eq!(store.list().len(), 2);
+        let (changed, _) = store.replace_parent(
+            "t1",
+            vec![record("a", "completed", "2026-11-02T10:00:00Z")],
+            store.mark(),
+        );
+        assert!(changed);
+        assert_eq!(store.parents(), ["t1"]);
+        assert_eq!(store.list().len(), 1);
+        assert!(store.list()[0].settled());
+        assert_eq!(store.list()[0].status_word(), "completed");
     }
 
     #[test]
