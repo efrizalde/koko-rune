@@ -4426,19 +4426,27 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
     } else if tool == "ui_input" || tool == "ui_editor" {
         !secret
     } else if is_question_tool(tool) {
+        // A question with no options is its field, open
+        // from the start, whatever the spec said about a
+        // written answer (v1 UserInputPanel spec
+        // `custom: q.custom || !q.options.length`, then
+        // QuestionCard `editing`); a secret one still
+        // paints no field (`hasField` is `custom &&
+        // !secret` there).
         !secret
-            && if normalized {
-                flag(&["allow_custom"])
-            } else {
-                // Cursor's harness shape takes no written
-                // answer (v1 `questionsFor`).
-                tool != "cursor_ask_question"
-                    && spec.is_none_or(|spec| {
-                        spec.get("custom").and_then(serde_json::Value::as_bool) != Some(false)
-                            && spec.get("isOther").and_then(serde_json::Value::as_bool)
-                                != Some(false)
-                    })
-            }
+            && (!options.iter().any(|(_, kind)| kind == "submit_answer")
+                || if normalized {
+                    flag(&["allow_custom"])
+                } else {
+                    // Cursor's harness shape takes no written
+                    // answer (v1 `questionsFor`).
+                    tool != "cursor_ask_question"
+                        && spec.is_none_or(|spec| {
+                            spec.get("custom").and_then(serde_json::Value::as_bool) != Some(false)
+                                && spec.get("isOther").and_then(serde_json::Value::as_bool)
+                                    != Some(false)
+                        })
+                })
     } else {
         false
     };
@@ -33890,6 +33898,55 @@ mod tests {
                 "id": "scope", "answers": ["Workspace"],
             }]})
         );
+        // A question with no options is its field even
+        // when the spec closes a written answer (v1
+        // UserInputPanel `custom: q.custom ||
+        // !q.options.length`): normalized, harness, and
+        // Cursor shapes all open it, and the typed
+        // answer alone is the answer. A secret one
+        // paints no field (v1 `hasField`).
+        let bare = request_from_approval(
+            &serde_json::json!({
+                "id": "c2", "tool_name": "AskUserQuestion",
+                "thread_id": "t1",
+                "questions": [{"id": "name", "question": "Name it?",
+                    "multi_select": false, "allow_custom": false,
+                    "secret": false, "options": []}],
+                "input": {},
+            }),
+            "/seed",
+        );
+        assert!(bare.custom, "no options: the field is the card");
+        assert_eq!(
+            question_submit_response(&bare, &[], "delta"),
+            serde_json::json!({"koko_answers": [{
+                "id": "name", "answers": ["delta"],
+            }]})
+        );
+        let bare = card(
+            "cursor_ask_question",
+            serde_json::json!({"questions": [{"id": "scope",
+                "question": "Which scope?", "options": []}]}),
+        );
+        assert!(bare.custom, "Cursor with no options opens the field");
+        let bare = card(
+            "request_user_input",
+            serde_json::json!({"questions": [{"question": "Name?",
+                "custom": false, "options": []}]}),
+        );
+        assert!(bare.custom, "custom:false with no options still opens");
+        let secret = request_from_approval(
+            &serde_json::json!({
+                "id": "c3", "tool_name": "AskUserQuestion",
+                "thread_id": "t1",
+                "questions": [{"id": "token", "question": "Token?",
+                    "multi_select": false, "allow_custom": false,
+                    "secret": true, "options": []}],
+                "input": {},
+            }),
+            "/seed",
+        );
+        assert!(!secret.custom, "a secret question paints no field");
     }
 
     #[test]
