@@ -267,7 +267,7 @@ fn save_completed_to(path: &std::path::Path) -> Result<(), String> {
 /// device-local store as the completion mark.
 const EDITOR_KEY: &str = "koko.files.editor";
 
-fn load_editor_pref() -> Option<String> {
+pub(crate) fn load_editor_pref() -> Option<String> {
     let path = completed_path()?;
     let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     doc.get(EDITOR_KEY)
@@ -275,7 +275,7 @@ fn load_editor_pref() -> Option<String> {
         .map(str::to_owned)
 }
 
-fn save_editor_pref(id: &str) {
+pub(crate) fn save_editor_pref(id: &str) {
     let Some(path) = completed_path() else { return };
     let mut doc = std::fs::read_to_string(&path)
         .ok()

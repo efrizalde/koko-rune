@@ -1,11 +1,16 @@
 //! Installed code editors (v1 `dock/editors.ts` at
-//! `6b5042c`, detection + default pick only; opening
-//! files in one is the dock lane's slice). macOS looks
-//! for app bundles, Windows the usual install paths,
-//! Linux the command-line tool on PATH; off macOS
-//! "Default app" is always offered.
+//! `4dcaca7`: detection, default pick, and opening a
+//! file at a line). macOS looks for app bundles,
+//! Windows the usual install paths, Linux the
+//! command-line tool on PATH; off macOS "Default app"
+//! is always offered. Opening goes through each
+//! editor's URL scheme or command-line tool so the
+//! file lands at the caret's line; editors without
+//! either open the file. Never through a shell, and
+//! never a Windows `.cmd` shim.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 /// One detected editor (v1 `Editor`).
@@ -189,6 +194,200 @@ pub(crate) fn default_editor<'a>(editors: &'a [Editor], saved: Option<&str>) -> 
         .or_else(|| editors.first())
 }
 
+/// Percent-encode like JS `encodeURI` (keeps the URI
+/// punctuation) or `encodeURIComponent` (keeps only
+/// unreserved marks), over UTF-8 bytes.
+fn encode_js(text: &str, extra_keep: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            )
+            || extra_keep.as_bytes().contains(&byte);
+        if keep {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// JS `encodeURI`: URI punctuation stays.
+fn encode_uri(text: &str) -> String {
+    encode_js(text, ";/?:@&=+$,#")
+}
+
+/// JS `encodeURIComponent`: only unreserved marks stay.
+fn encode_component(text: &str) -> String {
+    encode_js(text, "")
+}
+
+/// `vscode://file/C:/Users/ada/a.ts:12:1`: a Windows
+/// path needs the slash after `file` and forward
+/// slashes (v1 `editorUrl`).
+fn editor_url(scheme: &str, file: &str, line: usize, platform: &str) -> String {
+    if platform == "windows" {
+        format!(
+            "{scheme}://file/{}:{line}:1",
+            encode_uri(&file.replace('\\', "/"))
+        )
+    } else {
+        format!("{scheme}://file{}:{line}:1", encode_uri(file))
+    }
+}
+
+/// How one editor opens one file (v1 `openInEditor`):
+/// launch a program directly, or hand a target (the
+/// file, or a scheme URL on Windows) to the system's
+/// opener (`copy_file::open_file`, v1 `openTarget`).
+#[derive(Debug, PartialEq, Eq)]
+enum Plan {
+    Launch(String, Vec<String>),
+    OpenTarget(String),
+}
+
+fn launch(command: impl Into<String>, args: Vec<String>) -> Plan {
+    Plan::Launch(command.into(), args)
+}
+
+/// Pure open plan (v1 `openInEditor` arms): `exists`
+/// decides the macOS bundle-CLI fallback.
+fn plan(
+    platform: &str,
+    editor: &Editor,
+    file: &str,
+    line: usize,
+    exists: impl Fn(&Path) -> bool,
+) -> Plan {
+    let line = line.max(1);
+    let app = editor.app.to_string_lossy().into_owned();
+    match platform {
+        "macos" => match editor.id {
+            "vscode" | "cursor" | "windsurf" => {
+                launch("open", vec![editor_url(editor.id, file, line, platform)])
+            }
+            "zed" => {
+                let cli = editor.app.join("Contents/MacOS/cli");
+                if exists(&cli) {
+                    launch(
+                        cli.to_string_lossy().into_owned(),
+                        vec![format!("{file}:{line}")],
+                    )
+                } else {
+                    launch("open", vec!["-a".into(), app, file.into()])
+                }
+            }
+            "xcode" => launch(
+                "/usr/bin/xed",
+                vec!["--line".into(), line.to_string(), file.into()],
+            ),
+            "sublime" => {
+                let cli = editor.app.join("Contents/SharedSupport/bin/subl");
+                if exists(&cli) {
+                    launch(
+                        cli.to_string_lossy().into_owned(),
+                        vec![format!("{file}:{line}")],
+                    )
+                } else {
+                    launch("open", vec!["-a".into(), app, file.into()])
+                }
+            }
+            "nova" => launch(
+                "open",
+                vec![format!(
+                    "nova://open?path={}&line={line}",
+                    encode_component(file)
+                )],
+            ),
+            "bbedit" => launch(
+                "open",
+                vec![format!(
+                    "x-bbedit://open?url={}&line={line}",
+                    encode_component(&format!("file://{file}"))
+                )],
+            ),
+            "textmate" => launch(
+                "open",
+                vec![format!(
+                    "txmt://open?url={}&line={line}",
+                    encode_component(&format!("file://{file}"))
+                )],
+            ),
+            "intellij" | "webstorm" => launch(
+                "open",
+                vec![
+                    "-na".into(),
+                    app,
+                    "--args".into(),
+                    "--line".into(),
+                    line.to_string(),
+                    file.into(),
+                ],
+            ),
+            // TextEdit (and anything unknown): the file,
+            // no line.
+            _ => launch("open", vec!["-a".into(), app, file.into()]),
+        },
+        "windows" => match editor.id {
+            "vscode" | "cursor" | "windsurf" => {
+                Plan::OpenTarget(editor_url(editor.id, file, line, platform))
+            }
+            "zed" | "sublime" => launch(app, vec![format!("{file}:{line}")]),
+            _ => Plan::OpenTarget(file.to_owned()),
+        },
+        _ => match editor.id {
+            "vscode" | "cursor" | "windsurf" => {
+                launch(app, vec!["--goto".into(), format!("{file}:{line}")])
+            }
+            "zed" | "sublime" => launch(app, vec![format!("{file}:{line}")]),
+            "intellij" | "webstorm" => {
+                launch(app, vec!["--line".into(), line.to_string(), file.into()])
+            }
+            _ => Plan::OpenTarget(file.to_owned()),
+        },
+    }
+}
+
+/// Open `file` (absolute) at `line` in `editor` (v1
+/// `openInEditor`): spawn detached, never a shell.
+/// The caller remembers the pick as the default (v1
+/// `setDefaultEditor` rides the same press).
+pub(crate) fn open_in_editor(editor: &Editor, file: &str, line: usize) -> Result<(), String> {
+    match plan(std::env::consts::OS, editor, file, line, |path| {
+        path.exists()
+    }) {
+        Plan::OpenTarget(target) => crate::copy_file::open_file(&target).map_err(|_| {
+            format!(
+                "Unable to open {}. Check your default apps, then try again.",
+                editor.name
+            )
+        }),
+        Plan::Launch(command, args) => {
+            let mut builder = Command::new(&command);
+            builder
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                // CREATE_NO_WINDOW (v1 `windowsHide`).
+                builder.creation_flags(0x0800_0000);
+            }
+            builder.spawn().map(|_| ()).map_err(|_| {
+                format!(
+                    "Unable to open {}. Check that it is installed, then try again.",
+                    editor.name
+                )
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,6 +444,101 @@ mod tests {
         assert_eq!(
             default_editor(&found[1..], None).map(|e| e.id),
             Some("textedit")
+        );
+    }
+
+    #[test]
+    fn open_plan_lands_at_the_line_per_platform() {
+        let editor = |id: &'static str, app: &str| Editor {
+            id,
+            name: id,
+            app: PathBuf::from(app),
+        };
+        // Windows VS Code family: scheme URL, slashes
+        // flipped, spaces encoded; never the .cmd shim.
+        assert_eq!(
+            plan(
+                "windows",
+                &editor("vscode", r"C:\Code\Code.exe"),
+                r"C:\Users\ada\my file.ts",
+                12,
+                |_| true,
+            ),
+            Plan::OpenTarget("vscode://file/C:/Users/ada/my%20file.ts:12:1".into())
+        );
+        // Windows Zed runs its exe with file:line;
+        // Default app hands the file to the system.
+        assert_eq!(
+            plan(
+                "windows",
+                &editor("zed", r"C:\Zed\zed.exe"),
+                r"C:\a.ts",
+                0,
+                |_| true
+            ),
+            Plan::Launch(r"C:\Zed\zed.exe".into(), vec![r"C:\a.ts:1".into()])
+        );
+        assert_eq!(
+            plan("linux", &DEFAULT_APP, "/home/ada/a.ts", 3, |_| true),
+            Plan::OpenTarget("/home/ada/a.ts".into())
+        );
+        // Linux tools take --goto / --line / file:line.
+        assert_eq!(
+            plan(
+                "linux",
+                &editor("cursor", "/usr/bin/cursor"),
+                "/a.ts",
+                7,
+                |_| true
+            ),
+            Plan::Launch(
+                "/usr/bin/cursor".into(),
+                vec!["--goto".into(), "/a.ts:7".into()]
+            )
+        );
+        assert_eq!(
+            plan(
+                "linux",
+                &editor("intellij", "/usr/bin/idea"),
+                "/a.ts",
+                7,
+                |_| true
+            ),
+            Plan::Launch(
+                "/usr/bin/idea".into(),
+                vec!["--line".into(), "7".into(), "/a.ts".into()]
+            )
+        );
+        // macOS Zed: bundle CLI when present, else the
+        // app opens the file without a line.
+        let zed = editor("zed", "/Applications/Zed.app");
+        assert_eq!(
+            plan("macos", &zed, "/a.ts", 7, |_| true),
+            Plan::Launch(
+                "/Applications/Zed.app/Contents/MacOS/cli".into(),
+                vec!["/a.ts:7".into()]
+            )
+        );
+        assert_eq!(
+            plan("macos", &zed, "/a.ts", 7, |_| false),
+            Plan::Launch(
+                "open".into(),
+                vec!["-a".into(), "/Applications/Zed.app".into(), "/a.ts".into()]
+            )
+        );
+        // Nova encodes the whole path as a component.
+        assert_eq!(
+            plan(
+                "macos",
+                &editor("nova", "/Applications/Nova.app"),
+                "/a b.ts",
+                2,
+                |_| true
+            ),
+            Plan::Launch(
+                "open".into(),
+                vec!["nova://open?path=%2Fa%20b.ts&line=2".into()]
+            )
         );
     }
 }

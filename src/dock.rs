@@ -12978,10 +12978,11 @@ fn can_preview(kind: Option<PreviewKind>, file: Option<&FileData>) -> bool {
 }
 
 /// Editor file-actions menu (v1 FileViewer menu subset:
-/// Save, Wrap lines, Reopen as, separator, Open, Reveal,
-/// Copy file, Copy relative path, Copy absolute path,
-/// Copy contents, in v1's order; Send-to is not ported
-/// yet, docs/delta-141-b.md). Save hides for
+/// Save, Wrap lines, Reopen as, separator, Open in
+/// editors, separator, Open, Reveal, Copy file, Copy
+/// relative path, Copy absolute path, Copy contents,
+/// in v1's order; Send-to is not ported yet,
+/// docs/delta-141-b.md). Save hides for
 /// PDFs (their row is Reload, not ported) and disables
 /// unless the buffer is dirty and not saving, with the
 /// \u{2318}S shortcut shown as v1. Open/Reveal disable
@@ -13139,6 +13140,59 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
                     ));
                 }
             }
+        }
+        menu = menu.child(tab_menu_separator(t));
+    }
+    if is_pdf_path(&dock.file_path) {
+        // v1: Reload, separator, then Open/Reveal (the
+        // Open-in group never paints for PDFs).
+        menu = menu.child(tab_menu_separator(t));
+    } else if !dock.seeded
+        && let Some(absolute) = &absolute
+        && !crate::editors::installed_editors().is_empty()
+    {
+        // Open in (v1 FileViewer menu): the installed
+        // editors under a quiet label, the preferred
+        // one carrying the ⌘⇧O shortcut, then a
+        // separator before Open. Live only: detection
+        // probes this machine, seeded scenes never
+        // paint it. The port's dock reads the local
+        // project, so v1's remote-machine guard has no
+        // counterpart here (no absolute path, no group).
+        let editors = crate::editors::installed_editors();
+        let saved = crate::onboarding::load_editor_pref();
+        let preferred =
+            crate::editors::default_editor(editors, saved.as_deref()).map(|editor| editor.id);
+        menu = menu.child(
+            row()
+                .key("file-open-in-label".to_owned())
+                .px(8.0)
+                .py(6.0)
+                .child(label("Open in", 12.0, 400.0, t.dim(0.45))),
+        );
+        for editor in editors {
+            let absolute = absolute.clone();
+            menu = menu.child(item(
+                &format!("file-open-{}", editor.id),
+                editor.name,
+                (Some(editor.id) == preferred).then_some("\u{2318}\u{21e7}O"),
+                true,
+                Box::new(move |s: &mut State| {
+                    // Caret line at press time (v1
+                    // `caretLine() ?? line ?? 1`); the
+                    // pick becomes the default.
+                    let line = s.dock.buffer.as_ref().map_or(1, |buffer| {
+                        crate::file_find::line_of(
+                            &buffer.edit.text,
+                            buffer.edit.focus.min(buffer.edit.text.len()),
+                        )
+                    });
+                    crate::onboarding::save_editor_pref(editor.id);
+                    if let Err(reason) = crate::editors::open_in_editor(editor, &absolute, line) {
+                        s.rest.notice = Some(reason);
+                    }
+                }),
+            ));
         }
         menu = menu.child(tab_menu_separator(t));
     }
