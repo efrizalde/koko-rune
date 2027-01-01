@@ -582,6 +582,47 @@ pub(crate) fn field_shell(
     }
 }
 
+/// Kit keyboard focus ring (v1 `kit/controls.ts`
+/// `focus: acc(0.85)`, `kit/focusOutline.ts`): 2px of
+/// the accent at 0.85, touching the shape (offset 0)
+/// except on an accent-filled control (a primary
+/// button, a checked switch), where the same ring
+/// sits 2px out so it cannot merge into the fill.
+/// Returns (width, offset, color) for Rune
+/// `El::focus_ring`, which paints keyboard focus
+/// only, as v1 `focusVisible` does.
+pub(crate) fn kit_focus_ring(t: Tokens, accent_filled: bool) -> (f32, f32, Color) {
+    (
+        2.0,
+        if accent_filled { 2.0 } else { 0.0 },
+        t.accent().alpha(0.85),
+    )
+}
+
+/// One kit keyboard stop (v1 kit `IconButton` /
+/// `Button`: `tabIndex={disabled || !onClick ? -1 :
+/// 0}`, Enter/Space activate, `focusVisible` ring).
+/// Rune's defaults are AppKit's (Space only, Tab
+/// visits controls only with Full Keyboard Access),
+/// so a v1 stop opts in per element: focusable and
+/// always in Tab order while enabled, out of both
+/// while disabled, Return presses as Space does,
+/// and the kit ring shows on keyboard focus. The
+/// app-wide `Cx::web_focus` stays unset; surfaces
+/// adopt stops control by control, as v1's
+/// `tabIndex` does.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
+pub(crate) fn kit_keyboard_stop(el: El, t: Tokens, enabled: bool, accent_filled: bool) -> El {
+    let (width, offset, color) = kit_focus_ring(t, accent_filled);
+    el.focusable(enabled)
+        .tab_always(enabled)
+        .press_on_return()
+        .focus_ring(width, offset, color)
+}
+
 /// Backdrop layer (v1 `WindowBackground`): the 64x36
 /// gradient/live frame painted as a cell grid at the
 /// config opacity, behind the whole window. Draft scope

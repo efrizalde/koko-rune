@@ -386,7 +386,9 @@ fn icon_btn(
     } else {
         t.dim(0.68)
     };
-    btn.child(icon(glyph, 15.0).color(ink))
+    // v1 IconButton keyboard stop, dropped while
+    // disabled (tabIndex -1, no ring).
+    crate::kit_keyboard_stop(btn.child(icon(glyph, 15.0).color(ink)), t, !disabled, false)
 }
 
 /// The viewer overlay: scrim, panel (radius 12,
