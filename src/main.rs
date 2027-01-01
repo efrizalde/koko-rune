@@ -8720,6 +8720,9 @@ impl State {
         // first, other machines' filling unnamed ids.
         self.projects_ui
             .set_signals(&lists.signals, &remote_signals);
+        // Settled threads still on the daemon (v1
+        // state `omitted`), replaced whole per read.
+        self.projects_ui.omitted.clone_from(&lists.omitted);
         let all_threads: Vec<daemon::ThreadRow> = merged::nest_children(
             lists
                 .threads
@@ -10943,7 +10946,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
     let head_rows: &[usize] = if grouped.is_some() { main_rows } else { &plain };
     let head_input: Vec<usize> = head_rows.iter().map(|&row| listed[row]).collect();
     let head_painted = nested_of(&head_input);
-    let (kept, hidden) = projects::capped_rows(
+    let (kept, _hidden) = projects::capped_rows(
         &head_painted
             .iter()
             .map(|nested| !nested_child(&p.threads[nested.idx - first_idx]))
@@ -10957,41 +10960,41 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
         .iter()
         .filter(|&&row| !nested_child(&p.threads[listed[row]]))
         .count();
-    if hidden > 0
-        || (p.show_all && !s.projects_ui.filtering() && head_top > projects::MAX_PROJECT_THREADS)
+    // v1 `buildRows` Show-more arithmetic: rows the
+    // bounded list left on the daemon count here
+    // unless a Settled group holds them (its own
+    // row below), and a filter/bell paints no row.
+    let omitted = s.projects_ui.omitted_count(&p.id);
+    let (_, left_in_settled, more) =
+        projects::more_counts(head_top, p.show_all, omitted, settled_count);
+    if !s.projects_ui.filtering()
+        && let Some((count, show_less)) = more
     {
-        // v1 MoreRow: ghost small button at the row
-        // inset, "Show N more" / "Show less".
-        let text = if p.show_all {
+        let text = if show_less {
             "Show less".to_owned()
         } else {
-            format!("Show {hidden} more")
+            format!("Show {count} more")
         };
-        block = block.child(
-            row()
-                .key(format!("more-{pi}"))
-                .role("button")
-                .label(text.clone())
-                .a11y_selected(p.show_all)
-                .h(28.0)
-                .mx(6.0)
-                .items_center()
-                .pl(4.0)
-                .on_press(move |s: &mut State| {
+        let project_id = p.id.clone();
+        block = block.child(projects::more_row(
+            format!("more-{pi}"),
+            text,
+            p.show_all,
+            t,
+            move |s: &mut State| {
+                // Rows still on the daemon load first;
+                // the project then stays open (v1
+                // `toggleMore`).
+                if s.projects_ui.omitted_count(&project_id) > 0 {
                     if let Some(p) = s.projects.get_mut(pi) {
-                        p.show_all = !p.show_all;
+                        p.show_all = true;
                     }
-                })
-                .child(
-                    row()
-                        .h(24.0)
-                        .items_center()
-                        .px(10.0)
-                        .radius(7.0)
-                        .hover(t.wash(0.05))
-                        .child(label(&text, 13.0, 500.0, t.text)),
-                ),
-        );
+                    load_more_threads(s, &project_id);
+                } else if let Some(p) = s.projects.get_mut(pi) {
+                    p.show_all = !p.show_all;
+                }
+            },
+        ));
     }
     if let Some((_, clusters)) = &grouped {
         for cluster in clusters {
@@ -11162,6 +11165,18 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
             .collect();
         for nested in &nested_of(&settled_input) {
             block = block.child(paint(nested)).child(el().h(2.0));
+        }
+        // The oldest settled rows still on the
+        // daemon load from here (v1 `older-more`).
+        if left_in_settled > 0 && !s.projects_ui.filtering() {
+            let project_id = p.id.clone();
+            block = block.child(projects::more_row(
+                format!("older-more-{pi}"),
+                format!("Show {left_in_settled} more"),
+                false,
+                t,
+                move |s: &mut State| load_more_threads(s, &project_id),
+            ));
         }
     }
     if p.archived && !s.projects_ui.filtering() {
@@ -24112,6 +24127,20 @@ fn dock_context(s: &State) -> (String, String, String, String) {
     (String::new(), String::new(), "Global".into(), String::new())
 }
 
+/// Ask the daemon client for one project's next
+/// older settled page (v1 `loadMoreThreads`); the
+/// fresh lists land as an event. No client, no ask:
+/// the row stands until a connection can page.
+pub(crate) fn load_more_threads(s: &mut State, project_id: &str) {
+    if let Some(client) = &s.client {
+        drop(
+            client
+                .commands
+                .send(daemon::Command::LoadMoreThreads(project_id.to_owned())),
+        );
+    }
+}
+
 /// Enter the new-chat surface, swapping drafts
 /// (v1 free draft): the leaving thread/Pal keeps
 /// its unsent text, the free draft returns to
@@ -32045,6 +32074,8 @@ mod tests {
             complete: true,
             remote: Vec::new(),
             signals: Vec::new(),
+            omitted: Vec::new(),
+            cursor: false,
         })));
         assert_eq!(s.projects.len(), 1);
         assert!(s.projects[0].archived);
@@ -32127,6 +32158,8 @@ mod tests {
             complete: true,
             remote: Vec::new(),
             signals: Vec::new(),
+            omitted: Vec::new(),
+            cursor: false,
         })));
         assert_eq!(s.projects.len(), 2);
         // Unmentioned projects paint alphabetically
@@ -32163,6 +32196,8 @@ mod tests {
                 complete,
                 remote: Vec::new(),
                 signals: Vec::new(),
+                omitted: Vec::new(),
+                cursor: false,
             }))
         };
         let row = |id: &str| daemon::ThreadRow {
@@ -32256,6 +32291,8 @@ mod tests {
                 complete: true,
                 remote: Vec::new(),
                 signals: Vec::new(),
+                omitted: Vec::new(),
+                cursor: false,
             }))
         };
         let row = |id: &str, woke: &str| daemon::ThreadRow {
@@ -32391,6 +32428,8 @@ mod tests {
                 complete: true,
                 remote: Vec::new(),
                 signals: Vec::new(),
+                omitted: Vec::new(),
+                cursor: false,
             }))
         };
         let row =
@@ -32504,6 +32543,8 @@ mod tests {
                 complete: true,
                 remote: Vec::new(),
                 signals: Vec::new(),
+                omitted: Vec::new(),
+                cursor: false,
             }))
         };
         let row = |id: &str| daemon::ThreadRow {
@@ -32684,6 +32725,8 @@ mod tests {
             complete: true,
             remote: Vec::new(),
             signals: Vec::new(),
+            omitted: Vec::new(),
+            cursor: false,
         })));
         let ids: Vec<&str> = s.projects[0]
             .threads
@@ -32788,6 +32831,8 @@ mod tests {
                 last_seen_at: None,
             }],
             signals: Vec::new(),
+            omitted: Vec::new(),
+            cursor: false,
         })));
         assert_eq!(s.projects.len(), 2, "same repo merges to one row");
         assert_eq!(
@@ -32936,6 +32981,8 @@ mod tests {
                 remote("m-other", vec![project("p-far", "root-5")], Vec::new()),
             ],
             signals: Vec::new(),
+            omitted: Vec::new(),
+            cursor: false,
         })));
         let env = Env {
             system_dark: false,
@@ -33084,6 +33131,8 @@ mod tests {
                 last_seen_at: None,
             }],
             signals: Vec::new(),
+            omitted: Vec::new(),
+            cursor: false,
         })));
         let ids: Vec<&str> = s.projects[0]
             .threads
@@ -33238,6 +33287,8 @@ mod tests {
             complete: true,
             remote: Vec::new(),
             signals: Vec::new(),
+            omitted: Vec::new(),
+            cursor: false,
         })));
         // Pal thread filtered out, open Pal not yanked,
         // running state feeds the composer + mark.
