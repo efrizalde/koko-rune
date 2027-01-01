@@ -40,8 +40,8 @@ use crate::machines_rpc::{
     MachineAction, MachineOutcome, NetworkStatus, parse_network_changed, parse_outcome,
 };
 use crate::negative_cache::{
-    GitStatusMisses, NegativeCache, PermanentMissKind, directory_miss_key, git_status_miss_key,
-    permanent_miss_kind_problem,
+    GitStatusMisses, NegativeCache, PermanentMissKind, branch_miss_key, directory_miss_key,
+    git_status_miss_key, permanent_miss_kind_problem,
 };
 use crate::rest::{
     PaletteCall, PaletteOutcome, SecretTarget, Space, Task, TaskBatchSettle, TaskCall, TaskFailure,
@@ -393,6 +393,10 @@ pub struct ThreadRow {
     /// orders by it, newest first (v1 `activityRows`
     /// settledAt), so the stamp rides beside `settled`.
     pub older_at: String,
+    /// Branch the thread last ran on (wire `branch`);
+    /// the composer branch-resume notice reads it (v1
+    /// `BranchNotice`). `None` when unrecorded.
+    pub branch: Option<String>,
 }
 
 /// Manually chosen next-turn target (wire
@@ -2588,6 +2592,10 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                     older_at: str_field(row, "older_at").trim().to_owned(),
+                    branch: {
+                        let branch = str_field(row, "branch").trim();
+                        (!branch.is_empty()).then(|| branch.to_owned())
+                    },
                     tags: normalize_tags(
                         row.get("tags")
                             .and_then(Value::as_array)
@@ -5629,6 +5637,50 @@ impl Client<'_> {
                         }),
                     ),
                     other => other,
+                }
+            }
+            Call::BranchCurrent { project_id } => {
+                // v1 `readCurrentBranch` (#479): a denied
+                // or gone checkout is remembered for the
+                // miss window and shows no stale branch;
+                // the visibility refresh and slow tick
+                // share that one deadline instead of
+                // re-probing. A success forgets the miss;
+                // a transient failure settles as an error
+                // so the composer keeps its last branch.
+                let key = branch_miss_key(project_id);
+                if self
+                    .misses
+                    .cache
+                    .lookup(&self.account, &key, false)
+                    .is_some()
+                {
+                    Ok(Ok(json!({ "current": Value::Null })))
+                } else {
+                    let probe = self.misses.cache.begin(&self.account);
+                    match self.call_rpc_full("git.branches", json!({ "project_id": project_id })) {
+                        Ok(Ok(value)) => {
+                            self.misses.cache.forget(&self.account, &key);
+                            Ok(Ok(json!({
+                                "current": value
+                                    .get("current")
+                                    .cloned()
+                                    .unwrap_or(Value::Null)
+                            })))
+                        }
+                        Ok(Err(error)) => {
+                            match permanent_miss_kind_problem(
+                                error.problem.as_ref().map(|problem| problem.kind.as_str()),
+                            ) {
+                                Some(kind) => {
+                                    self.misses.cache.record(&probe, &key, kind);
+                                    Ok(Ok(json!({ "current": Value::Null })))
+                                }
+                                None => Ok(Err(error.message)),
+                            }
+                        }
+                        Err(end) => Err(end),
+                    }
                 }
             }
             _ => {
