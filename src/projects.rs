@@ -2001,7 +2001,11 @@ pub fn hover_second(th: &crate::Thread, form: RowForm) -> HoverSecond {
 /// pin alone, Projects/Recents fall through to Archive
 /// as v1 `rows.tsx` does when no settle stamp rides
 /// the row. Snoozed (Wake) and settled (Reopen) win
-/// first, as in v1.
+/// first, as in v1. The coordinator likewise carries
+/// no settle stamp in Projects (`settleOf` returns
+/// undefined before the reopen check, so even a
+/// settled coordinator falls through to Archive);
+/// Activity's `canSettle` has no coordinator check.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "v1-shaped flag parameter; an enum would only rename it"
@@ -2015,6 +2019,8 @@ pub fn hover_second_busy(th: &crate::Thread, form: RowForm, busy: bool) -> Hover
     }
     if th.snoozed {
         HoverSecond::Wake
+    } else if form == RowForm::Projects && th.coordinator() {
+        HoverSecond::Archive
     } else if th.settled {
         HoverSecond::Reopen
     } else if !matches!(th.status, Status::Running | Status::Pending) {
@@ -3878,6 +3884,20 @@ mod tests {
         th.snoozed = true;
         assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Wake);
         assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Wake);
+        // Coordinator: no settle stamp in Projects
+        // (v1 `settleOf`), settled or not, so hover
+        // falls through to Archive; snoozed still
+        // wakes and Activity still settles/reopens
+        // (`activityRows` has no coordinator check).
+        th.coordinator_project_id = Some("p1".to_owned());
+        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Wake);
+        th.snoozed = false;
+        th.status = Status::Idle;
+        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Archive);
+        assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Settle);
+        th.settled = true;
+        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Archive);
+        assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Reopen);
     }
 
     #[test]
