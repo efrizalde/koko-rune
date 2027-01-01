@@ -49,6 +49,116 @@ fn bounded(text: &str, start: usize, end: usize) -> bool {
 /// White_Space instead: it adds U+0085 and drops U+FEFF.
 const JS_SPACE: &str = "\\t\\n\\x0B\\x0C\\r \\u{a0}\\u{1680}\\u{2000}-\\u{200a}\\u{2028}\\u{2029}\\u{202f}\\u{205f}\\u{3000}\\u{feff}";
 
+/// JS `\p{…}` general-category values (long, short, and
+/// the `cntrl`/`digit`/`punct`/`Combining_Mark` aliases
+/// JS accepts), and its binary property names with their
+/// aliases. A lone name must be one of these: a script
+/// alone (`\p{Greek}`) is Rust, not JS.
+const JS_GENERAL_CATEGORIES: &str = "C Other Cc Control cntrl Cf Format Cn Unassigned Co Private_Use Cs \
+    Surrogate L Letter LC Cased_Letter Ll Lowercase_Letter Lm \
+    Modifier_Letter Lo Other_Letter Lt Titlecase_Letter Lu \
+    Uppercase_Letter M Mark Combining_Mark Mc Spacing_Mark Me \
+    Enclosing_Mark Mn Nonspacing_Mark N Number Nd Decimal_Number digit \
+    Nl Letter_Number No Other_Number P Punctuation punct Pc \
+    Connector_Punctuation Pd Dash_Punctuation Pe Close_Punctuation Pf \
+    Final_Punctuation Pi Initial_Punctuation Po Other_Punctuation Ps \
+    Open_Punctuation S Symbol Sc Currency_Symbol Sk Modifier_Symbol Sm \
+    Math_Symbol So Other_Symbol Z Separator Zl Line_Separator Zp \
+    Paragraph_Separator Zs Space_Separator";
+const JS_BINARY_PROPERTIES: &str = "ASCII Alphabetic Alpha Any Assigned Bidi_Control Bidi_C \
+    Bidi_Mirrored Bidi_M Case_Ignorable CI Cased Changes_When_Casefolded \
+    CWCF Changes_When_Lowercased CWL Changes_When_NFKC_Casefolded CWKCF \
+    Changes_When_Titlecased CWT Changes_When_Uppercased CWU Dash \
+    Default_Ignorable_Code_Point DI Deprecated Dep Diacritic Dia Emoji \
+    Emoji_Component EComp Emoji_Modifier EMod Emoji_Modifier_Base EBase \
+    Emoji_Presentation EPres Extended_Pictographic ExtPict Extender Ext \
+    Grapheme_Base Gr_Base Grapheme_Extend Gr_Ext Hex_Digit Hex \
+    ASCII_Hex_Digit AHex ID_Continue IDC ID_Start IDS XID_Continue XIDC \
+    XID_Start XIDS Ideographic Ideo IDS_Binary_Operator IDSB \
+    IDS_Trinary_Operator IDST Join_Control Join_C \
+    Logical_Order_Exception LOE Lowercase Lower Math \
+    Noncharacter_Code_Point NChar Pattern_Syntax Pat_Syn \
+    Pattern_White_Space Pat_WS Quotation_Mark QMark Radical \
+    Regional_Indicator RI Sentence_Terminal STerm Soft_Dotted SD \
+    Terminal_Punctuation Term Unified_Ideograph UIdeo Uppercase Upper \
+    Variation_Selector VS White_Space WSpace";
+
+fn listed(list: &str, name: &str) -> bool {
+    list.split_whitespace().any(|item| item == name)
+}
+
+/// A script value in JS's exact spelling: `Latn`,
+/// `Old_Italic`, `SignWriting`. Rust's loose matching
+/// also takes `greek`/`GREEK`; JS throws. A well-formed
+/// name neither side knows still fails to compile.
+fn js_script_value(value: &str) -> bool {
+    value.chars().any(|ch| ch.is_ascii_lowercase())
+        && value.split('_').all(|segment| {
+            segment.starts_with(|ch: char| ch.is_ascii_uppercase())
+                && segment.chars().all(|ch| ch.is_ascii_alphanumeric())
+        })
+}
+
+/// One JS property escape (`\p{content}`, or `\P{…}`
+/// when `negated`) as Rust source, or `None` for a name
+/// JS rejects that Rust would accept: loose spelling
+/// (`\p{ascii}`, `\p{Letter }`, `\p{gc = L}`), a
+/// script alone, `\p{Age=3.0}`, `\p{IsAlphabetic}`, a
+/// non-JS key. Two JS names Rust lacks rewrite exactly:
+/// `Cs`/`Surrogate` never matches a Rust `char` (and
+/// `\P{Cs}` matches any), and `sc`/`scx` `Unknown`
+/// (`Zzzz`) is unassigned plus private use, written
+/// with class intersection (`C` minus `Cc`/`Cf`, and
+/// the complement as `\P{Cn}&&\P{Co}`) because this
+/// `regex` build drops U+E000 from a negated
+/// `Cn`/`Co` union. `Changes_When_NFKC_Casefolded`
+/// still
+/// fails to compile here, as before.
+fn js_property(content: &str, negated: bool) -> Option<String> {
+    let verbatim = || format!("\\{}{{{content}}}", if negated { 'P' } else { 'p' });
+    let surrogate = || {
+        if negated {
+            "[\\x00-\\u{10ffff}]".to_owned()
+        } else {
+            "[^\\x00-\\u{10ffff}]".to_owned()
+        }
+    };
+    if let Some((key, value)) = content.split_once('=') {
+        return match key {
+            "gc" | "General_Category" if listed(JS_GENERAL_CATEGORIES, value) => {
+                Some(if matches!(value, "Cs" | "Surrogate") {
+                    surrogate()
+                } else {
+                    verbatim()
+                })
+            }
+            "sc" | "Script" | "scx" | "Script_Extensions" if js_script_value(value) => {
+                Some(if matches!(value, "Unknown" | "Zzzz") {
+                    if negated {
+                        "[\\P{Cn}&&\\P{Co}]".to_owned()
+                    } else {
+                        "[\\p{C}&&\\P{Cc}&&\\P{Cf}]".to_owned()
+                    }
+                } else {
+                    verbatim()
+                })
+            }
+            _ => None,
+        };
+    }
+    if listed(JS_GENERAL_CATEGORIES, content) {
+        Some(if matches!(content, "Cs" | "Surrogate") {
+            surrogate()
+        } else {
+            verbatim()
+        })
+    } else if listed(JS_BINARY_PROPERTIES, content) {
+        Some(verbatim())
+    } else {
+        None
+    }
+}
+
 /// Rewrite a user pattern from JS RegExp (v1
 /// `new RegExp(source, "gu…")`) to the Rust `regex`
 /// dialect, where the two disagree on match semantics:
@@ -68,7 +178,9 @@ const JS_SPACE: &str = "\\t\\n\\x0B\\x0C\\r \\u{a0}\\u{1680}\\u{2000}-\\u{200a}\
 /// Rust rejects, `[` inside a class is a JS literal
 /// (not Rust's nested/POSIX class), and `&&` inside a
 /// class is two literal `&`s, not Rust intersection.
-/// Lookaround, backreferences, and other JS-only
+/// Property-escape names follow JS too (see
+/// `js_property`). Lookaround, backreferences, and
+/// other JS-only
 /// syntax still fail to compile here and surface as
 /// `Bad pattern`, as before.
 fn js_pattern(query: &str) -> Option<String> {
@@ -94,7 +206,7 @@ fn js_pattern(query: &str) -> Option<String> {
                     out.push('\\');
                     break;
                 };
-                let class_escape = matches!(esc, 'd' | 'D' | 'w' | 'W' | 's' | 'S');
+                let class_escape = matches!(esc, 'd' | 'D' | 'w' | 'W' | 's' | 'S' | 'p' | 'P');
                 if in_class && class_escape && prev_range_dash {
                     return None;
                 }
@@ -145,6 +257,18 @@ fn js_pattern(query: &str) -> Option<String> {
                     }
                     // JS identity escape Rust rejects.
                     ('/', _) => out.push('/'),
+                    ('p' | 'P', _) => {
+                        chars.next(); // the `{` checked above
+                        let mut content = String::new();
+                        loop {
+                            match chars.next() {
+                                Some('}') => break,
+                                Some(ch) => content.push(ch),
+                                None => return None,
+                            }
+                        }
+                        out.push_str(&js_property(&content, esc == 'P')?);
+                    }
                     _ => {
                         out.push('\\');
                         out.push(esc);
@@ -651,6 +775,71 @@ mod tests {
             "a}",
             r"[\B]",
             r"[\1]",
+        ] {
+            assert_eq!(
+                find_matches("a", query, regex, MAX_MATCHES),
+                (Vec::new(), Some("Bad pattern")),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn regex_mode_property_names_match_js() {
+        let regex = FindOptions {
+            regex: true,
+            ..PLAIN
+        };
+        let count = |text: &str, query: &str| find_matches(text, query, regex, MAX_MATCHES).0.len();
+        // JS names still match, in and out of a class.
+        assert_eq!(count("a1", r"\p{L}"), 1);
+        assert_eq!(count("a1", r"\p{Letter}"), 1);
+        assert_eq!(count("a1", r"\p{gc=L}"), 1);
+        assert_eq!(count("a1", r"\p{General_Category=Letter}"), 1);
+        assert_eq!(count("\u{3b1}a", r"\p{sc=Greek}"), 1);
+        assert_eq!(count("\u{3b1}a", r"\p{Script=Latin}"), 1);
+        assert_eq!(count("a1", r"[\p{Alphabetic}]"), 1);
+        assert_eq!(count("\u{1f600}a", r"\p{Emoji}"), 1);
+        assert_eq!(count("\u{1}1", r"\p{cntrl}"), 1);
+        assert_eq!(count("\u{1}1", r"\p{digit}"), 1);
+        // `Cs` and `sc=Unknown` are JS-valid names Rust
+        // lacks; both rewrite to exact equivalents
+        // (Unknown is unassigned plus private use).
+        assert_eq!(
+            find_matches("ab", r"\p{Cs}", regex, MAX_MATCHES),
+            (Vec::new(), None)
+        );
+        assert_eq!(count("ab", r"\P{Cs}"), 2);
+        assert_eq!(count("ab", r"[\p{Cs}a]"), 1);
+        assert_eq!(count("ab", r"\p{gc=Surrogate}"), 0);
+        assert_eq!(count("a\u{e000}\u{378}", r"\p{sc=Unknown}"), 2);
+        assert_eq!(count("a\u{e000}\u{378}", r"\P{sc=Zzzz}"), 1);
+        assert_eq!(count("a\u{e000}\u{378}", r"[\p{scx=Unknown}]"), 2);
+        assert_eq!(count("a\u{e000}\u{378}", r"[^\p{sc=Unknown}]"), 1);
+        assert_eq!(count("a\u{e000}\u{378}", r"[\P{sc=Unknown}]"), 1);
+        assert_eq!(count("ab", r"[^\p{Cs}]"), 2);
+        assert_eq!(count("ab", r"[\P{Cs}]"), 2);
+        // Rust-only property names are a JS `Bad
+        // pattern`, not a match: a script alone, loose
+        // spelling, `Age`, `Is…`, a non-JS key.
+        for query in [
+            r"\p{Greek}",
+            r"\p{Latin}",
+            r"\p{Common}",
+            r"[\p{Greek}]",
+            r"\p{IsAlphabetic}",
+            r"\p{ascii}",
+            r"\p{LETTER}",
+            r"\p{Letter }",
+            r"\p{gc = L}",
+            r"\p{gc=letter}",
+            r"\p{gc=Greek}",
+            r"\p{sc=greek}",
+            r"\p{sc=GREEK}",
+            r"\p{General-Category=Letter}",
+            r"\p{Age=3.0}",
+            r"\p{Age:3.0}",
+            r"\p{blk=Basic_Latin}",
         ] {
             assert_eq!(
                 find_matches("a", query, regex, MAX_MATCHES),
