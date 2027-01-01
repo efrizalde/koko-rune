@@ -4423,7 +4423,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
                     .problem
                     .as_ref()
                     .and_then(|problem| problem.subject.clone());
-                let report_title = title.clone();
+                let report_title = title;
                 let report_detail = detail.to_owned();
                 let daemon_version = (!s.settings.daemon_version.is_empty())
                     .then(|| s.settings.daemon_version.clone());
