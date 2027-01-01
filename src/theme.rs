@@ -1191,7 +1191,14 @@ fn import_vscode(value: &Value) -> Result<ThemeDef, String> {
         get("textLink.foreground"),
         get("activityBarBadge.background"),
     ])
-    .unwrap_or(if dark { 0xD8_F795 } else { 0x01_69CC });
+    // v1 keys this fallback off the surface luminance, not
+    // the declared variant: a `type: "dark"` theme on a pale
+    // editor background still gets the blue accent.
+    .unwrap_or(if luminance(surface) > 0.45 {
+        0x01_69CC
+    } else {
+        0xD8_F795
+    });
     let diff_added = first_hex([
         get("gitDecoration.addedResourceForeground"),
         get("terminal.ansiGreen"),
@@ -2941,6 +2948,21 @@ mod tests {
         assert_eq!(vscode.surface, 0x101010);
         assert_eq!(vscode.accent, 0xFF0000);
         assert_eq!(vscode.variant, Variant::Dark);
+        // Accent fallback follows surface luminance, not the
+        // declared type (v1 parseVsCodeTheme): dark type on a
+        // pale background still gets blue, light on dark lime.
+        let pale_dark = import_text(
+            r##"{"name":"Pale","type":"dark","colors":{"editor.background":"#fafafa","editor.foreground":"#111111"}}"##,
+        )
+        .expect("vscode pale dark");
+        assert_eq!(pale_dark.variant, Variant::Dark);
+        assert_eq!(pale_dark.accent, 0x0169CC);
+        let dark_light = import_text(
+            r##"{"name":"Deep","type":"light","colors":{"editor.background":"#101010","editor.foreground":"#eeeeee"}}"##,
+        )
+        .expect("vscode dark light");
+        assert_eq!(dark_light.variant, Variant::Light);
+        assert_eq!(dark_light.accent, 0xD8F795);
         let zed = import_text(
             r##"{"themes":[{"name":"Z","appearance":"light","style":{"background":"#ffffff","text":"#111111","syntax":{"keyword":{"color":"#0000ff"}}}}]}"##,
         )
