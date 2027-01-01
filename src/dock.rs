@@ -1468,6 +1468,11 @@ pub struct Dock {
     /// `restorePages` from `timelinePages`, 1..300);
     /// pages past it load only by Load more.
     pr_timeline_pages_wanted: u64,
+    /// Remembered timelines (v1 `useTimeline`
+    /// `remembered`): key, held pages, expiry; oldest
+    /// first, capped at 8, 30s each. Survives detail
+    /// close and context switch, like v1's module map.
+    pr_timeline_remembered: Vec<(String, PrTimeline, std::time::Instant)>,
     /// Saved per-PR views (v1 `pulls.views`, LRU 80);
     /// boxed, Dock rides inside State on the stack.
     pr_views: Box<serde_json::Map<String, serde_json::Value>>,
@@ -1700,6 +1705,7 @@ impl Default for Dock {
             pr_timeline_filter: TimelineFilter::All,
             pr_timeline_inline: true,
             pr_timeline_pages_wanted: 1,
+            pr_timeline_remembered: Vec::new(),
             pr_views: Box::default(),
             pr_views_path: None,
             pr_view_key: None,
@@ -4027,7 +4033,21 @@ impl Dock {
         self.pr_reports = None;
         if fetch {
             self.queue_pr_detail();
-            self.queue_pr_timeline(1, None);
+            // v1 `useTimeline`: an unexpired remembered
+            // timeline paints at once, no page-1 read;
+            // a hit short of the wanted extent still
+            // rebuilds the rest (restoring effect).
+            let key = self.links_detail.as_ref().map_or_else(String::new, |d| {
+                self.pr_timeline_key(d.repo.as_deref(), d.number)
+            });
+            match self.remembered_pr_timeline(&key) {
+                Some(timeline) => {
+                    let page = timeline.page;
+                    self.pr_timeline = Load::Ready(timeline);
+                    self.pr_timeline_extent(page);
+                }
+                None => self.queue_pr_timeline(1, None),
+            }
         }
     }
 
@@ -4063,6 +4083,73 @@ impl Dock {
         };
         self.pr_timeline.begin();
         self.queue(fetch);
+    }
+
+    /// Remembered-timeline key (v1 `useTimeline` key):
+    /// project, repo when named, number. Rune has no
+    /// revision/head-sha/connection at open (the detail
+    /// read lands behind the timeline), so those v1 key
+    /// parts are absent; a head move inside the 30s
+    /// window reads the remembered pages, as a v1
+    /// reopen inside its window does absent a revision
+    /// bump.
+    fn pr_timeline_key(&self, repo: Option<&str>, number: u64) -> String {
+        match repo {
+            Some(repo) => format!("{}/{repo}:{number}", self.project_id),
+            None => format!("{}:{number}", self.project_id),
+        }
+    }
+
+    /// Hold a settled timeline for 30s (v1 `remember`):
+    /// only a non-empty, error-free extent counts, the
+    /// newest write is last, past 8 the oldest drops.
+    /// A cache-hit reopen extends neither expiry nor
+    /// order (v1's same-object guard).
+    fn remember_pr_timeline(&mut self, key: String, timeline: &PrTimeline) {
+        if timeline.events.is_empty() {
+            return;
+        }
+        self.pr_timeline_remembered
+            .retain(|(held, ..)| held != &key);
+        self.pr_timeline_remembered.push((
+            key,
+            timeline.clone(),
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        ));
+        while self.pr_timeline_remembered.len() > 8 {
+            self.pr_timeline_remembered.remove(0);
+        }
+    }
+
+    /// The remembered timeline for `key`, while unexpired
+    /// (v1 `known.until > Date.now()`).
+    fn remembered_pr_timeline(&self, key: &str) -> Option<PrTimeline> {
+        self.pr_timeline_remembered
+            .iter()
+            .find(|(held, _, until)| held == key && *until > std::time::Instant::now())
+            .map(|(_, timeline, _)| timeline.clone())
+    }
+
+    /// A timeline extent landed (fetch settle or cache
+    /// hit): persist a deeper extent (v1 Timeline save
+    /// effect, never shrinks) and keep rebuilding while
+    /// short of the wanted extent (v1 restoring; the
+    /// error arm queues nothing, `has_more`/cap stop it
+    /// inside `queue_pr_timeline_more`).
+    fn pr_timeline_extent(&mut self, page: u64) {
+        let saved = self
+            .pr_view_key
+            .as_ref()
+            .and_then(|key| self.pr_views.get(key))
+            .map(|view| pr_view_normalized(Some(view)))
+            .and_then(|view| view.get("timelinePages").and_then(|v| v.as_u64()))
+            .unwrap_or(1);
+        if page > saved {
+            self.save_pr_view_field("timelinePages", page.into());
+        }
+        if page < self.pr_timeline_pages_wanted {
+            self.queue_pr_timeline_more();
+        }
     }
 
     /// v1 timeline Load more: next cursor page, appended
@@ -5064,6 +5151,7 @@ impl Dock {
                 DockFetch::PullTimeline {
                     project_id,
                     number,
+                    repo,
                     page,
                     ..
                 },
@@ -5085,26 +5173,10 @@ impl Dock {
                     timeline
                 };
                 let page = timeline.page;
+                let key = self.pr_timeline_key(repo.as_deref(), *number);
+                self.remember_pr_timeline(key, &timeline);
                 self.pr_timeline = Load::Ready(timeline);
-                // v1 Timeline save effect: a page extent
-                // past the saved one persists (never
-                // shrinks); restoring stops at the wanted
-                // extent, on error (the Err arm queues
-                // nothing), at `has_more`'s end, or at
-                // the held-events cap (`queue_.._more`).
-                let saved = self
-                    .pr_view_key
-                    .as_ref()
-                    .and_then(|key| self.pr_views.get(key))
-                    .map(|view| pr_view_normalized(Some(view)))
-                    .and_then(|view| view.get("timelinePages").and_then(|v| v.as_u64()))
-                    .unwrap_or(1);
-                if page > saved {
-                    self.save_pr_view_field("timelinePages", page.into());
-                }
-                if page < self.pr_timeline_pages_wanted {
-                    self.queue_pr_timeline_more();
-                }
+                self.pr_timeline_extent(page);
             }
             (
                 DockFetch::PullTimeline {
@@ -19767,6 +19839,121 @@ mod tests {
         // Another PR never inherits the extent.
         dock.open_link_detail(detail(8));
         assert_eq!(dock.pr_timeline_pages_wanted, 1);
+    }
+
+    #[test]
+    fn pr_timeline_remembered_reopen_expiry_and_cap() {
+        // v1 `useTimeline` `remembered`: a settled
+        // non-empty timeline reopens from the 30s cache
+        // with no page-1 read (a hit short of the wanted
+        // extent still rebuilds), expiry refetches, an
+        // empty timeline is never held, past 8 the
+        // oldest drops.
+        use crate::dock_rpc::TimelineEvent;
+        let mut dock = live_dock();
+        dock.take_pending();
+        let detail = |number: u64| LinkDetail {
+            issue: false,
+            number,
+            title: "Retry".into(),
+            url: String::new(),
+            repo: Some("member".into()),
+            author: "ana".into(),
+            head: String::new(),
+            base: String::new(),
+            reason: String::new(),
+            additions: None,
+            deletions: None,
+            labels: Vec::new(),
+            linked: Vec::new(),
+        };
+        let fetch = |page: u64, cursor: Option<&str>| DockFetch::PullTimeline {
+            project_id: "p1".into(),
+            number: 7,
+            repo: Some("member".into()),
+            page,
+            cursor: cursor.map(str::to_owned),
+        };
+        let detail_fetch = DockFetch::PullDetail {
+            project_id: "p1".into(),
+            number: 7,
+            repo: Some("member".into()),
+        };
+        let event = |id: &str| TimelineEvent {
+            id: id.into(),
+            kind: "comment".into(),
+            author: "bo".into(),
+            ..TimelineEvent::default()
+        };
+        dock.open_link_detail(detail(7));
+        assert_eq!(
+            dock.take_pending(),
+            vec![detail_fetch.clone(), fetch(1, None)]
+        );
+        dock.apply(
+            &fetch(1, None),
+            Ok(DockData::PullTimeline(PrTimeline {
+                events: vec![event("a")],
+                next_cursor: Some("next".into()),
+                has_more: true,
+                page: 1,
+            })),
+        );
+        // Reopen inside the window: cache paints, only
+        // the detail read queues.
+        dock.close_link_detail();
+        dock.open_link_detail(detail(7));
+        assert_eq!(dock.take_pending(), vec![detail_fetch.clone()]);
+        assert_eq!(dock.pr_timeline.data().map(|t| t.page), Some(1));
+        // A hit short of the wanted extent rebuilds on.
+        dock.pr_views.insert(
+            "koko.dock.links.t1.p1.member:7".into(),
+            serde_json::json!({ "timelinePages": 2 }),
+        );
+        dock.close_link_detail();
+        dock.open_link_detail(detail(7));
+        assert_eq!(
+            dock.take_pending(),
+            vec![detail_fetch.clone(), fetch(2, Some("next"))]
+        );
+        dock.apply(
+            &fetch(2, Some("next")),
+            Ok(DockData::PullTimeline(PrTimeline {
+                events: vec![event("b")],
+                next_cursor: None,
+                has_more: false,
+                page: 2,
+            })),
+        );
+        // An error settle keeps the remembered extent.
+        dock.apply(&fetch(2, Some("next")), Err("offline".into()));
+        dock.close_link_detail();
+        dock.open_link_detail(detail(7));
+        assert_eq!(dock.take_pending(), vec![detail_fetch.clone()]);
+        assert_eq!(dock.pr_timeline.data().map(|t| t.page), Some(2));
+        // Past 30s the entry is dead: page 1 refetches.
+        dock.pr_timeline_remembered[0].2 =
+            std::time::Instant::now() - std::time::Duration::from_secs(1);
+        dock.close_link_detail();
+        dock.open_link_detail(detail(7));
+        assert_eq!(dock.take_pending(), vec![detail_fetch, fetch(1, None)]);
+        assert!(dock.pr_timeline.data().is_none());
+        // Empty never remembers; the cap drops oldest.
+        dock.remember_pr_timeline("empty".into(), &PrTimeline::default());
+        assert!(dock.remembered_pr_timeline("empty").is_none());
+        for n in 0..9 {
+            dock.remember_pr_timeline(
+                format!("p{n}"),
+                &PrTimeline {
+                    events: vec![event("x")],
+                    page: 1,
+                    ..PrTimeline::default()
+                },
+            );
+        }
+        assert_eq!(dock.pr_timeline_remembered.len(), 8);
+        assert!(dock.remembered_pr_timeline("p0").is_none());
+        assert!(dock.remembered_pr_timeline("p8").is_some());
     }
 
     #[test]
