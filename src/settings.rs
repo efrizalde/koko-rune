@@ -1856,6 +1856,12 @@ pub struct Request {
     /// 640 or wider, else under the row. Empty string = no
     /// preview; empty on every non-question card.
     pub option_previews: Vec<String>,
+    /// The question as the harness sent it (v1
+    /// `QuestionSpec.title`): `title` paints its split
+    /// first paragraph, but Claude answers/annotations
+    /// and a declined draft key by this raw text (v1
+    /// `questionResponse`). Empty on non-question cards.
+    pub raw_question: String,
 }
 
 /// One MCP elicitation schema field (v1
@@ -1940,6 +1946,7 @@ pub fn seed_requests() -> Vec<Request> {
             form_fields: Vec::new(),
             option_descriptions: Vec::new(),
             option_previews: Vec::new(),
+            raw_question: String::new(),
         },
         Request {
             id: "r4-approval-2".to_owned(),
@@ -1972,6 +1979,7 @@ pub fn seed_requests() -> Vec<Request> {
             form_fields: Vec::new(),
             option_descriptions: Vec::new(),
             option_previews: Vec::new(),
+            raw_question: String::new(),
         },
         Request {
             id: "r4-approval-3".to_owned(),
@@ -2001,6 +2009,7 @@ pub fn seed_requests() -> Vec<Request> {
             form_fields: Vec::new(),
             option_descriptions: Vec::new(),
             option_previews: Vec::new(),
+            raw_question: String::new(),
         },
     ]
 }
@@ -3256,6 +3265,76 @@ fn is_question_tool(tool: &str) -> bool {
     )
 }
 
+/// Inline Markdown as the plain words it shows (v1
+/// Question.tsx `plainText`): code, link, bold and
+/// italic unwrapped, in v1's order, then trimmed.
+fn plain_text(md: &str) -> String {
+    // Patterns are literals here, never user input; a
+    // bad one degrades to never-match and the split
+    // tests fail loudly (report_dialog `re` shape).
+    let re = |pattern: &str| match regex::Regex::new(pattern) {
+        Ok(regex) => regex,
+        Err(err) => {
+            debug_assert!(false, "plain_text pattern: {err}");
+            regex::Regex::new(r"[^\s\S]").expect("never-match literal")
+        }
+    };
+    let text = re(r"`([^`]*)`").replace_all(md, "$1");
+    let text = re(r"\[([^\]]*)\]\([^)]*\)").replace_all(&text, "$1");
+    let text = re(r"\*\*([^*]+)\*\*|__([^_]+)__").replace_all(&text, "$1$2");
+    let text = re(r"(^|[^\w*])\*([^*\n]+)\*").replace_all(&text, "$1$2");
+    let text = re(r"(^|[^\w_])_([^_\n]+)_").replace_all(&text, "$1$2");
+    text.trim().to_owned()
+}
+
+/// A line that starts a Markdown block (v1 Question.tsx
+/// `BLOCK`): a list, heading, quote, table or fence,
+/// never part of the title.
+fn starts_markdown_block(line: &str) -> bool {
+    let rest = line.trim_start();
+    if rest.starts_with(['#', '>', '|']) || rest.starts_with("```") || rest.starts_with("~~~") {
+        return true;
+    }
+    let mut chars = rest.chars();
+    match chars.next() {
+        Some('-' | '+' | '*') => chars.next().is_some_and(char::is_whitespace),
+        Some(first) if first.is_ascii_digit() => {
+            let tail = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+            let mut tail = tail.chars();
+            matches!(tail.next(), Some('.' | ')')) && tail.next().is_some_and(char::is_whitespace)
+        }
+        _ => false,
+    }
+}
+
+/// The card title is the question's first paragraph as
+/// plain text; the body is the Markdown after it (v1
+/// Question.tsx `splitQuestion`). A question that opens
+/// with a block, or a very long paragraph, keeps all of
+/// it as the body under its header word.
+fn split_question(question: &str, header: &str) -> (String, String) {
+    let text = question.trim();
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut head: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() && !lines[i].trim().is_empty() && !starts_markdown_block(lines[i]) {
+        head.push(lines[i].trim());
+        i += 1;
+    }
+    let title = plain_text(&head.join(" "));
+    // v1 `TITLE_MAX` counts JS string length (UTF-16).
+    if title.is_empty() || title.encode_utf16().count() > 200 {
+        let header = header.trim();
+        let title = if header.is_empty() {
+            "Question".to_owned()
+        } else {
+            header.to_owned()
+        };
+        return (title, text.to_owned());
+    }
+    (title, lines[i..].join("\n").trim().to_owned())
+}
+
 /// JS `String(value)` for the values a form coerces
 /// (v1 `array(input.options).map(String)`, schema
 /// defaults): arrays join with commas and null
@@ -3505,6 +3584,7 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
     let mut form_fields: Vec<FormField> = Vec::new();
     let mut option_descriptions: Vec<String> = Vec::new();
     let mut option_previews: Vec<String> = Vec::new();
+    let mut raw_question = String::new();
     // v1 connectorApproval: Codex per-app Computer Use
     // consent as an MCP elicitation with no form fields.
     let connector = (tool == "mcp_elicitation"
@@ -4117,11 +4197,25 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
         let q = v
             .pointer("/questions/0")
             .or_else(|| input.pointer("/questions/0"));
-        let title = q
+        let question = q
             .and_then(|q| q.get("question"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("A question is waiting")
-            .to_owned();
+            .and_then(serde_json::Value::as_str);
+        // Title/body split (v1 `splitQuestion` over
+        // `questionsFor` title+header): the card paints
+        // the first paragraph plain, the rest as body;
+        // the raw question stays the answer key. No
+        // question at all keeps the waiting line.
+        let (title, body) = match question {
+            Some(question) => {
+                raw_question = question.to_owned();
+                let header = q
+                    .and_then(|q| q.get("header"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                split_question(question, header)
+            }
+            None => ("A question is waiting".to_owned(), String::new()),
+        };
         // v1 `option` (userInput.ts): a bare string is
         // its own label with no description or preview;
         // an object carries `label` + `description`
@@ -4167,7 +4261,7 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
             .map(|l| (l.clone(), "submit_answer".to_owned()))
             .collect();
         options.push(decline);
-        (title, labels.join(" · "), false, options)
+        (title, body, false, options)
     } else if tool == "ui_input" || tool == "ui_editor" {
         // Pi form (v1 UserInputPanel): typed answer field,
         // Send + Decline rows.
@@ -4388,6 +4482,7 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
         form_fields,
         option_descriptions,
         option_previews,
+        raw_question,
     }
 }
 
@@ -4437,21 +4532,29 @@ fn question_submit_response(front: &Request, picked: &[String], typed: &str) -> 
         }
         _ => {}
     }
+    // Claude keys by the harness's own question text
+    // (v1 `questionResponse` `q.title`), never the
+    // split paint title.
+    let key = if front.raw_question.is_empty() {
+        &front.title
+    } else {
+        &front.raw_question
+    };
     let mut by_title = serde_json::Map::new();
     if front.multiple {
-        by_title.insert(front.title.clone(), serde_json::json!(answers));
+        by_title.insert(key.clone(), serde_json::json!(answers));
         return serde_json::json!({ "answers": by_title });
     }
     match (picked.first(), note) {
         (Some(picked), Some(note)) => {
-            by_title.insert(front.title.clone(), serde_json::json!(picked));
+            by_title.insert(key.clone(), serde_json::json!(picked));
             let mut annotations = serde_json::Map::new();
-            annotations.insert(front.title.clone(), serde_json::json!({ "notes": note }));
+            annotations.insert(key.clone(), serde_json::json!({ "notes": note }));
             serde_json::json!({ "answers": by_title, "annotations": annotations })
         }
         _ => {
             by_title.insert(
-                front.title.clone(),
+                key.clone(),
                 serde_json::json!(answers.first().copied().unwrap_or_default()),
             );
             serde_json::json!({ "answers": by_title })
@@ -10849,8 +10952,12 @@ impl Settings {
                 } else {
                     front.summary.clone()
                 }
-            } else {
+            } else if front.raw_question.is_empty() {
                 front.title.clone()
+            } else {
+                // Draft keeps the raw question (v1 draft
+                // `title` is the spec title, unsplit).
+                front.raw_question.clone()
             };
             let id = if front.tool == "ui_input" || front.tool == "ui_editor" {
                 "form"
@@ -27864,6 +27971,12 @@ fn request_highlight(st: &Settings, front: &Request) -> usize {
 /// expand shortcut has something to toggle (v1 Card.tsx
 /// ExpandLink conditions, as painted in `requests_view`).
 fn request_well_expandable(st: &Settings, front: &Request) -> bool {
+    // A question's body is no well (v1 `QuestionBody`
+    // scrolls at 220, no ExpandLink); its preview well
+    // keeps its own ⌘E.
+    if is_question_tool(&front.tool) {
+        return false;
+    }
     if front.card.is_some() && front.well.is_empty() {
         return false;
     }
@@ -28514,12 +28627,16 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 .color(t.dim(0.68)),
             ),
         )
-        .child(
-            label(&front.title, 14.0, 600.0, t.text)
-                .grow(1.0)
-                .shrink()
-                .truncate(),
-        );
+        .child({
+            // A question title wraps (v1 RequestHeader
+            // `wrap`); other card titles truncate.
+            let title = label(&front.title, 14.0, 600.0, t.text).grow(1.0).shrink();
+            if is_question_tool(&front.tool) {
+                title.wrap()
+            } else {
+                title.truncate()
+            }
+        });
     if st.requests.len() > 1 {
         header = header.child(
             row()
@@ -28804,6 +28921,7 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
         )
     };
     if (front.card.is_none() || !front.well.is_empty())
+        && !is_question_tool(&front.tool)
         && !(front.tool == "koko_notes_tasks" && front.well.is_empty())
         // Select/confirm forms paint no well (v1
         // UserInputPanel: header + options only), and
@@ -28892,6 +29010,47 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             );
         }
         body = body.child(well_col);
+    }
+    // Question body (v1 `QuestionBody`): the Markdown
+    // after the title paragraph, unboxed on the text
+    // column (ml 34, mt 2), 13/19 secondary, capped at
+    // 220 and scrolling. No Markdown renderer yet, so
+    // the source paints at v1's size/ink (owed, as the
+    // preview well). Multi-select appends its line to
+    // the body (v1 `body`), even with no body text.
+    if is_question_tool(&front.tool) {
+        let text = if front.multiple {
+            if front.well.is_empty() {
+                "Select all that apply.".to_owned()
+            } else {
+                format!("{}\n\nSelect all that apply.", front.well)
+            }
+        } else {
+            front.well.clone()
+        };
+        if !text.is_empty() {
+            body = body.child(
+                col()
+                    .key("question-body")
+                    .ml(34.0)
+                    .mt(2.0)
+                    .max_h(220.0)
+                    .min_w(0.0)
+                    .child(
+                        col()
+                            .child(
+                                label(&text, 13.0, 400.0, t.dim(0.68))
+                                    .font(font(13.0, 400.0).lh(19.0))
+                                    .wrap()
+                                    .grow(1.0)
+                                    .shrink(),
+                            )
+                            .scroll(ScrollSpec::default())
+                            .shrink()
+                            .min_h(0.0),
+                    ),
+            );
+        }
     }
     // Typed answer (v1 QuestionCard custom field /
     // ui_input form): declining returns it to the composer.
@@ -29181,16 +29340,9 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
         .card
         .as_ref()
         .is_some_and(|card| !card.placeholder.is_empty());
-    // A multi-select says so above its rows (v1
-    // QuestionCard body: "Select all that apply.").
+    // Multi-select rows/footer (its "Select all that
+    // apply." line rides the question body above).
     let multi = front.multiple && is_question_tool(&front.tool);
-    if multi && !is_prompt {
-        body = body.child(
-            label("Select all that apply.", 12.5, 400.0, t.dim(0.68))
-                .font(font(12.5, 400.0).lh(18.0))
-                .mt(10.0),
-        );
-    }
     // Numbered rows, bled 8 into the gutter (v1
     // OptionList gap 2, OptionRow minHeight 32 for
     // every row; ref highlight fill y597..629).
@@ -33275,6 +33427,67 @@ mod tests {
         assert_eq!(prose.lines, vec!["hello".to_owned(), "world".to_owned()]);
         // An unclosed fence is prose, as in v1's regex.
         assert_eq!(read_preview("```rust\nx").language, None);
+    }
+
+    #[test]
+    fn split_question_matches_v1() {
+        // v1 `splitQuestion`: first paragraph plain as
+        // title, the rest body; inline Markdown unwraps.
+        assert_eq!(
+            split_question(
+                "Use **Postgres** or `SQLite`?\n\nThe [docs](https://x) say *either* works.\n- note",
+                "Database"
+            ),
+            (
+                "Use Postgres or SQLite?".to_owned(),
+                "The [docs](https://x) say *either* works.\n- note".to_owned()
+            )
+        );
+        // A block-open question keeps all of it as body
+        // under its header word; no header, "Question".
+        assert_eq!(
+            split_question("- one\n- two", "  Picks "),
+            ("Picks".to_owned(), "- one\n- two".to_owned())
+        );
+        assert_eq!(
+            split_question("# Heading\n\nbody", ""),
+            ("Question".to_owned(), "# Heading\n\nbody".to_owned())
+        );
+        // Over 200 chars of title falls back the same.
+        let long = "word ".repeat(50);
+        let (title, body) = split_question(long.trim(), "Long");
+        assert_eq!(title, "Long");
+        assert_eq!(body, long.trim());
+        // Mapping splits paint title/body but the Claude
+        // payload still keys by the raw question.
+        let card = request_from_approval(
+            &serde_json::json!({
+                "id": "sq1", "tool_name": "AskUserQuestion", "thread_id": "t1",
+                "input": { "questions": [{
+                    "question": "Which **database**?\n\nPooling matters here.",
+                    "header": "Database",
+                    "options": [{ "label": "Postgres" }, { "label": "SQLite" }],
+                }] },
+            }),
+            "/seed",
+        );
+        assert_eq!(card.title, "Which database?");
+        assert_eq!(card.well, "Pooling matters here.");
+        assert_eq!(
+            question_submit_response(&card, &["Postgres".to_owned()], ""),
+            serde_json::json!({
+                "answers": { "Which **database**?\n\nPooling matters here.": "Postgres" }
+            })
+        );
+        // A non-question card carries no raw question.
+        let approval = request_from_approval(
+            &serde_json::json!({
+                "id": "sq2", "tool_name": "Bash", "thread_id": "t1",
+                "input": { "command": "ls" },
+            }),
+            "/seed",
+        );
+        assert!(approval.raw_question.is_empty());
     }
 
     #[test]
