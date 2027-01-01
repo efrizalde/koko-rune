@@ -16759,14 +16759,14 @@ fn migrate_overlay(s: &State, t: Tokens) -> Option<El> {
             .iter()
             .any(|th| th.id == thread_id && !th.id.is_empty())
     });
-    let row = s
+    let thread_row = s
         .projects
         .iter()
         .flat_map(|p| p.threads.iter())
         .chain(s.recents.iter())
         .find(|th| th.id == thread_id && !th.id.is_empty());
-    let listed = row.is_some();
-    let machine = row.and_then(|th| th.machine_id.clone());
+    let listed = thread_row.is_some();
+    let machine = thread_row.and_then(|th| th.machine_id.clone());
     let local = s.local_machine().map(str::to_owned);
     let query = f.migrate_query.text.trim().to_lowercase();
     let choices: Vec<&Project> = s
