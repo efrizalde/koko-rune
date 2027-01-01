@@ -32,6 +32,10 @@ use crate::spoken::ReportProblem;
 pub const REPO_URL: &str = "https://github.com/efrizalde/koko";
 /// GitHub refuses an address much beyond this (v1).
 const URL_LIMIT: usize = 7000;
+/// Caps a problem's technical text in the issue (v1
+/// `DETAIL_LIMIT`): the start has the cause, the end
+/// the last frames.
+const DETAIL_LIMIT: usize = 1800;
 /// Each crash attachment's starting share (v1).
 const CRASH_LIMIT: usize = 4000;
 const LOG_LIMIT: usize = 4000;
@@ -419,6 +423,101 @@ fn tail_of(text: &str, limit: usize) -> String {
     format!("[…]\n{}", tail.trim_start())
 }
 
+/// Head and tail of a long text (v1 `clip`): 70% head,
+/// the rest tail, an ellipsis line between.
+fn clip(text: &str, limit: usize) -> String {
+    let count = text.chars().count();
+    if count <= limit {
+        return text.to_owned();
+    }
+    let head = (limit * 7).div_ceil(10);
+    let head_text: String = text.chars().take(head).collect();
+    let tail_text: String = text.chars().skip(count - (limit - head)).collect();
+    format!("{}\n[…]\n{}", head_text.trim_end(), tail_text.trim_start())
+}
+
+/// The "**This computer**" lines both drafts end with:
+/// software, then system, each redacted like the rest.
+fn computer_lines(environment: &Environment, names: &Names) -> Vec<String> {
+    let software = [
+        environment.app.as_ref().map(|app| format!("Koko {app}")),
+        environment
+            .daemon
+            .as_ref()
+            .map(|daemon| format!("daemon {daemon}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(", ");
+    let system = [environment.os.clone(), environment.arch.clone()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut lines = vec!["**This computer**".to_owned()];
+    if !software.is_empty() {
+        lines.push(format!("- {}", redact(&software, names)));
+    }
+    if !system.is_empty() {
+        lines.push(format!("- {}", redact(&system, names)));
+    }
+    lines
+}
+
+/// The prefilled issue for one problem view (v1
+/// `buildProblemReport`): title from the headline, body
+/// with the kind/subject line, the clipped technical
+/// text fenced, and the environment. A machine subject
+/// is the person's own name for it, so it never prints.
+pub fn build_problem_report(
+    kind: &str,
+    subject: Option<&str>,
+    title: &str,
+    detail: &str,
+    environment: &Environment,
+    names: &Names,
+) -> Draft {
+    let clean = |text: &str| redact(text, names);
+    let title = grapheme_prefix(&collapse_space(&clean(title)), 140);
+    let detail = clip(clean(detail).trim(), DETAIL_LIMIT);
+    let subject_line = match subject {
+        None => kind.to_owned(),
+        Some(subject) => {
+            let machine = kind == "offline"
+                || subject == "machine"
+                || names
+                    .machines
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(subject));
+            format!("{kind}: {}", if machine { "<machine>" } else { subject })
+        }
+    };
+    let mut lines = vec![
+        "**What I was doing**".to_owned(),
+        String::new(),
+        String::new(),
+        "**Problem**".to_owned(),
+        format!("- {}", clean(&subject_line)),
+        String::new(),
+    ];
+    if !detail.is_empty() {
+        let fence = fence_for(&detail);
+        lines.extend([
+            "**Technical detail**".to_owned(),
+            fence.clone(),
+            detail,
+            fence,
+            String::new(),
+        ]);
+    }
+    lines.extend(computer_lines(environment, names));
+    Draft {
+        title,
+        body: lines.join("\n").trim_end().to_owned(),
+    }
+}
+
 /// The prefilled issue for a crash from the previous
 /// run, crash file and log tail attached, both redacted
 /// before any preview; the body trims until the issue
@@ -443,22 +542,7 @@ pub fn build_crash_report(
     );
     let mut crash = head_of(clean(crash).trim(), CRASH_LIMIT);
     let mut log = tail_of(clean(log).trim(), LOG_LIMIT);
-    let software = [
-        environment.app.as_ref().map(|app| format!("Koko {app}")),
-        environment
-            .daemon
-            .as_ref()
-            .map(|daemon| format!("daemon {daemon}")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(", ");
-    let system = [environment.os.clone(), environment.arch.clone()]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let computer = computer_lines(environment, names);
     let compose = |crash: &str, log: &str| {
         let crash_fence = fence_for(crash);
         let log_fence = fence_for(log);
@@ -481,13 +565,7 @@ pub fn build_crash_report(
                 String::new(),
             ]);
         }
-        lines.push("**This computer**".to_owned());
-        if !software.is_empty() {
-            lines.push(format!("- {}", clean(&software)));
-        }
-        if !system.is_empty() {
-            lines.push(format!("- {}", clean(&system)));
-        }
+        lines.extend(computer.iter().cloned());
         lines.join("\n").trim_end().to_owned()
     };
     let mut body = compose(&crash, &log);
@@ -1030,6 +1108,52 @@ mod tests {
             machines: vec!["SatyaMas".into()],
             homes: vec!["/data/people/bagus".into()],
         }
+    }
+
+    #[test]
+    fn problem_draft_redacts_and_names_no_machine() {
+        // v1 report.test.ts draft case (r81): the turn
+        // problem's Report button composes this draft.
+        let detail = "run gh: C:\\Users\\bagus\\scoop\\shims\\gh.exe failed on SatyaMas for bagus@example.com with ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let draft = build_problem_report(
+            "offline",
+            Some("SatyaMas"),
+            "Couldn't reach Claude Code",
+            detail,
+            &Environment {
+                app: Some("0.21.8".into()),
+                daemon: Some("0.5.8".into()),
+                os: Some("Windows 10.0.26300".into()),
+                arch: Some("x64".into()),
+            },
+            &names(),
+        );
+        let text = format!("{}\n{}", draft.title, draft.body);
+        for leak in ["bagus", "C:\\Users", "SatyaMas", "example.com", "ghp_"] {
+            assert!(!text.contains(leak), "leaked {leak}:\n{text}");
+        }
+        assert!(draft.body.contains("- offline: <machine>"));
+        assert!(
+            draft
+                .body
+                .contains("run gh: <path> failed on <machine> for <email> with <secret>")
+        );
+        assert!(draft.body.contains("- Koko 0.21.8, daemon 0.5.8"));
+        assert!(draft.body.contains("- Windows 10.0.26300 x64"));
+        assert_eq!(draft.title, "Couldn't reach Claude Code");
+        // A long detail clips head+tail at the limit.
+        let long = format!("{}TAIL", "x".repeat(3000));
+        let clipped = build_problem_report(
+            "internal",
+            None,
+            "Boom",
+            &long,
+            &Environment::default(),
+            &Names::default(),
+        );
+        assert!(clipped.body.contains("\n[…]\n"));
+        assert!(clipped.body.contains("TAIL"));
+        assert!(clipped.body.chars().count() < 2200);
     }
 
     #[test]
