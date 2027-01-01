@@ -26308,7 +26308,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // turn is loaded (v1 `useFindJump`); while the
     // transcript is still on its way, keep polling.
     if s.rest.find_reveal_pending() {
-        if s.rest.reveal_pending_find(&mut s.transcript, tx) {
+        if let Some((target, query)) = s.rest.reveal_pending_find(&mut s.transcript, tx) {
+            // v1 `expandCode`: the fence the jump
+            // opened stays open in reader state.
+            transcript::persist_expand_code(s, &target, &query);
             changed = true;
         } else if s.transcript.is_empty() {
             tx.request_poll();

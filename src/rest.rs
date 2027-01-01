@@ -3221,25 +3221,28 @@ impl Rest {
     }
 
     /// Reveal the settled target once its turn is loaded;
-    /// false keeps it pending for the next poll (the
-    /// thread's transcript may still be on its way).
+    /// `None` keeps it pending for the next poll (the
+    /// thread's transcript may still be on its way). A
+    /// landed jump hands back its target and searched
+    /// query so the caller can persist the fence it
+    /// opened (v1 `expandCode`).
     pub fn reveal_pending_find(
         &mut self,
         turns: &mut [crate::transcript::Turn],
         tx: &mut rune::Tx,
-    ) -> bool {
+    ) -> Option<(FindTarget, String)> {
         if !self.find_reveal {
-            return false;
+            return None;
         }
         let Some(target) = self.find_target.clone() else {
             self.find_reveal = false;
-            return false;
+            return None;
         };
         if crate::transcript::jump_to_target(tx, turns, &target, self.transcript_viewport_h) {
             self.find_reveal = false;
-            true
+            Some((target, self.find_searched.clone()))
         } else {
-            false
+            None
         }
     }
 
@@ -9894,12 +9897,17 @@ fn run_highlighted(s: &mut State, tx: &mut rune::Tx) {
 fn reveal_find(s: &mut State, tx: &mut rune::Tx) {
     match s.rest.find_target.clone() {
         Some(target) => {
-            crate::transcript::jump_to_target(
+            if crate::transcript::jump_to_target(
                 tx,
                 &mut s.transcript,
                 &target,
                 s.rest.transcript_viewport_h,
-            );
+            ) {
+                // v1 `expandCode`: the fence the jump
+                // opened stays open in reader state.
+                let query = s.rest.find_searched.clone();
+                crate::transcript::persist_expand_code(s, &target, &query);
+            }
         }
         None => crate::transcript::scroll_to_active(
             tx,
