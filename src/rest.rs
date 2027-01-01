@@ -14708,7 +14708,8 @@ pub fn terminal_view(s: &State, t: Tokens, reduced_motion: bool) -> El {
             None => "No match".to_owned(),
         };
         // Kit ghost sm (controls.ts): 24 high, padX 8,
-        // font 12, radius 8.
+        // font 12, radius 8, ghost hover/press ink
+        // 0.06 / 0.09.
         let find_btn =
             |key: &str, text: &str, name: &str, on_press: fn(&mut State, &mut rune::Tx)| {
                 // v1 ghost kit Buttons: keyboard stops,
@@ -14726,7 +14727,8 @@ pub fn terminal_view(s: &State, t: Tokens, reduced_motion: bool) -> El {
                         .items_center()
                         .px(8.0)
                         .radius(8.0)
-                        .hover(t.wash(0.05))
+                        .hover(t.wash(0.06))
+                        .press_fill(t.wash(0.09))
                         .hover_group_pointer()
                         .on_press(on_press)
                         .child(label(text, 12.0, 400.0, t.dim(0.8)).group_color(t.text)),
