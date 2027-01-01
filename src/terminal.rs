@@ -1839,7 +1839,7 @@ impl Utf8Decoder {
                 }
                 cp = (cp << 6) | u32::from(tmp);
             }
-            let kind = if first & 0xe0 == 0xc0 {
+            let kind: usize = if first & 0xe0 == 0xc0 {
                 2
             } else if first & 0xf0 == 0xe0 {
                 3
