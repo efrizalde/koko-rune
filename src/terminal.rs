@@ -603,6 +603,205 @@ pub struct Notice {
     pub body: String,
 }
 
+/// OSC 133 exit code (v1 `Line.exitCode: number`): a JS
+/// number, so `D;0x10`, `D;1e2` and codes past `i32` all
+/// stamp, and the mark label prints the JS
+/// `Number::toString` form. Only finite integers are
+/// ever stored (v1 `Number.isInteger` gate), `-0`
+/// normalised to `0` as JS prints it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExitCode(f64);
+
+impl Eq for ExitCode {}
+
+impl From<i32> for ExitCode {
+    fn from(code: i32) -> Self {
+        Self(f64::from(code))
+    }
+}
+
+impl PartialEq<i32> for ExitCode {
+    fn eq(&self, other: &i32) -> bool {
+        self.0 == f64::from(*other)
+    }
+}
+
+impl std::fmt::Display for ExitCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // JS `Number::toString` for an integer: plain
+        // digits below 1e21, shortest exponential at or
+        // past it (`1e+21`, `1.23e+25`).
+        if self.0 == 0.0 {
+            return f.write_str("0");
+        }
+        if self.0.abs() < 1e21 {
+            return write!(f, "{:.0}", self.0);
+        }
+        let text = format!("{:e}", self.0);
+        match text.split_once('e') {
+            Some((mantissa, exp)) if !exp.starts_with('-') => {
+                write!(f, "{mantissa}e+{exp}")
+            }
+            _ => f.write_str(&text),
+        }
+    }
+}
+
+impl ExitCode {
+    /// v1 `Number(raw)` then `Number.isInteger`: the
+    /// full JS string-numeric grammar (surrounding JS
+    /// whitespace, empty is 0, signed decimal with
+    /// fraction/exponent, unsigned `0x`/`0o`/`0b`), so
+    /// `1.5`, `Infinity`, `-0x10`, `1_000` and junk
+    /// mark nothing, as in v1.
+    fn parse_js(raw: &str) -> Option<Self> {
+        fn js_space(ch: char) -> bool {
+            matches!(
+                ch,
+                '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+                    ..='\u{200a}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202f}'
+                        | '\u{205f}'
+                        | '\u{3000}'
+                        | '\u{feff}'
+            )
+        }
+        let text = raw.trim_matches(js_space);
+        if text.is_empty() {
+            return Some(Self(0.0));
+        }
+        let value = if let Some(digits) =
+            text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))
+        {
+            radix_value(digits, 16)?
+        } else if let Some(digits) = text.strip_prefix("0o").or_else(|| text.strip_prefix("0O")) {
+            radix_value(digits, 8)?
+        } else if let Some(digits) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
+            radix_value(digits, 2)?
+        } else {
+            if !decimal_grammar(text) {
+                return None;
+            }
+            text.parse::<f64>().ok()?
+        };
+        (value.is_finite() && value.fract() == 0.0).then_some(Self(if value == 0.0 {
+            0.0
+        } else {
+            value
+        }))
+    }
+}
+
+/// JS `StrDecimalLiteral`: optional sign, then
+/// `Infinity` or digits with an optional fraction and
+/// exponent (at least one digit either side of the
+/// point, exponent digits required).
+fn decimal_grammar(text: &str) -> bool {
+    let body = text
+        .strip_prefix('+')
+        .or_else(|| text.strip_prefix('-'))
+        .unwrap_or(text);
+    if body == "Infinity" {
+        return true;
+    }
+    let (mantissa, exponent) = match body.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (body, None),
+    };
+    let (whole, fraction) = match mantissa.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (mantissa, None),
+    };
+    let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+    if !digits(whole) || fraction.is_some_and(|part| !digits(part)) {
+        return false;
+    }
+    if whole.is_empty() && fraction.is_none_or(str::is_empty) {
+        return false;
+    }
+    match exponent {
+        None => true,
+        Some(exponent) => {
+            let exponent = exponent
+                .strip_prefix('+')
+                .or_else(|| exponent.strip_prefix('-'))
+                .unwrap_or(exponent);
+            !exponent.is_empty() && digits(exponent)
+        }
+    }
+}
+
+/// JS non-decimal integer literal value: exact integer
+/// arithmetic, then one round-to-nearest-even into
+/// `f64` (so `0x20000000000001` stamps
+/// `9007199254740992`, as v1 does). Past the `f64`
+/// range the value is infinite and the integer gate
+/// rejects it.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "limb is the low 32 bits by construction"
+)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "mantissa is at most 2^53, exact in f64"
+)]
+fn radix_value(digits: &str, radix: u32) -> Option<f64> {
+    if digits.is_empty() {
+        return None;
+    }
+    // Little-endian base-2^32 limbs.
+    let mut limbs: Vec<u32> = vec![0];
+    for ch in digits.chars() {
+        let digit = u64::from(ch.to_digit(radix)?);
+        let mut carry = digit;
+        for limb in &mut limbs {
+            let next = u64::from(*limb) * u64::from(radix) + carry;
+            *limb = next as u32;
+            carry = next >> 32;
+        }
+        while carry > 0 {
+            limbs.push(carry as u32);
+            carry >>= 32;
+        }
+    }
+    while limbs.last() == Some(&0) && limbs.len() > 1 {
+        limbs.pop();
+    }
+    let top = *limbs.last()?;
+    let bits = (limbs.len() - 1) * 32 + (32 - top.leading_zeros() as usize);
+    if bits <= 53 {
+        let mut value = 0.0;
+        for limb in limbs.iter().rev() {
+            value = value * 4_294_967_296.0 + f64::from(*limb);
+        }
+        return Some(value);
+    }
+    // Keep the top 54 bits (53 kept + round bit), note
+    // whether anything below them is set, round to even.
+    let shift = bits - 54;
+    let mut kept: u64 = 0;
+    let mut sticky = false;
+    for (index, limb) in limbs.iter().enumerate() {
+        let base = index * 32;
+        if base + 32 <= shift {
+            sticky |= *limb != 0;
+        } else if base < shift {
+            sticky |= limb & ((1u32 << (shift - base)) - 1) != 0;
+            kept |= u64::from(limb >> (shift - base));
+        } else {
+            kept |= u64::from(*limb) << (base - shift);
+        }
+    }
+    let round = kept & 1 == 1;
+    let mut mantissa = kept >> 1;
+    if round && (sticky || mantissa & 1 == 1) {
+        mantissa += 1;
+    }
+    Some(mantissa as f64 * 2f64.powi(i32::try_from(shift + 1).ok()?))
+}
+
 /// One completed terminal line. `exit_code` is the OSC 133
 /// finish mark of the shell command on this line (v1
 /// `Line.exitCode`, fa2733d), once it finished. Display
@@ -613,7 +812,7 @@ pub struct Line {
     pub text: String,
     /// Exit code of the command on this line, when marked.
     /// Only the first row of a wrapped command carries it.
-    pub exit_code: Option<i32>,
+    pub exit_code: Option<ExitCode>,
     /// Continues the line above (soft wrap, v1 `wrapped`).
     pub wrapped: bool,
 }
@@ -708,7 +907,7 @@ struct GridRow {
     id: u64,
     cells: Vec<Cell>,
     wrapped: bool,
-    exit_code: Option<i32>,
+    exit_code: Option<ExitCode>,
 }
 
 impl GridRow {
@@ -880,7 +1079,7 @@ pub struct PaintRow {
     /// Styled runs, left to right.
     pub runs: Vec<PaintRun>,
     /// OSC 133 exit mark, when stamped.
-    pub exit_code: Option<i32>,
+    pub exit_code: Option<ExitCode>,
 }
 
 /// One custom-glyph rectangle in cell pixels (v1
@@ -1299,7 +1498,7 @@ pub struct Session {
     pub partial: String,
     /// Exit mark stamped on the partial line before it
     /// completed; rides into the completed line.
-    pub partial_exit_code: Option<i32>,
+    pub partial_exit_code: Option<ExitCode>,
     /// The partial line continues the last completed line
     /// (soft wrap): its first row is already in `lines`.
     pub partial_wrapped: bool,
@@ -4127,12 +4326,13 @@ impl Grid {
                 };
                 // No `;` at all marks nothing (v1
                 // `split < 0` returns, pending already
-                // cleared by the take); `D;` is
-                // `Number("")`, exit code 0.
+                // cleared by the take); past it the
+                // code is JS `Number(...)` gated by
+                // `Number.isInteger`, so `D;` is 0 and
+                // `D;0x10` is 16.
                 let code = match parts.next() {
                     None => return,
-                    Some("") => Some(0),
-                    Some(raw) => raw.parse::<i32>().ok(),
+                    Some(raw) => ExitCode::parse_js(raw),
                 };
                 let Some(code) = code else { return };
                 for row in self.history.iter_mut().chain(self.normal.screen.iter_mut()) {
@@ -7153,7 +7353,10 @@ mod tests {
             session
                 .lines
                 .iter()
-                .filter_map(|line| line.exit_code.map(|code| (line.text.clone(), code)))
+                .filter_map(|line| {
+                    line.exit_code
+                        .map(|code| (line.text.clone(), code.to_string()))
+                })
                 .collect::<Vec<_>>()
         };
         let mut session = Session::new(info("term-1"));
@@ -7164,7 +7367,10 @@ mod tests {
         );
         assert_eq!(
             marked(&session),
-            [("$ true".to_owned(), 0), ("$ false".to_owned(), 1)]
+            [
+                ("$ true".to_owned(), "0".to_owned()),
+                ("$ false".to_owned(), "1".to_owned())
+            ]
         );
         // Empty Enter and Ctrl+C at the prompt mark nothing:
         // the finish fires at every prompt, only a started
@@ -7178,12 +7384,12 @@ mod tests {
         session.push_bytes(
             b"$ make\r\n\x1b]133;C\x07\x1b[?1049h\x1b]133;D;9\x07editor\x1b[?1049lbuilt\r\n\x1b]133;D;0\x07$ old\r\noutput\r\n$ ",
         );
-        assert_eq!(marked(&session), [("$ make".to_owned(), 0)]);
+        assert_eq!(marked(&session), [("$ make".to_owned(), "0".to_owned())]);
         // Mark before the newline stamps the partial line and
         // rides its completion; ST terminator works too.
         let mut session = Session::new(info("term-1"));
         session.push_bytes(b"$ false\x1b]133;C\x1b\\\x1b]133;D;2\x1b\\\r\n$ ");
-        assert_eq!(marked(&session), [("$ false".to_owned(), 2)]);
+        assert_eq!(marked(&session), [("$ false".to_owned(), "2".to_owned())]);
     }
 
     #[test]
@@ -7195,7 +7401,10 @@ mod tests {
             session
                 .lines
                 .iter()
-                .filter_map(|line| line.exit_code.map(|code| (line.text.clone(), code)))
+                .filter_map(|line| {
+                    line.exit_code
+                        .map(|code| (line.text.clone(), code.to_string()))
+                })
                 .collect::<Vec<_>>()
         };
         let mut session = Session::new(Info {
@@ -7204,7 +7413,10 @@ mod tests {
             ..info("term-1")
         });
         session.push_bytes(b"$ echo aaaa bbbb\r\n\x1b]133;C\x07aaaa bbbb\r\n\x1b]133;D;2\x07$ ");
-        assert_eq!(marked(&session), [("$ echo aaa".to_owned(), 2)]);
+        assert_eq!(
+            marked(&session),
+            [("$ echo aaa".to_owned(), "2".to_owned())]
+        );
         let rows: Vec<(&str, bool)> = session
             .lines
             .iter()
@@ -7219,9 +7431,12 @@ mod tests {
             ]
         );
         session.reflow(20);
-        assert_eq!(marked(&session), [("$ echo aaaa bbbb".to_owned(), 2)]);
+        assert_eq!(
+            marked(&session),
+            [("$ echo aaaa bbbb".to_owned(), "2".to_owned())]
+        );
         session.reflow(8);
-        assert_eq!(marked(&session), [("$ echo a".to_owned(), 2)]);
+        assert_eq!(marked(&session), [("$ echo a".to_owned(), "2".to_owned())]);
         // Mark before the newline on a wrapped partial row
         // stamps the first row, never the continuation.
         let mut session = Session::new(Info {
@@ -7230,7 +7445,10 @@ mod tests {
             ..info("term-1")
         });
         session.push_bytes(b"$ echo aaaa bbbb\x1b]133;C\x07\x1b]133;D;1\x07\r\n$ ");
-        assert_eq!(marked(&session), [("$ echo aaa".to_owned(), 1)]);
+        assert_eq!(
+            marked(&session),
+            [("$ echo aaa".to_owned(), "1".to_owned())]
+        );
         // DECAWM off overwrites the last cell instead of
         // wrapping; a wide char straddling the edge wraps.
         let mut session = Session::new(Info {
@@ -7379,7 +7597,7 @@ mod tests {
                 .filter_map(|row| {
                     row.exit_code.map(|code| {
                         let text: String = row.runs.iter().map(|run| run.text.as_str()).collect();
-                        (text.trim().to_owned(), code)
+                        (text.trim().to_owned(), code.to_string())
                     })
                 })
                 .collect::<Vec<_>>()
@@ -7392,7 +7610,7 @@ mod tests {
         session.push_bytes(b"$ old\r\noutput\r\n$ ");
         assert!(marked(&session).is_empty());
         session.push_bytes(b"true\r\n\x1b]133;C\x07\x1b]133;D;0\x07$ ");
-        assert_eq!(marked(&session), [("$ true".to_owned(), 0)]);
+        assert_eq!(marked(&session), [("$ true".to_owned(), "0".to_owned())]);
         session.push_bytes(b"\x1b[2J\x1b[H$ ");
         assert!(marked(&session).is_empty());
         assert!(session.lines.is_empty());
@@ -7411,12 +7629,15 @@ mod tests {
         );
         assert_eq!(
             marked(&session),
-            [("$ old".to_owned(), 0), ("$ new".to_owned(), 1)]
+            [
+                ("$ old".to_owned(), "0".to_owned()),
+                ("$ new".to_owned(), "1".to_owned())
+            ]
         );
         session.push_bytes(b"\x1b[2J\x1b[H$ ");
-        assert_eq!(marked(&session), [("$ old".to_owned(), 0)]);
+        assert_eq!(marked(&session), [("$ old".to_owned(), "0".to_owned())]);
         session.push_bytes(b"x\r\ny\r\nz\r\n$ true\r\n\x1b]133;C\x07\x1b]133;D;0\x07$ \x1b[3J");
-        assert_eq!(marked(&session), [("$ true".to_owned(), 0)]);
+        assert_eq!(marked(&session), [("$ true".to_owned(), "0".to_owned())]);
         // 2J inside the alternate screen never touches
         // scrollback; 2K clears the cursor row's text but,
         // unlike 2J, keeps its mark (v1 eraseLine).
@@ -7424,10 +7645,10 @@ mod tests {
         session.push_bytes(
             b"$ make\r\n\x1b]133;C\x07\x1b]133;D;0\x07$ \x1b[?1049h\x1b[2Jeditor\x1b[?1049l",
         );
-        assert_eq!(marked(&session), [("$ make".to_owned(), 0)]);
+        assert_eq!(marked(&session), [("$ make".to_owned(), "0".to_owned())]);
         let mut session = Session::new(info("term-1"));
         session.push_bytes(b"$ true\x1b]133;C\x07\x1b]133;D;0\x07\x1b[2K$ \r\n");
-        assert_eq!(marked(&session), [("$".to_owned(), 0)]);
+        assert_eq!(marked(&session), [("$".to_owned(), "0".to_owned())]);
         // A pending command erased by 2J stamps nothing
         // when its finish arrives after the clear.
         let mut session = Session::new(Info {
@@ -9244,7 +9465,7 @@ mod tests {
         // charset and insert mode.
         session.push_bytes(b"h1\r\nh2\r\nh3\r\nh4\r\nh5\r\nabcdefghij\r\n");
         session.push_bytes(b"\x1b[2;3r\x1b[?6h\x1b[41;1m\x1b(0\x1b[4h");
-        session.grid.buf_mut().screen[1].exit_code = Some(3);
+        session.grid.buf_mut().screen[1].exit_code = Some(3.into());
         let history: Vec<String> = session.grid.history.iter().map(|row| row.text()).collect();
         assert!(!history.is_empty());
         assert!(session.grid.buf().screen.iter().any(|row| row.wrapped));
@@ -9262,7 +9483,7 @@ mod tests {
                 "style 0, not the armed pen"
             );
         }
-        assert_eq!(buf.screen[1].exit_code, Some(3), "mark rides along");
+        assert_eq!(buf.screen[1].exit_code, Some(3.into()), "mark rides along");
         assert_eq!(
             (session.grid.x, session.grid.y),
             (0, 0),
@@ -9595,6 +9816,90 @@ mod tests {
     }
 
     #[test]
+    fn osc133_exit_code_js_number_match_v1() {
+        // v1 `shellMark` at 4dcaca7: `Number(...)`
+        // gated by `Number.isInteger`, stored as a JS
+        // number and printed by `Number::toString`.
+        let marked = |raw: &str| {
+            let mut session = Session::new(info("term-1"));
+            session.push_bytes(format!("$ cmd\r\n\x1b]133;C\x07\x1b]133;D;{raw}\x07$ ").as_bytes());
+            session
+                .lines
+                .iter()
+                .filter_map(|line| line.exit_code.map(|code| code.to_string()))
+                .collect::<Vec<_>>()
+        };
+        for (raw, want) in [
+            ("", "0"),
+            (" 7 ", "7"),
+            ("\u{a0}7\u{feff}", "7"),
+            ("+7", "7"),
+            ("-0", "0"),
+            ("007", "7"),
+            ("08", "8"),
+            ("7.0", "7"),
+            ("7.", "7"),
+            (".5e1", "5"),
+            ("1e2", "100"),
+            ("1E+2", "100"),
+            ("0x10", "16"),
+            ("0Xff", "255"),
+            ("0o17", "15"),
+            ("0b101", "5"),
+            ("3000000000", "3000000000"),
+            ("9007199254740993", "9007199254740992"),
+            ("0x20000000000001", "9007199254740992"),
+            ("0x20000000000003", "9007199254740996"),
+            ("1e20", "100000000000000000000"),
+            ("1e21", "1e+21"),
+            ("-1.23e25", "-1.23e+25"),
+        ] {
+            if want.is_empty() {
+                assert!(marked(raw).is_empty(), "{raw:?} marks nothing");
+            } else {
+                assert_eq!(marked(raw), [want], "{raw:?}");
+            }
+        }
+        for raw in [
+            "1.5",
+            "abc",
+            "Infinity",
+            "-Infinity",
+            "1e400",
+            "-0x10",
+            "+0x10",
+            "1_000",
+            "0x",
+            "0b2",
+            "0o8",
+            ".",
+            "+",
+            "1e",
+            "1e+",
+            "0x1.8",
+            "7 7",
+            "\u{85}7",
+            "NaN",
+            "1,000",
+        ] {
+            assert!(marked(raw).is_empty(), "{raw:?} marks nothing");
+        }
+        // Extra `;` fields after the code are v1's
+        // `split(';')[0]`: ignored, code still stamps.
+        let mut session = Session::new(info("term-1"));
+        session.push_bytes(b"$ cmd\r\n\x1b]133;C\x07\x1b]133;D;3;aid=9\x07$ ");
+        assert_eq!(
+            session.lines[0].exit_code.map(|code| code.to_string()),
+            Some("3".to_owned())
+        );
+        // A rejected code still consumes the pending
+        // command (v1 clears it before the gate).
+        let mut session = Session::new(info("term-1"));
+        session.push_bytes(b"$ cmd\r\n\x1b]133;C\x07\x1b]133;D;1.5\x07\x1b]133;D;0\x07$ ");
+        assert!(session.lines.iter().all(|line| line.exit_code.is_none()));
+    }
+
+    #[test]
     fn resize_tab_seeding_lone_marks_osc133_match_v1() {
         // The r81 left list, against v1 `vt.ts` at
         // 4dcaca7 (`resize`, `print`, `shellMark`).
@@ -9661,7 +9966,10 @@ mod tests {
             session
                 .lines
                 .iter()
-                .filter_map(|line| line.exit_code.map(|code| (line.text.clone(), code)))
+                .filter_map(|line| {
+                    line.exit_code
+                        .map(|code| (line.text.clone(), code.to_string()))
+                })
                 .collect::<Vec<_>>()
         };
         let mut session = sized(20);
@@ -9672,7 +9980,7 @@ mod tests {
         assert!(marked(&session).is_empty(), "bare D consumes, marks none");
         let mut session = sized(20);
         session.push_bytes(b"$ true\r\n\x1b]133;C\x07\x1b]133;D;\x07");
-        assert_eq!(marked(&session), [("$ true".to_owned(), 0)]);
+        assert_eq!(marked(&session), [("$ true".to_owned(), "0".to_owned())]);
 
         // Tab stops across resize: kept as they
         // stand, new stops seeded every 8 from the
