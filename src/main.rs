@@ -30423,11 +30423,12 @@ mod tests {
             attachments: vec![uploading(41, "scan.bmp"), uploading(42, "notes.pdf")],
             ..State::default()
         };
+        let stored = stored_attachments(&s);
         drafts::keep(
             &mut s.stored_drafts,
             drafts::FREE_KEY,
             "keep ",
-            &stored_attachments(&s),
+            &stored,
             None,
         );
         stash_draft_attachments(&mut s, drafts::FREE_KEY);
@@ -31620,6 +31621,7 @@ mod tests {
                 next_turn_label: None,
                 coordinator_project_id: None,
                 keep_out_of_older: false,
+                older_at: String::new(),
             };
         let finished = |id: &str| daemon::Event::RemoteFinished {
             thread_id: id.to_owned(),
@@ -32076,6 +32078,7 @@ mod tests {
             problem: None,
             comparison_group_id: None,
             created_at: String::new(),
+            child_started_at: String::new(),
             inbound: false,
             last_seq: 0,
             group_members: false,
