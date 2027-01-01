@@ -2271,16 +2271,16 @@ fn patch_rows(lines: &[&str]) -> Vec<DiffRow> {
                 cursor = None;
             }
             let (mut before, mut after) = (None, None);
-            if let Some((old, new)) = &mut cursor {
-                if kind != DiffKind::Hunk {
-                    if kind != DiffKind::Add {
-                        before = Some(*old);
-                        *old += 1;
-                    }
-                    if kind != DiffKind::Del {
-                        after = Some(*new);
-                        *new += 1;
-                    }
+            if kind != DiffKind::Hunk
+                && let Some((old, new)) = &mut cursor
+            {
+                if kind != DiffKind::Add {
+                    before = Some(*old);
+                    *old += 1;
+                }
+                if kind != DiffKind::Del {
+                    after = Some(*new);
+                    *new += 1;
                 }
             }
             DiffRow {
@@ -3180,7 +3180,7 @@ fn member_rows(tools: &[ToolCall], t: Tokens, find: &mut Option<FindPaint>, tens
                 col()
                     .pl(indent)
                     .pb(4.0)
-                    .child(diff_block(diff, ctx.t, find)),
+                    .child(diff_block("diff", diff, ctx.t, find, None, None, None)),
             );
         }
         // Tool result card (v1 rows.tsx ToolResult on

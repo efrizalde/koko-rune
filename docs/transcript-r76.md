@@ -65,6 +65,15 @@ Test: `diff_rows_kinds_and_gutters_follow_v1`
 closing them, unpaired `---` removal, hunk
 cursor forms).
 
+Base `a44d9e3` did not compile (found by this
+lane's CI): r75's new `diff_block` signature
+missed the tool-diff call site, a handoff-dialog
+local named `row` shadowed `rune::row` in
+`src/main.rs`, and a drafts test borrowed `s`
+both ways. All three fixed forward minimally
+here; the tool diff paints whole/wrapped/open
+with inert toggles, as preview surfaces do.
+
 ## Verification, honestly
 
 - `rustfmt` on the touched file.
