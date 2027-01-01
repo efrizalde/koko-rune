@@ -4350,7 +4350,6 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
         if let Some(detail) = failure.detail() {
             let key = content_key("turn-problem", &failure.error, detail);
             let open = s.details_open.get(&key).copied().unwrap_or(false);
-            let toggle_key = key.clone();
             card = card.child(
                 row()
                     .key(format!("turn-problem-details-{idx}"))
@@ -4363,7 +4362,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
                     .radius(6.0)
                     .hover(t.wash(0.05))
                     .on_press(move |s: &mut State| {
-                        s.details_open.insert(toggle_key.clone(), !open);
+                        s.details_open.insert(key.clone(), !open);
                     })
                     .child(label(
                         if open { "Hide details" } else { "Show details" },
