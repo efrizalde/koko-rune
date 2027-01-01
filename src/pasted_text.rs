@@ -255,6 +255,34 @@ impl PasteSpokenQueue {
         }
     }
 
+    /// The announcer unmounted with its composer
+    /// (v1 effect cleanup): a line already delivered
+    /// is dropped and the shown text goes with the
+    /// live region, a claimed-but-undelivered line
+    /// is handed back unclaimed so the remounted
+    /// announcer re-claims it (clear, +50ms) rather
+    /// than landing it at once. Other drafts' lines
+    /// are untouched. Returns whether anything
+    /// changed.
+    pub fn suspend(&mut self, identity: &str) -> bool {
+        let mut changed = false;
+        if self.shown_identity == identity && !self.shown.is_empty() {
+            self.shown.clear();
+            changed = true;
+        }
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| entry.identity != identity || !entry.delivered);
+        changed |= self.entries.len() != before;
+        for entry in &mut self.entries {
+            if entry.identity == identity && entry.claimed_at.is_some() {
+                entry.claimed_at = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Advance the head line for the composer now
     /// showing (v1 claim/deliver/finish timers).
     /// Leaving before a line lands hands it back
@@ -706,5 +734,37 @@ mod tests {
         assert!(queue.tick(2.0, "thread:a"));
         assert!(queue.tick(2.05, "thread:a"));
         assert_eq!(queue.shown("thread:a"), "Pasted text is back inline.");
+    }
+
+    #[test]
+    fn paste_spoken_queue_suspends_when_announcer_unmounts() {
+        let mut queue = PasteSpokenQueue::default();
+        queue.offer("thread:a", &PasteSpoken::Restored);
+        queue.offer("thread:b", &PasteSpoken::Restored);
+        // Claimed but undelivered when the composer
+        // unmounts: handed back, so a remount long
+        // after re-claims (clear first) instead of
+        // landing the line at once. The other
+        // draft's line is untouched.
+        assert!(queue.tick(0.0, "thread:a"));
+        assert!(queue.suspend("thread:a"));
+        assert!(queue.pending());
+        assert!(queue.tick(10.0, "thread:a"));
+        assert_eq!(queue.shown("thread:a"), "");
+        assert!(queue.tick(10.05, "thread:a"));
+        assert_eq!(queue.shown("thread:a"), "Pasted text is back inline.");
+        // Delivered when it unmounts: dropped with
+        // the shown text, never repeated on return.
+        assert!(queue.suspend("thread:a"));
+        assert_eq!(queue.shown("thread:a"), "");
+        assert!(!queue.tick(20.0, "thread:a"));
+        // thread:b still waits for its own composer.
+        assert!(queue.pending());
+        assert!(queue.tick(20.0, "thread:b"));
+        assert!(queue.tick(20.05, "thread:b"));
+        assert_eq!(queue.shown("thread:b"), "Pasted text is back inline.");
+        // Suspending an idle queue changes nothing.
+        let mut idle = PasteSpokenQueue::default();
+        assert!(!idle.suspend("thread:a"));
     }
 }

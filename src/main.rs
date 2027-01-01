@@ -12608,6 +12608,24 @@ fn paste_spoken_identity(s: &State) -> String {
     }
 }
 
+/// Whether the composer (and with it the paste
+/// announcer) is mounted: settings, schedules,
+/// Tasks/Usage, a group stage, or a connection
+/// phase replaces the content card in `view`/
+/// `content`, unmounting it as v1 does. Popovers
+/// over the card (palette, dialogs, menus) leave
+/// it mounted, as in v1.
+fn composer_mounted(s: &State) -> bool {
+    !s.settings.open
+        && !s.settings.schedules_open
+        && s.rest.page == rest::Page::Home
+        && matches!(
+            s.conn,
+            daemon::Conn::Connected | daemon::Conn::Reconnecting { .. }
+        )
+        && s.pals_ui.open_group_record().is_none()
+}
+
 /// Offer one spoken paste result to the open
 /// draft's queue (v1 `offerPasteSpoken`).
 fn offer_paste_spoken(s: &mut State, event: &pasted_text::PasteSpoken) {
@@ -24364,10 +24382,20 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     // Paste announcer queue (v1 claim/deliver/
     // finish timers): clear, land, finish, next.
-    let paste_spoken_changed = s.paste_spoken.tick(now, &paste_spoken_identity(s));
-    if s.paste_spoken.pending() {
-        tx.request_poll();
-    }
+    // Unmounted with the composer under a
+    // replacing surface, it suspends instead of
+    // ticking lines nobody can hear, and the poll
+    // stands down until it remounts.
+    let paste_identity = paste_spoken_identity(s);
+    let paste_spoken_changed = if composer_mounted(s) {
+        let changed = s.paste_spoken.tick(now, &paste_identity);
+        if s.paste_spoken.pending() {
+            tx.request_poll();
+        }
+        changed
+    } else {
+        s.paste_spoken.suspend(&paste_identity)
+    };
     // OS-notification clicks (src/notify.rs): a followed
     // pull opens the dock PRs pane (v1 openFollowed).
     let mut clicks_changed = false;
@@ -30720,6 +30748,31 @@ mod tests {
             Some(format!("keep {}", large.repeat(2)).as_str())
         );
         assert!(s.paste_conversions.is_empty());
+    }
+
+    #[test]
+    fn composer_mounted_gates_on_replacing_surfaces() {
+        let mut s = State::default();
+        // Connecting replaces the card: no composer.
+        assert!(!composer_mounted(&s));
+        s.conn = daemon::Conn::Connected;
+        assert!(composer_mounted(&s));
+        // Popovers over the card leave it mounted.
+        s.rest.palette_open = true;
+        assert!(composer_mounted(&s));
+        s.rest.palette_open = false;
+        s.settings.open = true;
+        assert!(!composer_mounted(&s));
+        s.settings.open = false;
+        s.settings.schedules_open = true;
+        assert!(!composer_mounted(&s));
+        s.settings.schedules_open = false;
+        s.rest.page = rest::Page::Tasks;
+        assert!(!composer_mounted(&s));
+        s.rest.page = rest::Page::Usage;
+        assert!(!composer_mounted(&s));
+        s.rest.page = rest::Page::Home;
+        assert!(composer_mounted(&s));
     }
 
     #[test]
