@@ -7139,6 +7139,18 @@ impl Features {
             return;
         };
         let (_, names) = crate::report_dialog::local_context(crate::whats_new::APP_VERSION, None);
+        self.open_problem_report(draft, names);
+    }
+
+    /// Opens the review sheet on an already-redacted
+    /// draft (v1 `reportProblem` -> `showDialog({kind:
+    /// 'report'})`); the diagnostics fetch queues with
+    /// it, as on the crash path.
+    pub fn open_problem_report(
+        &mut self,
+        draft: crate::report_dialog::Draft,
+        names: crate::report_dialog::Names,
+    ) {
         let request = self.report_next_request;
         self.report_next_request += 1;
         self.report = Some(crate::report_dialog::Dialog::sheet(draft, names, request));

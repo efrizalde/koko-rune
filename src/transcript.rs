@@ -4407,10 +4407,29 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
             );
             if open {
                 let copy_text = detail.to_owned();
+                // Report a problem inside the box (v1
+                // `onReport`, r81): ghost button under the
+                // detail, mt4 ml-4; the press composes the
+                // redacted draft from this view and opens
+                // the review sheet. Nothing leaves until
+                // the sheet confirms.
+                let report_kind = failure
+                    .problem
+                    .as_ref()
+                    .map(|problem| problem.kind.clone())
+                    .filter(|kind| !kind.is_empty())
+                    .unwrap_or_else(|| "internal".to_owned());
+                let report_subject = failure
+                    .problem
+                    .as_ref()
+                    .and_then(|problem| problem.subject.clone());
+                let report_title = title;
+                let report_detail = detail.to_owned();
+                let daemon_version = (!s.settings.daemon_version.is_empty())
+                    .then(|| s.settings.daemon_version.clone());
                 card = card.child(
-                    row()
+                    col()
                         .key(format!("turn-problem-detail-{idx}"))
-                        .gap(4.0)
                         .pl(10.0)
                         .pr(4.0)
                         .py(8.0)
@@ -4418,22 +4437,55 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
                         .border(1.0, t.border_light())
                         .fill(t.wash(0.025))
                         .child(
-                            label(detail, 12.0, 400.0, t.dim(0.8))
-                                .font(font(12.0, 400.0).mono().lh(18.0))
-                                .wrap()
-                                .grow(1.0)
-                                .shrink(),
+                            row()
+                                .gap(4.0)
+                                .child(
+                                    label(detail, 12.0, 400.0, t.dim(0.8))
+                                        .font(font(12.0, 400.0).mono().lh(18.0))
+                                        .wrap()
+                                        .grow(1.0)
+                                        .shrink(),
+                                )
+                                .child(
+                                    el().size(24.0, 24.0)
+                                        .role("button")
+                                        .label("Copy details".to_owned())
+                                        .radius(6.0)
+                                        .hover(t.wash(0.05))
+                                        .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                                            tx.copy(copy_text.clone());
+                                        })
+                                        .child(icon(&COPY, 13.0).color(t.dim(0.66))),
+                                ),
                         )
                         .child(
-                            el().size(24.0, 24.0)
+                            row()
+                                .key(format!("turn-problem-report-{idx}"))
                                 .role("button")
-                                .label("Copy details".to_owned())
+                                .label("Report a problem".to_owned())
+                                .items_center()
+                                .mt(4.0)
+                                .ml(-4.0)
+                                .px(8.0)
+                                .py(4.0)
                                 .radius(6.0)
                                 .hover(t.wash(0.05))
-                                .on_press(move |_: &mut State, tx: &mut rune::Tx| {
-                                    tx.copy(copy_text.clone());
+                                .on_press(move |s: &mut State| {
+                                    let (environment, names) = crate::report_dialog::local_context(
+                                        crate::whats_new::APP_VERSION,
+                                        daemon_version.clone(),
+                                    );
+                                    let draft = crate::report_dialog::build_problem_report(
+                                        &report_kind,
+                                        report_subject.as_deref(),
+                                        &report_title,
+                                        &report_detail,
+                                        &environment,
+                                        &names,
+                                    );
+                                    s.features.open_problem_report(draft, names);
                                 })
-                                .child(icon(&COPY, 13.0).color(t.dim(0.66))),
+                                .child(label("Report a problem", 12.5, 500.0, t.dim(0.75))),
                         ),
                 );
             }
