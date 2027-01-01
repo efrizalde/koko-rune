@@ -440,7 +440,8 @@ pub enum Slice {
     Dock,
     /// Palette-ref framing: same bottom-anchored tail at
     /// full column width behind the command palette —
-    /// previous card rows 1..4, then the last turn whole.
+    /// previous card rows 0..4 headerless, then the last
+    /// turn whole.
     Palette,
 }
 
@@ -3877,14 +3878,23 @@ fn work_fold(turn: &Turn, idx: usize, t: Tokens, find: &mut Option<FindPaint>) -
     fold.child(el().h(1.0).w_full().fill(t.border_light()).mt(6.0))
 }
 
+/// Whether the edited-files card paints its header band or
+/// is the previous turn's card with the header scrolled off
+/// (the 4dcaca7 refs keep all four file rows either way).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditedHead {
+    Full,
+    ScrolledOff,
+}
+
 /// Edited-files card (v1 turn diff card): header + one row per
 /// file in the seeded thread diff. `rows` selects a slice for
-/// the scrolled-off previous card in the dock framing.
+/// the scrolled-off previous card.
 /// The full column (rich-bottom/palette refs) paints full
 /// file names with the diff stats trailing; the dock column
 /// truncates. Glyphs are muted ink (8e4c057 refs).
-fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
-    let header = rows.start == 0;
+fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice, head: EditedHead) -> El {
+    let header = head == EditedHead::Full;
     let wide = matches!(slice, Slice::Palette | Slice::Tail);
     // (wide name, dock-truncated name, adds, dels, generated)
     // Narrow (dock column) name: v1 truncates the
@@ -4232,11 +4242,11 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
             .child(work_fold(turn, idx, t, find));
     }
     let blocks = parse_blocks(&turn.assistant);
-    // Slice framing at 62b5248: palette/find/projects refs
+    // Slice framing at 4dcaca7: palette/find/projects refs
     // share the rich-bottom background exactly (prev card
-    // 59..194, bubble 235, body ink 323, card 371..610),
-    // so Palette frames as Tail. The dock column sits its
-    // own geometry (prev card 58, bubble 189, body 277).
+    // bottom 215, footer ink 233, card 402..641), so
+    // Palette frames as Tail. The dock column sits its
+    // own geometry (prev card bottom 169, card top 402).
     let body_pt = if turn.assistant.is_empty() && !turn.consultations.is_empty() {
         // Pal-only turn: the consultation row carries
         // its own top padding under the bubble.
@@ -4315,13 +4325,12 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
         );
     }
     if turn.edited_card {
-        // Card top 371 in every 62b5248 framing (body ink
-        // 323, box ends 363); the dock column's narrower
-        // body ends higher, so its gap is smaller.
+        // Card top 402 in every 4dcaca7 framing; the dock
+        // column's narrower body wraps taller to match.
         let gap = 8.0;
         col_el = col_el
             .child(el().h(gap))
-            .child(edited_card(t, 0..4, s.slice));
+            .child(edited_card(t, 0..4, s.slice, EditedHead::Full));
     }
     if !turn.at.is_empty() {
         col_el = col_el
@@ -4785,19 +4794,19 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
     let mut column = col().key("transcript-column").w(column_w);
     match s.slice {
         Slice::Tail => {
-            // 8e4c057 rich-bottom framing (docs/refs-8e4c057.md):
-            // bottom-anchored tail — the previous turn's
-            // edited-files card rows 1..4 (top 59, rows 45,
-            // bottom 194), its 9:15 footer (ink 207), then the
-            // last turn whole (bubble 235, card 371..610,
-            // footer ink 623) with empty space to the composer.
-            // At b482d8f the same scene framed four plain turns;
-            // v1 now attaches the thread-diff card to the last
-            // turns, so the tail sits much lower.
+            // 4dcaca7 rich-bottom framing: bottom-anchored
+            // tail — the previous turn's edited-files card
+            // with its header scrolled off but all four file
+            // rows showing (row dividers 80/125/170, bottom
+            // 215; the first row's top 34 clips under the
+            // titlebar), its 9:15 footer (ink 233), then the
+            // last turn whole (card top 402, bottom 641)
+            // with empty space to the composer. Painting
+            // rows 1..4 here sat the whole backdrop one
+            // edited-file row high against the refs.
             column = column
-                .child(el().h(13.0))
-                .child(edited_card(t, 1..4, Slice::Tail))
-                .child(el().h(4.0))
+                .child(edited_card(t, 0..4, Slice::Tail, EditedHead::ScrolledOff).mt(-13.0))
+                .child(el().h(8.0))
                 .child(footer(
                     "9:15 AM",
                     t,
@@ -4816,14 +4825,14 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
         Slice::Dock => {
             // Bottom-anchored: previous turn's card tail +
             // footer, then the last turn whole.
-            // Dock/terminal refs (62b5248): prev card rows
-            // 2..4 top 58, dividers 103/148, footer ink 161,
-            // bubble 189 — spacers tuned to that geometry,
-            // tail card still lands at 371.
+            // Dock/terminal refs (4dcaca7): prev card rows
+            // 1..4, first row top 33 clipped under the
+            // titlebar, dividers 79/124, bottom 169; the
+            // narrower body wraps one line taller, so the
+            // tail card still lands at top 402 like Tail.
             column = column
-                .child(el().h(12.0))
-                .child(edited_card(t, 2..4, Slice::Dock))
-                .child(el().h(6.0))
+                .child(edited_card(t, 1..4, Slice::Dock, EditedHead::ScrolledOff).mt(-14.0))
+                .child(el().h(10.0))
                 .child(footer(
                     "9:15 AM",
                     t,
@@ -4841,11 +4850,10 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
         }
         Slice::Palette => {
             // Palette/find/projects refs: same background
-            // as rich-bottom (62b5248), Tail framing.
+            // as rich-bottom (4dcaca7), Tail framing.
             column = column
-                .child(el().h(13.0))
-                .child(edited_card(t, 1..4, Slice::Palette))
-                .child(el().h(4.0))
+                .child(edited_card(t, 0..4, Slice::Palette, EditedHead::ScrolledOff).mt(-13.0))
+                .child(el().h(8.0))
                 .child(footer(
                     "9:15 AM",
                     t,
