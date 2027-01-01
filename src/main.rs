@@ -30042,11 +30042,12 @@ mod tests {
         // Switch away: chips park under the free
         // draft, another draft opens.
         s.free_draft = "keep ".to_owned();
+        let stored = stored_attachments(&s);
         drafts::keep(
             &mut s.stored_drafts,
             drafts::FREE_KEY,
             "keep ",
-            &stored_attachments(&s),
+            &stored,
             None,
         );
         stash_draft_attachments(&mut s, drafts::FREE_KEY);
@@ -30082,11 +30083,12 @@ mod tests {
         ));
         let key = s.attachments.last().unwrap().key;
         let _ = commands_rx.try_recv().unwrap();
+        let stored = stored_attachments(&s);
         drafts::keep(
             &mut s.stored_drafts,
             drafts::FREE_KEY,
             "keep ",
-            &stored_attachments(&s),
+            &stored,
             None,
         );
         stash_draft_attachments(&mut s, drafts::FREE_KEY);
