@@ -13232,10 +13232,15 @@ fn find_option_btn(
     // v1 IconButton `aria-pressed={active || undefined}`:
     // pressed only while on, absent while off (Rune
     // `checked` on a button is the pressed state).
+    // v1 wraps each option toggle in a bottom `Tip`
+    // carrying its label (Match case / Whole word /
+    // Regex); Rune `help` is that tooltip.
     let mut btn = el()
         .key(key.to_owned())
         .role("button")
-        .label(name.to_owned());
+        .label(name.to_owned())
+        .help(name.to_owned())
+        .help_side(rune::Side::Bottom);
     if active {
         btn = btn.checked(true);
     }
@@ -13459,8 +13464,18 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                         },
                     )
                     // v1 `expanded={replaceOpen}` on the
-                    // toggle (aria-expanded, both states).
-                    .expanded(dock.file_replace_open),
+                    // toggle (aria-expanded, both states),
+                    // wrapped in a bottom `Tip` with the
+                    // same Show/Hide replace label. The
+                    // prev/next/close buttons carry no
+                    // Tip in v1, so they get none here.
+                    .expanded(dock.file_replace_open)
+                    .help(if dock.file_replace_open {
+                        "Hide replace"
+                    } else {
+                        "Show replace"
+                    })
+                    .help_side(rune::Side::Bottom),
                 )
                 .child(field)
                 .child(find_option_btn(
