@@ -12713,6 +12713,14 @@ fn wrap_menu_enabled(binary: bool) -> bool {
     !binary
 }
 
+/// Whether the editor header offers Preview (v1
+/// `canPreview`: a preview kind, a landed read, and
+/// neither binary nor truncated; a truncated read
+/// paints its code, never a partial preview).
+fn can_preview(kind: Option<PreviewKind>, file: Option<&FileData>) -> bool {
+    kind.is_some() && file.is_some_and(|file| !file.binary && !file.truncated)
+}
+
 /// Editor file-actions menu (v1 FileViewer menu subset:
 /// Save, Wrap lines, separator, Open, Reveal, Copy file,
 /// Copy relative path, Copy absolute path, Copy
@@ -13558,11 +13566,19 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
             t.dim(0.34),
         ));
     }
+    // v1 header ends at the preview toggle and the
+    // file-actions menu: no Save button (Save is the
+    // menu row / \u{2318}S, r75). The toggle paints only
+    // when the read can preview (v1 `canPreview`), and
+    // its label reads the shown state (`showPreview`),
+    // so a binary/truncated read never offers it.
+    let kind = preview_kind(&dock.file_path);
     if !dock.seeded
-        && let Some(kind) = preview_kind(&dock.file_path)
+        && can_preview(kind, dock.file.data())
+        && let Some(kind) = kind
     {
         header = header.child(button(
-            "dock-file-preview-toggle",
+            "file-preview-toggle",
             if dock.file_preview {
                 if kind == PreviewKind::Table {
                     "Raw"
@@ -13578,23 +13594,6 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                 s.dock.file_preview = !s.dock.file_preview;
                 s.dock.sync_fm();
             },
-        ));
-    }
-    if let Some(buffer) = buffer
-        && buffer.dirty()
-        && !buffer.saving
-        && buffer.conflict.is_none()
-        && dock.file.data().is_none_or(|data| data.editable())
-    {
-        // v1 saves from the file-actions menu / \u{2318}S;
-        // the chord rides this pane's key preview below,
-        // the button is the visible save.
-        header = header.child(button(
-            "dock-file-save",
-            "Save",
-            t,
-            ButtonKind::Secondary,
-            |s: &mut State| s.dock.save_file(On::No),
         ));
     }
     let mut pane = col()
@@ -13852,6 +13851,7 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
         && kind != PreviewKind::Markdown
         && let Some(data) = dock.file.data()
         && !data.binary
+        && !data.truncated
     {
         let source = buffer.map_or_else(|| data.content.clone(), |b| b.edit.text.clone());
         return pane.child(file_preview_pane(dock, kind, &source, t));
@@ -13860,6 +13860,7 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
         && is_markdown(&dock.file_path)
         && let Some(data) = dock.file.data()
         && !data.binary
+        && !data.truncated
     {
         let source = buffer.map_or_else(|| data.content.clone(), |b| b.edit.text.clone());
         let access = if buffer.is_some() && data.editable() {
@@ -20866,6 +20867,18 @@ mod tests {
         assert!(wrap_menu_enabled(false));
         assert!(!wrap_menu_enabled(true));
         assert!(live_dock().wrap_lines);
+        // Preview offers only on a landed, whole, text
+        // read of a previewable kind (v1 `canPreview`).
+        let whole = file_data("# hi\n", "v1");
+        assert!(can_preview(Some(PreviewKind::Markdown), Some(&whole)));
+        assert!(!can_preview(None, Some(&whole)));
+        assert!(!can_preview(Some(PreviewKind::Markdown), None));
+        let mut cut = whole.clone();
+        cut.truncated = true;
+        assert!(!can_preview(Some(PreviewKind::Markdown), Some(&cut)));
+        let mut binary = whole;
+        binary.binary = true;
+        assert!(!can_preview(Some(PreviewKind::Table), Some(&binary)));
     }
 
     #[test]
