@@ -4342,19 +4342,34 @@ impl Session {
                 }
             }
             Some('#') if chars.next() == Some('8') => {
-                // DECALN: fill screen with E.
-                for y in 0..self.grid.rows {
-                    for _ in 0..self.grid.cols {
-                        self.grid.x = self.grid.x.min(self.grid.cols - 1);
-                        let at = self.grid.x;
-                        self.grid.y = y;
-                        self.grid.x = at;
-                        self.grid.print_char('E');
-                    }
-                    self.grid.x = 0;
+                // DECALN (v1 `escape` '#8'): fill the
+                // active screen's cells directly with
+                // style-0 `E`, never through print, so
+                // the pen, charset, insert mode and
+                // history stand and no wrap/scroll can
+                // fire. Row identity and exit marks
+                // ride along (v1 rewrites chars/styles/
+                // wrapped only); the active buffer's
+                // scroll margins reset and the cursor
+                // homes to (0, 0) even in origin mode.
+                let cols = self.grid.cols;
+                let rows = self.grid.rows;
+                let buf = self.grid.buf_mut();
+                for row in &mut buf.screen {
+                    row.cells = vec![
+                        Cell {
+                            text: "E".to_owned(),
+                            pen: Pen::default(),
+                            width: 1,
+                        };
+                        cols
+                    ];
+                    row.wrapped = false;
                 }
-                self.grid.join_width = 0;
-                self.grid.set_cursor(0, 0);
+                buf.top = 0;
+                buf.bottom = rows - 1;
+                self.grid.x = 0;
+                self.grid.y = 0;
             }
             _ => {}
         }
@@ -8993,5 +9008,78 @@ mod tests {
         assert!(run(b"\x1b[1c").pending_reply.is_empty());
         assert_eq!(run(b"\x1b[c").pending_reply, b"\x1b[?1;2c".to_vec());
         assert_eq!(row(&run(b"ab\x1bZc"), 0), "abc");
+    }
+
+    #[test]
+    fn decaln_fills_cells_directly_like_v1_escape() {
+        // v1 `escape` '#8': chars `E`, styles 0,
+        // wrapped cleared, margins reset, cursor
+        // (0, 0); pen/charset/insert/history stand.
+        let mut session = Session::new(Info {
+            cols: 5,
+            rows: 4,
+            ..info("term-1")
+        });
+        // Scroll two rows into history, leave a wrapped
+        // row on screen, then narrow the margins, turn
+        // origin on, and arm a red bold pen, the DEC
+        // charset and insert mode.
+        session.push_bytes(b"h1\r\nh2\r\nh3\r\nh4\r\nh5\r\nabcdefghij\r\n");
+        session.push_bytes(b"\x1b[2;3r\x1b[?6h\x1b[41;1m\x1b(0\x1b[4h");
+        session.grid.buf_mut().screen[1].exit_code = Some(3);
+        let history: Vec<String> = session.grid.history.iter().map(|row| row.text()).collect();
+        assert!(!history.is_empty());
+        assert!(session.grid.buf().screen.iter().any(|row| row.wrapped));
+        session.push_bytes(b"\x1b#8");
+        let buf = session.grid.buf();
+        assert_eq!((buf.top, buf.bottom), (0, 3), "margins reset");
+        for row in &buf.screen {
+            assert_eq!(row.text(), "EEEEE");
+            assert!(!row.wrapped);
+            assert_eq!(row.cells.len(), 5);
+            assert!(
+                row.cells
+                    .iter()
+                    .all(|cell| cell.pen == Pen::default() && cell.width == 1),
+                "style 0, not the armed pen"
+            );
+        }
+        assert_eq!(buf.screen[1].exit_code, Some(3), "mark rides along");
+        assert_eq!(
+            (session.grid.x, session.grid.y),
+            (0, 0),
+            "origin mode does not offset the home"
+        );
+        assert_eq!(
+            session
+                .grid
+                .history
+                .iter()
+                .map(|row| row.text())
+                .collect::<Vec<_>>(),
+            history,
+            "history untouched"
+        );
+        // The armed state still applies to the next
+        // print: DEC `q` is a line glyph in the red
+        // bold pen, inserted ahead of the `E`s.
+        session.push_bytes(b"q");
+        let first = &session.grid.buf().screen[0].cells[0];
+        assert_eq!(first.text, "\u{2500}");
+        assert_eq!(first.pen.bg, Some(TermColor::Indexed(1)));
+        assert!(first.pen.bold);
+        assert_eq!(session.grid.buf().screen[0].text(), "\u{2500}EEEE");
+        // In the alternate buffer only that buffer
+        // fills and resets; the normal screen stands.
+        let mut session = Session::new(Info {
+            cols: 5,
+            rows: 4,
+            ..info("term-1")
+        });
+        session.push_bytes(b"keep\x1b[?1049h\x1b[2;3r\x1b#8");
+        assert_eq!(session.grid.buf().screen[3].text(), "EEEEE");
+        assert_eq!((session.grid.buf().top, session.grid.buf().bottom), (0, 3));
+        session.push_bytes(b"\x1b[?1049l");
+        assert_eq!(session.grid.buf().screen[0].text(), "keep");
     }
 }
