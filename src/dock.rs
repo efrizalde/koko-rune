@@ -12488,15 +12488,42 @@ fn reveal_dock_file(s: &mut State, relative: &str) {
     }
 }
 
+/// Whether a path names a PDF (v1 `isPdfFile` over
+/// `fileExtension`: basename after either slash, a
+/// leading or trailing dot is no extension, the rest
+/// lowercased). The file menu hides Copy contents for
+/// PDFs; their header menu is Reload instead.
+fn is_pdf_path(path: &str) -> bool {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match base.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < base.len() => base[dot + 1..].eq_ignore_ascii_case("pdf"),
+        _ => false,
+    }
+}
+
+/// What Copy contents puts on the clipboard (v1
+/// FileViewer `contents` item): the live buffer text
+/// when a buffer exists (unsaved edits included), else
+/// the read's content. `None` is v1's disabled state:
+/// no read landed yet, or the file is binary — a buffer
+/// alone does not enable it.
+fn copy_contents_text(file: Option<&FileData>, buffer: Option<&str>) -> Option<String> {
+    let file = file.filter(|file| !file.binary)?;
+    Some(buffer.unwrap_or(&file.content).to_owned())
+}
+
 /// Editor file-actions menu (v1 FileViewer menu subset:
 /// Open, Reveal, Copy file, Copy relative path, Copy
-/// absolute path, in v1's order; Send-to/contents and
-/// the editor/encoding/save rows are not ported yet,
+/// absolute path, Copy contents, in v1's order; Send-to
+/// and the editor/encoding/save rows are not ported yet,
 /// docs/delta-141-b.md). Open/Reveal disable with no
 /// thread open (v1 `disabled={!threadId}`); the reveal
 /// label is the host file manager's (v1 `osLabels`).
-/// Paints in flow under the header while open; seeded
-/// scenes keep it closed.
+/// Copy contents hides for PDFs and disables with no
+/// text read; it is silent like v1 `copyText` (no toast,
+/// a clipboard failure is swallowed). Paints in flow
+/// under the header while open; seeded scenes keep it
+/// closed.
 fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
     let relative = dock.file_path.clone();
     let absolute = crate::copy_file::absolute_file(&dock.project_path, &relative);
@@ -12527,7 +12554,8 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
     let open_relative = relative.clone();
     let reveal_relative = relative.clone();
     let thread_open = !dock.thread_id.is_empty();
-    let menu = col()
+    let contents_enabled = dock.file.data().is_some_and(|file| !file.binary);
+    let mut menu = col()
         .key("dock-file-menu")
         .w(220.0)
         .padding(6.0)
@@ -12576,6 +12604,23 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
                 }
             }),
         ));
+    if !is_pdf_path(&dock.file_path) {
+        menu = menu.child(item(
+            "file-action-copy-contents",
+            "Copy contents",
+            contents_enabled,
+            Box::new(move |s: &mut State| {
+                // Read at press time like v1 `getBuffer`:
+                // unsaved edits are what gets copied.
+                if let Some(text) = copy_contents_text(
+                    s.dock.file.data(),
+                    s.dock.buffer.as_ref().map(|b| b.edit.text.as_str()),
+                ) {
+                    let _ = crate::copy_file::write_clipboard_text(&text);
+                }
+            }),
+        ));
+    }
     row().justify_end().pr(4.0).py(4.0).child(menu)
 }
 
@@ -20077,6 +20122,32 @@ mod tests {
             path: path.into(),
         };
         dock.apply(&fetch, Ok(DockData::File(file_data(content, version))));
+    }
+
+    #[test]
+    fn copy_contents_prefers_buffer_and_hides_for_pdf() {
+        // v1 FileViewer contents item at 4dcaca7: buffer
+        // text wins, else the read; no read or a binary
+        // read disables even with a buffer; PDFs hide it.
+        let text = file_data("disk\n", "v1");
+        assert_eq!(
+            copy_contents_text(Some(&text), Some("unsaved\n")).as_deref(),
+            Some("unsaved\n")
+        );
+        assert_eq!(
+            copy_contents_text(Some(&text), None).as_deref(),
+            Some("disk\n")
+        );
+        assert_eq!(copy_contents_text(None, Some("unsaved\n")), None);
+        let mut binary = file_data("", "v1");
+        binary.binary = true;
+        assert_eq!(copy_contents_text(Some(&binary), Some("x")), None);
+        for path in ["report.pdf", "docs/Report.PDF", "a\\b.Pdf"] {
+            assert!(is_pdf_path(path), "{path}");
+        }
+        for path in [".pdf", "report.pdf.", "report.pdf.txt", "pdf", "a.b/report"] {
+            assert!(!is_pdf_path(path), "{path}");
+        }
     }
 
     #[test]
