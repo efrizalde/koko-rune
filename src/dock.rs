@@ -12679,10 +12679,17 @@ fn find_option_btn(
             if active { accent_fg(t) } else { off },
         );
     }
-    el().key(key.to_owned())
+    // v1 IconButton `aria-pressed={active || undefined}`:
+    // pressed only while on, absent while off (Rune
+    // `checked` on a button is the pressed state).
+    let mut btn = el()
+        .key(key.to_owned())
         .role("button")
-        .label(name.to_owned())
-        .size(28.0, 28.0)
+        .label(name.to_owned());
+    if active {
+        btn = btn.checked(true);
+    }
+    btn.size(28.0, 28.0)
         .radius(9.0)
         .center()
         .fill(if active { tint } else { Color::TRANSPARENT })
@@ -12767,10 +12774,13 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
         .hover_border(shell.hover_edge)
         .child(icon(&SEARCH, 14.0).color(t.dim(if t.dark { 0.28 } else { 0.34 })))
         .child(
+            // v1 kit field `aria-invalid` while the
+            // pattern error stands, absent otherwise.
             text_input(&find.query, font(13.0, 400.0))
                 .single_line()
                 .key("file-find-field")
                 .label("Find in file")
+                .invalid(find.error.is_some())
                 .color(t.text)
                 .placeholder("Find", t.dim(0.4))
                 .on_edit(|s: &mut State| {
@@ -12848,29 +12858,34 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                 .gap(6.0)
                 .pl(4.0)
                 .pr(4.0)
-                .child(find_icon_btn(
-                    "file-find-replace-toggle",
-                    if dock.file_replace_open {
-                        &CHEV_D
-                    } else {
-                        &CHEV_R
-                    },
-                    if dock.file_replace_open {
-                        "Hide replace"
-                    } else {
-                        "Show replace"
-                    },
-                    t,
-                    if dock.file_replace_open {
-                        accent_fg(t)
-                    } else {
-                        t.dim(0.55)
-                    },
-                    false,
-                    |s: &mut State, _tx: &mut rune::Tx| {
-                        s.dock.file_replace_open = !s.dock.file_replace_open;
-                    },
-                ))
+                .child(
+                    find_icon_btn(
+                        "file-find-replace-toggle",
+                        if dock.file_replace_open {
+                            &CHEV_D
+                        } else {
+                            &CHEV_R
+                        },
+                        if dock.file_replace_open {
+                            "Hide replace"
+                        } else {
+                            "Show replace"
+                        },
+                        t,
+                        if dock.file_replace_open {
+                            accent_fg(t)
+                        } else {
+                            t.dim(0.55)
+                        },
+                        false,
+                        |s: &mut State, _tx: &mut rune::Tx| {
+                            s.dock.file_replace_open = !s.dock.file_replace_open;
+                        },
+                    )
+                    // v1 `expanded={replaceOpen}` on the
+                    // toggle (aria-expanded, both states).
+                    .expanded(dock.file_replace_open),
+                )
                 .child(field)
                 .child(find_option_btn(
                     "file-find-case",
@@ -13085,10 +13100,13 @@ fn file_goto_bar(goto: &FileGoto, t: Tokens) -> El {
                 .border(shell.edge_width, shell.edge)
                 .hover_border(shell.hover_edge)
                 .child(
+                    // v1 kit field `aria-invalid` while
+                    // the range error stands.
                     text_input(&goto.value, font(13.0, 400.0))
                         .single_line()
                         .key("file-goto-field")
                         .label("Go to line")
+                        .invalid(goto.error.is_some())
                         .color(t.text)
                         .placeholder("42, +5, 50%", t.dim(0.4))
                         .on_edit(|s: &mut State| {
