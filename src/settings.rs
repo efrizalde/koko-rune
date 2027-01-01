@@ -1839,6 +1839,32 @@ pub struct Request {
     /// Multi-select question (v1 `multiple`): its answer
     /// is a list, never a comma-joined string.
     pub multiple: bool,
+    /// MCP elicitation schema fields in schema order
+    /// (v1 UserInputPanel `fieldEntries`); empty on
+    /// every other card.
+    pub form_fields: Vec<FormField>,
+}
+
+/// One MCP elicitation schema field (v1
+/// `requestedSchema.properties` entry): its label is
+/// `title` or the key, with ` *` when required and
+/// ` (optional)` otherwise; a secret field paints
+/// masked and its schema default never prefills it
+/// (v1 elicitationSecrets.ts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormField {
+    pub key: String,
+    pub label: String,
+    /// Schema `type` (`string`/`boolean`/`number`/
+    /// `integer`/…); decides the submitted content's
+    /// JSON type (v1 `elicitationContent`).
+    pub ty: String,
+    pub required: bool,
+    pub secret: bool,
+    /// Prefill from the schema `default` as v1
+    /// `String(spec.default)`; empty for secret fields
+    /// and when no default stands.
+    pub prefill: String,
 }
 
 /// The lines a password or browser-consent card paints
@@ -1898,6 +1924,7 @@ pub fn seed_requests() -> Vec<Request> {
             question_id: String::new(),
             normalized: false,
             multiple: false,
+            form_fields: Vec::new(),
         },
         Request {
             id: "r4-approval-2".to_owned(),
@@ -1927,6 +1954,7 @@ pub fn seed_requests() -> Vec<Request> {
             question_id: String::new(),
             normalized: false,
             multiple: false,
+            form_fields: Vec::new(),
         },
         Request {
             id: "r4-approval-3".to_owned(),
@@ -1953,6 +1981,7 @@ pub fn seed_requests() -> Vec<Request> {
             question_id: String::new(),
             normalized: false,
             multiple: false,
+            form_fields: Vec::new(),
         },
     ]
 }
@@ -3208,6 +3237,236 @@ fn is_question_tool(tool: &str) -> bool {
     )
 }
 
+/// JS `String(value)` for the values a form coerces
+/// (v1 `array(input.options).map(String)`, schema
+/// defaults): arrays join with commas and null
+/// elements vanish, objects read `[object Object]`.
+fn js_string(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Null => "null".to_owned(),
+        serde_json::Value::Bool(_) | serde_json::Value::Number(_) => value.to_string(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(|item| {
+                if item.is_null() {
+                    String::new()
+                } else {
+                    js_string(item)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        serde_json::Value::Object(_) => "[object Object]".to_owned(),
+    }
+}
+
+/// Words of a name (v1 elicitationSecrets.ts
+/// `secretNameWords`): camelCase, snake_case,
+/// kebab-case and spaces all split, lowercased.
+fn secret_name_words(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut spaced = String::new();
+    for (i, ch) in chars.iter().enumerate() {
+        if i > 0 {
+            let prev = chars[i - 1];
+            let next_is_lower = chars
+                .get(i + 1)
+                .is_some_and(|next| next.is_ascii_lowercase());
+            if (prev.is_ascii_lowercase() || prev.is_ascii_digit()) && ch.is_ascii_uppercase()
+                || prev.is_ascii_uppercase() && ch.is_ascii_uppercase() && next_is_lower
+            {
+                spaced.push(' ');
+            }
+        }
+        spaced.push(*ch);
+    }
+    spaced
+        .to_lowercase()
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether an elicitation field holds a secret (v1
+/// elicitationSecrets.ts `isSecretElicitationField`,
+/// exact): only string fields, `format: "password"`
+/// or `writeOnly` always, fixed choices stay plain
+/// unless so declared, else key/title/description
+/// naming a password, secret, token, API key or
+/// credential (a bare "token" in a description needs
+/// a qualifier, so "token count" stays plain).
+fn is_secret_elicitation_field(key: &str, spec: &serde_json::Value) -> bool {
+    let text = |k: &str| {
+        spec.get(k)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    };
+    let ty = text("type");
+    if !ty.is_empty() && ty != "string" {
+        return false;
+    }
+    if text("format").eq_ignore_ascii_case("password")
+        || spec.get("writeOnly").and_then(serde_json::Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    if spec.get("enum").is_some_and(serde_json::Value::is_array)
+        || spec.get("oneOf").is_some_and(serde_json::Value::is_array)
+    {
+        return false;
+    }
+    const SECRET_WORDS: [&str; 10] = [
+        "password",
+        "passwords",
+        "passwd",
+        "passphrase",
+        "secret",
+        "secrets",
+        "token",
+        "tokens",
+        "credential",
+        "credentials",
+    ];
+    const KEY_PAIRS: [(&str, &str); 3] = [("api", "key"), ("private", "key"), ("access", "key")];
+    let pair = |words: &[String], a: &str, b: &str| {
+        words
+            .windows(2)
+            .any(|window| window[0] == a && window[1] == b)
+    };
+    let name_signals = |name: &str| {
+        let words = secret_name_words(name);
+        words.iter().any(|word| {
+            SECRET_WORDS.contains(&word.as_str())
+                || matches!(word.as_str(), "apikey" | "privatekey" | "accesskey")
+        }) || KEY_PAIRS.iter().any(|(a, b)| pair(&words, a, b))
+    };
+    if name_signals(key) || name_signals(text("title")) {
+        return true;
+    }
+    let words = secret_name_words(text("description"));
+    let has = |word: &str| words.iter().any(|held| held == word);
+    if [
+        "password",
+        "passwords",
+        "passwd",
+        "passphrase",
+        "credential",
+        "credentials",
+        "apikey",
+        "privatekey",
+        "accesskey",
+        "secret",
+        "secrets",
+    ]
+    .iter()
+    .any(|word| has(word))
+        || KEY_PAIRS.iter().any(|(a, b)| pair(&words, a, b))
+    {
+        return true;
+    }
+    [
+        "auth", "access", "bearer", "session", "refresh", "api", "personal",
+    ]
+    .iter()
+    .any(|qualifier| pair(&words, qualifier, "token") || pair(&words, qualifier, "tokens"))
+}
+
+/// The schema fields of an MCP elicitation form in
+/// schema order (v1 UserInputPanel `fieldEntries`
+/// over `requestedSchema ?? requested_schema`).
+fn elicitation_form_fields(input: &serde_json::Value) -> Vec<FormField> {
+    let schema = input
+        .get("requestedSchema")
+        .or_else(|| input.get("requested_schema"));
+    let required: Vec<&str> = schema
+        .and_then(|schema| schema.get("required"))
+        .and_then(serde_json::Value::as_array)
+        .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    let Some(properties) = schema
+        .and_then(|schema| schema.get("properties"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Vec::new();
+    };
+    properties
+        .iter()
+        .map(|(key, spec)| {
+            let secret = is_secret_elicitation_field(key, spec);
+            let title = spec
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .filter(|title| !title.is_empty())
+                .unwrap_or(key);
+            let is_required = required.contains(&key.as_str());
+            FormField {
+                key: key.clone(),
+                label: format!("{title}{}", if is_required { " *" } else { " (optional)" }),
+                ty: spec
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                required: is_required,
+                secret,
+                // A schema default never prefills a
+                // secret field (v1 `elicitationContent`).
+                prefill: if secret {
+                    String::new()
+                } else {
+                    spec.get("default")
+                        .filter(|default| !default.is_null())
+                        .map(js_string)
+                        .unwrap_or_default()
+                },
+            }
+        })
+        .collect()
+}
+
+/// The `content` of an elicitation answer (v1
+/// Question.tsx `elicitationContent`): an empty
+/// optional field is omitted, a boolean reads
+/// `v === 'true'`, a number/integer reads JS
+/// `Number(v)` (empty required is 0, unparseable is
+/// NaN, which JSON carries as null).
+fn elicitation_content(fields: &[FormField], values: &[String]) -> serde_json::Value {
+    let mut content = serde_json::Map::new();
+    for (field, value) in fields.iter().zip(values.iter()) {
+        if value.is_empty() && !field.required {
+            continue;
+        }
+        let held = match field.ty.as_str() {
+            "boolean" => serde_json::Value::Bool(value == "true"),
+            "number" | "integer" => value
+                .trim()
+                .parse::<i64>()
+                .map(serde_json::Value::from)
+                .or_else(|_| {
+                    value
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .and_then(serde_json::Number::from_f64)
+                        .map(serde_json::Value::Number)
+                        .ok_or(())
+                })
+                .unwrap_or_else(|()| {
+                    if value.trim().is_empty() {
+                        serde_json::json!(0)
+                    } else {
+                        serde_json::Value::Null
+                    }
+                }),
+            _ => serde_json::Value::String(value.clone()),
+        };
+        content.insert(field.key.clone(), held);
+    }
+    serde_json::Value::Object(content)
+}
+
 /// Maps one daemon `ApprovalRequest` to a request card
 /// (requests/model.ts subset: command, edit, question,
 /// generic). `chip` is the thread cwd folder label.
@@ -3223,6 +3482,7 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
     // Consent cards name their surface in the chip, not
     // the folder (v1 model.ts `chip: { label: … }`).
     let mut chip_override: Option<String> = None;
+    let mut form_fields: Vec<FormField> = Vec::new();
     // v1 connectorApproval: Codex per-app Computer Use
     // consent as an MCP elicitation with no form fields.
     let connector = (tool == "mcp_elicitation"
@@ -3909,28 +4169,13 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
         } else {
             get("summary").to_owned()
         };
-        let coerce = |value: &serde_json::Value| match value {
-            serde_json::Value::String(text) => text.clone(),
-            serde_json::Value::Null => "null".to_owned(),
-            serde_json::Value::Bool(_) | serde_json::Value::Number(_) => value.to_string(),
-            serde_json::Value::Array(items) => items
-                .iter()
-                .map(|item| match item {
-                    serde_json::Value::String(text) => text.clone(),
-                    serde_json::Value::Null => String::new(),
-                    other => other.to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join(","),
-            serde_json::Value::Object(_) => "[object Object]".to_owned(),
-        };
         let mut options: Vec<(String, String)> = input
             .get("options")
             .and_then(serde_json::Value::as_array)
             .map(|items| {
                 items
                     .iter()
-                    .map(|item| (coerce(item), "select_value".to_owned()))
+                    .map(|item| (js_string(item), "select_value".to_owned()))
                     .collect()
             })
             .unwrap_or_default();
@@ -3964,6 +4209,30 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
                     "I\u{2019}ve finished".to_owned(),
                     "submit_elicitation_url".to_owned(),
                 ),
+                ("Decline".to_owned(), "decline".to_owned()),
+            ],
+        )
+    } else if tool == "mcp_elicitation" {
+        // MCP schema elicitation (v1 UserInputPanel
+        // form half): one labelled field per schema
+        // property, Submit sends `{action: "accept",
+        // content}`, Decline denies at once — no note
+        // field, no content well. Rows stand in for
+        // v1's hint-row buttons, as on the URL form.
+        // The connector elicitation sharing the tool
+        // name is claimed above and keeps its note.
+        form_fields = elicitation_form_fields(&input);
+        let title = if get("summary").is_empty() {
+            "Input needed".to_owned()
+        } else {
+            get("summary").to_owned()
+        };
+        (
+            title,
+            String::new(),
+            false,
+            vec![
+                ("Submit".to_owned(), "submit_elicitation".to_owned()),
                 ("Decline".to_owned(), "decline".to_owned()),
             ],
         )
@@ -4067,6 +4336,7 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
         question_id,
         normalized,
         multiple,
+        form_fields,
     }
 }
 
@@ -4183,13 +4453,14 @@ pub fn name_request_agent(request: &mut Request, provider: &str) {
 /// returns to the composer), prompt cards keep their
 /// own buttons.
 fn decline_opens_note(front: &Request) -> bool {
-    // A URL elicitation declines plainly (v1 form
-    // Decline); the connector elicitation sharing the
-    // tool name keeps its note, so key on the row kind.
+    // A form elicitation (URL or schema) declines
+    // plainly (v1 form Decline); the connector
+    // elicitation sharing the tool name keeps its
+    // note, so key on the row kind.
     !front
         .options
         .iter()
-        .any(|(_, kind)| kind == "submit_elicitation_url")
+        .any(|(_, kind)| kind == "submit_elicitation_url" || kind == "submit_elicitation")
         && !front.custom
         && !is_question_tool(&front.tool)
         && !matches!(
@@ -6391,6 +6662,14 @@ pub struct Settings {
     pub request_custom: TextEdit,
     /// Approval id `request_custom` belongs to.
     pub request_custom_for: String,
+    /// Typed values of the front elicitation form, in
+    /// schema order (v1 `fields` + masked secret ref);
+    /// cleared with the card, never kept as a draft.
+    pub request_fields: Vec<TextEdit>,
+    /// Approval id `request_fields` belongs to.
+    pub request_fields_for: String,
+    /// Per-field secret reveal (v1 `revealed`).
+    pub request_field_revealed: Vec<bool>,
     /// Front card first seen (v1 answerFloorMs stamp).
     pub request_seen_for: String,
     pub request_seen_at: Option<std::time::Instant>,
@@ -6672,6 +6951,9 @@ impl Default for Settings {
             requests: Vec::new(),
             request_custom: TextEdit::default(),
             request_custom_for: String::new(),
+            request_fields: Vec::new(),
+            request_fields_for: String::new(),
+            request_field_revealed: Vec::new(),
             request_seen_for: String::new(),
             request_seen_at: None,
             request_well_expanded_for: String::new(),
@@ -8616,6 +8898,11 @@ impl Settings {
             self.request_custom_for = String::new();
             self.prompt_revealed = false;
         }
+        if self.request_fields_for == id {
+            self.request_fields = Vec::new();
+            self.request_fields_for = String::new();
+            self.request_field_revealed = Vec::new();
+        }
         let pending = pending?;
         self.answered.push(pending.kind.clone());
         if let Some((thread_id, text)) = pending.follow_up {
@@ -10298,6 +10585,18 @@ impl Settings {
             self.request_seen_for = front.id.clone();
             self.request_seen_at = Some(std::time::Instant::now());
         }
+        if self.request_fields_for != front.id {
+            // A new front form starts from its schema
+            // defaults, secret fields empty (v1 fields
+            // state + `clearSecrets` on card change).
+            self.request_fields_for = front.id.clone();
+            self.request_fields = front
+                .form_fields
+                .iter()
+                .map(|field| TextEdit::new(&field.prefill))
+                .collect();
+            self.request_field_revealed = vec![false; front.form_fields.len()];
+        }
         if self.request_custom_for == front.id {
             return;
         }
@@ -10316,6 +10615,17 @@ impl Settings {
             .map(|answer| answer.custom.clone())
             .filter(|custom| !custom.is_empty());
         self.request_custom = TextEdit::new(kept.as_deref().unwrap_or(&front.prefill));
+    }
+
+    /// The editable value of front form field `i`,
+    /// syncing first so a field edit never lands on a
+    /// stale card's values.
+    pub fn request_field_mut(&mut self, i: usize) -> &mut TextEdit {
+        self.sync_request_custom();
+        if i >= self.request_fields.len() {
+            self.request_fields.resize_with(i + 1, TextEdit::default);
+        }
+        &mut self.request_fields[i]
     }
 
     /// Load kept question drafts from the app root (live
@@ -10661,6 +10971,23 @@ impl Settings {
                 "submit".to_owned(),
                 Some(serde_json::json!({ "action": "accept" })),
             ),
+            // Schema elicitation Submit (v1 `send`):
+            // accept with the typed content, typed by
+            // the schema.
+            "submit_elicitation" => (
+                "submit".to_owned(),
+                Some(serde_json::json!({
+                    "action": "accept",
+                    "content": elicitation_content(
+                        &front.form_fields,
+                        &self
+                            .request_fields
+                            .iter()
+                            .map(|field| field.text.clone())
+                            .collect::<Vec<_>>(),
+                    ),
+                })),
+            ),
             "submit_not_confirm" => (
                 "submit".to_owned(),
                 Some(serde_json::json!({ "confirmed": false })),
@@ -10754,6 +11081,9 @@ impl Settings {
         self.request_custom = TextEdit::default();
         self.request_custom_for = String::new();
         self.prompt_revealed = false;
+        self.request_fields = Vec::new();
+        self.request_fields_for = String::new();
+        self.request_field_revealed = Vec::new();
         if kind != "decline" {
             self.clear_question_draft(&front.id);
             return None;
@@ -27168,6 +27498,7 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
         send_locked,
         select,
         url_form,
+        schema_form,
     ) = {
         let st = &s.settings;
         if !st.requests_open
@@ -27208,6 +27539,10 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
                 .options
                 .iter()
                 .any(|(_, kind)| kind == "submit_elicitation_url"),
+            front
+                .options
+                .iter()
+                .any(|(_, kind)| kind == "submit_elicitation"),
         )
     };
     // Expand shortcut (v1 ExpandLink "or press cmd-E";
@@ -27280,6 +27615,12 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
     }
     match &ev.key {
         Key::Up | Key::Down => {
+            // A schema form's fields keep their keys
+            // (v1 form takes no arrows/digits); only
+            // Return submits, above.
+            if schema_form {
+                return false;
+            }
             // Row cards wrap (v1 stepHighlight); a
             // question's cursor clamps (v1 QuestionCard
             // `Math.min(total - 1, Math.max(0, cursor ± 1))`).
@@ -27304,8 +27645,9 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
             // `send` when a value stands), engaged or
             // not; no value, no send.
             // A URL elicitation's Return finishes at
-            // once (v1 form `onKey` Enter -> `send`).
-            if url_form {
+            // once (v1 form `onKey` Enter -> `send`),
+            // and a schema form's Return submits it.
+            if url_form || schema_form {
                 crate::answer_request(s, 0);
                 return true;
             }
@@ -27324,6 +27666,11 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
             true
         }
         Key::Text(text) => {
+            // Digits typed into a schema field are
+            // field text, never a row pick.
+            if schema_form {
+                return false;
+            }
             // A question's digits choose only once arrows
             // engaged it; before that a digit is typed
             // answer text (v1 field editing), not a pick.
@@ -27821,8 +28168,15 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
     if (front.card.is_none() || !front.well.is_empty())
         && !(front.tool == "koko_notes_tasks" && front.well.is_empty())
         // Select/confirm forms paint no well (v1
-        // UserInputPanel: header + options only).
+        // UserInputPanel: header + options only), and
+        // neither does a schema elicitation form
+        // (header + fields); the URL form's well
+        // carries its URL, so it stays.
         && !matches!(front.tool.as_str(), "ui_select" | "ui_confirm")
+        && !front
+            .options
+            .iter()
+            .any(|(_, kind)| kind == "submit_elicitation")
     {
         let mut well_col = col()
             .key("request-well")
@@ -27974,6 +28328,92 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                         ),
                 ),
         );
+    }
+    // Elicitation schema fields (v1 UserInputPanel
+    // form half): label 12/16 secondary over a field
+    // shell, 10 between fields; a secret field paints
+    // masked with its Show/Hide reveal at the shell's
+    // trailing edge (v1 FormSecretField).
+    if !front.form_fields.is_empty() {
+        let fallback: Vec<TextEdit> = front
+            .form_fields
+            .iter()
+            .map(|field| TextEdit::new(&field.prefill))
+            .collect();
+        let values: &[TextEdit] = if st.request_fields_for == front.id
+            && st.request_fields.len() == front.form_fields.len()
+        {
+            &st.request_fields
+        } else {
+            &fallback
+        };
+        let mut form = col().key("request-form").mt(10.0).gap(10.0);
+        for (i, field) in front.form_fields.iter().enumerate() {
+            let shown = st.request_field_revealed.get(i).copied().unwrap_or(false);
+            let mut shell = row()
+                .h(32.0)
+                .items_center()
+                .px(10.0)
+                .radius(9.0)
+                .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+                .border(1.0, t.wash(0.08))
+                .child(
+                    {
+                        let mut input = text_input(&values[i], font(13.5, 400.0))
+                            .key(format!("request-form-field-{i}"))
+                            .label(field.label.clone())
+                            .color(t.text)
+                            .single_line()
+                            .on_edit(move |s: &mut State| s.settings.request_field_mut(i))
+                            .on_submit(|s: &mut State, _: &mut rune::Tx| {
+                                // Return in a field submits
+                                // the form (v1 form Enter).
+                                crate::answer_request(s, 0);
+                            });
+                        if field.secret && !shown {
+                            input = input.secure();
+                        }
+                        input
+                    }
+                    .grow(1.0)
+                    .shrink(),
+                );
+            if field.secret {
+                shell = shell.child(
+                    row()
+                        .key(format!("request-form-reveal-{i}"))
+                        .role("button")
+                        .label(if shown { "Hide value" } else { "Show value" })
+                        .h(22.0)
+                        .items_center()
+                        .px(8.0)
+                        .radius(7.0)
+                        .hover(t.wash(0.045))
+                        .on_press(move |s: &mut State| {
+                            s.settings.sync_request_custom();
+                            if let Some(held) = s.settings.request_field_revealed.get_mut(i) {
+                                *held = !*held;
+                            }
+                        })
+                        .child(label(
+                            if shown { "Hide" } else { "Show" },
+                            12.0,
+                            500.0,
+                            t.dim(0.62),
+                        )),
+                );
+            }
+            form = form.child(
+                col()
+                    .gap(4.0)
+                    .child(
+                        label(&field.label, 12.0, 400.0, t.dim(0.62))
+                            .font(font(12.0, 400.0).lh(16.0)),
+                    )
+                    .child(shell),
+            );
+        }
+        body = body.child(form);
     }
     if let Some(card) = front
         .card
@@ -32313,6 +32753,151 @@ mod tests {
             st.outbox,
             vec![Out::Respond {
                 id: "u1".to_owned(),
+                decision: "deny".to_owned(),
+                response: None,
+                reason: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn schema_elicitation_form_answers_like_v1() {
+        // MCP schema form (v1 UserInputPanel +
+        // elicitationContent + elicitationSecrets):
+        // labelled fields in schema order, defaults
+        // prefill plain fields only, secret fields
+        // mask and never take a default, Submit types
+        // the content, Decline denies plainly.
+        let card = request_from_approval(
+            &serde_json::json!({
+                "id": "e1", "tool_name": "mcp_elicitation",
+                "summary": "Configure the server",
+                "input": {"requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "title": "Name", "default": "koko"},
+                        "api_key": {"type": "string", "default": "never-shown"},
+                        "port": {"type": "integer", "default": 4173},
+                        "tls": {"type": "boolean"},
+                        "note": {"type": "string", "description": "token count"},
+                    },
+                    "required": ["name", "api_key", "port"],
+                }},
+            }),
+            "/seed",
+        );
+        assert_eq!(card.title, "Configure the server");
+        assert!(card.well.is_empty() && !card.custom);
+        assert_eq!(
+            card.options,
+            vec![
+                ("Submit".to_owned(), "submit_elicitation".to_owned()),
+                ("Decline".to_owned(), "decline".to_owned()),
+            ]
+        );
+        assert!(!decline_opens_note(&card));
+        let labels: Vec<&str> = card
+            .form_fields
+            .iter()
+            .map(|field| field.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Name *",
+                "api_key *",
+                "port *",
+                "tls (optional)",
+                "note (optional)"
+            ]
+        );
+        assert!(card.form_fields[1].secret, "api_key is secret");
+        assert_eq!(card.form_fields[1].prefill, "", "no secret default");
+        assert!(!card.form_fields[4].secret, "token count stays plain");
+        // Defaults stand until typed over; an empty
+        // optional field is omitted, numbers and
+        // booleans submit typed.
+        let mut st = Settings {
+            requests: vec![card.clone()],
+            requests_open: true,
+            ..Settings::default()
+        };
+        st.sync_request_custom();
+        assert_eq!(st.request_fields[0].text, "koko");
+        assert_eq!(st.request_fields[2].text, "4173");
+        st.request_fields[1] = TextEdit::new("sk-test");
+        st.request_fields[3] = TextEdit::new("true");
+        assert!(st.answer(0).is_none());
+        assert_eq!(
+            st.outbox,
+            vec![Out::Respond {
+                id: "e1".to_owned(),
+                decision: "submit".to_owned(),
+                response: Some(serde_json::json!({
+                    "action": "accept",
+                    "content": {
+                        "name": "koko", "api_key": "sk-test",
+                        "port": 4173, "tls": true,
+                    },
+                })),
+                reason: None,
+            }]
+        );
+        assert!(st.request_fields.is_empty(), "values cleared");
+        // Digits stay field text; Return submits.
+        let mut s = State::default();
+        s.settings.requests = vec![card.clone()];
+        s.settings.requests_open = true;
+        let digit = rune::KeyEvent {
+            key: rune::Key::Text("1".to_owned()),
+            mods: rune::Mods::NONE,
+        };
+        assert!(!request_key(&mut s, &digit));
+        assert!(s.settings.outbox.is_empty());
+        let enter = rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::NONE,
+        };
+        assert!(request_key(&mut s, &enter));
+        assert_eq!(s.settings.outbox.len(), 1);
+        // Decline denies at once, plainly; a bare
+        // elicitation with no schema still submits
+        // accept with empty content, as v1 does.
+        let bare = request_from_approval(
+            &serde_json::json!({
+                "id": "e2", "tool_name": "mcp_elicitation", "input": {},
+            }),
+            "/seed",
+        );
+        assert_eq!(bare.title, "Input needed");
+        assert!(bare.form_fields.is_empty());
+        let mut st = Settings {
+            requests: vec![bare],
+            requests_open: true,
+            ..Settings::default()
+        };
+        assert!(st.answer(0).is_none());
+        assert_eq!(
+            st.outbox,
+            vec![Out::Respond {
+                id: "e2".to_owned(),
+                decision: "submit".to_owned(),
+                response: Some(serde_json::json!({
+                    "action": "accept", "content": {},
+                })),
+                reason: None,
+            }]
+        );
+        let mut st = Settings {
+            requests: vec![card],
+            requests_open: true,
+            ..Settings::default()
+        };
+        assert!(st.answer(1).is_none());
+        assert_eq!(
+            st.outbox,
+            vec![Out::Respond {
+                id: "e1".to_owned(),
                 decision: "deny".to_owned(),
                 response: None,
                 reason: None,
