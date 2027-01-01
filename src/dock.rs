@@ -1280,6 +1280,11 @@ struct ContentSearch {
 
 /// Match cap for text search (v1 `CONTENT_MATCH_CAP`).
 const CONTENT_MATCH_CAP: usize = 1000;
+/// Settled file-search results follow the checkout on
+/// this cadence (v1 `DISK_POLL_MS` 2s x
+/// `DISK_POLL_SEARCH_TICKS` 5: search rebuilds the
+/// daemon's file index, unlike a listing).
+const SEARCH_REFRESH_SECS: f64 = 10.0;
 
 pub struct Dock {
     pub open: bool,
@@ -1439,6 +1444,12 @@ pub struct Dock {
     listings: HashMap<String, Load<Vec<EntryRow>>>,
     search: Load<Vec<String>>,
     search_key: Option<String>,
+    /// Frame-clock baseline for the timed file-search
+    /// refresh; `None` while no settled results show.
+    search_refresh_at: Option<f64>,
+    /// A timed refresh is queued/in flight (v1 poll
+    /// `busy`): refreshes never overlap.
+    search_refreshing: bool,
     /// Daemon advertises `files.search_content.v1`
     /// (v1 `canText`): without it the Explorer keeps
     /// the plain file search and paints no mode row.
@@ -1782,6 +1793,8 @@ impl Default for Dock {
             listings: HashMap::new(),
             search: Load::Idle,
             search_key: None,
+            search_refresh_at: None,
+            search_refreshing: false,
             can_text_search: false,
             search_text: false,
             search_case: false,
@@ -3579,6 +3592,8 @@ impl Dock {
         self.tree_selected.clear();
         self.search = Load::Idle;
         self.search_key = None;
+        self.search_refresh_at = None;
+        self.search_refreshing = false;
         self.content = None;
         self.content_failed = None;
         self.content_run += 1;
@@ -4077,6 +4092,25 @@ impl Dock {
             query: query.to_owned(),
             explicit: true,
         });
+    }
+
+    /// The settled file search whose results the timed
+    /// refresh keeps following the checkout (v1 disk
+    /// poll: query typed, results on screen, files
+    /// mode — text mode clears `results`, so it never
+    /// refreshes). `None` while a typed search is in
+    /// flight or a refresh already is.
+    fn search_refresh_query(&self) -> Option<String> {
+        let query = self.file_search.text.trim();
+        (self.open
+            && self.active == Some(Tab::Explorer)
+            && !self.text_mode()
+            && !query.is_empty()
+            && self.search_key.as_deref() == Some(query)
+            && self.search.data().is_some()
+            && !self.search.loading()
+            && !self.search_refreshing)
+            .then(|| query.to_owned())
     }
 
     /// Text mode is live only while the daemon offers
@@ -4916,6 +4950,29 @@ impl Dock {
                 self.queue_search(&query);
             }
         }
+        // Timed file-search refresh (v1 disk poll):
+        // settled results re-ask every 10s so a branch
+        // hop, reset, or pull re-lists matches without
+        // retyping. The fetch is not explicit, so the
+        // daemon side skips it inside the root folder's
+        // miss window (#479) and painted rows stand
+        // until an answer actually differs.
+        match self.search_refresh_query() {
+            Some(query) => match self.search_refresh_at {
+                None => self.search_refresh_at = Some(now),
+                Some(at) if now - at >= SEARCH_REFRESH_SECS => {
+                    self.search_refresh_at = Some(now);
+                    self.search_refreshing = true;
+                    self.queue(DockFetch::Search {
+                        project_id: self.project_id.clone(),
+                        query,
+                        explicit: false,
+                    });
+                }
+                Some(_) => {}
+            },
+            None => self.search_refresh_at = None,
+        }
         // Text search (v1 content effect): a moved
         // wanted key supersedes the run and clears to
         // the searching state at once; batches start
@@ -5039,6 +5096,7 @@ impl Dock {
                 || (!self.text_mode()
                     && !self.file_search.text.trim().is_empty()
                     && self.search_key.as_deref() != Some(self.file_search.text.trim()))
+                || self.search_refresh_query().is_some()
                 || (self.content_wanted().is_some() && self.content_key != self.content_wanted())
                 || (self.searching()
                     && self.find_in_flight.is_none()
@@ -5059,6 +5117,18 @@ impl Dock {
     pub fn apply(&mut self, fetch: &DockFetch, result: Result<DockData, String>) {
         if self.seeded {
             return;
+        }
+        // A timed search refresh settled, stale or not:
+        // the next one may queue (v1 poll `busy` clears
+        // in `finally`).
+        if matches!(
+            fetch,
+            DockFetch::Search {
+                explicit: false,
+                ..
+            }
+        ) {
+            self.search_refreshing = false;
         }
         match (fetch, result) {
             (
@@ -5357,26 +5427,52 @@ impl Dock {
             }
             (
                 DockFetch::Search {
-                    project_id, query, ..
+                    project_id,
+                    query,
+                    explicit,
                 },
                 Ok(DockData::Search(paths)),
             ) if *project_id == self.project_id
                 && self.search_key.as_deref() == Some(query.as_str()) =>
             {
-                self.search = Load::Ready(paths);
+                if *explicit {
+                    self.search = Load::Ready(paths);
+                } else {
+                    self.search_refreshing = false;
+                    // Timed refresh (v1 `samePaths`): same
+                    // paths keep the painted state as-is,
+                    // error line included; different paths
+                    // swap in under any standing error.
+                    if self.search.data() != Some(&paths) {
+                        self.search = match std::mem::replace(&mut self.search, Load::Idle) {
+                            Load::Failed(reason, _) => Load::Failed(reason, Some(paths)),
+                            _ => Load::Ready(paths),
+                        };
+                    }
+                }
             }
             // A timed refresh skipped inside the root miss
             // window (#479): painted results stand.
-            (DockFetch::Search { .. }, Ok(DockData::SearchSkipped)) => {}
+            (DockFetch::Search { .. }, Ok(DockData::SearchSkipped)) => {
+                self.search_refreshing = false;
+            }
             (
                 DockFetch::Search {
-                    project_id, query, ..
+                    project_id,
+                    query,
+                    explicit,
                 },
                 Err(reason),
             ) if *project_id == self.project_id
                 && self.search_key.as_deref() == Some(query.as_str()) =>
             {
-                self.search.fail(reason);
+                if *explicit {
+                    self.search.fail(reason);
+                } else {
+                    // Timed refresh failed (v1 catch): the
+                    // painted results stand, no error line.
+                    self.search_refreshing = false;
+                }
             }
             (
                 DockFetch::ContentSearch { run, .. },
@@ -20355,6 +20451,74 @@ mod tests {
             content_status(dock.content.as_ref()),
             "Showing first 1000 matches \u{b7} Skipped 1 large"
         );
+    }
+
+    #[test]
+    fn file_search_results_refresh_on_disk_poll() {
+        use crate::dock_rpc::{DockData, DockFetch};
+        let mut dock = live_dock();
+        dock.choose(Tab::Explorer);
+        dock.file_search = TextEdit::new("rs");
+        dock.take_pending();
+        // Typed search settles after the 200ms debounce.
+        dock.tick(0.0);
+        dock.tick(0.21);
+        let pending = dock.take_pending();
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(
+            pending[0],
+            DockFetch::Search { explicit: true, .. }
+        ));
+        dock.apply(&pending[0], Ok(DockData::Search(vec!["a.rs".into()])));
+        // Settled results keep the poll ticking; the
+        // timed refresh asks at +10s, not before, and
+        // is not explicit (miss window may skip it).
+        assert!(dock.needs_tick());
+        dock.tick(1.0);
+        dock.tick(10.9);
+        assert!(dock.take_pending().is_empty());
+        dock.tick(11.0);
+        let pending = dock.take_pending();
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(
+            pending[0],
+            DockFetch::Search {
+                explicit: false,
+                ..
+            }
+        ));
+        // Same paths: painted state stands as-is.
+        dock.apply(&pending[0], Ok(DockData::Search(vec!["a.rs".into()])));
+        assert_eq!(
+            dock.search.data().map(Vec::as_slice),
+            Some(["a.rs".to_owned()].as_slice())
+        );
+        // A failed refresh keeps the results and raises
+        // no error line (v1 catch).
+        dock.tick(12.0);
+        dock.tick(22.0);
+        let pending = dock.take_pending();
+        assert_eq!(pending.len(), 1);
+        dock.apply(&pending[0], Err("offline".into()));
+        assert_eq!(
+            dock.search.data().map(Vec::as_slice),
+            Some(["a.rs".to_owned()].as_slice())
+        );
+        assert!(dock.search.error().is_none());
+        // Different paths swap in (checkout moved).
+        dock.tick(23.0);
+        dock.tick(33.0);
+        let pending = dock.take_pending();
+        assert_eq!(pending.len(), 1);
+        dock.apply(&pending[0], Ok(DockData::Search(vec!["b.rs".into()])));
+        assert_eq!(
+            dock.search.data().map(Vec::as_slice),
+            Some(["b.rs".to_owned()].as_slice())
+        );
+        // Text mode never timed-refreshes file results.
+        dock.can_text_search = true;
+        dock.set_search_text(true);
+        assert!(dock.search_refresh_query().is_none());
     }
 
     #[test]
