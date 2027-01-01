@@ -2301,30 +2301,23 @@ impl Session {
     }
 
     /// Folds decoded output text into the grid: printable
-    /// chars print, controls act, escapes dispatch.
+    /// chars print, controls act, escapes dispatch. The
+    /// raw stream first passes `scan_input` (v1
+    /// `writeInner`/`c1` state machine), which resolves
+    /// sequence interruptions and C1 controls into the
+    /// complete sequences `apply_escape` dispatches; an
+    /// incomplete tail is carried in `pending_escape`.
     fn push_text(&mut self, text: &str) {
-        let combined;
-        let mut rest = if self.pending_escape.is_empty() {
-            text
-        } else {
-            combined = format!("{}{text}", std::mem::take(&mut self.pending_escape));
-            &combined
-        };
+        let pending = std::mem::take(&mut self.pending_escape);
+        let (normalized, pending) = scan_input(&pending, text);
+        self.pending_escape = pending;
+        let mut rest = normalized.as_str();
         while let Some(ch) = rest.chars().next() {
             if ch == '\u{1b}' {
-                match escape_len(rest) {
-                    Some(len) => {
-                        let sequence = rest[..len].to_owned();
-                        rest = &rest[len..];
-                        self.apply_escape(&sequence);
-                    }
-                    None => {
-                        if rest.len() <= MAX_ESCAPE_CARRY {
-                            self.pending_escape = rest.to_owned();
-                        }
-                        break;
-                    }
-                }
+                let len = normalized_escape_len(rest);
+                let sequence = rest[..len].to_owned();
+                rest = &rest[len..];
+                self.apply_escape(&sequence);
             } else {
                 if ch.is_control() {
                     self.grid.control(ch);
@@ -2338,52 +2331,354 @@ impl Session {
     }
 }
 
-/// Longest incomplete escape carried across chunks; past
-/// this the sequence is dropped as unterminated junk.
-const MAX_ESCAPE_CARRY: usize = 64 * 1024;
-
-/// Byte length of the complete escape sequence starting
-/// `text` (which starts with ESC), or `None` when the
-/// chunk ends inside it: CSI (`[params final`), string
-/// sequences (OSC `]`, DCS `P`, SOS `X`, PM `^`, APC `_`,
-/// ended by BEL or ST), charset/intermediate sequences
-/// (`(B`, `#8`), or a two-char sequence.
-fn escape_len(text: &str) -> Option<usize> {
+/// Byte length of one complete sequence in `scan_input`
+/// output (which starts with ESC): CSI to its final, OSC
+/// to BEL or ST, intermediates plus final, or two chars.
+/// The scanner guarantees completion, so no `None` case.
+fn normalized_escape_len(text: &str) -> usize {
     let mut chars = text.char_indices();
     chars.next(); // ESC
-    let (_, second) = chars.next()?;
+    let Some((_, second)) = chars.next() else {
+        return text.len();
+    };
     match second {
-        '[' => {
-            for (at, ch) in chars {
-                if ('\u{40}'..='\u{7e}').contains(&ch) {
-                    return Some(at + ch.len_utf8());
-                }
-            }
-            None
-        }
-        ']' | 'P' | 'X' | '^' | '_' => {
+        '[' => chars
+            .find(|(_, ch)| ('\u{40}'..='\u{7e}').contains(ch))
+            .map_or(text.len(), |(at, ch)| at + ch.len_utf8()),
+        ']' => {
             let mut prev = '\0';
             for (at, ch) in chars {
                 if ch == '\u{7}' || (prev == '\u{1b}' && ch == '\\') {
-                    return Some(at + ch.len_utf8());
+                    return at + ch.len_utf8();
                 }
                 prev = ch;
             }
-            None
+            text.len()
         }
-        ch if ('\u{20}'..='\u{2f}').contains(&ch) => {
-            for (at, next) in chars {
-                if ('\u{30}'..='\u{7e}').contains(&next) {
-                    return Some(at + next.len_utf8());
+        ch if ('\u{20}'..='\u{2f}').contains(&ch) => chars
+            .find(|(_, next)| !('\u{20}'..='\u{2f}').contains(next))
+            .map_or(text.len(), |(at, next)| at + next.len_utf8()),
+        _ => 1 + second.len_utf8(),
+    }
+}
+
+/// Parser states (v1 `Mode` in `vt.ts`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanMode {
+    Ground,
+    Esc,
+    EscInter,
+    Csi,
+    CsiInter,
+    CsiIgnore,
+    Osc,
+    Ignore,
+}
+
+/// v1 `writeInner` + `c1` as a stream normalizer: walks
+/// `text` continuing the sequence carried in `pending`,
+/// and returns the equivalent stream of ground chars and
+/// complete sequences plus the new incomplete tail.
+/// Controls inside CSI/escape sequences execute in place
+/// (emitted before the sequence they interrupt, whose
+/// parameters have no effect until its final), CAN/SUB
+/// cancel a sequence, ESC inside CSI cancels it and ESC
+/// inside OSC executes the OSC first, DCS/SOS/PM/APC
+/// strings ignore everything (BEL included) until
+/// ESC/CAN/SUB/ST, controls inside OSC are dropped, DEL
+/// is ignored inside sequences, a malformed CSI (second
+/// prefix, parameter byte after an intermediate) is
+/// discarded whole, and C1 controls act as in v1 `c1`
+/// (CSI/OSC/string starters, ST, other C1 as controls,
+/// discarding any OSC in progress). An OSC ended by ESC
+/// or ST is emitted ST-terminated, which `apply_escape`
+/// treats as join-preserving (v1 clears the join only
+/// on BEL; a following escape final clears it itself).
+fn scan_input(pending: &str, text: &str) -> (String, String) {
+    let mut out = String::with_capacity(text.len());
+    let mut buf = pending.to_owned();
+    let mut mode = if buf.is_empty() {
+        ScanMode::Ground
+    } else if buf == "\u{1b}" {
+        ScanMode::Esc
+    } else if buf.starts_with("\u{1b}[") {
+        if buf.ends_with('\0') {
+            buf.pop();
+            ScanMode::CsiIgnore
+        } else if buf[2..]
+            .chars()
+            .any(|ch| ('\u{20}'..='\u{2f}').contains(&ch))
+        {
+            ScanMode::CsiInter
+        } else {
+            ScanMode::Csi
+        }
+    } else if buf.starts_with("\u{1b}]") {
+        ScanMode::Osc
+    } else if buf.starts_with("\u{1b}P")
+        || buf.starts_with("\u{1b}X")
+        || buf.starts_with("\u{1b}^")
+        || buf.starts_with("\u{1b}_")
+    {
+        ScanMode::Ignore
+    } else {
+        ScanMode::EscInter
+    };
+    // v1 caps OSC content at 65536 UTF-16 units and CSI
+    // parameters at 32 (a digit past the cap truncates).
+    let mut osc_units = if mode == ScanMode::Osc {
+        buf[2..].chars().map(char::len_utf16).sum()
+    } else {
+        0
+    };
+    let mut segments = if matches!(mode, ScanMode::Csi | ScanMode::CsiInter) {
+        buf.matches(';').count() + 1
+    } else {
+        1
+    };
+    for ch in text.chars() {
+        let code = u32::from(ch);
+        // Cancel and escape work in every state (v1).
+        if code == 0x18 || code == 0x1a {
+            buf.clear();
+            mode = ScanMode::Ground;
+            out.push('\u{18}');
+            continue;
+        }
+        if code == 0x1b {
+            if mode == ScanMode::Osc {
+                out.push_str(&buf);
+                out.push_str("\u{1b}\\");
+            }
+            buf.clear();
+            buf.push(ch);
+            mode = ScanMode::Esc;
+            continue;
+        }
+        if (0x80..=0x9f).contains(&code) {
+            match code {
+                0x9c => {
+                    if mode == ScanMode::Osc {
+                        out.push_str(&buf);
+                        out.push_str("\u{1b}\\");
+                    }
+                    buf.clear();
+                    mode = ScanMode::Ground;
                 }
-                if !('\u{20}'..='\u{2f}').contains(&next) {
-                    return Some(at);
+                0x9b => {
+                    buf.clear();
+                    buf.push_str("\u{1b}[");
+                    segments = 1;
+                    mode = ScanMode::Csi;
+                }
+                0x9d => {
+                    buf.clear();
+                    buf.push_str("\u{1b}]");
+                    osc_units = 0;
+                    mode = ScanMode::Osc;
+                }
+                0x90 | 0x98 | 0x9e | 0x9f => {
+                    buf.clear();
+                    buf.push_str("\u{1b}P");
+                    mode = ScanMode::Ignore;
+                    out.push('\u{18}');
+                }
+                _ => {
+                    buf.clear();
+                    mode = ScanMode::Ground;
+                    out.push(ch);
                 }
             }
-            None
+            continue;
         }
-        _ => Some(1 + second.len_utf8()),
+        match mode {
+            ScanMode::Ground => out.push(ch),
+            ScanMode::Esc => match ch {
+                ch if code < 0x20 => out.push(ch),
+                '[' => {
+                    buf.push(ch);
+                    segments = 1;
+                    mode = ScanMode::Csi;
+                }
+                ']' => {
+                    buf.push(ch);
+                    osc_units = 0;
+                    mode = ScanMode::Osc;
+                }
+                'P' | 'X' | '^' | '_' => {
+                    buf.push(ch);
+                    mode = ScanMode::Ignore;
+                }
+                ch if ('\u{20}'..='\u{2f}').contains(&ch) => {
+                    buf.push(ch);
+                    mode = ScanMode::EscInter;
+                }
+                '\u{7f}' => {}
+                _ => {
+                    buf.push(ch);
+                    out.push_str(&buf);
+                    buf.clear();
+                    mode = ScanMode::Ground;
+                }
+            },
+            ScanMode::EscInter => match ch {
+                ch if code < 0x20 => out.push(ch),
+                // Only the first two intermediates can
+                // matter (designate/DECALN keys are one);
+                // v1's string grows unbounded, inertly.
+                ch if code <= 0x2f => {
+                    if buf.chars().count() < 3 {
+                        buf.push(ch);
+                    }
+                }
+                '\u{7f}' => {}
+                _ => {
+                    buf.push(ch);
+                    out.push_str(&buf);
+                    buf.clear();
+                    mode = ScanMode::Ground;
+                }
+            },
+            ScanMode::Csi | ScanMode::CsiInter => match ch {
+                ch if code < 0x20 => out.push(ch),
+                '\u{7f}' => {}
+                ch if ('\u{40}'..='\u{7e}').contains(&ch) => {
+                    buf.push(ch);
+                    out.push_str(&buf);
+                    buf.clear();
+                    mode = ScanMode::Ground;
+                }
+                ch if ('\u{20}'..='\u{2f}').contains(&ch) => {
+                    buf.push(ch);
+                    mode = ScanMode::CsiInter;
+                }
+                _ if mode == ScanMode::CsiInter => mode = ScanMode::CsiIgnore,
+                ch if ('\u{3c}'..='\u{3f}').contains(&ch) => {
+                    if buf == "\u{1b}[" {
+                        buf.push(ch);
+                    } else {
+                        mode = ScanMode::CsiIgnore;
+                    }
+                }
+                ';' => {
+                    buf.push(ch);
+                    segments += 1;
+                }
+                ch if ch.is_ascii_digit() || ch == ':' => {
+                    if ch.is_ascii_digit() && segments > 32 {
+                        // v1 `param` truncates to 32
+                        // parameters on a digit past them.
+                        truncate_csi_segments(&mut buf, 32);
+                        segments = 32;
+                    } else {
+                        buf.push(ch);
+                        if buf.len() > 8192 {
+                            buf = compress_csi(&buf);
+                        }
+                    }
+                }
+                // v1 `param` takes any other char as a
+                // digit of `code - 0x30` in the current
+                // parameter/subparameter.
+                _ => {
+                    if segments > 32 {
+                        truncate_csi_segments(&mut buf, 32);
+                        segments = 32;
+                    } else {
+                        rewrite_csi_segment(&mut buf, code - 0x30);
+                    }
+                }
+            },
+            ScanMode::CsiIgnore => match ch {
+                ch if code < 0x20 => out.push(ch),
+                ch if ('\u{40}'..='\u{7e}').contains(&ch) => {
+                    buf.clear();
+                    mode = ScanMode::Ground;
+                }
+                _ => {}
+            },
+            ScanMode::Osc => match ch {
+                '\u{7}' => {
+                    buf.push(ch);
+                    out.push_str(&buf);
+                    buf.clear();
+                    mode = ScanMode::Ground;
+                }
+                ch if code >= 0x20 => {
+                    if osc_units < 65536 {
+                        osc_units += ch.len_utf16();
+                        buf.push(ch);
+                    }
+                }
+                _ => {}
+            },
+            ScanMode::Ignore => {}
+        }
     }
+    if mode == ScanMode::CsiIgnore {
+        buf.push('\0');
+    }
+    (out, buf)
+}
+
+/// Drop CSI parameters past `keep` segments (v1 `param`
+/// truncation), keeping the prefix and intermediates
+/// cannot be present yet when a digit truncates.
+fn truncate_csi_segments(buf: &mut String, keep: usize) {
+    let mut seen = 0;
+    for (at, ch) in buf.char_indices() {
+        if ch == ';' {
+            seen += 1;
+            if seen == keep {
+                buf.truncate(at);
+                return;
+            }
+        }
+    }
+}
+
+/// Cap every numeric run in a CSI buffer at v1's
+/// parameter cap, so a digit flood cannot grow the
+/// carried sequence without bound.
+fn compress_csi(buf: &str) -> String {
+    let mut out = String::with_capacity(buf.len());
+    let mut run: Option<u64> = None;
+    for ch in buf.chars() {
+        if let Some(digit) = ch.to_digit(10) {
+            run = Some((run.unwrap_or(0) * 10 + u64::from(digit)).min(0x7fff_ffff));
+        } else {
+            if let Some(value) = run.take() {
+                out.push_str(&value.to_string());
+            }
+            out.push(ch);
+        }
+    }
+    if let Some(value) = run {
+        out.push_str(&value.to_string());
+    }
+    out
+}
+
+/// Fold a non-parameter char into the current CSI
+/// segment as v1 `param` does (`value * 10 + digit`,
+/// capped), rewriting the segment in place.
+fn rewrite_csi_segment(buf: &mut String, digit: u32) {
+    let body_at = buf
+        .char_indices()
+        .skip(2)
+        .find(|(_, ch)| !matches!(ch, '<' | '=' | '>' | '?'))
+        .map_or(buf.len(), |(at, _)| at);
+    let seg_at = buf[body_at..]
+        .rfind([';', ':'])
+        .map_or(body_at, |at| body_at + at + 1);
+    let value = buf[seg_at..]
+        .parse::<u64>()
+        .unwrap_or(0)
+        .saturating_mul(10)
+        .saturating_add(u64::from(digit))
+        .min(0x7fff_ffff);
+    buf.truncate(seg_at);
+    buf.push_str(&value.to_string());
 }
 
 impl Grid {
@@ -3997,13 +4292,19 @@ impl Session {
             self.apply_csi(rest);
             return;
         }
-        // v1 `escape` and OSC termination clear the
-        // join width (CSI captures it in `apply_csi`).
-        self.grid.join_width = 0;
         if let Some(rest) = sequence.strip_prefix("\u{1b}]") {
+            // v1 clears the join width only when BEL
+            // ends the OSC; ESC/ST termination leaves
+            // it for what follows (CSI captures it in
+            // `apply_csi`, an escape final clears it).
+            if rest.ends_with('\u{7}') {
+                self.grid.join_width = 0;
+            }
             self.apply_osc(rest);
             return;
         }
+        // v1 `escape` clears the join width.
+        self.grid.join_width = 0;
         let mut chars = sequence.chars();
         chars.next(); // ESC
         match chars.next() {
@@ -4031,10 +4332,8 @@ impl Session {
                 }
             }
             Some('M') => self.grid.reverse_index(),
-            Some('Z') => {
-                let x = self.grid.x.min(self.grid.cols - 1);
-                self.grid.x = self.grid.prev_tab(x);
-            }
+            // No ESC Z arm: v1 `escape` ignores it
+            // (only CSI Z is cursor-back-tab there).
             Some('n') => self.grid.lock_shift(2),
             Some('o' | '|') => self.grid.lock_shift(3),
             Some('}') => self.grid.lock_shift(2),
@@ -4071,29 +4370,27 @@ impl Session {
             return;
         };
         let body = &rest[..rest.len() - final_byte.len_utf8()];
-        // Intermediate space trails the params
-        // (DECSCUSR `CSI Ps SP q`); the rest lead.
-        let (prefix, raw) = match body.strip_suffix(' ') {
-            Some(stripped) => (' ', stripped),
-            None => match body.strip_prefix(['?', '>', '!', '$']) {
-                Some(stripped) => (body.chars().next().unwrap_or('\0'), stripped),
-                None => ('\0', body),
-            },
+        // v1 dispatch key is prefix + intermediates +
+        // final (`?h`, `!p`, ` q`, `$p`, plain `m`):
+        // a private prefix leads, parameter bytes
+        // follow, intermediates trail them.
+        let (prefix, body) = match body.strip_prefix(['<', '=', '>', '?']) {
+            Some(stripped) => (&body[..1], stripped),
+            None => ("", body),
         };
-        let (raw, decrqm) = match raw.strip_suffix('$') {
-            Some(stripped) if final_byte == 'p' && (prefix == '?' || prefix == '\0') => {
-                (stripped, true)
-            }
-            _ => (raw, false),
-        };
+        let split = body
+            .find(|ch| ('\u{20}'..='\u{2f}').contains(&ch))
+            .unwrap_or(body.len());
+        let (raw, inter) = body.split_at(split);
+        let key = format!("{prefix}{inter}{final_byte}");
         let params = csi_params(raw);
-        if decrqm {
+        if key == "$p" || key == "?$p" {
             // v1 `requestMode`: flag = 1 set / 2 reset,
             // 3 permanently set, 4 permanently reset,
             // 0 unrecognised; ANSI `$p` has no `?`.
             let mode = param_at(&params, 0, 0);
             let flag = |on: bool| if on { 1 } else { 2 };
-            let state = if prefix == '\0' {
+            let state = if prefix.is_empty() {
                 match mode {
                     2 => 4,
                     4 => flag(self.grid.insert),
@@ -4128,12 +4425,12 @@ impl Session {
                     _ => 0,
                 }
             };
-            let mark = if prefix == '?' { "?" } else { "" };
+            let mark = prefix;
             self.answer(&format!("\u{1b}[{mark}{mode};{state}$y"));
             return;
         }
-        match (prefix, final_byte) {
-            ('?', 'h') | ('?', 'l') => {
+        match key.as_str() {
+            "?h" | "?l" => {
                 let on = final_byte == 'h';
                 for mode in &params {
                     match mode {
@@ -4153,12 +4450,12 @@ impl Session {
                     }
                 }
             }
-            ('!', 'p') => {
+            "!p" => {
                 self.grid.soft_reset();
                 self.application_cursor = false;
                 self.bracketed_paste = false;
             }
-            (' ', 'q') => {
+            " q" => {
                 // DECSCUSR (v1 `cursorStyle`): 0 back to
                 // the pane default, odd styles blink.
                 let style = param_at(&params, 0, 0);
@@ -4176,58 +4473,57 @@ impl Session {
                     self.grid.cursor_blink = Some(style % 2 == 1);
                 }
             }
-            ('?', '$') => {}
-            ('>', 'c') => self.answer("\u{1b}[>0;276;0c"),
-            ('\0', 'c') => self.answer("\u{1b}[?1;2c"),
-            ('\0', '@') => {
+            ">c" if params.first().copied().unwrap_or(0) == 0 => self.answer("\u{1b}[>0;276;0c"),
+            "c" if params.first().copied().unwrap_or(0) == 0 => self.answer("\u{1b}[?1;2c"),
+            "@" => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 let (x, y) = (self.grid.x.min(self.grid.cols - 1), self.grid.y);
                 self.grid.insert_cells(y, x, n);
             }
-            ('\0', 'A') => {
+            "A" => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 self.grid.move_cursor_vertical(n, true);
             }
-            ('\0', 'B') => {
+            "B" => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 self.grid.move_cursor_vertical(n, false);
             }
             // VPA-relative (v1 `e`): plain moveCursor, no
             // margin clamp.
-            ('\0', 'e') => {
+            "e" => {
                 let n = i64::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 self.grid.move_cursor(0, n);
             }
-            ('\0', 'C') | ('\0', 'a') => {
+            "C" | "a" => {
                 let n = i64::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 self.grid.move_cursor(n, 0);
             }
-            ('\0', 'D') => {
+            "D" => {
                 let n = i64::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 self.grid.move_cursor(-n, 0);
             }
-            ('\0', 'E') => {
+            "E" => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 self.grid.move_cursor_vertical(n, false);
                 self.grid.x = 0;
             }
-            ('\0', 'F') => {
+            "F" => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 self.grid.move_cursor_vertical(n, true);
                 self.grid.x = 0;
             }
-            ('\0', 'G') | ('\0', '`') => {
+            "G" | "`" => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 let y = self.grid.y;
                 self.grid.set_cursor(n.saturating_sub(1), y);
             }
-            ('\0', 'H') | ('\0', 'f') => {
+            "H" | "f" => {
                 let row = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 let col = usize::try_from(param_at(&params, 1, 1)).unwrap_or(1);
                 self.grid
                     .set_cursor(col.saturating_sub(1), row.saturating_sub(1));
             }
-            ('\0', 'I') => {
+            "I" => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 for _ in 0..n {
                     if self.grid.x < self.grid.cols {
@@ -4235,21 +4531,21 @@ impl Session {
                     }
                 }
             }
-            ('\0', 'Z') => {
+            "Z" => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 for _ in 0..n {
                     let x = self.grid.x.min(self.grid.cols - 1);
                     self.grid.x = self.grid.prev_tab(x);
                 }
             }
-            ('\0', 'J') => self
+            "J" | "?J" => self
                 .grid
                 .erase_display(params.first().copied().unwrap_or(0)),
-            ('\0', 'K') => self.grid.erase_line(params.first().copied().unwrap_or(0)),
+            "K" | "?K" => self.grid.erase_line(params.first().copied().unwrap_or(0)),
             // IL/DL (v1 `L`/`M`): restrict first, inert
             // outside the margins, and the cursor homes
             // to column 0 after a line insert/delete.
-            ('\0', 'L') | ('\0', 'M') => {
+            "L" | "M" => {
                 self.grid.restrict_cursor();
                 if self.grid.y >= self.grid.top() && self.grid.y <= self.grid.bottom() {
                     let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
@@ -4269,7 +4565,7 @@ impl Session {
                     self.grid.x = 0;
                 }
             }
-            ('\0', 'P') => {
+            "P" => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 let (x, y) = (self.grid.x.min(self.grid.cols - 1), self.grid.y);
                 self.grid.delete_cells(y, x, n);
@@ -4277,30 +4573,30 @@ impl Session {
             // SU (v1 `S`): splice inside the region;
             // scrolled-off rows do not enter scrollback
             // (only line-feed/index scrolling remembers).
-            ('\0', 'S') => {
+            "S" => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 for _ in 0..n {
                     self.grid.scroll_up_region();
                 }
             }
-            ('\0', 'T') => {
-                if params.len() < 2 {
-                    let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
-                    for _ in 0..n {
-                        self.grid.scroll_down_region();
-                    }
+            // SD (v1 `T`): scrolls down however many
+            // parameters ride along.
+            "T" => {
+                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                for _ in 0..n {
+                    self.grid.scroll_down_region();
                 }
             }
-            ('\0', 'X') => {
+            "X" => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 let (x, y) = (self.grid.x.min(self.grid.cols), self.grid.y);
                 self.grid.replace_cells(y, x, x + n);
             }
-            ('\0', 'b') => {
+            "b" => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 self.grid.repeat_preceding(n, joined);
             }
-            ('\0', 'd') => {
+            "d" => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 let y = if self.grid.origin {
                     self.grid.top() + n.saturating_sub(1)
@@ -4310,7 +4606,7 @@ impl Session {
                 self.grid.y = y.min(self.grid.rows - 1);
                 self.grid.restrict_cursor();
             }
-            ('\0', 'g') => match params.first().copied().unwrap_or(0) {
+            "g" => match params.first().copied().unwrap_or(0) {
                 0 => {
                     let x = self.grid.x.min(self.grid.cols - 1);
                     if let Some(tab) = self.grid.buf_mut().tabs.get_mut(x) {
@@ -4322,7 +4618,7 @@ impl Session {
                 }
                 _ => {}
             },
-            ('\0', 'h') | ('\0', 'l') => {
+            "h" | "l" => {
                 let on = final_byte == 'h';
                 for mode in &params {
                     match mode {
@@ -4332,15 +4628,15 @@ impl Session {
                     }
                 }
             }
-            ('\0', 'm') => self.grid.sgr(&sgr_params(raw)),
+            "m" => self.grid.sgr(&sgr_params(raw)),
             // DECXCPR (v1 `?n`): cursor position, raw
             // grid coordinates, `?` in the answer.
-            ('?', 'n') => {
+            "?n" => {
                 if params.first().copied().unwrap_or(0) == 6 {
                     self.answer(&format!("\u{1b}[?{};{}R", self.grid.y + 1, self.grid.x + 1));
                 }
             }
-            ('\0', 'n') => match params.first().copied().unwrap_or(0) {
+            "n" => match params.first().copied().unwrap_or(0) {
                 5 => self.answer("\u{1b}[0n"),
                 6 => {
                     let (row, col) = if self.grid.origin {
@@ -4352,7 +4648,7 @@ impl Session {
                 }
                 _ => {}
             },
-            ('\0', 'r') => {
+            "r" => {
                 let top = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
                 // v1 `r`: a missing, zero, or past-screen
                 // bottom means the last row, not no-op.
@@ -4370,8 +4666,8 @@ impl Session {
                     self.grid.set_cursor(0, 0);
                 }
             }
-            ('\0', 's') => self.grid.save_cursor(),
-            ('\0', 'u') => self.grid.restore_cursor(),
+            "s" => self.grid.save_cursor(),
+            "u" => self.grid.restore_cursor(),
             // Window ops (v1 `windowOps`): only the
             // title forms (second param 0 or 2, missing
             // counts as 0) push/pop; the icon form (1)
@@ -4379,7 +4675,7 @@ impl Session {
             // the current title even when empty, capped
             // at 10 with the oldest dropped; pop on an
             // empty stack leaves the title alone.
-            ('\0', 't') => {
+            "t" => {
                 let second = params.get(1).copied().unwrap_or(0);
                 if matches!(second, 0 | 2) {
                     match params.first().copied().unwrap_or(0) {
@@ -8614,5 +8910,90 @@ mod tests {
         let session = run(b"a\n\x1b[3b");
         assert_eq!(row0(&session), "a");
         assert!(session.grid.buf().screen[1].cells.is_empty());
+    }
+
+    #[test]
+    fn parser_interruptions_and_c1_match_v1_write_inner() {
+        fn run(bytes: &[u8]) -> Session {
+            let mut session = Session::new(info("term-1"));
+            session.push_bytes(bytes);
+            session
+        }
+        fn row(session: &Session, at: usize) -> String {
+            session.grid.buf().screen[at].text()
+        }
+        fn fg(session: &Session, y: usize, x: usize) -> Option<TermColor> {
+            session.grid.buf().screen[y].cells[x].pen.fg.clone()
+        }
+        // CAN/SUB cancel a CSI whole: no SGR, and the
+        // join is cleared so a following repeat is inert.
+        let session = run(b"ab\x1b[31\x18c");
+        assert_eq!(row(&session, 0), "abc");
+        assert_eq!(fg(&session, 0, 2), None);
+        assert_eq!(row(&run(b"a\x1b[31\x1a\x1b[2b"), 0), "a");
+        // A control inside CSI executes first, then the
+        // CSI completes: LF moves, SGR still lands, and
+        // a DSR after an in-CSI LF reports the new row.
+        let session = run(b"ab\x1b[31\nmc");
+        assert_eq!(row(&session, 1), "  c");
+        assert_eq!(fg(&session, 1, 2), Some(TermColor::Indexed(1)));
+        assert_eq!(run(b"\x1b[6\nn").pending_reply, b"\x1b[2;1R".to_vec());
+        // ESC inside CSI cancels it; ESC inside OSC
+        // executes the OSC and keeps the join for a
+        // following CSI b, where BEL clears it.
+        let session = run(b"ab\x1b[31\x1b[32mc");
+        assert_eq!(fg(&session, 0, 2), Some(TermColor::Indexed(2)));
+        let session = run(b"a\x1b]2;t\x1b[2b");
+        assert_eq!(session.title_override.as_deref(), Some("t"));
+        assert_eq!(row(&session, 0), "aaa");
+        assert_eq!(row(&run(b"a\x1b]2;t\x07\x1b[2b"), 0), "a");
+        // String sequences ignore BEL and text until
+        // ST/CAN, across chunk boundaries too.
+        assert_eq!(row(&run(b"a\x1bPzz\x07zz\x1b\\b"), 0), "ab");
+        assert_eq!(row(&run(b"a\x1b_zz\x18b"), 0), "ab");
+        let mut session = Session::new(info("term-1"));
+        session.push_bytes(b"a\x1bPzz");
+        session.push_bytes(b"\x07z\x1b\\b");
+        assert_eq!(row(&session, 0), "ab");
+        // Controls inside OSC are dropped, not executed.
+        let session = run(b"\x1b]2;a\nb\x07");
+        assert_eq!(session.title_override.as_deref(), Some("ab"));
+        assert_eq!(session.grid.y, 0);
+        // C1 starters and ST act as their ESC forms;
+        // ST keeps the join, another C1 discards an
+        // OSC in progress and executes as a control.
+        let session = run("\u{9b}31mc".as_bytes());
+        assert_eq!(fg(&session, 0, 0), Some(TermColor::Indexed(1)));
+        let session = run("a\u{9d}2;t\u{9c}\x1b[2b".as_bytes());
+        assert_eq!(session.title_override.as_deref(), Some("t"));
+        assert_eq!(row(&session, 0), "aaa");
+        assert_eq!(row(&run("\u{90}zz\u{9c}b".as_bytes()), 0), "b");
+        let session = run("\x1b]2;bad\u{84}x".as_bytes());
+        assert_eq!(session.title_override, None);
+        assert_eq!(row(&session, 1), "x");
+        let mut session = Session::new(info("term-1"));
+        session.push_bytes("\u{9b}3".as_bytes());
+        session.push_bytes(b"1mc");
+        assert_eq!(fg(&session, 0, 0), Some(TermColor::Indexed(1)));
+        // Malformed CSI is discarded whole (join kept):
+        // a second prefix, or a parameter byte after
+        // an intermediate. DEL inside CSI/escape is
+        // ignored and the sequence continues.
+        assert_eq!(row(&run(b"a\x1b[?1?2m\x1b[2b"), 0), "aaa");
+        let session = run(b"\x1b[31\"5mc");
+        assert_eq!(fg(&session, 0, 0), None);
+        let session = run(b"\x1b[31\x7fmc");
+        assert_eq!(fg(&session, 0, 0), Some(TermColor::Indexed(1)));
+        let session = run(b"\x1b\x7f[31mc");
+        assert_eq!(fg(&session, 0, 0), Some(TermColor::Indexed(1)));
+        // Dispatch key is prefix+intermediates+final:
+        // ?J erases, !p soft-resets with a parameter,
+        // DA answers only parameter 0, ESC Z is inert.
+        assert_eq!(row(&run(b"ab\x1b[?2Jc"), 0), "  c");
+        let session = run(b"\x1b[31m\x1b[1!pc");
+        assert_eq!(fg(&session, 0, 0), None);
+        assert!(run(b"\x1b[1c").pending_reply.is_empty());
+        assert_eq!(run(b"\x1b[c").pending_reply, b"\x1b[?1;2c".to_vec());
+        assert_eq!(row(&run(b"ab\x1bZc"), 0), "abc");
     }
 }
