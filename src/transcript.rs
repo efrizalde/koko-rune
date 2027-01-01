@@ -2219,18 +2219,25 @@ fn diff_kind(line: &str, previous: Option<&str>, next: Option<&str>) -> DiffKind
 }
 
 /// A diff row with its old/new line numbers (v1
-/// `patchLines` row, patchInfo.ts at 4dcaca7).
+/// `patchLines` / `numberedToolRows` row,
+/// patchInfo.ts at 4dcaca7). `sign` is the provider
+/// form's `+`/`-`/` ` marker, `gap` an excerpt break
+/// between provider rows; both stay unset on a
+/// patch row, whose text is the whole line.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct DiffRow {
+struct DiffRow<'a> {
     kind: DiffKind,
-    before: Option<usize>,
-    after: Option<usize>,
+    text: &'a str,
+    before: Option<i64>,
+    after: Option<i64>,
+    gap: bool,
+    sign: Option<char>,
 }
 
 /// The `@@ -a[,n] +b[,n] @@` cursor a hunk header
 /// opens, when the line is one.
-fn hunk_cursor(line: &str) -> Option<(usize, usize)> {
-    fn number(rest: &str) -> Option<(usize, &str)> {
+fn hunk_cursor(line: &str) -> Option<(i64, i64)> {
+    fn number(rest: &str) -> Option<(i64, &str)> {
         let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
         if digits == 0 {
             return None;
@@ -2254,8 +2261,8 @@ fn hunk_cursor(line: &str) -> Option<(usize, usize)> {
 /// (the `\ No newline` marker keeps them), and
 /// each numbered row takes the old number unless
 /// added, the new unless removed.
-fn patch_rows(lines: &[&str]) -> Vec<DiffRow> {
-    let mut cursor: Option<(usize, usize)> = None;
+fn patch_rows<'a>(lines: &[&'a str]) -> Vec<DiffRow<'a>> {
+    let mut cursor: Option<(i64, i64)> = None;
     lines
         .iter()
         .enumerate()
@@ -2285,11 +2292,132 @@ fn patch_rows(lines: &[&str]) -> Vec<DiffRow> {
             }
             DiffRow {
                 kind,
+                text: line,
                 before,
                 after,
+                gap: false,
+                sign: None,
             }
         })
         .collect()
+}
+
+/// v1 `numberedToolRows` (patchInfo.ts at 4dcaca7):
+/// the provider (OMP) tool-diff form, every line
+/// `+123|text` / `-123|text` / ` 123|text` or a
+/// `diff ` file line; anything else is not this
+/// form (`None`, the caller paints a patch).
+/// Context and removals carry the old number,
+/// additions the new; a context row's new number is
+/// derived per excerpt: the excerpt base offset
+/// (new minus old at its start) is anchored by its
+/// first addition after a known old line, an
+/// unanchored excerpt reads as if nothing before it
+/// changed the count, and a jump in old numbers (or
+/// a `diff ` line) starts a new excerpt, the jump
+/// painting as a gap. The missing side is never
+/// inferred beyond that.
+fn numbered_tool_rows<'a>(lines: &[&'a str]) -> Option<Vec<DiffRow<'a>>> {
+    // Segment state between gaps: net change so far,
+    // the old cursor, and the excerpt base offset
+    // once an addition anchors it. `segment` is the
+    // row index the open excerpt starts at.
+    struct Segment {
+        start: usize,
+        net: i64,
+        last_old: Option<i64>,
+        base: Option<i64>,
+    }
+    fn flush(rows: &mut [DiffRow<'_>], segment: &mut Segment) {
+        // Unanchored excerpts read as if nothing
+        // before them changed the count.
+        let offset = segment.base.unwrap_or(0);
+        let mut running = 0i64;
+        for row in &mut rows[segment.start..] {
+            match row.kind {
+                DiffKind::Plain => {
+                    row.after = row.before.map(|before| before + offset + running);
+                }
+                DiffKind::Add => running += 1,
+                DiffKind::Del => running -= 1,
+                DiffKind::Hunk => {}
+            }
+        }
+        segment.start = rows.len();
+        segment.net = 0;
+        segment.last_old = None;
+        segment.base = None;
+    }
+    let mut rows: Vec<DiffRow<'a>> = Vec::with_capacity(lines.len());
+    let mut segment = Segment {
+        start: 0,
+        net: 0,
+        last_old: None,
+        base: None,
+    };
+    for line in lines {
+        if line.starts_with("diff ") {
+            flush(&mut rows, &mut segment);
+            rows.push(DiffRow {
+                kind: DiffKind::Hunk,
+                text: line,
+                before: None,
+                after: None,
+                gap: false,
+                sign: None,
+            });
+            segment.start = rows.len();
+            continue;
+        }
+        let sign = line
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '+' | '-' | ' '))?;
+        let rest = &line[sign.len_utf8()..];
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if digits == 0 {
+            return None;
+        }
+        let (number, text) = rest.split_at(digits);
+        let text = text.strip_prefix('|')?;
+        let n: i64 = number.parse().ok()?;
+        let kind = match sign {
+            '+' => DiffKind::Add,
+            '-' => DiffKind::Del,
+            _ => DiffKind::Plain,
+        };
+        let gap = sign != '+' && segment.last_old.is_some_and(|last| n > last + 1);
+        if gap {
+            flush(&mut rows, &mut segment);
+        }
+        if sign == '+' {
+            // The addition sits before old line
+            // last_old + 1 at new line n, which pins
+            // the excerpt base offset for every
+            // context row around it.
+            if segment.base.is_none()
+                && let Some(last) = segment.last_old
+            {
+                segment.base = Some(n - (last + 1) - segment.net);
+            }
+            segment.net += 1;
+        } else {
+            if sign == '-' {
+                segment.net -= 1;
+            }
+            segment.last_old = Some(n);
+        }
+        rows.push(DiffRow {
+            kind,
+            text,
+            before: (sign != '+').then_some(n),
+            after: (sign == '+').then_some(n),
+            gap,
+            sign: Some(sign),
+        });
+    }
+    flush(&mut rows, &mut segment);
+    Some(rows)
 }
 
 /// A `diff`/`patch` fence (v1 `DiffFence` +
@@ -2315,8 +2443,15 @@ fn patch_rows(lines: &[&str]) -> Vec<DiffRow> {
 /// mono columns, gap5, pr10) while the fence is
 /// at most 96 rows and some row is numbered; past
 /// that v1 batches unnumbered runs, so the gutter
-/// drops. Not ported here, named not faked: the
-/// full-patch dialog behind v1's expand button.
+/// drops. A tool diff (`numbered_tool`, v1 rows.tsx
+/// `numberedDiff`) first tries the provider form
+/// (`numbered_tool_rows`): the `+123|` prefix moves
+/// to a sign column beside digit-sized number
+/// columns (7px per digit, at least 14, pr5), an
+/// excerpt gap paints a 1px rule (mt4/mb4), and the
+/// gutter never drops for length. Not ported here,
+/// named not faked: the full-patch dialog behind
+/// v1's expand button.
 fn diff_block(
     lang: &str,
     diff: &str,
@@ -2325,6 +2460,7 @@ fn diff_block(
     wrap_state: Option<&CodeWrap>,
     expanded_state: Option<&CodeWrap>,
     collapsed_state: Option<&CodeWrap>,
+    numbered_tool: bool,
 ) -> El {
     let key = code_key(lang, diff);
     // v1 DiffFence: wrap starts on, expanded and
@@ -2475,17 +2611,40 @@ fn diff_block(
     } else {
         shown.lines().collect()
     };
-    let rows = patch_rows(&lines);
-    let numbered = rows.len() <= 96
-        && rows
-            .iter()
-            .any(|row| row.before.is_some() || row.after.is_some());
+    // v1 DiffChunk: a numbered tool diff tries the
+    // provider rows first and keeps their gutter at
+    // any length; a patch keeps its gutter only at
+    // most 96 rows with some row numbered.
+    let provider = numbered_tool.then(|| numbered_tool_rows(&lines)).flatten();
+    let single = provider.is_some();
+    let rows = provider.unwrap_or_else(|| patch_rows(&lines));
+    let numbered = single
+        || (rows.len() <= 96
+            && rows
+                .iter()
+                .any(|row| row.before.is_some() || row.after.is_some()));
+    // v1: 7px per monospace digit, sized once for
+    // the whole excerpt, at least 14.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "digit count is tiny; f32 paint precision is enough"
+    )]
+    let number_width = if single {
+        rows.iter()
+            .flat_map(|row| [row.before, row.after])
+            .flatten()
+            .map(|number| number.to_string().len() as f32 * 7.0)
+            .fold(14.0f32, f32::max)
+    } else {
+        35.0
+    };
     let mut body_el =
         col()
             .key("diff-body")
             .pt(8.0)
             .pb(if chunked && !expanded { 0.0 } else { 8.0 });
-    for (line, diff_row) in lines.iter().zip(&rows) {
+    for diff_row in &rows {
+        let line = diff_row.text;
         // v1 diffTint/diffInk: tinted rows carry the
         // ink-coloured 2px left edge inside pl7.6.
         let (fill, color) = match diff_row.kind {
@@ -2499,7 +2658,7 @@ fn diff_block(
             text(if line.is_empty() {
                 " ".to_owned()
             } else {
-                (*line).to_owned()
+                line.to_owned()
             })
             .font(font(13.0, 400.0).mono().lh(21.125))
             .color(color),
@@ -2521,11 +2680,11 @@ fn diff_block(
             .pr(9.6)
             .fill(fill)
             .border_sides([0.0, 0.0, 0.0, if tinted { 2.0 } else { 0.0 }], color);
-        if numbered {
-            let mut gutter = row().gap(5.0).pr(10.0).shrink();
+        if numbered && (diff_row.before.is_some() || diff_row.after.is_some()) {
+            let mut gutter = row().gap(5.0).pr(if single { 5.0 } else { 10.0 }).shrink();
             for number in [diff_row.before, diff_row.after] {
                 gutter = gutter.child(
-                    col().w(35.0).items_end().child(
+                    col().w(number_width).items_end().child(
                         label(
                             &number.map(|value| value.to_string()).unwrap_or_default(),
                             11.0,
@@ -2536,7 +2695,25 @@ fn diff_block(
                     ),
                 );
             }
+            if single {
+                // v1 sign column: 8px centred, 12px
+                // mono, diff ink or textSecondary.
+                let sign = match diff_row.kind {
+                    DiffKind::Add => "+",
+                    DiffKind::Del => "\u{2212}",
+                    _ => " ",
+                };
+                gutter = gutter.child(
+                    col().w(8.0).items_center().child(
+                        label(sign, 12.0, 400.0, if tinted { color } else { t.dim(0.58) })
+                            .font(font(12.0, 400.0).mono().lh(22.0)),
+                    ),
+                );
+            }
             row_el = row_el.child(gutter);
+        }
+        if single && diff_row.gap {
+            body_el = body_el.child(el().h(1.0).w_full().mt(4.0).mb(4.0).fill(t.border_light()));
         }
         body_el = body_el.child(row_el.child(line_el));
     }
@@ -2706,6 +2883,7 @@ fn block_el(
                     code_wrap,
                     code_expanded,
                     diff_collapsed,
+                    false,
                 )
             } else {
                 code_block(lang, body, t, find, code_wrap, code_expanded)
@@ -3168,20 +3346,24 @@ fn member_rows(tools: &[ToolCall], t: Tokens, find: &mut Option<FindPaint>, tens
         // A standalone git diff/show paints its native
         // diff body here too (fa16153 #2326).
         let git_diff;
-        let diff = match &tool.diff {
-            Some(diff) => Some(diff.as_str()),
+        let (diff, numbered_tool) = match &tool.diff {
+            Some(diff) => (Some(diff.as_str()), true),
             None => {
                 git_diff = git_diff_preview(tool);
-                git_diff.as_deref()
+                (git_diff.as_deref(), false)
             }
         };
         if let Some(diff) = diff {
-            out = out.child(
-                col()
-                    .pl(indent)
-                    .pb(4.0)
-                    .child(diff_block("diff", diff, ctx.t, find, None, None, None)),
-            );
+            out = out.child(col().pl(indent).pb(4.0).child(diff_block(
+                "diff",
+                diff,
+                ctx.t,
+                find,
+                None,
+                None,
+                None,
+                numbered_tool,
+            )));
         }
         // Tool result card (v1 rows.tsx ToolResult on
         // the unified shell, feac857): codeBar header
@@ -9643,7 +9825,7 @@ mod tests {
                 DiffKind::Plain,
             ]
         );
-        let numbers: Vec<(Option<usize>, Option<usize>)> =
+        let numbers: Vec<(Option<i64>, Option<i64>)> =
             rows.iter().map(|row| (row.before, row.after)).collect();
         assert_eq!(
             numbers[5..],
@@ -9664,13 +9846,100 @@ mod tests {
             rows[3],
             DiffRow {
                 kind: DiffKind::Plain,
+                text: " b",
                 before: None,
                 after: None,
+                gap: false,
+                sign: None,
             }
         );
         assert_eq!(rows[4].kind, DiffKind::Del);
         assert_eq!(hunk_cursor("@@ -3,0 +4 @@"), Some((3, 4)));
         assert_eq!(hunk_cursor("@@ nope @@"), None);
+    }
+
+    #[test]
+    fn numbered_tool_rows_follow_v1() {
+        // v1 patchInfo.test: provider numbers move to
+        // the gutter, table pipes in the text survive,
+        // a gap starts an unanchored excerpt, and a
+        // context row after an addition carries both
+        // numbers.
+        let rows = numbered_tool_rows(&[
+            "diff a.md",
+            " 30|# Title",
+            " 49|",
+            "-50|old",
+            "+50|",
+            "+51|| A | B |",
+            " 51|next",
+        ])
+        .expect("provider form");
+        let got: Vec<(DiffKind, Option<i64>, Option<i64>, bool, &str)> = rows
+            .iter()
+            .map(|row| (row.kind, row.before, row.after, row.gap, row.text))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (DiffKind::Hunk, None, None, false, "diff a.md"),
+                (DiffKind::Plain, Some(30), Some(30), false, "# Title"),
+                (DiffKind::Plain, Some(49), Some(49), true, ""),
+                (DiffKind::Del, Some(50), None, false, "old"),
+                (DiffKind::Add, None, Some(50), false, ""),
+                (DiffKind::Add, None, Some(51), false, "| A | B |"),
+                (DiffKind::Plain, Some(51), Some(52), false, "next"),
+            ]
+        );
+        // Insertions anchor the excerpt: context 50
+        // reads 50/53, a later jump gaps, and a file
+        // line resets without a gap.
+        let rows = numbered_tool_rows(&[
+            " 49|a",
+            "+50|b",
+            "+51|c",
+            "+52|d",
+            " 50|e",
+            "-51|f",
+            "+54|g",
+            " 52|h",
+            " 70|i",
+            "diff b.md",
+            " 99|j",
+        ])
+        .expect("provider form");
+        let numbers: Vec<(Option<i64>, Option<i64>)> =
+            rows.iter().map(|row| (row.before, row.after)).collect();
+        assert_eq!(
+            numbers,
+            [
+                (Some(49), Some(49)),
+                (None, Some(50)),
+                (None, Some(51)),
+                (None, Some(52)),
+                (Some(50), Some(53)),
+                (Some(51), None),
+                (None, Some(54)),
+                (Some(52), Some(55)),
+                (Some(70), Some(70)),
+                (None, None),
+                (Some(99), Some(99)),
+            ]
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.gap)
+                .map(|row| row.before)
+                .collect::<Vec<_>>(),
+            [Some(70)]
+        );
+        // Not the provider form: a unified patch and
+        // a bare addition both fall back.
+        assert_eq!(
+            numbered_tool_rows(&["@@ -1 +1 @@", "-1|old", "+1|new"]),
+            None
+        );
+        assert_eq!(numbered_tool_rows(&["+1|value", "+normal"]), None);
     }
 
     #[test]
