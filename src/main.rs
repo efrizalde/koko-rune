@@ -623,6 +623,26 @@ pub(crate) fn kit_keyboard_stop(el: El, t: Tokens, enabled: bool, accent_filled:
         .focus_ring(width, offset, color)
 }
 
+/// Whether a kit IconButton glyph lights to `text`
+/// under hover or keyboard focus (v1
+/// `kit/IconButton.tsx`: `lit = (hover || focused)
+/// && !disabled`, and the lit ink loses to the
+/// disabled, active, and caller-`color` inks in
+/// that order). Callers paint it with Rune's
+/// `hover_group` on the button and `group_color`
+/// on the glyph, which lights for pointer hover
+/// and keyboard focus alike; a text-children
+/// IconButton (the find option toggles) never
+/// takes the lit ink, as v1 leaves `fg` unused
+/// there.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
+pub(crate) fn kit_glyph_lights(disabled: bool, active: bool, overridden: bool) -> bool {
+    !disabled && !active && !overridden
+}
+
 /// Backdrop layer (v1 `WindowBackground`): the 64x36
 /// gradient/live frame painted as a cell grid at the
 /// config opacity, behind the whole window. Draft scope
