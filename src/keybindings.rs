@@ -421,6 +421,43 @@ impl Chord {
         }
     }
 
+    /// Separate caps in the palette's word spelling
+    /// (v1 `chordCaps(commandChord(..))`, one cap per
+    /// modifier): `Ctrl` for the primary (the palette
+    /// swaps it to \u{2318} on macOS), literal Control
+    /// as \u{2303} there so the two stay distinct,
+    /// merged into `Ctrl` off macOS as in `label`.
+    pub fn cap_parts(&self) -> Vec<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if self.primary {
+            parts.push("Ctrl".to_owned());
+        }
+        if self.ctrl && is_mac() {
+            parts.push("\u{2303}".to_owned());
+        } else if self.ctrl && !self.primary {
+            parts.push("Ctrl".to_owned());
+        }
+        if self.alt {
+            parts.push("Alt".to_owned());
+        }
+        if self.shift {
+            parts.push("Shift".to_owned());
+        }
+        parts.push(match self.key.as_str() {
+            "enter" => "Enter".to_owned(),
+            "escape" => "Esc".to_owned(),
+            "tab" => "Tab".to_owned(),
+            "backspace" => "Backspace".to_owned(),
+            "delete" => "Delete".to_owned(),
+            "up" => "\u{2191}".to_owned(),
+            "down" => "\u{2193}".to_owned(),
+            "left" => "\u{2190}".to_owned(),
+            "right" => "\u{2192}".to_owned(),
+            other => other.to_uppercase(),
+        });
+        parts
+    }
+
     /// Key caps for hints (v1 `chordCaps`): macOS
     /// glyphs, as the seeded caps paint everywhere.
     pub fn caps(&self) -> String {
