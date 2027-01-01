@@ -564,6 +564,10 @@ pub struct Ui {
     /// `useHover`): its resting glyph swaps for the
     /// pin + archive/settle/wake actions.
     pub hover_thread: Option<usize>,
+    /// Activity section header under the pointer (v1
+    /// `ActivityHeader` `useHover`): hovering Settled
+    /// undims its chevron, label and count.
+    pub hover_activity_section: Option<&'static str>,
     /// ThreadPeek hover state (v1 `ThreadPeek` dwell):
     /// the row, its anchor, and whether it opened.
     pub peek: Option<crate::thread_cue::Peek>,
@@ -2741,6 +2745,24 @@ pub fn child_pending_badge(th: &crate::Thread, signals: Signals) -> Option<&'sta
     signals.badge(th)
 }
 
+/// Whether a settled row/header paints dim (v1
+/// `rows.tsx` at 4dcaca7: `ThreadRow`/`ChildRow`
+/// `dim = settle === 'reopen' && !selected &&
+/// !hover && !focused`, `ActivityHeader`
+/// `dim = section === 'settled' && !hover &&
+/// !focused`): selection and hover undim, so the
+/// row under the pointer reads at full ink while
+/// its settled neighbours stay quiet. Keyboard
+/// focus has no local signal yet; the dimmed mark
+/// slot also drops to 0.6 opacity at the call sites.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
+pub fn settled_dim(settled: bool, selected: bool, hovered: bool) -> bool {
+    settled && !selected && !hovered
+}
+
 /// The root a nested child attaches under (v1
 /// `activityRows` descendants): walk `parent_thread_id`
 /// through other children, at most 16 hops; a chain
@@ -3241,7 +3263,14 @@ fn child_row(
     } else {
         &th.title
     };
-    let ink = if settled_section && !selected {
+    // v1 `ChildRow` dim: settled section only, and
+    // hover undims like selection (`settled_dim`).
+    let dim = settled_dim(
+        settled_section,
+        selected,
+        s.projects_ui.hover_thread == Some(idx),
+    );
+    let ink = if dim {
         t.dim(if t.dark { 0.57 } else { 0.64 })
     } else if selected {
         t.text
@@ -3314,7 +3343,9 @@ fn child_row(
     }
     row_ = row_
         .child(
+            // v1 dimmed mark slot: opacity 0.6.
             el().size(16.0, 16.0)
+                .opacity(if dim { 0.6 } else { 1.0 })
                 .center()
                 .child(provider_mark_el(th, 12.0, t)),
         )
@@ -3416,18 +3447,20 @@ fn activity_row(
     // dims.
     let mark = s.projects_ui.settled_mark(th, mentioned);
     let signals = s.projects_ui.signals(&th.id);
-    let dim = reopen_stamp(
-        th,
-        RowForm::Activity,
-        busy,
-        mentioned,
-        dismissed,
-        false,
-        mark,
-        signals,
-    ) && !selected
-        && s.projects_ui.hover_thread != Some(idx)
-        && s.rest.rename_thread != Some(idx);
+    let dim = settled_dim(
+        reopen_stamp(
+            th,
+            RowForm::Activity,
+            busy,
+            mentioned,
+            dismissed,
+            false,
+            mark,
+            signals,
+        ),
+        selected,
+        s.projects_ui.hover_thread == Some(idx),
+    ) && s.rest.rename_thread != Some(idx);
     let settled_ink = t.dim(if t.dark { 0.57 } else { 0.64 });
     let when = crate::rest::relative_when(&th.updated_at, now_secs());
     let machine_name = crate::remote_machine_name(s, th);
@@ -3736,7 +3769,11 @@ fn activity_row(
                 t,
             )
         } else {
+            // v1 dimmed mark slot: opacity 0.6 (the
+            // toggle swap above only paints on hover,
+            // where dim is already off).
             el().size(16.0, 16.0)
+                .opacity(if dim { 0.6 } else { 1.0 })
                 .center()
                 .child(provider_mark_el(th, 12.0, t))
         })
@@ -3998,9 +4035,14 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
         } else {
             !s.projects_ui.activity_collapsed.contains(section)
         };
-        // v1 ActivityHeader dims Settled open or shut
-        // (hover/focus undim there; Rune hover is fill).
-        let dim = section == "settled";
+        // v1 ActivityHeader dims Settled open or shut;
+        // hover undims chevron/label/count (fill
+        // already lifts via `.hover` below).
+        let dim = settled_dim(
+            section == "settled",
+            false,
+            s.projects_ui.hover_activity_section == Some(section),
+        );
         let ink = if dim {
             t.dim(if t.dark { 0.57 } else { 0.64 })
         } else {
@@ -4039,6 +4081,13 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
                         s.projects_ui.activity_settled_open = !s.projects_ui.activity_settled_open;
                     } else if !s.projects_ui.activity_collapsed.remove(section) {
                         s.projects_ui.activity_collapsed.insert(section);
+                    }
+                })
+                .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
+                    if hovered {
+                        s.projects_ui.hover_activity_section = Some(section);
+                    } else if s.projects_ui.hover_activity_section == Some(section) {
+                        s.projects_ui.hover_activity_section = None;
                     }
                 })
                 .child(el().size(16.0, 16.0).center().child(
@@ -5481,6 +5530,20 @@ mod tests {
                 "{status:?}"
             );
         }
+    }
+
+    #[test]
+    fn settled_dim_undims_on_selection_and_hover() {
+        // v1 rows.tsx dim at 4dcaca7 (ThreadRow,
+        // ChildRow, ActivityHeader): settled paints
+        // dim at rest only; selection or hover undims,
+        // and an unsettled row never dims.
+        assert!(settled_dim(true, false, false), "at rest");
+        assert!(!settled_dim(true, true, false), "selected");
+        assert!(!settled_dim(true, false, true), "hovered");
+        assert!(!settled_dim(true, true, true), "both");
+        assert!(!settled_dim(false, false, false), "unsettled");
+        assert!(!settled_dim(false, true, true), "unsettled, lit");
     }
 
     #[test]
