@@ -775,6 +775,46 @@ pub fn thread_visible(status: Status, filter: Filter, activity: Option<ActivityS
     }
 }
 
+/// Whether a project header is the active one (v1
+/// `buildRows` at 4dcaca7): no thread selected and
+/// the open draft targets this project. The active
+/// header paints the stronger tint (ink 0.09 over
+/// the 0.04 card tint, hover included) and its
+/// press toggles the fold; every other header's
+/// press starts a new thread in the project (v1
+/// `ProjectHeader` onClick). An id-less seeded card
+/// is never active: the draft carries no project.
+pub fn project_header_active(
+    new_chat: bool,
+    draft_project: Option<&str>,
+    project_id: &str,
+) -> bool {
+    new_chat && !project_id.is_empty() && draft_project == Some(project_id)
+}
+
+/// What a project header press does (v1
+/// `ProjectHeader` onClick at 4dcaca7): while the
+/// inline rename is open the press is the field's,
+/// not the header's; the active project's header
+/// toggles its fold; an inactive project's header
+/// starts a new thread in it. Folding an inactive
+/// project is the chevron's own press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectHeaderPress {
+    Toggle,
+    NewThread,
+}
+
+pub fn project_header_press(active: bool, renaming: bool) -> Option<ProjectHeaderPress> {
+    if renaming {
+        None
+    } else if active {
+        Some(ProjectHeaderPress::Toggle)
+    } else {
+        Some(ProjectHeaderPress::NewThread)
+    }
+}
+
 /// v1 `orderProjects`: projects in the reader's
 /// order; ones the order does not mention yet
 /// (added since the last reorder) follow it
@@ -6238,6 +6278,30 @@ mod tests {
         );
         assert!(bad.activity_collapsed.is_empty());
         assert!(!bad.activity_settled_open);
+    }
+
+    #[test]
+    fn project_header_press_splits_active_from_inactive() {
+        // v1 buildRows active: draft open, no thread
+        // selected, draft targets this project.
+        assert!(project_header_active(true, Some("p1"), "p1"));
+        assert!(!project_header_active(true, Some("p2"), "p1"));
+        assert!(!project_header_active(true, None, "p1"));
+        assert!(!project_header_active(false, Some("p1"), "p1"));
+        assert!(!project_header_active(true, Some(""), ""));
+        // v1 ProjectHeader onClick: active toggles,
+        // inactive starts a new thread, rename owns
+        // the press either way.
+        assert_eq!(
+            project_header_press(true, false),
+            Some(ProjectHeaderPress::Toggle)
+        );
+        assert_eq!(
+            project_header_press(false, false),
+            Some(ProjectHeaderPress::NewThread)
+        );
+        assert_eq!(project_header_press(true, true), None);
+        assert_eq!(project_header_press(false, true), None);
     }
 
     #[test]
