@@ -7678,6 +7678,13 @@ impl State {
                 }
                 // A refused settle rolls the optimistic
                 // settled flag back; the notice names it.
+                if result.is_err()
+                    && let rest::PaletteCall::Settle { thread_id } = &*call
+                {
+                    // A refused settle keeps no manual
+                    // mark either.
+                    self.projects_ui.settled_marks.remove(thread_id);
+                }
                 if result.is_err() {
                     // Roll the optimistic flag back; the
                     // notice names the failure.
@@ -8388,6 +8395,23 @@ impl State {
         } else {
             current_thread_id(self)
         };
+        // Manual settled marks the daemon has
+        // superseded clear here (v1 writes the mark
+        // only when the settle answer lacks
+        // `older_at`, and `noteConfirmedThread`
+        // deletes it on newer events or a
+        // running/awaiting row): a daemon stamp, a
+        // seq past the mark, or a live status ends
+        // the fallback. Pinning clears at the press
+        // instead, so a list read racing the settle's
+        // own unpin cannot drop a just-made mark.
+        for t in &lists.threads {
+            if let Some(mark) = self.projects_ui.settled_marks.get(&t.id)
+                && (!t.older_at.is_empty() || t.last_seq > mark.seq || t.running || t.pending)
+            {
+                self.projects_ui.settled_marks.remove(&t.id);
+            }
+        }
         let persisted_unread = self.projects_ui.automatic_unread.clone();
         let row = |t: &daemon::ThreadRow| {
             let kept = prior.iter().find(|(id, ..)| id == &t.id);
@@ -10232,8 +10256,10 @@ fn thread_row(
     let dismissed = s.projects_ui.dismissals.get(&th.id).copied();
     let flat = s.projects_ui.filtering();
     let busy = nested.is_some_and(|nested| nested.busy);
-    let dim =
-        projects::reopen_stamp(th, form, busy, mentioned, dismissed, flat) && !selected && !hovered;
+    let mark = s.projects_ui.settled_mark(th, mentioned);
+    let dim = projects::reopen_stamp(th, form, busy, mentioned, dismissed, flat, mark)
+        && !selected
+        && !hovered;
     // Micro-token cue (v1 `rowAttentionCue`): one quiet
     // status word after the title; narrow sidebar, so
     // extras hide while a cue paints (v1
@@ -10506,6 +10532,7 @@ fn thread_row(
                 mentioned,
                 dismissed,
                 flat,
+                mark,
             },
             t,
         ))

@@ -384,6 +384,36 @@ pub struct Create {
     pub name: TextEdit,
 }
 
+/// Manual settled mark (v1 nav `settled`, persisted
+/// in prefs under that key): the `last_seq` when the
+/// reader settled the thread by hand and when (unix
+/// ms, v1 `Date.now()`). v1 writes it only when the
+/// daemon's settle answer carries no `older_at` (a
+/// daemon too old for the field); locally it is
+/// recorded at the optimistic settle and cleared
+/// once a list read shows the daemon stamp, newer
+/// events, or a running/awaiting row
+/// (`noteConfirmedThread`), on reopen, on pin, and
+/// on a refused settle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettledMark {
+    pub seq: i64,
+    pub at: i64,
+}
+
+/// One row's mark as the row model reads it: raw
+/// presence stamps Reopen in Projects/Recents
+/// (`settleOf`/Recents read `nav.settled` presence),
+/// while `at` is set only when the mark is live for
+/// Activity grouping (v1 `manual`: seq-matched,
+/// read, unmentioned, no attention filter), where
+/// it also orders the open Settled section.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mark {
+    pub present: bool,
+    pub at: Option<i64>,
+}
+
 #[derive(Debug, Default)]
 pub struct Ui {
     pub view: View,
@@ -402,6 +432,9 @@ pub struct Ui {
     /// persisted in nav prefs under that key); newer
     /// events bring a blocked/failed claim back.
     pub dismissals: std::collections::HashMap<String, i64>,
+    /// Manual settled marks by thread id (see
+    /// [`SettledMark`]).
+    pub settled_marks: std::collections::BTreeMap<String, SettledMark>,
     /// Finished-unseen marks by thread id (v1 nav
     /// `automaticUnread`, persisted as prefs `unread`):
     /// the relaunch record rows seed from in
@@ -734,6 +767,19 @@ pub fn prefs_json(ui: &Ui) -> serde_json::Value {
             .iter()
             .map(|(id, woke)| (id.clone(), serde_json::json!(woke)))
             .collect::<serde_json::Map<String, serde_json::Value>>(),
+        // v1 prefs `settled`: manual marks survive a
+        // relaunch (the old-daemon fallback); BTreeMap
+        // keys sort for the dedupe string.
+        "settled": ui
+            .settled_marks
+            .iter()
+            .map(|(id, mark)| {
+                (
+                    id.clone(),
+                    serde_json::json!({ "seq": mark.seq, "at": mark.at }),
+                )
+            })
+            .collect::<serde_json::Map<String, serde_json::Value>>(),
         "attentionDismissals": ui
             .dismissals
             .iter()
@@ -900,6 +946,19 @@ pub fn prefs_parse(ui: &mut Ui, value: &serde_json::Value) {
             .filter_map(|(id, seq)| seq.as_i64().map(|seq| (id.clone(), seq)))
             .collect();
     }
+    // v1 `settled: prefs.settled ?? {}`; a mark needs
+    // both numbers, blank ids and junk drop.
+    if let Some(marks) = value.get("settled").and_then(serde_json::Value::as_object) {
+        ui.settled_marks = marks
+            .iter()
+            .filter(|(id, _)| !id.trim().is_empty())
+            .filter_map(|(id, mark)| {
+                let seq = mark.get("seq").and_then(serde_json::Value::as_i64)?;
+                let at = mark.get("at").and_then(serde_json::Value::as_i64)?;
+                Some((id.clone(), SettledMark { seq, at }))
+            })
+            .collect();
+    }
 }
 
 impl Ui {
@@ -942,6 +1001,33 @@ impl Ui {
         } else {
             self.automatic_unread.remove(id);
         }
+    }
+
+    /// This row's manual mark as the row model reads
+    /// it (see [`Mark`]).
+    pub fn settled_mark(&self, th: &crate::Thread, mentioned: bool) -> Mark {
+        match self.settled_marks.get(&th.id) {
+            Some(mark) => Mark {
+                present: true,
+                at: (mark.seq == th.last_seq && !th.unread && !mentioned && !self.attention)
+                    .then_some(mark.at),
+            },
+            None => Mark::default(),
+        }
+    }
+
+    /// Record the reader settling `id` by hand at
+    /// its current `last_seq` (v1 `setThreadSettled`
+    /// mark; see [`SettledMark`] for when it clears).
+    pub fn record_settled_mark(&mut self, id: &str, seq: i64) {
+        if id.is_empty() {
+            return;
+        }
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |span| span.as_millis() as i64);
+        self.settled_marks
+            .insert(id.to_owned(), SettledMark { seq, at });
     }
 
     /// Adopt persisted order/filter at live
@@ -2034,7 +2120,7 @@ pub enum RowForm {
 
 #[cfg(test)]
 pub fn hover_second(th: &crate::Thread, form: RowForm) -> HoverSecond {
-    hover_second_busy(th, form, false, false, None, false)
+    hover_second_busy(th, form, false, false, None, false, Mark::default())
 }
 
 /// Whether the row model stamps `settle: 'reopen'`
@@ -2042,15 +2128,19 @@ pub fn hover_second(th: &crate::Thread, form: RowForm) -> HoverSecond {
 /// (`rows.tsx` `dim = settle === 'reopen'`) and
 /// labels its hover/menu action Reopen. It is not
 /// the raw `older_at` bool except in Recents:
-/// Projects reopens only a row grouped into Settled
+/// Projects reopens a row grouped into Settled
 /// (`buildRows` `settleOf` over `olderIds`; a filter
-/// or the bell lists flat with no Older group, so
-/// `flat` never reopens, and a Snoozed-group row
-/// carries no stamp), Activity only a Settled-section
-/// row (`activityRows`). A settled-but-exempt row —
-/// pinned, never-auto-settle, mentioned, unread, a
-/// fresh failure, the coordinator — therefore reads
-/// Settle and paints undimmed in the main list.
+/// or the bell lists flat with no Older group, and a
+/// Snoozed-group row carries no stamp) or one
+/// carrying a manual mark, whose presence reopens
+/// even flat (`settleOf` reads `nav.settled`
+/// presence, no seq check); Activity only a
+/// Settled-section row (`activityRows`, where a live
+/// mark groups the row). A settled-but-exempt row
+/// with no mark — pinned, never-auto-settle,
+/// mentioned, unread, a fresh failure, the
+/// coordinator — therefore reads Settle and paints
+/// undimmed in the main list.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "v1-shaped flag parameter; an enum would only rename it"
@@ -2062,17 +2152,19 @@ pub fn reopen_stamp(
     mentioned: bool,
     dismissed: Option<i64>,
     flat: bool,
+    mark: Mark,
 ) -> bool {
     match form {
         RowForm::Projects => {
-            !flat
-                && !th.snoozed
-                && settled_grouped(th, mentioned, dismissed, crate::daemon::now_unix())
+            (flat || !th.snoozed)
+                && (mark.present
+                    || (!flat
+                        && settled_grouped(th, mentioned, dismissed, crate::daemon::now_unix())))
         }
         RowForm::Activity => {
-            activity_section(th, mentioned, busy, dismissed) == ActivitySection::Settled
+            activity_section(th, mentioned, busy, dismissed, mark) == ActivitySection::Settled
         }
-        RowForm::Recents => th.settled,
+        RowForm::Recents => th.settled || mark.present,
     }
 }
 
@@ -2101,12 +2193,13 @@ pub fn hover_second_busy(
     mentioned: bool,
     dismissed: Option<i64>,
     flat: bool,
+    mark: Mark,
 ) -> HoverSecond {
     if th.snoozed {
         HoverSecond::Wake
     } else if form == RowForm::Projects && th.coordinator() {
         HoverSecond::Archive
-    } else if reopen_stamp(th, form, busy, mentioned, dismissed, flat) {
+    } else if reopen_stamp(th, form, busy, mentioned, dismissed, flat, mark) {
         HoverSecond::Reopen
     } else if busy || matches!(th.status, Status::Running | Status::Pending) {
         match form {
@@ -2161,6 +2254,7 @@ pub struct HoverStamp {
     pub mentioned: bool,
     pub dismissed: Option<i64>,
     pub flat: bool,
+    pub mark: Mark,
 }
 
 /// Hover reveal cluster (v1 `Reveal` in `TRAILING`):
@@ -2193,6 +2287,7 @@ pub fn hover_actions(
         stamp.mentioned,
         stamp.dismissed,
         stamp.flat,
+        stamp.mark,
     ) {
         HoverSecond::Wake => cluster.child(hover_button(
             format!("wake-{id}"),
@@ -3109,8 +3204,16 @@ fn activity_row(
     // 0.57 dark) at rest; selection, hover and rename
     // undim, and a settled-but-exempt Active row never
     // dims.
-    let dim = reopen_stamp(th, RowForm::Activity, busy, mentioned, dismissed, false)
-        && !selected
+    let mark = s.projects_ui.settled_mark(th, mentioned);
+    let dim = reopen_stamp(
+        th,
+        RowForm::Activity,
+        busy,
+        mentioned,
+        dismissed,
+        false,
+        mark,
+    ) && !selected
         && s.projects_ui.hover_thread != Some(idx)
         && s.rest.rename_thread != Some(idx);
     let settled_ink = t.dim(if t.dark { 0.57 } else { 0.64 });
@@ -3268,8 +3371,15 @@ fn activity_row(
     // row's own pr(8) is part of the reserve.
     let reserve = activity_trailing_reserve(
         status_glyph(th).is_some() || is_pinned(th),
-        hover_second_busy(th, RowForm::Activity, busy, mentioned, dismissed, false)
-            != HoverSecond::None,
+        hover_second_busy(
+            th,
+            RowForm::Activity,
+            busy,
+            mentioned,
+            dismissed,
+            false,
+            mark,
+        ) != HoverSecond::None,
     ) - 8.0;
     let trailing = if hovered && !renaming {
         hover_actions(
@@ -3281,6 +3391,7 @@ fn activity_row(
                 mentioned,
                 dismissed,
                 flat: false,
+                mark,
             },
             t,
         )
@@ -3452,11 +3563,12 @@ pub enum ActivitySection {
 /// root with a working child is blocked-active, any
 /// other root with one is Working (even settled);
 /// snoozed and pinned still win, as in v1. Settled is
-/// v1's `inOlder` leg only (`settled_grouped`): the
-/// manual-mark leg still has no local field, so a
-/// coordinator or never-auto-settle row the reader
-/// settled by hand reads Active here until that lands.
-/// The pending/activity signals have no local field yet.
+/// a live manual mark (v1 `manual`, see [`Mark`] —
+/// it groups even a coordinator or never-auto-settle
+/// row the reader settled by hand, whom the
+/// `inOlder` leg exempts) or that leg
+/// (`settled_grouped`). The pending/activity signals
+/// have no local field yet.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "v1 model port; bool fields mirror v1"
@@ -3466,6 +3578,7 @@ pub fn activity_section(
     mentioned: bool,
     busy: bool,
     dismissed: Option<i64>,
+    mark: Mark,
 ) -> ActivitySection {
     if th.snoozed && th.status != Status::Pending && !mentioned {
         ActivitySection::Snoozed
@@ -3475,7 +3588,9 @@ pub fn activity_section(
         ActivitySection::Active
     } else if th.status == Status::Running || busy {
         ActivitySection::Working
-    } else if settled_grouped(th, mentioned, dismissed, crate::daemon::now_unix()) {
+    } else if mark.at.is_some()
+        || settled_grouped(th, mentioned, dismissed, crate::daemon::now_unix())
+    {
         ActivitySection::Settled
     } else {
         ActivitySection::Active
@@ -3484,15 +3599,15 @@ pub fn activity_section(
 
 /// Activity Settled order while the section is open
 /// (v1 `activityRows`: `settledAt` descending — the
-/// manual mark's `at`, else `older_at` — so the most
-/// recently settled thread leads; shut, the section
-/// keeps list order and only counts). Stable: equal
-/// or missing stamps keep their list order, a missing
-/// stamp reading as the oldest. Returns row indices
-/// into `stamps`.
-pub fn settled_by_stamp(stamps: &[&str]) -> Vec<usize> {
+/// manual mark's `at`, else `older_at`, both unix ms
+/// here — so the most recently settled thread leads;
+/// shut, the section keeps list order and only
+/// counts). Stable: equal stamps keep their list
+/// order, a missing stamp (`i64::MIN`) reads as the
+/// oldest. Returns row indices into `stamps`.
+pub fn settled_by_stamp(stamps: &[i64]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..stamps.len()).collect();
-    order.sort_by(|&a, &b| stamps[b].cmp(stamps[a]));
+    order.sort_by(|&a, &b| stamps[b].cmp(&stamps[a]));
     order
 }
 
@@ -3553,6 +3668,7 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
             mentioned,
             busy,
             s.projects_ui.dismissals.get(&th.id).copied(),
+            s.projects_ui.settled_mark(th, mentioned),
         ) {
             ActivitySection::Pinned => pinned.push((idx, th, project)),
             ActivitySection::Active => active.push((idx, th, project)),
@@ -3612,9 +3728,18 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
     // most-recently-settled first (`settledAt` desc);
     // shut it keeps list order behind its count.
     if s.projects_ui.activity_settled_open {
-        let stamps: Vec<&str> = settled
+        let stamps: Vec<i64> = settled
             .iter()
-            .map(|(_, th, _)| th.older_at.as_str())
+            .map(|(_, th, _)| {
+                let mentioned = newest_mention(&s.projects_ui, &th.id).is_some();
+                s.projects_ui
+                    .settled_mark(th, mentioned)
+                    .at
+                    .unwrap_or_else(|| {
+                        crate::rest::rfc3339_secs(&th.older_at)
+                            .map_or(i64::MIN, |secs| secs.saturating_mul(1000))
+                    })
+            })
             .collect();
         settled = settled_by_stamp(&stamps)
             .into_iter()
@@ -3989,13 +4114,7 @@ mod tests {
         // v1 `activityRows` open Settled: settledAt
         // descending, equal/missing stamps stable last.
         assert_eq!(
-            settled_by_stamp(&[
-                "2026-11-01T08:00:00Z",
-                "2026-11-03T08:00:00Z",
-                "",
-                "2026-11-03T08:00:00Z",
-                "2026-11-02T08:00:00Z",
-            ]),
+            settled_by_stamp(&[100, 300, i64::MIN, 300, 200]),
             [1, 3, 4, 0, 2]
         );
         assert_eq!(settled_by_stamp(&[]), Vec::<usize>::new());
@@ -4057,14 +4176,116 @@ mod tests {
         // coordinator settled row is Active, not Settled.
         th.status = Status::Idle;
         assert_eq!(
-            activity_section(th, true, false, None),
+            activity_section(th, true, false, None, Mark::default()),
             ActivitySection::Active
         );
         th.coordinator_project_id = Some("p1".to_owned());
         assert_eq!(
-            activity_section(th, false, false, None),
+            activity_section(th, false, false, None, Mark::default()),
             ActivitySection::Active
         );
+    }
+
+    #[test]
+    fn manual_settled_mark_matches_v1() {
+        // v1 `nav.settled` at 4dcaca7: a live mark
+        // (seq-matched, read, unmentioned, no attention
+        // filter) groups the row Settled in Activity
+        // even where `inOlder` exempts it
+        // (never-auto-settle, coordinator), and its
+        // mere presence stamps Reopen in Projects
+        // (even flat) and Recents; a stale/unread/
+        // mentioned/filtered mark groups nothing in
+        // Activity but still stamps Projects. The mark
+        // survives a relaunch in prefs `settled`.
+        let mut s = State::default();
+        let th = &mut s.projects[0].threads[0];
+        th.id = "t-mark".to_owned();
+        th.status = Status::Idle;
+        th.pinned = false;
+        th.snoozed = false;
+        th.unread = false;
+        th.settled = false;
+        th.keep_out_of_older = true;
+        th.last_seq = 7;
+        let th = &s.projects[0].threads[0];
+        let mut ui = Ui::default();
+        ui.settled_marks
+            .insert("t-mark".to_owned(), SettledMark { seq: 7, at: 123 });
+        let mark = ui.settled_mark(th, false);
+        assert_eq!(
+            mark,
+            Mark {
+                present: true,
+                at: Some(123)
+            }
+        );
+        assert_eq!(
+            activity_section(th, false, false, None, mark),
+            ActivitySection::Settled,
+            "never-auto-settle settles by hand in Activity"
+        );
+        assert!(reopen_stamp(
+            th,
+            RowForm::Projects,
+            false,
+            false,
+            None,
+            true,
+            mark
+        ));
+        assert!(reopen_stamp(
+            th,
+            RowForm::Recents,
+            false,
+            false,
+            None,
+            false,
+            mark
+        ));
+        // Mentioned or attention-filtered: not live.
+        assert_eq!(ui.settled_mark(th, true).at, None);
+        ui.attention = true;
+        assert_eq!(ui.settled_mark(th, false).at, None);
+        ui.attention = false;
+        // Stale seq: presence still stamps Projects,
+        // Activity groups nothing.
+        ui.settled_marks
+            .insert("t-mark".to_owned(), SettledMark { seq: 6, at: 123 });
+        let stale = ui.settled_mark(th, false);
+        assert_eq!(stale.at, None);
+        assert_eq!(
+            activity_section(th, false, false, None, stale),
+            ActivitySection::Active
+        );
+        assert!(reopen_stamp(
+            th,
+            RowForm::Projects,
+            false,
+            false,
+            None,
+            false,
+            stale
+        ));
+        // Prefs round-trip; junk marks drop.
+        let doc = prefs_json(&ui);
+        assert_eq!(doc["settled"]["t-mark"]["seq"], 6);
+        assert_eq!(doc["settled"]["t-mark"]["at"], 123);
+        let mut back = Ui::default();
+        prefs_parse(&mut back, &doc);
+        assert_eq!(back.settled_marks, ui.settled_marks);
+        let mut bad = Ui::default();
+        prefs_parse(
+            &mut bad,
+            &serde_json::json!({ "settled": {
+                "t1": { "seq": 1 },
+                "": { "seq": 1, "at": 2 },
+                "t2": { "seq": "1", "at": 2 },
+                "t3": { "seq": 1, "at": 2 },
+            } }),
+        );
+        assert_eq!(bad.settled_marks.len(), 1);
+        assert!(bad.settled_marks.contains_key("t3"));
     }
 
     #[test]
@@ -4099,6 +4320,7 @@ mod tests {
         th.status = Status::Idle;
         th.snoozed = false;
         th.settled = false;
+        th.pinned = false;
         // Both views settle/reopen (v1 reveal); only
         // running/pending split Archive vs nothing.
         assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Settle);
@@ -4150,7 +4372,8 @@ mod tests {
             false,
             false,
             None,
-            false
+            false,
+            Mark::default()
         ));
         th.keep_out_of_older = false;
         th.unread = true;
@@ -4161,17 +4384,41 @@ mod tests {
         assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Settle);
         th.pinned = false;
         assert_eq!(
-            hover_second_busy(th, RowForm::Projects, false, true, None, false),
+            hover_second_busy(
+                th,
+                RowForm::Projects,
+                false,
+                true,
+                None,
+                false,
+                Mark::default()
+            ),
             HoverSecond::Settle,
             "mentioned settles in Projects"
         );
         assert_eq!(
-            hover_second_busy(th, RowForm::Activity, false, true, None, false),
+            hover_second_busy(
+                th,
+                RowForm::Activity,
+                false,
+                true,
+                None,
+                false,
+                Mark::default()
+            ),
             HoverSecond::None,
             "mentioned refused in Activity"
         );
         assert_eq!(
-            hover_second_busy(th, RowForm::Projects, false, false, None, true),
+            hover_second_busy(
+                th,
+                RowForm::Projects,
+                false,
+                false,
+                None,
+                true,
+                Mark::default()
+            ),
             HoverSecond::Settle,
             "flat filter list"
         );
@@ -4181,7 +4428,8 @@ mod tests {
             false,
             false,
             None,
-            false
+            false,
+            Mark::default()
         ));
         assert!(reopen_stamp(
             th,
@@ -4189,7 +4437,8 @@ mod tests {
             false,
             false,
             None,
-            false
+            false,
+            Mark::default()
         ));
     }
 
@@ -4291,35 +4540,69 @@ mod tests {
         assert!(!child_working(&s.projects[0].threads[1]));
         let root = &s.projects[0].threads[0];
         assert_eq!(
-            activity_section(root, false, true, None),
+            activity_section(root, false, true, None, Mark::default()),
             ActivitySection::Working
         );
         assert_eq!(
-            hover_second_busy(root, RowForm::Activity, true, false, None, false),
+            hover_second_busy(
+                root,
+                RowForm::Activity,
+                true,
+                false,
+                None,
+                false,
+                Mark::default()
+            ),
             HoverSecond::None
         );
         // Projects/Recents: no settle stamp while a
         // direct child works, so hover falls through
         // to Archive (v1 `buildRows` + `rows.tsx`).
         assert_eq!(
-            hover_second_busy(root, RowForm::Projects, true, false, None, false),
+            hover_second_busy(
+                root,
+                RowForm::Projects,
+                true,
+                false,
+                None,
+                false,
+                Mark::default()
+            ),
             HoverSecond::Archive
         );
         let root = &mut s.projects[0].threads[0];
         root.status = Status::Failed;
         assert_eq!(
-            activity_section(&s.projects[0].threads[0], false, true, None),
+            activity_section(
+                &s.projects[0].threads[0],
+                false,
+                true,
+                None,
+                Mark::default()
+            ),
             ActivitySection::Active
         );
         s.projects[0].threads[0].settled = true;
         s.projects[0].threads[0].status = Status::Idle;
         assert_eq!(
-            activity_section(&s.projects[0].threads[0], false, true, None),
+            activity_section(
+                &s.projects[0].threads[0],
+                false,
+                true,
+                None,
+                Mark::default()
+            ),
             ActivitySection::Working
         );
         s.projects[0].threads[0].snoozed = true;
         assert_eq!(
-            activity_section(&s.projects[0].threads[0], false, true, None),
+            activity_section(
+                &s.projects[0].threads[0],
+                false,
+                true,
+                None,
+                Mark::default()
+            ),
             ActivitySection::Snoozed
         );
         // A parent cycle attaches nowhere, never promoted.
@@ -5381,24 +5664,48 @@ mod tests {
         th.pinned = false;
         th.snoozed = true;
         assert_eq!(
-            activity_section(&s.projects[0].threads[0], false, false, None),
+            activity_section(
+                &s.projects[0].threads[0],
+                false,
+                false,
+                None,
+                Mark::default()
+            ),
             ActivitySection::Snoozed
         );
         assert_eq!(
-            activity_section(&s.projects[0].threads[0], true, false, None),
+            activity_section(
+                &s.projects[0].threads[0],
+                true,
+                false,
+                None,
+                Mark::default()
+            ),
             ActivitySection::Active
         );
         // Blocked still wins over the mention wake order:
         // pinned next, then pending-active, then working.
         s.projects[0].threads[0].pinned = true;
         assert_eq!(
-            activity_section(&s.projects[0].threads[0], true, false, None),
+            activity_section(
+                &s.projects[0].threads[0],
+                true,
+                false,
+                None,
+                Mark::default()
+            ),
             ActivitySection::Pinned
         );
         s.projects[0].threads[0].pinned = false;
         s.projects[0].threads[0].status = Status::Pending;
         assert_eq!(
-            activity_section(&s.projects[0].threads[0], false, false, None),
+            activity_section(
+                &s.projects[0].threads[0],
+                false,
+                false,
+                None,
+                Mark::default()
+            ),
             ActivitySection::Active
         );
         s.projects[0].threads[0].status = Status::Idle;

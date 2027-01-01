@@ -9452,8 +9452,12 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
         PaletteAction::ReopenThread => {
             // The row paints only on a settled thread;
             // settle_at toggles it back out of Settled
-            // (optimistic, live Reopen call queued).
-            if s.thread_at(s.selected).is_some_and(|th| th.settled) {
+            // (optimistic, live Reopen call queued). A
+            // manual mark alone also reopens (v1
+            // `toggleThreadSettled`).
+            if s.thread_at(s.selected)
+                .is_some_and(|th| th.settled || s.projects_ui.settled_marks.contains_key(&th.id))
+            {
                 settle_at(s, s.selected);
             }
         }
@@ -9464,8 +9468,13 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             // {settle:true}`); the flag paints optimistically
             // and rolls back on its error settle.
             let th = s.thread_at(s.selected)?;
-            let (status, settled, id, title) =
-                (th.status, th.settled, th.id.clone(), th.title.clone());
+            let (status, settled, id, title, last_seq) = (
+                th.status,
+                th.settled || s.projects_ui.settled_marks.contains_key(&th.id),
+                th.id.clone(),
+                th.title.clone(),
+                th.last_seq,
+            );
             let refusal = if settled {
                 Some("Thread is already settled.")
             } else if status == Status::Running {
@@ -9479,6 +9488,7 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
                 s.rest.notice = Some(reason.to_owned());
                 return None;
             }
+            s.projects_ui.record_settled_mark(&id, last_seq);
             if let Some(th) = s.thread_at_mut(s.selected) {
                 th.settled = true;
                 th.unread = false;
@@ -20799,6 +20809,7 @@ fn menu_settle_stamp(s: &State, idx: usize, th: &crate::Thread) -> Option<Settle
         mentioned,
         dismissed,
         s.projects_ui.filtering(),
+        s.projects_ui.settled_mark(th, mentioned),
     ) {
         Some(Settlement::Reopen)
     } else if matches!(th.status, Status::Running | Status::Pending) {
@@ -21119,9 +21130,13 @@ pub(crate) enum Settlement {
 }
 
 /// Toggle settle on a specific row (palette, v1
-/// `toggleThreadSettled` reads the raw `older_at`).
+/// `toggleThreadSettled` reads the raw `older_at`
+/// or a manual mark's presence).
 pub(crate) fn settle_at(s: &mut State, idx: usize) {
-    let Some(settled) = s.thread_at(idx).map(|th| th.settled) else {
+    let Some(settled) = s
+        .thread_at(idx)
+        .map(|th| th.settled || s.projects_ui.settled_marks.contains_key(&th.id))
+    else {
         return;
     };
     settle_at_to(
@@ -21161,6 +21176,14 @@ pub(crate) fn settle_at_to(s: &mut State, idx: usize, direction: Settlement) {
     }
     if settle && failed && !id.is_empty() {
         s.projects_ui.dismissals.insert(id.clone(), last_seq);
+    }
+    // v1 manual mark: recorded at the optimistic
+    // settle, cleared once the daemon stamp lands
+    // (or on reopen, here, as v1 deletes it).
+    if settle {
+        s.projects_ui.record_settled_mark(&id, last_seq);
+    } else {
+        s.projects_ui.settled_marks.remove(&id);
     }
     if let Some(th) = s.thread_at_mut(idx) {
         th.settled = settle;
@@ -21219,6 +21242,11 @@ pub(crate) fn toggle_pin_at(s: &mut State, idx: usize) {
             if pinned { "Pin" } else { "Unpin" }
         ));
         return;
+    }
+    if pinned {
+        // v1 `noteConfirmedThread`: pinning reopens a
+        // manually settled thread (mark deleted).
+        s.projects_ui.settled_marks.remove(&id);
     }
     if let Some(th) = s.thread_at_mut(idx) {
         th.pinned = pinned;
@@ -26322,7 +26350,10 @@ mod tests {
         assert_eq!(s.selected, 2, "selection untouched");
         assert!(s.rest.sidebar_menu.is_none(), "pick closes");
         // Settling unpins (v1 settle patch) and the row
-        // then offers Reopen.
+        // then offers Reopen. A daemon id first: the
+        // manual settled mark keys on it (v1
+        // `nav.settled`).
+        s.thread_at_mut(1).unwrap().id = "t-menu".to_owned();
         open_thread_menu(&mut s, 1, 40.0, 40.0);
         pick_sidebar_menu(&mut s, &mut tx, 2);
         let th = s.thread_at(1).expect("row stays listed");
@@ -26333,11 +26364,24 @@ mod tests {
                 .iter()
                 .any(|row| row.label == "Reopen thread")
         );
-        // Settled but never-auto-settle: exempt from
-        // grouping, so the stamp reads Settle again
-        // (v1 `settleOf`), and picking it settles in
-        // place rather than toggling back out.
+        // Settled by hand but never-auto-settle: the
+        // manual mark's presence stamps Reopen (v1
+        // `settleOf` reads `nav.settled`), exempt
+        // from grouping or not.
         s.thread_at_mut(1).unwrap().keep_out_of_older = true;
+        open_thread_menu(&mut s, 1, 40.0, 40.0);
+        assert!(
+            sidebar_menu_rows(&s)
+                .iter()
+                .any(|row| row.label == "Reopen thread"),
+            "marked exempt row reopens"
+        );
+        // Once the daemon stamp lands the mark clears;
+        // exempt from grouping, the stamp then reads
+        // Settle again (v1 `settleOf` over `olderIds`),
+        // and picking it settles in place rather than
+        // toggling back out.
+        s.projects_ui.settled_marks.clear();
         open_thread_menu(&mut s, 1, 40.0, 40.0);
         let at = sidebar_menu_rows(&s)
             .iter()
@@ -26356,6 +26400,7 @@ mod tests {
         s.thread_at_mut(1).unwrap().keep_out_of_older = false;
         // Mark unread un-settles; a second menu disables
         // the row while unread (v1).
+        open_thread_menu(&mut s, 1, 40.0, 40.0);
         let at = sidebar_menu_rows(&s)
             .iter()
             .position(|row| row.label == "Mark unread")
