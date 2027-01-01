@@ -20392,6 +20392,87 @@ mod tests {
     }
 
     #[test]
+    fn pr_comment_box_draft_send_and_failure_follow_v1() {
+        // v1 CommentBox + drafts.ts: draft kept per pull
+        // request across close/open, send posts trimmed
+        // words as an optimistic pending row and clears
+        // box + draft, failure drops the row and returns
+        // the words.
+        let mut dock = live_dock();
+        dock.take_pending();
+        let detail = LinkDetail {
+            issue: false,
+            number: 7,
+            title: "Retry".into(),
+            url: String::new(),
+            repo: None,
+            author: String::new(),
+            head: String::new(),
+            base: String::new(),
+            reason: String::new(),
+            additions: None,
+            deletions: None,
+            labels: Vec::new(),
+            linked: Vec::new(),
+        };
+        dock.open_link_detail(detail.clone());
+        dock.take_pending();
+        // No head loaded yet: send is a no-op.
+        dock.pr_comment = TextEdit::new("  ship it  ");
+        dock.send_pr_comment();
+        assert!(dock.take_pending().is_empty());
+        // Draft survives close/open (v1 readDraft).
+        dock.close_link_detail();
+        assert_eq!(
+            dock.pr_comment_drafts,
+            [("pr:p1/:7".to_owned(), "  ship it  ".to_owned())]
+        );
+        dock.open_link_detail(detail);
+        dock.take_pending();
+        assert_eq!(dock.pr_comment.text, "  ship it  ");
+        dock.apply(
+            &DockFetch::PullDetail {
+                project_id: "p1".into(),
+                number: 7,
+                repo: None,
+            },
+            Ok(DockData::PullDetail(Box::new(PrDetail {
+                state: "OPEN".into(),
+                head_sha: "abc123".into(),
+                ..PrDetail::default()
+            }))),
+        );
+        dock.take_pending();
+        dock.pr_timeline = Load::Ready(PrTimeline::default());
+        dock.send_pr_comment();
+        let post = DockFetch::PullComment {
+            project_id: "p1".into(),
+            number: 7,
+            repo: None,
+            head_sha: "abc123".into(),
+            body: "ship it".into(),
+            pending_id: "pending:1".into(),
+        };
+        assert_eq!(dock.take_pending(), vec![post.clone()]);
+        assert!(dock.pr_comment.text.is_empty());
+        assert!(dock.pr_comment_drafts.is_empty(), "send drops the draft");
+        let held = dock.pr_timeline.data().expect("timeline held");
+        assert_eq!(held.events.len(), 1);
+        assert_eq!(held.events[0].id, "pending:1");
+        assert_eq!(held.events[0].author, "You");
+        assert_eq!(held.events[0].body, "ship it");
+        // Failure: row drops, words return, error shows.
+        dock.apply(&post, Err("signed out".into()));
+        assert!(dock.pr_timeline.data().expect("held").events.is_empty());
+        assert_eq!(dock.pr_comment.text, "ship it");
+        assert_eq!(dock.pr_comment_error.as_deref(), Some("signed out"));
+        // Empty draft never posts.
+        dock.pr_comment = TextEdit::new("   ");
+        dock.send_pr_comment();
+        assert!(dock.take_pending().is_empty());
+    }
+
+    #[test]
     fn timeline_filters_and_collapses_pushes() {
         // v1 timeline/model.ts: filter first (force pushes
         // ride Commits), then same-author commit runs
