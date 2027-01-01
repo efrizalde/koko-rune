@@ -17683,6 +17683,17 @@ fn delegation_row(
     )
 }
 
+/// The Delegation NumberField input key per row; the
+/// shell press and the input share it, so a shell
+/// click focuses the input it wraps.
+fn delegation_input_key(at: usize) -> &'static str {
+    match at {
+        0 => "settings-max-agents-input",
+        1 => "settings-lead-max-agents-input",
+        _ => "settings-max-depth-input",
+    }
+}
+
 /// One Delegation NumberField row (v1 `NumberField`:
 /// 88 wide, value left, unit trailing in tertiary
 /// 12; commits on blur/Enter/arrow keys, Escape
@@ -17701,6 +17712,7 @@ fn delegation_number_row(
     // accent(0.07) wash (kit/controls.ts `field`).
     let focused = s.settings.delegation_focused[at];
     let hovered = s.settings.delegation_hovered[at];
+    let input_key = delegation_input_key(at);
     let field = row()
         .key(key)
         .w(88.0)
@@ -17727,13 +17739,19 @@ fn delegation_number_row(
         .on_hover_change(move |s: &mut State, hovered: bool, _: &mut rune::Tx| {
             s.settings.delegation_hovered[at] = hovered;
         })
+        // v1 FieldShell `onClick={focusInput}`: a click
+        // anywhere on the box (padding, gaps, the unit)
+        // focuses the input, not only a click on the
+        // input itself. Focusing an already-focused
+        // input is a no-op in v1, so its caret stands.
+        // Background press, not a button: the shell
+        // takes no focus or Tab stop of its own.
+        .on_background_press(move |_: &mut State, tx: &mut rune::Tx| {
+            tx.focus(input_key, false);
+        })
         .child(
             text_input(&s.settings.delegation_edits[at], font(13.0, 400.0))
-                .key(match at {
-                    0 => "settings-max-agents-input",
-                    1 => "settings-lead-max-agents-input",
-                    _ => "settings-max-depth-input",
-                })
+                .key(input_key)
                 .label(title)
                 .color(t.text)
                 .single_line()
@@ -34041,6 +34059,12 @@ mod tests {
 
     #[test]
     fn delegation_number_fields_commit_step_revert() {
+        // The shell press focuses the input it wraps:
+        // one shared key per row (v1 FieldShell
+        // `onClick={focusInput}`).
+        assert_eq!(delegation_input_key(0), "settings-max-agents-input");
+        assert_eq!(delegation_input_key(1), "settings-lead-max-agents-input");
+        assert_eq!(delegation_input_key(2), "settings-max-depth-input");
         let mut st = Settings::default();
         // Drafts seed from the built-ins (v1 shown(value)).
         assert_eq!(st.delegation_edits[0].text, "4");
