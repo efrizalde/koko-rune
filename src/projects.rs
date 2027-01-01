@@ -2023,16 +2023,57 @@ pub enum HoverSecond {
 }
 
 /// Which list a thread row paints in (v1 rows.tsx
-/// Activity vs Projects forms).
+/// Activity vs Projects forms; Recents stamps its
+/// settle action off the raw `older_at` instead).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowForm {
     Activity,
     Projects,
+    Recents,
 }
 
 #[cfg(test)]
 pub fn hover_second(th: &crate::Thread, form: RowForm) -> HoverSecond {
-    hover_second_busy(th, form, false)
+    hover_second_busy(th, form, false, false, None, false)
+}
+
+/// Whether the row model stamps `settle: 'reopen'`
+/// (v1 at 4dcaca7): the same stamp that dims the row
+/// (`rows.tsx` `dim = settle === 'reopen'`) and
+/// labels its hover/menu action Reopen. It is not
+/// the raw `older_at` bool except in Recents:
+/// Projects reopens only a row grouped into Settled
+/// (`buildRows` `settleOf` over `olderIds`; a filter
+/// or the bell lists flat with no Older group, so
+/// `flat` never reopens, and a Snoozed-group row
+/// carries no stamp), Activity only a Settled-section
+/// row (`activityRows`). A settled-but-exempt row —
+/// pinned, never-auto-settle, mentioned, unread, a
+/// fresh failure, the coordinator — therefore reads
+/// Settle and paints undimmed in the main list.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
+pub fn reopen_stamp(
+    th: &crate::Thread,
+    form: RowForm,
+    busy: bool,
+    mentioned: bool,
+    dismissed: Option<i64>,
+    flat: bool,
+) -> bool {
+    match form {
+        RowForm::Projects => {
+            !flat
+                && !th.snoozed
+                && settled_grouped(th, mentioned, dismissed, crate::daemon::now_unix())
+        }
+        RowForm::Activity => {
+            activity_section(th, mentioned, busy, dismissed) == ActivitySection::Settled
+        }
+        RowForm::Recents => th.settled,
+    }
 }
 
 /// `hover_second` with v1 `canSettle` (`activityRows`
@@ -2041,35 +2082,41 @@ pub fn hover_second(th: &crate::Thread, form: RowForm) -> HoverSecond {
 /// offers no Settle in any view — Activity leaves the
 /// pin alone, Projects/Recents fall through to Archive
 /// as v1 `rows.tsx` does when no settle stamp rides
-/// the row. Snoozed (Wake) and settled (Reopen) win
-/// first, as in v1. The coordinator likewise carries
-/// no settle stamp in Projects (`settleOf` returns
-/// undefined before the reopen check, so even a
-/// settled coordinator falls through to Archive);
-/// Activity's `canSettle` has no coordinator check.
+/// the row. Snoozed (Wake) wins first, then the
+/// reopen stamp above. The coordinator likewise
+/// carries no settle stamp in Projects (`settleOf`
+/// returns undefined before the reopen check, so even
+/// a settled coordinator falls through to Archive);
+/// Activity's `canSettle` has no coordinator check
+/// but does refuse a mentioned row, where Projects
+/// `settleOf` does not.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "v1-shaped flag parameter; an enum would only rename it"
 )]
-pub fn hover_second_busy(th: &crate::Thread, form: RowForm, busy: bool) -> HoverSecond {
-    if busy && !th.snoozed && !th.settled {
-        return match form {
-            RowForm::Activity => HoverSecond::None,
-            RowForm::Projects => HoverSecond::Archive,
-        };
-    }
+pub fn hover_second_busy(
+    th: &crate::Thread,
+    form: RowForm,
+    busy: bool,
+    mentioned: bool,
+    dismissed: Option<i64>,
+    flat: bool,
+) -> HoverSecond {
     if th.snoozed {
         HoverSecond::Wake
     } else if form == RowForm::Projects && th.coordinator() {
         HoverSecond::Archive
-    } else if th.settled {
+    } else if reopen_stamp(th, form, busy, mentioned, dismissed, flat) {
         HoverSecond::Reopen
-    } else if !matches!(th.status, Status::Running | Status::Pending) {
-        HoverSecond::Settle
-    } else if form == RowForm::Activity {
+    } else if busy || matches!(th.status, Status::Running | Status::Pending) {
+        match form {
+            RowForm::Activity => HoverSecond::None,
+            RowForm::Projects | RowForm::Recents => HoverSecond::Archive,
+        }
+    } else if form == RowForm::Activity && mentioned {
         HoverSecond::None
     } else {
-        HoverSecond::Archive
+        HoverSecond::Settle
     }
 }
 
@@ -2114,15 +2161,16 @@ fn hover_button(
     clippy::fn_params_excessive_bools,
     reason = "v1-shaped flag parameter; an enum would only rename it"
 )]
-pub fn hover_actions(idx: usize, th: &crate::Thread, form: RowForm, busy: bool, t: Tokens) -> El {
-    hover_actions_busy(idx, th, form, busy, t)
-}
-
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "v1-shaped flag parameter; an enum would only rename it"
-)]
-fn hover_actions_busy(idx: usize, th: &crate::Thread, form: RowForm, busy: bool, t: Tokens) -> El {
+pub fn hover_actions(
+    idx: usize,
+    th: &crate::Thread,
+    form: RowForm,
+    busy: bool,
+    mentioned: bool,
+    dismissed: Option<i64>,
+    flat: bool,
+    t: Tokens,
+) -> El {
     let id = if th.id.is_empty() {
         idx.to_string()
     } else {
@@ -2135,7 +2183,7 @@ fn hover_actions_busy(idx: usize, th: &crate::Thread, form: RowForm, busy: bool,
         t,
         move |s: &mut State| crate::rest::toggle_pin_at(s, idx),
     ));
-    cluster = match hover_second_busy(th, form, busy) {
+    cluster = match hover_second_busy(th, form, busy, mentioned, dismissed, flat) {
         HoverSecond::Wake => cluster.child(hover_button(
             format!("wake-{id}"),
             &crate::rest::ALARM,
@@ -2148,14 +2196,14 @@ fn hover_actions_busy(idx: usize, th: &crate::Thread, form: RowForm, busy: bool,
             &crate::rest::CHECK_CIRCLE,
             "Settle thread",
             t,
-            move |s: &mut State| crate::rest::settle_at(s, idx),
+            move |s: &mut State| crate::rest::settle_at_to(s, idx, true),
         )),
         HoverSecond::Reopen => cluster.child(hover_button(
             format!("reopen-{id}"),
             &crate::rest::UNDO,
             "Reopen thread",
             t,
-            move |s: &mut State| crate::rest::settle_at(s, idx),
+            move |s: &mut State| crate::rest::settle_at_to(s, idx, false),
         )),
         HoverSecond::Archive => {
             let thread_id = th.id.clone();
@@ -3010,10 +3058,17 @@ fn activity_row(
     t: Tokens,
 ) -> El {
     let selected = idx == s.selected && !s.new_chat;
-    // v1 settled dim: title + secondary ink drop to
-    // `settledInk` (0.64 light / 0.57 dark) at rest;
-    // selection and hover undim.
-    let dim = th.settled && !selected && s.projects_ui.hover_thread != Some(idx);
+    let mentioned = newest_mention(&s.projects_ui, &th.id).is_some();
+    let dismissed = s.projects_ui.dismissals.get(&th.id).copied();
+    // v1 settled dim (`settle === 'reopen'`): title +
+    // secondary ink drop to `settledInk` (0.64 light /
+    // 0.57 dark) at rest; selection, hover and rename
+    // undim, and a settled-but-exempt Active row never
+    // dims.
+    let dim = reopen_stamp(th, RowForm::Activity, busy, mentioned, dismissed, false)
+        && !selected
+        && s.projects_ui.hover_thread != Some(idx)
+        && s.rest.rename_thread != Some(idx);
     let settled_ink = t.dim(if t.dark { 0.57 } else { 0.64 });
     let when = crate::rest::relative_when(&th.updated_at, now_secs());
     let machine_name = crate::remote_machine_name(s, th);
@@ -3169,10 +3224,20 @@ fn activity_row(
     // row's own pr(8) is part of the reserve.
     let reserve = activity_trailing_reserve(
         status_glyph(th).is_some() || is_pinned(th),
-        hover_second_busy(th, RowForm::Activity, busy) != HoverSecond::None,
+        hover_second_busy(th, RowForm::Activity, busy, mentioned, dismissed, false)
+            != HoverSecond::None,
     ) - 8.0;
     let trailing = if hovered && !renaming {
-        hover_actions_busy(idx, th, RowForm::Activity, busy, t)
+        hover_actions(
+            idx,
+            th,
+            RowForm::Activity,
+            busy,
+            mentioned,
+            dismissed,
+            false,
+            t,
+        )
     } else {
         let mut resting = row().items_center().gap(5.0);
         if !when.is_empty() {
@@ -4008,8 +4073,10 @@ mod tests {
         // Coordinator: no settle stamp in Projects
         // (v1 `settleOf`), settled or not, so hover
         // falls through to Archive; snoozed still
-        // wakes and Activity still settles/reopens
-        // (`activityRows` has no coordinator check).
+        // wakes. Activity has no coordinator check in
+        // `canSettle`, but the coordinator is exempt
+        // from the `inOlder` leg, so even settled it
+        // sits in Active and stamps Settle, not Reopen.
         th.coordinator_project_id = Some("p1".to_owned());
         assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Wake);
         th.snoozed = false;
@@ -4018,7 +4085,66 @@ mod tests {
         assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Settle);
         th.settled = true;
         assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Archive);
-        assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Reopen);
+        assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Settle);
+        // Settled but exempt from grouping (v1 stamp is
+        // `settle`, row undimmed): never-auto-settle,
+        // unread and pinned rows settle again in both
+        // views; a mentioned row settles in Projects
+        // but Activity's `canSettle` refuses it; a
+        // filter/bell flat list never reopens. Recents
+        // alone stamps off the raw `older_at`.
+        th.coordinator_project_id = None;
+        th.keep_out_of_older = true;
+        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Settle);
+        assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Settle);
+        assert_eq!(hover_second(th, RowForm::Recents), HoverSecond::Reopen);
+        assert!(!reopen_stamp(
+            th,
+            RowForm::Projects,
+            false,
+            false,
+            None,
+            false
+        ));
+        th.keep_out_of_older = false;
+        th.unread = true;
+        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Settle);
+        th.unread = false;
+        th.pinned = true;
+        assert_eq!(hover_second(th, RowForm::Projects), HoverSecond::Settle);
+        assert_eq!(hover_second(th, RowForm::Activity), HoverSecond::Settle);
+        th.pinned = false;
+        assert_eq!(
+            hover_second_busy(th, RowForm::Projects, false, true, None, false),
+            HoverSecond::Settle,
+            "mentioned settles in Projects"
+        );
+        assert_eq!(
+            hover_second_busy(th, RowForm::Activity, false, true, None, false),
+            HoverSecond::None,
+            "mentioned refused in Activity"
+        );
+        assert_eq!(
+            hover_second_busy(th, RowForm::Projects, false, false, None, true),
+            HoverSecond::Settle,
+            "flat filter list"
+        );
+        assert!(reopen_stamp(
+            th,
+            RowForm::Projects,
+            false,
+            false,
+            None,
+            false
+        ));
+        assert!(reopen_stamp(
+            th,
+            RowForm::Activity,
+            false,
+            false,
+            None,
+            false
+        ));
     }
 
     #[test]
@@ -4123,14 +4249,14 @@ mod tests {
             ActivitySection::Working
         );
         assert_eq!(
-            hover_second_busy(root, RowForm::Activity, true),
+            hover_second_busy(root, RowForm::Activity, true, false, None, false),
             HoverSecond::None
         );
         // Projects/Recents: no settle stamp while a
         // direct child works, so hover falls through
         // to Archive (v1 `buildRows` + `rows.tsx`).
         assert_eq!(
-            hover_second_busy(root, RowForm::Projects, true),
+            hover_second_busy(root, RowForm::Projects, true, false, None, false),
             HoverSecond::Archive
         );
         let root = &mut s.projects[0].threads[0];
