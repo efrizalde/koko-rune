@@ -11593,12 +11593,12 @@ fn palette(s: &State, t: Tokens) -> El {
                             .justify_end()
                             .child(label(project, 12.0, 400.0, t.muted(0.79)).truncate()),
                     )
-                    .child(
-                        row()
-                            .w(40.0)
-                            .justify_end()
-                            .child(label(&when, 10.0, 400.0, t.muted(0.79))),
-                    )
+                    .child(row().w(40.0).justify_end().child(label(
+                        &when,
+                        10.0,
+                        400.0,
+                        t.muted(0.79),
+                    )))
                 } else {
                     label(&item.meta, 12.0, 400.0, t.dim(0.55)).truncate()
                 }),
@@ -26816,13 +26816,17 @@ mod tests {
                 .unwrap_or_else(|| panic!("{label} row"));
             // 2026-12-09T12:00:00Z: three hours on.
             let at = rfc3339_secs("2026-12-09T12:00:00Z").expect("stamp");
-            let (archived, project, when) =
-                palette_thread_meta(item, at).expect("thread meta");
+            let (archived, project, when) = palette_thread_meta(item, at).expect("thread meta");
             (archived, project.to_owned(), when, item.keywords.clone())
         };
         assert_eq!(
             meta_of("project one"),
-            (false, project_name.clone(), "3h".to_owned(), format!("project one {project_name}"))
+            (
+                false,
+                project_name.clone(),
+                "3h".to_owned(),
+                format!("project one {project_name}")
+            )
         );
         assert_eq!(
             meta_of("recent one"),
