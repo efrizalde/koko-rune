@@ -8784,7 +8784,7 @@ fn nav_entry_valid(s: &State, entry: &NavEntry) -> bool {
         && (!s.projects.is_empty() || s.thread_count() > 0);
     !loaded
         || s.toast_children.contains_key(id)
-        || (0..s.thread_count()).any(|idx| s.thread_at(idx).is_some_and(|th| &th.id == id))
+        || (0..s.thread_count()).any(|idx| s.thread_at(idx).is_some_and(|th| th.id == id))
 }
 
 /// Apply one history entry (back/forward share

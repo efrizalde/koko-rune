@@ -272,6 +272,10 @@ fn binary_predicate(name: &str) -> Option<fn(char) -> bool> {
 /// at all. Surrogate code points are never included:
 /// no `char` is one, so `Cs` expands to the empty
 /// class and `\P{Cs}` to every char.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn property_class(negated: bool, contains: impl Fn(char) -> bool) -> String {
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     let mut start: Option<u32> = None;
@@ -338,6 +342,10 @@ fn boundary_class() -> &'static str {
 /// never matches a `char`, and `sc`/`scx` `Unknown`
 /// (`Zzzz`) is the unassigned-plus-private-use script
 /// `rune-unicode` reports for those code points.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn js_property(content: &str, negated: bool) -> Option<String> {
     let category = |mask: u32| {
         property_class(negated, |ch| {
