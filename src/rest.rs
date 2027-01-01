@@ -900,7 +900,7 @@ fn update_now_ms() -> i64 {
         })
 }
 
-fn plain_sentence(text: &str) -> Option<String> {
+pub(crate) fn plain_sentence(text: &str) -> Option<String> {
     let t = text.trim();
     if t.is_empty() || t.len() > 240 || t.contains('\n') || !t.contains(char::is_whitespace) {
         return None;

@@ -18,6 +18,7 @@ use rune::{
     row, text,
 };
 
+use crate::rest::plain_sentence;
 use crate::search_rpc::{FIND_BAR_CLEARANCE, FindTarget, find_ranges};
 use crate::{State, Tokens, font, glyph, hue, label};
 
@@ -261,6 +262,31 @@ fn generic_internal(problem: &TurnProblem) -> bool {
         )
 }
 
+/// Whether v1's daemon-worded subject arms ahead of
+/// `describeProblem`'s kind switch paint `retry` as
+/// the primary fix: a group member that could not be
+/// added, a file that did not answer, and an agent
+/// update refusal always do; a sign-in card's failed
+/// step only when the daemon named `retry` itself.
+/// The other subject arms (`login_borrow`, the
+/// Antigravity sign-ins) paint no resend here. Their
+/// `copy_detail` secondary is filtered beside the
+/// details disclosure, as v1.
+fn subject_retry(problem: &TurnProblem) -> bool {
+    match problem.subject.as_deref() {
+        Some(
+            "group_member"
+            | "file_not_responding"
+            | "agent_update_failed"
+            | "agent_update_timed_out"
+            | "agent_update_running"
+            | "agent_update_disabled",
+        ) => true,
+        Some("login_request") => problem.action.as_ref().is_some_and(|(id, _)| id == "retry"),
+        _ => false,
+    }
+}
+
 impl TurnFailure {
     /// Decode `error`/`problem` off one transcript entry;
     /// `error_key` is `error` on a summary, `text` on a
@@ -370,6 +396,11 @@ impl TurnFailure {
             // Primary is Update agent (no sheet here);
             // the Check again resend leads in its place.
             (None, Some(ProblemFix::CheckAgain))
+        } else if subject_retry(problem) && can_resend {
+            // v1 daemon-worded subject arms: `retry`
+            // primary resends the exact parts; without
+            // stored parts it paints none, as v1.
+            (Some(ProblemFix::TryAgain), None)
         } else if generic_internal(problem) && can_resend {
             // v1 generic fold: `internal` paints `retry`
             // primary; its `copy_detail` secondary is
@@ -380,17 +411,22 @@ impl TurnFailure {
         }
     }
 
-    /// Button words for one fix of this failure: only
-    /// the ACP arm's daemon-named `retry` keeps its own
-    /// label (v1 passes `problem.action.label`
-    /// through there); every other fix, the generic
-    /// `internal` retry included, wears its v1 label.
+    /// Button words for one fix of this failure: a
+    /// daemon-named `retry` keeps its own label only
+    /// where v1 passes `problem.action.label` through
+    /// — the titled ACP arm, `group_member` ("Copy it
+    /// (850 MB)") and `login_request`; every other
+    /// fix, the generic `internal` retry included,
+    /// wears its v1 label.
     #[must_use]
     pub fn fix_label(&self, fix: ProblemFix, provider_kind: &str) -> &str {
         if fix == ProblemFix::TryAgain
-            && tool_of(provider_kind) == "acp"
             && let Some(problem) = &self.problem
-            && problem.title.is_some()
+            && ((tool_of(provider_kind) == "acp" && problem.title.is_some())
+                || matches!(
+                    problem.subject.as_deref(),
+                    Some("group_member" | "login_request")
+                ))
             && let Some((id, label)) = &problem.action
             && id == "retry"
             && !label.is_empty()
@@ -490,14 +526,81 @@ impl TurnFailure {
                 format!("{label} couldn't use this model"),
                 "Choose another model, then send your message again.".to_owned(),
             ),
-            // v1 generic fold, `internal` arm: the
-            // daemon's title/hint never paint; the
-            // stopped line and resend body override
-            // them (the error stays in Details).
-            _ if generic_internal(problem) => (
+            // v1 generic fold: whatever subject arm
+            // `describeProblem` took, a kind-`internal`
+            // problem's copy is overridden with the
+            // stopped line and resend body (its action
+            // still paints; the daemon's words and the
+            // error stay in Details).
+            _ if problem.kind == "internal" => (
                 format!("{label} stopped before it could answer"),
                 "Send your message again. If it keeps happening, copy the details and report them."
                     .to_owned(),
+            ),
+            // Daemon-worded subject arms ahead of v1's
+            // kind switch: the daemon names the thing
+            // that failed, its hint paints only when it
+            // already reads as a plain sentence, and
+            // each arm keeps its own fallback words.
+            (_, Some("group_member")) => (
+                problem
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| "Couldn't add a repository to this group".to_owned()),
+                problem
+                    .hint
+                    .as_deref()
+                    .and_then(plain_sentence)
+                    .unwrap_or_else(|| {
+                        "Try again. If it keeps happening, copy the details and report them."
+                            .to_owned()
+                    }),
+            ),
+            (_, Some("file_not_responding")) => (
+                problem
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| "That file isn't responding".to_owned()),
+                problem
+                    .hint
+                    .as_deref()
+                    .and_then(plain_sentence)
+                    .unwrap_or_else(|| {
+                        "It may be on a stalled mount or still downloading. Try again in a moment."
+                            .to_owned()
+                    }),
+            ),
+            (_, Some("login_request")) => (
+                problem
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| "Couldn't send your message".to_owned()),
+                problem
+                    .hint
+                    .as_deref()
+                    .and_then(plain_sentence)
+                    .or_else(|| plain_sentence(&self.error))
+                    .unwrap_or_else(|| "Try again, or sign in from a terminal.".to_owned()),
+            ),
+            (
+                _,
+                Some(
+                    "agent_update_failed"
+                    | "agent_update_timed_out"
+                    | "agent_update_running"
+                    | "agent_update_disabled",
+                ),
+            ) => (
+                problem
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| "Couldn't send your message".to_owned()),
+                problem
+                    .hint
+                    .as_deref()
+                    .and_then(plain_sentence)
+                    .or_else(|| plain_sentence(&self.error))
+                    .unwrap_or_else(|| "Try again.".to_owned()),
             ),
             // v1 falls to `describeProblem` here; until that
             // fold lands the daemon's own words paint, else
@@ -13593,6 +13696,129 @@ mod tests {
         assert_eq!(
             internal.fix_label(ProblemFix::TryAgain, "codex"),
             "Try again"
+        );
+        // Daemon-worded subject arms (v1 `copyFor`
+        // ahead of the kind switch): group member,
+        // file-not-responding and agent-update refusals
+        // paint `retry` primary; a sign-in card paints
+        // it only when the daemon named `retry`. No
+        // stored parts paints none, as v1.
+        for subject in [
+            "group_member",
+            "file_not_responding",
+            "agent_update_failed",
+            "agent_update_timed_out",
+            "agent_update_running",
+            "agent_update_disabled",
+        ] {
+            assert_eq!(
+                failure("conflict", subject).fixes("codex", false, true),
+                (Some(ProblemFix::TryAgain), None),
+                "{subject}"
+            );
+            assert_eq!(
+                failure("conflict", subject).fixes("codex", false, false),
+                (None, None),
+                "{subject}"
+            );
+        }
+        assert_eq!(
+            failure("conflict", "login_request").fixes("codex", false, true),
+            (None, None)
+        );
+        // The daemon's `retry` label survives only on
+        // the group-member and sign-in-card arms.
+        let group = TurnFailure {
+            error: "boom".to_owned(),
+            problem: Some(TurnProblem {
+                kind: "conflict".to_owned(),
+                subject: Some("group_member".to_owned()),
+                title: Some("Couldn't clone the repository".to_owned()),
+                hint: Some("RpcCallError: clone failed".to_owned()),
+                action: Some(("retry".to_owned(), "Copy it (850 MB)".to_owned())),
+                ..TurnProblem::default()
+            }),
+        };
+        assert_eq!(
+            group.fix_label(ProblemFix::TryAgain, "codex"),
+            "Copy it (850 MB)"
+        );
+        // Its jargon hint never paints; the arm's own
+        // fallback body does, under the daemon title.
+        assert_eq!(
+            group.view("codex"),
+            (
+                "Couldn't clone the repository".to_owned(),
+                "Try again. If it keeps happening, copy the details and report them.".to_owned()
+            )
+        );
+        let card = TurnFailure {
+            error: "The sign-in code expired".to_owned(),
+            problem: Some(TurnProblem {
+                kind: "conflict".to_owned(),
+                subject: Some("login_request".to_owned()),
+                action: Some(("retry".to_owned(), "Send a new code".to_owned())),
+                ..TurnProblem::default()
+            }),
+        };
+        assert_eq!(
+            card.fixes("codex", false, true),
+            (Some(ProblemFix::TryAgain), None)
+        );
+        assert_eq!(
+            card.fix_label(ProblemFix::TryAgain, "codex"),
+            "Send a new code"
+        );
+        // No daemon title/hint: the arm's fallback
+        // title, and the plain error as its body.
+        assert_eq!(
+            card.view("codex"),
+            (
+                "Couldn't send your message".to_owned(),
+                "The sign-in code expired.".to_owned()
+            )
+        );
+        // Subject-arm fallbacks with nothing daemon-
+        // worded at all.
+        assert_eq!(
+            failure("conflict", "file_not_responding").view("codex"),
+            (
+                "That file isn't responding".to_owned(),
+                "It may be on a stalled mount or still downloading. Try again in a moment."
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            failure("conflict", "agent_update_running").view("codex"),
+            (
+                "Couldn't send your message".to_owned(),
+                "Try again.".to_owned()
+            )
+        );
+        // Kind `internal` keeps the subject arm's
+        // button but v1 overrides its copy with the
+        // stopped line, daemon words or not.
+        let updating = TurnFailure {
+            error: "boom".to_owned(),
+            problem: Some(TurnProblem {
+                kind: "internal".to_owned(),
+                subject: Some("agent_update_failed".to_owned()),
+                title: Some("Couldn't update Codex".to_owned()),
+                hint: Some("The update failed.".to_owned()),
+                ..TurnProblem::default()
+            }),
+        };
+        assert_eq!(
+            updating.fixes("codex", false, true),
+            (Some(ProblemFix::TryAgain), None)
+        );
+        assert_eq!(
+            updating.view("codex"),
+            (
+                "Codex stopped before it could answer".to_owned(),
+                "Send your message again. If it keeps happening, copy the details and report them."
+                    .to_owned()
+            )
         );
         assert_eq!(
             TurnFailure::default().fixes("codex", false, true),
