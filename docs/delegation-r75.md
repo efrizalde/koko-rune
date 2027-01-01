@@ -67,7 +67,9 @@ exactly once per snooze even across a relaunch.
 
 ## Verification
 
-- `cargo fmt` on the touched files. No local
+- `cargo fmt` on the touched files; `ohmyrust
+  audit --changed` 0 errors (195 pre-existing
+  warnings repo-wide). No local
   compile/test: no shared target dir and 12 lanes
   on 1.5 CPUs, so CI on the pushed branch is the
   gate (recorded in the lane return). No parity
