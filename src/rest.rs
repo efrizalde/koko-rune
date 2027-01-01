@@ -6862,7 +6862,9 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         // also no coordinator/running/awaiting-approval/
         // archived, Snooze also not archived, Mark also
         // `canMarkUnread`: no parent/subagent/archived/
-        // awaiting-approval/failed); Copy surface needs
+        // awaiting-approval/failed, and no delegated
+        // child waiting on the reader —
+        // `pending[id]?.child`); Copy surface needs
         // home or pulls. Notes/pulls have no page here
         // (dock tab / no surface), so Tasks is the only
         // dock-less page and home the only copy page.
@@ -6890,6 +6892,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                             || th.subagent
                             || th.parent_thread_id.is_some()
                             || matches!(th.status, Status::Pending | Status::Failed)
+                            || s.projects_ui.signals(&th.id).child_waiting()
                     })
             }
             PaletteAction::NextAttention | PaletteAction::CopySurface => !home,
@@ -26139,6 +26142,38 @@ mod tests {
         s.thread_at_mut(s.selected).unwrap().status = Status::Idle;
         s.thread_at_mut(s.selected).unwrap().archived = true;
         assert!(!has(&s, "Mark thread unread"));
+        // A delegated child waiting on the reader also
+        // refuses (`canMarkUnread` pending-child arm);
+        // the thread's own wait alone does not.
+        s.thread_at_mut(s.selected).unwrap().archived = false;
+        s.thread_at_mut(s.selected).unwrap().id = "mark-child".to_owned();
+        let signals = |pending| {
+            [(
+                "mark-child".to_owned(),
+                crate::projects::Signals {
+                    activity: None,
+                    pending: Some(pending),
+                },
+            )]
+        };
+        s.projects_ui.set_signals(
+            &signals(crate::projects::Pending {
+                own: None,
+                child: Some(crate::projects::PendingKind::Question),
+            }),
+            &[],
+        );
+        assert!(!has(&s, "Mark thread unread"));
+        s.projects_ui.set_signals(
+            &signals(crate::projects::Pending {
+                own: Some(crate::projects::PendingKind::Question),
+                child: None,
+            }),
+            &[],
+        );
+        assert!(has(&s, "Mark thread unread"));
+        s.projects_ui.set_signals(&[], &[]);
+        s.thread_at_mut(s.selected).unwrap().archived = true;
         // Settle/Snooze (v1 `settle-thread`/`snooze-thread`):
         // home + selected thread only; Settle also drops
         // coordinator/running/awaiting/archived, Snooze
