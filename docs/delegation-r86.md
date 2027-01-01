@@ -41,7 +41,18 @@ painted Sign in from the native arm v1 never reaches.
 
 ## Verification
 
-- Pending at first push; filled before final push.
+- `cargo fmt --check` passed; `ohmyrust audit`:
+  0 errors (229 pre-existing warnings).
+- CI run 53174830013 (first push `0acb93c`): linux
+  clippy failed on one elidable lifetime in
+  `fix_label`; fixed in `56394ab`. Follow-up CI run
+  53176433139 was still queued behind the 12-lane
+  swarm at final push, and local targeted
+  `cargo test` was starved by the same swarm and
+  abandoned for CI — no green claim yet.
+- No parity number claimed; no seeded scene covers
+  an ACP failed turn. Not release-ready: unsigned,
+  no device test.
 
 ## Owed
 
