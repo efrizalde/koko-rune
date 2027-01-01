@@ -49,9 +49,14 @@ in origin mode over rows 2-4 answers raw `3;3`).
 ## Verification
 
 - `rustfmt` on the touched file, clean.
-- Targeted test + clippy: see lane return; local
-  load is shared by 12 lanes, CI is the heavy
-  gate if the local run cannot finish.
+- Targeted test attempted after push
+  (`CARGO_BUILD_JOBS=2 cargo test --bin koko-rune
+  pending_wrap_cursor_and_dsr_match_v1`) but did
+  not finish locally: ~15 min with no output at
+  load ~9, 12 lanes' cargo runs contending, no
+  error seen — stopped it; the test is in the
+  tree for CI, the heavy gate. Clippy likewise
+  not run locally for the same reason.
 
 ## Left (named, not hidden)
 
