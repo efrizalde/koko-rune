@@ -7168,6 +7168,10 @@ enum ButtonKind {
     Secondary,
     Ghost,
     Disabled,
+    /// v1 kit Button `variant="ghost" disabled`: the
+    /// disabled label ink on no fill at all, where a
+    /// disabled filled variant keeps `disabled.bg`.
+    GhostDisabled,
 }
 
 /// 28px icon button (kit md icon-only), glyph 16.
@@ -7199,7 +7203,7 @@ fn icon_btn(
 fn button_fill(kind: ButtonKind, t: Tokens) -> Color {
     match kind {
         ButtonKind::Primary => accent(t),
-        ButtonKind::Ghost => Color::TRANSPARENT,
+        ButtonKind::Ghost | ButtonKind::GhostDisabled => Color::TRANSPARENT,
         ButtonKind::Disabled => t.wash(0.036),
         ButtonKind::Secondary => t.wash(if t.dark { 0.075 } else { 0.05 }),
     }
@@ -7227,8 +7231,31 @@ fn button(
 ) -> El {
     let ghost = kind == ButtonKind::Ghost;
     let primary = kind == ButtonKind::Primary;
-    let disabled = kind == ButtonKind::Disabled;
-    row()
+    let disabled = matches!(kind, ButtonKind::Disabled | ButtonKind::GhostDisabled);
+    let mut text_el = label(
+        text,
+        12.0,
+        500.0,
+        if primary {
+            Color::WHITE
+        } else if disabled {
+            // Dark disabled core ~97 in previews-dark
+            // ref; dim 0.35 painted ~106.
+            t.dim(if t.dark { 0.31 } else { 0.35 })
+        } else if ghost {
+            t.dim(0.68)
+        } else {
+            t.text
+        },
+    );
+    if ghost {
+        // v1 kit Button ghost label lights to `text`
+        // on hover only (its `fg` reads `hover`, never
+        // `focused`), so the group is pointer-only, as
+        // the terminal find bar already paints it.
+        text_el = text_el.group_color(t.text);
+    }
+    let mut btn = row()
         .key(key.to_owned())
         .role("button")
         .label(text.to_owned())
@@ -7236,26 +7263,16 @@ fn button(
         .items_center()
         .px(8.0)
         .radius(8.0)
-        .fill(button_fill(kind, t))
-        .hover(t.wash(0.08))
-        .press_fill(t.wash(0.10))
-        .on_press(on_press)
-        .child(label(
-            text,
-            12.0,
-            500.0,
-            if primary {
-                Color::WHITE
-            } else if disabled {
-                // Dark disabled core ~97 in previews-dark
-                // ref; dim 0.35 painted ~106.
-                t.dim(if t.dark { 0.31 } else { 0.35 })
-            } else if ghost {
-                t.dim(0.68)
-            } else {
-                t.text
-            },
-        ))
+        .fill(button_fill(kind, t));
+    if !disabled {
+        // v1 disabled Button carries no hover/active
+        // paint at all; it never reacts.
+        btn = btn.hover(t.wash(0.08)).press_fill(t.wash(0.10));
+    }
+    if ghost {
+        btn = btn.hover_group_pointer();
+    }
+    btn.on_press(on_press).child(text_el)
 }
 
 /// Segmented sm: h24 track radius 11 (thumb radius 9), 12px
@@ -13530,7 +13547,9 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                         if find.count > 0 {
                             ButtonKind::Ghost
                         } else {
-                            ButtonKind::Disabled
+                            // v1 ghost disabled: no fill,
+                            // unlike the filled primary.
+                            ButtonKind::GhostDisabled
                         },
                         |s: &mut State| s.dock.replace_all_file_matches(),
                     )
@@ -18779,6 +18798,18 @@ mod tests {
         assert_eq!(button_fill(ButtonKind::Secondary, light), light.wash(0.05));
         assert_eq!(button_fill(ButtonKind::Disabled, dark), dark.wash(0.036));
         assert_eq!(button_fill(ButtonKind::Disabled, light), light.wash(0.036));
+        // v1 kit Button: a disabled ghost keeps no
+        // fill (`rest` is transparent unless filled),
+        // so Replace all with no matches paints no
+        // pill where the disabled primary does.
+        assert_eq!(
+            button_fill(ButtonKind::GhostDisabled, dark),
+            Color::TRANSPARENT
+        );
+        assert_eq!(
+            button_fill(ButtonKind::GhostDisabled, light),
+            Color::TRANSPARENT
+        );
         assert_eq!(field_fill(dark), hue(0x0023_2323));
         assert_eq!(field_fill(light), light.wash(0.04));
     }
