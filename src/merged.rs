@@ -32,7 +32,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::daemon::{FREE_CHAT_PROJECT_ID, ProjectRow, RepoIdentity, ThreadRow};
+use crate::daemon::{FREE_CHAT_PROJECT_ID, ProjectRow, RemoteChildRecord, RepoIdentity, ThreadRow};
 
 /// One other machine's lists, as its daemon listed them
 /// (or the last cached copy while it is unreachable).
@@ -536,6 +536,152 @@ pub fn nest_children(
     out
 }
 
+/// Lay this daemon's records of children on other
+/// machines over the listed rows (v1
+/// `withRemoteRecords`/`RemoteRecordOverlay`): a
+/// listed child whose copy still says it works
+/// takes the record's end, and a recorded child
+/// the lists lack gets a stand-in row under its
+/// local parent, opening on its own machine.
+/// Records whose parent is not listed locally, not
+/// yet acknowledged there, or already listed under
+/// their thread id get no second row.
+pub fn apply_remote_records(
+    mut threads: Vec<ThreadRow>,
+    records: &[RemoteChildRecord],
+) -> Vec<ThreadRow> {
+    if records.is_empty() {
+        return threads;
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for row in &mut threads {
+        let Some(record) = row
+            .delegation_task_id
+            .as_deref()
+            .and_then(|task| records.iter().find(|record| record.task_id == task))
+        else {
+            continue;
+        };
+        seen.insert(record.task_id.as_str());
+        if record_wins(row, record) {
+            row.running = false;
+            row.pending = false;
+            row.child_status = record.status_word().to_owned();
+        }
+    }
+    let listed: HashSet<String> = threads.iter().map(|row| row.id.clone()).collect();
+    for record in records {
+        if seen.contains(record.task_id.as_str()) {
+            continue;
+        }
+        let Some(remote_id) = &record.remote_thread_id else {
+            continue;
+        };
+        if listed.contains(remote_id) {
+            continue;
+        }
+        let Some(at) = threads
+            .iter()
+            .position(|row| row.id == record.parent_thread_id && row.machine_id.is_none())
+        else {
+            continue;
+        };
+        let parent = threads[at].clone();
+        threads.insert(at + 1, stand_in(record, &parent));
+    }
+    threads
+}
+
+/// Whether the record decides over the listed copy
+/// (v1 `remoteRecordWins`): a settled record beats
+/// a copy still working, unless the copy changed
+/// after the target's own end stamp — a child woken
+/// again, which the record does not follow. An end
+/// stamped by the delegating machine's clock cannot
+/// be compared and the settled record wins.
+fn record_wins(row: &ThreadRow, record: &RemoteChildRecord) -> bool {
+    let working = row.running
+        || row.pending
+        || matches!(
+            row.child_status.as_str(),
+            "pending" | "running" | "waiting" | "stopping"
+        );
+    if !record.settled() || !working {
+        return false;
+    }
+    if !record.completed_at_from_target {
+        return true;
+    }
+    match &record.completed_at {
+        Some(ended) => !crate::daemon::stamp_after(&row.updated_at, ended),
+        None => true,
+    }
+}
+
+/// A row for a recorded child whose machine's list
+/// this app does not have (v1 `remoteChildStandIn`):
+/// the parent's project and folder, the record's
+/// title, harness and clocks, tagged with the
+/// child's own machine so it opens there.
+fn stand_in(record: &RemoteChildRecord, parent: &ThreadRow) -> ThreadRow {
+    let mut row = parent.clone();
+    row.id = record
+        .remote_thread_id
+        .clone()
+        .unwrap_or_else(|| record.task_id.clone());
+    row.title = record.title.clone();
+    row.pinned = false;
+    row.failed = false;
+    row.pending = false;
+    row.running = !record.settled();
+    row.settled = false;
+    row.snoozed = false;
+    row.snoozed_until = None;
+    row.snoozed_indefinitely = false;
+    row.snooze_woke_at = None;
+    row.model = record.model.clone().unwrap_or_default();
+    row.archived = false;
+    row.child = true;
+    row.parent_thread_id = Some(record.parent_thread_id.clone());
+    row.delegation = true;
+    row.delegation_task_id = Some(record.task_id.clone());
+    row.subagent = false;
+    row.machine_id = Some(record.target.clone());
+    row.own_project_id = None;
+    row.own_project_name = None;
+    row.machine_offline = false;
+    row.last_seen_at = None;
+    row.origin = None;
+    row.worktree_branch = None;
+    row.worktree_path = None;
+    row.updated_at = record.updated_at.clone();
+    row.provider_kind = record
+        .provider
+        .clone()
+        .unwrap_or_else(|| "claude-code".to_owned());
+    row.provider_instance = String::new();
+    row.problem = None;
+    row.comparison_group_id = None;
+    row.created_at = record.created_at.clone();
+    row.child_started_at = if record.started_at.is_empty() {
+        record.created_at.clone()
+    } else {
+        record.started_at.clone()
+    };
+    row.child_status = record.status_word().to_owned();
+    row.inbound = false;
+    row.last_seq = 0;
+    row.group_members = false;
+    row.tags = Vec::new();
+    row.recap = None;
+    row.next_turn_label = None;
+    row.coordinator_project_id = None;
+    row.keep_out_of_older = false;
+    row.older_at = String::new();
+    row.branch = None;
+    row
+}
+
 // ---- the machine glyph (v1 machineMerge.ts) ----
 
 /// The glyph is for networks of more than one machine,
@@ -738,6 +884,7 @@ mod tests {
             child: false,
             parent_thread_id: None,
             delegation: false,
+            delegation_task_id: None,
             subagent: false,
             machine_id: None,
             own_project_id: None,
@@ -1042,6 +1189,66 @@ mod tests {
         );
         assert_eq!(lists.projects.len(), 1);
         assert_eq!(lists.projects[0].id, "g-mac");
+    }
+
+    // v1 withRemoteRecords: a stale Working copy
+    // takes the record's end, a copy woken after the
+    // target's end stamp keeps working, and a
+    // recorded child the lists lack gets a stand-in
+    // under its local parent — never a second row
+    // for a listed or unacknowledged child.
+    #[test]
+    fn remote_records_overlay_and_stand_in() {
+        let record = |task: &str, remote_id: Option<&str>, state: &str| RemoteChildRecord {
+            task_id: task.to_owned(),
+            parent_thread_id: "t1".to_owned(),
+            target: "vps".to_owned(),
+            remote_thread_id: remote_id.map(str::to_owned),
+            state: state.to_owned(),
+            stop_requested: false,
+            title: format!("Kid {task}"),
+            provider: None,
+            model: None,
+            started_at: "2026-11-02T09:00:00Z".to_owned(),
+            completed_at: Some("2026-11-02T10:00:00Z".to_owned()),
+            completed_at_from_target: true,
+            created_at: "2026-11-02T09:00:00Z".to_owned(),
+            updated_at: "2026-11-02T10:00:00Z".to_owned(),
+        };
+        let parent = thread("t1", "p1", "2026-11-02T09:00:00Z");
+        let mut stale = thread("kid-a", "p1", "2026-11-02T09:30:00Z");
+        stale.child = true;
+        stale.delegation = true;
+        stale.delegation_task_id = Some("a".to_owned());
+        stale.parent_thread_id = Some("t1".to_owned());
+        stale.running = true;
+        stale.child_status = "running".to_owned();
+        stale.machine_id = Some("vps".to_owned());
+        let mut woken = stale.clone();
+        woken.id = "kid-b".to_owned();
+        woken.delegation_task_id = Some("b".to_owned());
+        woken.updated_at = "2026-11-02T11:00:00Z".to_owned();
+        let out = apply_remote_records(
+            vec![parent, stale, woken],
+            &[
+                record("a", Some("kid-a"), "completed"),
+                record("b", Some("kid-b"), "completed"),
+                record("c", Some("kid-c"), "running"),
+                record("d", None, "pending"),
+                record("e", Some("kid-a"), "failed"),
+            ],
+        );
+        let ids: Vec<&str> = out.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["t1", "kid-c", "kid-a", "kid-b"]);
+        assert!(!out[2].running);
+        assert_eq!(out[2].child_status, "completed");
+        assert!(out[3].running, "woken after the end: copy wins");
+        let stand_in = &out[1];
+        assert_eq!(stand_in.title, "Kid c");
+        assert_eq!(stand_in.machine_id.as_deref(), Some("vps"));
+        assert_eq!(stand_in.parent_thread_id.as_deref(), Some("t1"));
+        assert_eq!(stand_in.project_id, "p1");
+        assert!(stand_in.running && stand_in.child && stand_in.delegation);
     }
 
     // v1 machineGlyphs comment cases: satyamas and
