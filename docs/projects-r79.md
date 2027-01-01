@@ -39,9 +39,10 @@ Activity's settle stamp, which Rune ignored:
 - `hover_second_mentioned` (`src/projects.rs`
   only): mentioned + Activity + not snoozed is
   `None` before the busy/settled legs;
-  `hover_second_busy` keeps its signature as the
-  unmentioned wrapper, so the Projects caller in
-  `main.rs` is untouched. `activity_row` passes
+  `hover_second_busy` stays as the unmentioned
+  test wrapper and `hover_actions` keeps its
+  signature, so the Projects caller in `main.rs`
+  is untouched. `activity_row` passes
   its existing mention count to the hover cluster
   and the trailing reserve, so a mentioned row
   also stops reserving the second button's width.

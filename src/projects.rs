@@ -2047,6 +2047,7 @@ pub fn hover_second(th: &crate::Thread, form: RowForm) -> HoverSecond {
 /// undefined before the reopen check, so even a
 /// settled coordinator falls through to Archive);
 /// Activity's `canSettle` has no coordinator check.
+#[cfg(test)]
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "v1-shaped flag parameter; an enum would only rename it"
@@ -3028,10 +3029,6 @@ pub fn recents_child_row(
     child_row(idx, th, false, nested, 2.0, s, t)
 }
 
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "v1-shaped flag parameter; an enum would only rename it"
-)]
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "v1-shaped flag parameters; an enum would only rename them"
