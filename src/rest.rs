@@ -145,7 +145,7 @@ use crate::update_run::{UpdateMachine, UpdatePhase, UpdateRunRow};
 use crate::{
     ARCHIVE, CALENDAR, CHAT_PLUS, CHECK, CHEV_D, CHEV_R, DOWNLOAD, FEATHER, FOLDER, FOLDER_OPEN,
     GEAR, HISTORY, LAPTOP, MARK, PANEL_R, PIN, PLUS, SEARCH, State, Status, TASKS, Thread, Tokens,
-    X, font, glyph, hue, label, reconnect, term_font,
+    WORKING_RING, X, font, glyph, hue, label, reconnect, term_font,
 };
 
 static TERM: Icon = glyph(
@@ -6032,6 +6032,19 @@ pub(crate) fn segmented(
 /// typed query searches the full active list.
 const PALETTE_THREAD_BROWSE_LIMIT: usize = 40;
 
+/// Leading icon of a local thread row (v1 `Palette.tsx`
+/// threadItems): a running thread paints the
+/// `WorkingGlyph`, any other its provider's
+/// `ProviderMark` (a Pal avatar still wins over the
+/// mark at paint, never over Working). Archived rows
+/// keep the archive glyph and daemon history rows carry
+/// no provider here, so both stay `None`.
+#[derive(Debug, PartialEq, Eq)]
+enum PaletteThreadIcon {
+    Working,
+    Provider(String),
+}
+
 /// One palette row: group, label, meta, action kind.
 struct PaletteItem {
     group: &'static str,
@@ -6069,6 +6082,8 @@ struct PaletteItem {
     /// space model carries no logo yet, so the tile is
     /// the initials arm, as on the rail.
     space_tile: Option<(String, u32, u32)>,
+    /// Local thread rows only; see `PaletteThreadIcon`.
+    thread_icon: Option<PaletteThreadIcon>,
     action: PaletteAction,
 }
 
@@ -6452,6 +6467,14 @@ fn palette_keywords(action: &PaletteAction) -> Option<&'static str> {
         PaletteAction::OpenSettings => "settings preferences",
         _ => return None,
     })
+}
+
+fn palette_thread_icon(th: &Thread) -> PaletteThreadIcon {
+    if th.status == Status::Running {
+        PaletteThreadIcon::Working
+    } else {
+        PaletteThreadIcon::Provider(th.provider_kind.clone())
+    }
 }
 
 fn palette_items(s: &State) -> Vec<PaletteItem> {
@@ -6899,6 +6922,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                         let (fill, ink) = space_swatch(&space.color);
                         Some((space_initials(&space.name), fill, ink))
                     },
+                    thread_icon: None,
                     action: PaletteAction::SwitchSpace(space.id.clone()),
                 };
                 if let Some((_, item)) = palette_ranked(&query, item) {
@@ -6923,6 +6947,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                     thread_id: String::new(),
                     snippet: String::new(),
                     space_tile: None,
+                    thread_icon: None,
                     action: PaletteAction::RenameSpace,
                 };
                 if let Some((_, item)) = palette_ranked(&query, item) {
@@ -6946,6 +6971,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             thread_id: String::new(),
             snippet: String::new(),
             space_tile: None,
+            thread_icon: None,
             action,
         };
         if !archived_tab && let Some((_, item)) = palette_ranked(&query, item) {
@@ -6989,6 +7015,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                         thread_id: th.id.clone(),
                         snippet: String::new(),
                         space_tile: None,
+                        thread_icon: Some(palette_thread_icon(th)),
                         action: PaletteAction::Thread(idx),
                     });
                 }
@@ -7013,6 +7040,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 thread_id: th.id.clone(),
                 snippet: String::new(),
                 space_tile: None,
+                thread_icon: Some(palette_thread_icon(th)),
                 action: PaletteAction::Thread(idx),
             });
             idx += 1;
@@ -7095,6 +7123,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                         thread_id: row.id.clone(),
                         snippet: row.snippet.clone().unwrap_or_default(),
                         space_tile: None,
+                        thread_icon: None,
                         action: PaletteAction::HistoryThread(row.id.clone(), jump),
                     };
                     // v1 `activePaletteThreads` puts the hit
@@ -7170,6 +7199,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                     thread_id: row.id.clone(),
                     snippet: row.snippet.clone().unwrap_or_default(),
                     space_tile: None,
+                    thread_icon: None,
                     action: PaletteAction::HistoryThread(
                         row.id.clone(),
                         row.jump_target(&s.rest.palette_query.text),
@@ -7244,6 +7274,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 thread_id: String::new(),
                 snippet: String::new(),
                 space_tile: None,
+                thread_icon: None,
                 action,
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -7278,6 +7309,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                     thread_id: String::new(),
                     snippet: String::new(),
                     space_tile: None,
+                    thread_icon: None,
                     action: PaletteAction::Note {
                         id: note.id.clone(),
                         title: note.title.clone(),
@@ -7322,6 +7354,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 thread_id: String::new(),
                 snippet: String::new(),
                 space_tile: None,
+                thread_icon: None,
                 action: PaletteAction::Task(i),
             })
             .collect();
@@ -7353,6 +7386,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 thread_id: String::new(),
                 snippet: String::new(),
                 space_tile: None,
+                thread_icon: None,
                 action: PaletteAction::Project(i),
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -7389,6 +7423,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             thread_id: String::new(),
             snippet: String::new(),
             space_tile: None,
+            thread_icon: None,
             action: PaletteAction::ToggleTheme,
         };
         if let Some((_, item)) = palette_ranked(&query, item) {
@@ -7419,6 +7454,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 thread_id: String::new(),
                 snippet: String::new(),
                 space_tile: None,
+                thread_icon: None,
                 action: PaletteAction::SelectTheme(def.id),
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -7439,6 +7475,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 thread_id: String::new(),
                 snippet: String::new(),
                 space_tile: None,
+                thread_icon: None,
                 action: PaletteAction::ClearBackground,
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -11416,12 +11453,34 @@ fn palette(s: &State, t: Tokens) -> El {
                                     600.0,
                                     crate::hue(*ink),
                                 )),
-                            None => {
-                                crate::pals_ui::thread_avatar(&s.pals_ui, &item.thread_id, 14.0, t)
+                            None => match &item.thread_icon {
+                                // v1 WorkingGlyph (14, taskRun
+                                // ink) beats the Pal avatar.
+                                Some(PaletteThreadIcon::Working) => icon(&WORKING_RING, 14.0)
+                                    .color(hue(if t.dark { 0x006A_A7F4 } else { 0x0027_6ED2 })),
+                                // Pal avatar at 15, else the
+                                // provider mark at 15 (v1).
+                                Some(PaletteThreadIcon::Provider(kind)) => {
+                                    crate::pals_ui::thread_avatar(
+                                        &s.pals_ui,
+                                        &item.thread_id,
+                                        15.0,
+                                        t,
+                                    )
                                     .unwrap_or_else(|| {
-                                        icon(item.glyph, 15.0).color(t.pack(item.color))
+                                        crate::settings::provider_mark(kind, 15.0, t)
                                     })
-                            }
+                                }
+                                None => crate::pals_ui::thread_avatar(
+                                    &s.pals_ui,
+                                    &item.thread_id,
+                                    15.0,
+                                    t,
+                                )
+                                .unwrap_or_else(|| {
+                                    icon(item.glyph, 15.0).color(t.pack(item.color))
+                                }),
+                            },
                         },
                     ),
                 )
@@ -26423,6 +26482,70 @@ mod tests {
             .map(|i| i.label.as_str())
             .collect();
         assert_eq!(found, ["needle past slice"], "search sees past the slice");
+    }
+
+    #[test]
+    fn palette_thread_rows_carry_v1_leading_icon() {
+        // v1 threadItems: running paints WorkingGlyph,
+        // else Pal avatar ?? ProviderMark(provider.kind);
+        // archived rows keep the archive glyph.
+        let mut state = State::default();
+        state.rest.open_palette();
+        state.projects.truncate(1);
+        state.projects[0].threads.truncate(2);
+        state.projects[0].threads[0].title = "running one".to_owned();
+        state.projects[0].threads[0].status = Status::Running;
+        state.projects[0].threads[0].provider_kind = "codex".to_owned();
+        state.projects[0].threads[1].title = "idle one".to_owned();
+        state.projects[0].threads[1].status = Status::Idle;
+        state.projects[0].threads[1].provider_kind = "codex".to_owned();
+        state.recents.truncate(1);
+        state.recents[0].title = "recent one".to_owned();
+        state.recents[0].status = Status::Idle;
+        state.recents[0].provider_kind = "claude-code".to_owned();
+        let items = palette_items(&state);
+        let icon_of = |label: &str| {
+            &items
+                .iter()
+                .find(|i| i.group == "Threads" && i.label == label)
+                .unwrap_or_else(|| panic!("{label} row"))
+                .thread_icon
+        };
+        assert_eq!(icon_of("running one"), &Some(PaletteThreadIcon::Working));
+        assert_eq!(
+            icon_of("idle one"),
+            &Some(PaletteThreadIcon::Provider("codex".to_owned()))
+        );
+        assert_eq!(
+            icon_of("recent one"),
+            &Some(PaletteThreadIcon::Provider("claude-code".to_owned()))
+        );
+        // Suggested rows carry no thread icon.
+        assert!(
+            items
+                .iter()
+                .filter(|i| i.group == "Suggested")
+                .all(|i| i.thread_icon.is_none())
+        );
+        // Archived tab rows keep the archive glyph arm.
+        state.rest.palette_tab = PaletteTab::Archived;
+        state.rest.archived_key = Some(String::new());
+        state.rest.archived = Load::Ready(vec![HistoryRow {
+            id: "arch-1".to_owned(),
+            project_id: String::new(),
+            title: "archived one".to_owned(),
+            updated_at: "2026-12-02T12:00:00Z".to_owned(),
+            matched_seq: None,
+            matched_item_id: None,
+            snippet: None,
+        }]);
+        let items = palette_items(&state);
+        let archived = items
+            .iter()
+            .find(|i| i.label == "archived one")
+            .expect("archived row");
+        assert!(archived.thread_icon.is_none());
+        assert!(std::ptr::eq(archived.glyph, &ARCHIVE));
     }
 
     #[test]
