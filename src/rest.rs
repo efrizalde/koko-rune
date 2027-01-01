@@ -9438,11 +9438,27 @@ fn open_notes(s: &mut State) {
     s.dock.refresh_notes();
 }
 
+/// v1 `run` (`Palette.tsx` 4dcaca7): the palette closes,
+/// then Settings closes too for every row except Settings
+/// itself and Go back / Go forward (history owns those
+/// surfaces), so a thread, theme, or command picked from
+/// a palette opened over Settings lands on its result
+/// instead of behind Settings. The Settings and Machines
+/// arms reopen Settings themselves; Schedules rides with
+/// Settings here, as the arms that already closed both.
+fn close_settings_for_palette_run(s: &mut State, action: &PaletteAction) {
+    if !matches!(action, PaletteAction::GoBack | PaletteAction::GoForward) {
+        s.settings.open = false;
+        s.settings.schedules_open = false;
+    }
+}
+
 /// Run one palette command. Returns the clipboard payload
 /// for Copy surface (the caller owns the `Tx` that writes
 /// it); every other command completes here.
 fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
     s.rest.close_palette();
+    close_settings_for_palette_run(s, &action);
     match action {
         PaletteAction::ResumeSession => {
             // v1 Resume session dialog (nav/Sessions.tsx),
@@ -9781,11 +9797,13 @@ fn run_palette_tx(s: &mut State, action: PaletteAction, tx: &mut rune::Tx) {
     match action {
         PaletteAction::AddProject => {
             s.rest.close_palette();
+            close_settings_for_palette_run(s, &PaletteAction::AddProject);
             crate::projects::pick_folders(s, tx, crate::projects::AddKind::Repository);
             return;
         }
         PaletteAction::AddGroup => {
             s.rest.close_palette();
+            close_settings_for_palette_run(s, &PaletteAction::AddGroup);
             crate::projects::pick_folders(s, tx, crate::projects::AddKind::Group);
             return;
         }
@@ -27474,6 +27492,32 @@ mod tests {
         assert_eq!(s.selected, 2);
         go_back(&mut s);
         assert_eq!(s.selected, 2, "empty stack is a no-op");
+    }
+
+    #[test]
+    fn palette_run_closes_settings_like_v1() {
+        // v1 `run`: Settings closes for every row except
+        // Settings / Go back / Go forward, so a pick made
+        // over Settings lands on its result.
+        let mut s = State::default();
+        s.settings.open = true;
+        s.settings.schedules_open = true;
+        run_palette(&mut s, PaletteAction::ToggleTheme);
+        assert!(!s.settings.open, "theme pick leaves Settings");
+        assert!(!s.settings.schedules_open);
+
+        s.settings.open = true;
+        run_palette(&mut s, PaletteAction::Thread(3));
+        assert!(!s.settings.open, "thread pick leaves Settings");
+        assert_eq!(s.selected, 3);
+
+        // History rows keep the surface history owns, and
+        // the Settings row itself opens Settings.
+        s.settings.open = true;
+        run_palette(&mut s, PaletteAction::GoBack);
+        run_palette(&mut s, PaletteAction::GoForward);
+        run_palette(&mut s, PaletteAction::OpenSettings);
+        assert!(s.settings.open);
     }
 
     #[test]
