@@ -2250,16 +2250,14 @@ impl Session {
 
     fn new(info: Info) -> Self {
         let grid = Grid::new(info.cols, info.rows);
-        // Announcer watermark starts past the blank
-        // screen (v1 mount effect), so only lines that
-        // complete after the pane exists announce.
-        let announced_up_to = grid
-            .buf()
-            .screen
-            .iter()
-            .map(|row| row.id)
-            .max()
-            .unwrap_or(0);
+        // Announcer watermark starts at zero: the screen
+        // is blank and nothing has completed yet, so the
+        // first lines to complete announce even though
+        // they land in screen rows minted at creation.
+        // Replayed scrollback advances the watermark
+        // without announcing (see `note_output`), which
+        // is what keeps old output silent on attach.
+        let announced_up_to = 0;
         Self {
             info,
             lines: Vec::new(),
@@ -2301,14 +2299,18 @@ impl Session {
     /// daemon title that is just a shell name reads as
     /// the cwd's last segment, a shell executable path
     /// as its friendly name, any other daemon title as
-    /// it stands, and an empty one as `Terminal` (the
-    /// second tab onward numbered).
+    /// it stands, and an empty one as the cwd's last
+    /// segment on the first tab (`Terminal` when the
+    /// cwd has none), the second tab onward numbered
+    /// `Terminal {n}`.
     fn label_at(&self, index: usize) -> String {
         if let Some(title) = &self.tab_title {
             return title.clone();
         }
         let title = &self.info.title;
-        if matches!(title.as_str(), "zsh" | "bash" | "sh" | "fish") {
+        if matches!(title.as_str(), "zsh" | "bash" | "sh" | "fish")
+            || (title.is_empty() && index == 0)
+        {
             return self
                 .info
                 .cwd
@@ -2321,11 +2323,7 @@ impl Session {
             return shell;
         }
         if title.is_empty() {
-            if index == 0 {
-                "Terminal".to_owned()
-            } else {
-                format!("Terminal {}", index + 1)
-            }
+            format!("Terminal {}", index + 1)
         } else {
             title.clone()
         }
@@ -2667,7 +2665,10 @@ impl Session {
             let id = row.id;
             let text = Self::readable_text(row);
             self.announced_up_to = self.announced_up_to.max(id);
-            if !text.trim_matches(js_space).is_empty() {
+            // Replayed scrollback only advances the
+            // watermark: old output never announces on
+            // attach, live lines after it still do.
+            if !self.replaying && !text.trim_matches(js_space).is_empty() {
                 self.pending_announcement.push(text);
                 queued = true;
             }
@@ -2713,15 +2714,18 @@ impl Session {
     }
 
     /// The pane (re)mounted on this session (v1 tab
-    /// switch): the watermark starts past everything
-    /// already drawn, nothing pending announces.
+    /// switch): the watermark starts past the lines
+    /// already completed, nothing pending announces.
+    /// Blank rows below the cursor keep their ids out
+    /// of the watermark, so lines that complete in
+    /// them after the remount still announce.
     fn reset_announcer(&mut self) {
-        let count = if self.grid.alternate {
-            self.grid.buf().screen.len()
+        let cursor_line = if self.grid.alternate || self.grid.mouse_tracking != 0 {
+            self.grid.y
         } else {
-            self.grid.history.len() + self.grid.buf().screen.len()
+            self.grid.history.len() + self.grid.y
         };
-        self.announced_up_to = (0..count)
+        self.announced_up_to = (0..cursor_line)
             .filter_map(|index| self.v1_line(index))
             .map(|row| row.id)
             .max()
