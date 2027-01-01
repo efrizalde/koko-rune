@@ -355,6 +355,7 @@ fn icon_btn(
     glyph: &'static Icon,
     name: &str,
     active: bool,
+    toggle: bool,
     disabled: bool,
     t: Tokens,
 ) -> El {
@@ -362,10 +363,14 @@ fn icon_btn(
         .key(key.to_owned())
         .role("button")
         .label(name.to_owned())
-        .disabled(disabled)
-        .size(28.0, 28.0)
-        .radius(7.0)
-        .center();
+        .disabled(disabled);
+    // v1 IconButton `aria-pressed={active || undefined}`
+    // on its toggles (find/wrap/expand); the copy
+    // button's copied fill is not a pressed state.
+    if toggle && active {
+        btn = btn.checked(true);
+    }
+    let mut btn = btn.size(28.0, 28.0).radius(7.0).center();
     if !disabled {
         btn = btn.hover(t.wash(0.06));
     }
@@ -455,6 +460,7 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
                 &SEARCH,
                 "Find in text",
                 viewer.find_open,
+                true,
                 false,
                 t,
             )
@@ -479,6 +485,7 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
                     "Wrap lines"
                 },
                 viewer.wrap,
+                true,
                 false,
                 t,
             )
@@ -502,6 +509,7 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
                 if viewer.copied { "Copied" } else { "Copy all" },
                 viewer.copied,
                 false,
+                false,
                 t,
             )
             .on_press(|s: &mut State, tx: &mut rune::Tx| {
@@ -521,6 +529,7 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
                     "Expand viewer"
                 },
                 viewer.full,
+                true,
                 false,
                 t,
             )
@@ -531,7 +540,7 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
             }),
         )
         .child(
-            icon_btn("output-close", &X, "Close", false, false, t)
+            icon_btn("output-close", &X, "Close", false, false, false, t)
                 .on_press(|s: &mut State| s.output_view = None),
         );
 
@@ -642,6 +651,7 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
                         &CHEV_U,
                         "Previous match",
                         false,
+                        false,
                         active.is_none(),
                         t,
                     )
@@ -658,6 +668,7 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
                         "output-find-next",
                         &CHEV_D,
                         "Next match",
+                        false,
                         false,
                         active.is_none(),
                         t,

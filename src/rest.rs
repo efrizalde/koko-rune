@@ -11632,10 +11632,13 @@ fn find_bar(s: &State, t: Tokens) -> El {
             .border(shell.edge_width, shell.edge)
             .hover_border(shell.hover_edge)
             .child(
+                // v1 kit field `aria-invalid` while the
+                // day text is not a real day.
                 text_input(edit, font(12.0, 400.0).mono())
                     .single_line()
                     .key(format!("{key}-input"))
                     .label(name.to_owned())
+                    .invalid(invalid)
                     .color(t.text)
                     .placeholder("YYYY-MM-DD", t.dim(0.42))
                     .on_edit(pick)
