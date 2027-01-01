@@ -7989,6 +7989,7 @@ impl State {
         } else {
             current_thread_id(self)
         };
+        let persisted_unread = self.projects_ui.automatic_unread.clone();
         let row = |t: &daemon::ThreadRow| {
             let kept = prior.iter().find(|(id, _, _, _)| id == &t.id);
             Thread {
@@ -8006,7 +8007,19 @@ impl State {
                     // pinned thread keeps both truths.
                     Status::Idle
                 },
-                unread: kept.is_some_and(|(_, unread, _, _)| *unread),
+                // A row already here keeps its session
+                // flag (a clear must not reseed); a row
+                // newly listed seeds from the persisted
+                // finished-unseen marks (v1 prefs
+                // `unread`), local top-level only.
+                unread: match kept {
+                    Some((_, unread, _, _)) => *unread,
+                    None => {
+                        t.machine_id.is_none()
+                            && t.parent_thread_id.is_none()
+                            && persisted_unread.contains(&t.id)
+                    }
+                },
                 settled: t.settled || kept.is_some_and(|(_, _, settled, _)| *settled),
                 snoozed: t.snoozed,
                 snoozed_until: t.snoozed_until.clone(),
@@ -23290,6 +23303,22 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     );
                 }
             }
+            // Finished-unseen marks sync the same way
+            // (v1 prefs `unread`): present local rows
+            // record their flag, absent threads keep
+            // theirs, so a relaunch reseeds the
+            // envelope/attention/below-fold counts.
+            let marks: Vec<(String, bool)> = s
+                .projects
+                .iter()
+                .flat_map(|p| p.threads.iter())
+                .chain(s.recents.iter())
+                .filter(|th| th.machine_id.is_none() && th.parent_thread_id.is_none())
+                .map(|th| (th.id.clone(), th.unread))
+                .collect();
+            for (id, unread) in &marks {
+                s.projects_ui.record_unread(id, *unread);
+            }
         }
         if let Some(reason) = s.projects_ui.persist_prefs() {
             s.rest.notice = Some(reason);
@@ -30030,14 +30059,23 @@ mod tests {
             coordinator_project_id: None,
             keep_out_of_older: false,
         };
+        // A persisted finished-unseen mark (v1 prefs
+        // `unread`) seeds the newly listed row.
+        s.projects_ui.automatic_unread.insert("t2".to_owned());
         s.apply(lists(true, vec![row("t1"), row("t2")]));
+        assert!(s.projects[0].threads[1].unread, "persisted mark seeds");
+        assert!(!s.projects[0].threads[0].unread);
         s.projects[0].threads[1].draft = "keep me".to_owned();
-        s.projects[0].threads[1].unread = true;
         s.apply(lists(false, vec![row("t1")]));
         assert_eq!(s.projects[0].threads.len(), 2, "unnamed row kept");
         assert_eq!(s.projects[0].threads[1].id, "t2");
         assert_eq!(s.projects[0].threads[1].draft, "keep me");
         assert!(s.projects[0].threads[1].unread);
+        // Reading it clears the row and a refresh
+        // must not reseed from the stale record.
+        s.projects[0].threads[1].unread = false;
+        s.apply(lists(true, vec![row("t1"), row("t2")]));
+        assert!(!s.projects[0].threads[1].unread, "clear does not reseed");
         s.apply(lists(true, vec![row("t1")]));
         assert_eq!(s.projects[0].threads.len(), 1, "complete list prunes");
     }
