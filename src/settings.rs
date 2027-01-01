@@ -48,8 +48,8 @@ use rune::{Color, El, Icon, LiveRegion, ScrollSpec, TextEdit, col, el, icon, row
 
 use crate::{
     AGENT_KINDS, AGENTS, ALERT, ARROW_UP, BELL, CALENDAR, CHECK, CHEV_D, CHEV_R, FOLDER, GEAR,
-    LOCK, Mode, PERMISSION_MODES, PERMISSION_WIRE, PLUS, SEARCH, SHIELD, State, Tokens, font,
-    glyph, hue, label,
+    HAND, LOCK, LOCK_OPEN, Mode, PERMISSION_MODES, PERMISSION_WIRE, PLUS, SEARCH, SHIELD, State,
+    Tokens, font, glyph, hue, label,
 };
 
 static SUN: Icon = glyph(
@@ -5253,6 +5253,35 @@ const SCHEDULE_MISSED: [(&str, &str, &str); 2] = [
     ("skip", "Skip that run", "Wait for the next time instead."),
 ];
 
+/// v1 ScheduleEditor Permissions (composer
+/// `PermissionPicker` MODES): wire value, menu
+/// label, description line under it in the menu.
+/// The trigger paints the chip label
+/// (`PERMISSION_MODES[i].0`: Ask, not Ask for
+/// approval), as v1's picker chip does.
+const SCHEDULE_PERMISSION: [(&str, &str, &str); 4] = [
+    (
+        PERMISSION_WIRE[0],
+        PERMISSION_MODES[0].1,
+        PERMISSION_MODES[0].2,
+    ),
+    (
+        PERMISSION_WIRE[1],
+        PERMISSION_MODES[1].1,
+        PERMISSION_MODES[1].2,
+    ),
+    (
+        PERMISSION_WIRE[2],
+        PERMISSION_MODES[2].1,
+        PERMISSION_MODES[2].2,
+    ),
+    (
+        PERMISSION_WIRE[3],
+        PERMISSION_MODES[3].1,
+        PERMISSION_MODES[3].2,
+    ),
+];
+
 fn pair_elevated(role: usize) -> bool {
     role >= 2
 }
@@ -7259,6 +7288,8 @@ pub enum SelectMenu {
     ScheduleDelivery,
     /// Schedule editor > More options > If it can't run.
     ScheduleMissed,
+    /// Schedule editor > More options > Permissions.
+    SchedulePermission,
     /// Projects > Project picker (dynamic options).
     #[cfg_attr(
         not(test),
@@ -7333,6 +7364,7 @@ impl SelectMenu {
             Self::ScheduleThread => SCHEDULE_THREAD.len(),
             Self::ScheduleDelivery => SCHEDULE_DELIVERY.len(),
             Self::ScheduleMissed => SCHEDULE_MISSED.len(),
+            Self::SchedulePermission => SCHEDULE_PERMISSION.len(),
             // Dynamic menus carry their options in
             // `Settings::select_options`; see
             // `select_len`.
@@ -7405,6 +7437,7 @@ impl SelectMenu {
             Self::ScheduleThread => "schedule-thread",
             Self::ScheduleDelivery => "schedule-delivery",
             Self::ScheduleMissed => "schedule-missed",
+            Self::SchedulePermission => "schedule-permission",
             _ => "",
         }
     }
@@ -7519,6 +7552,9 @@ impl Settings {
             SelectMenu::ScheduleThread => self.schedule_choice("thread_policy", &SCHEDULE_THREAD),
             SelectMenu::ScheduleDelivery => self.schedule_choice("delivery", &SCHEDULE_DELIVERY),
             SelectMenu::ScheduleMissed => self.schedule_choice("missed", &SCHEDULE_MISSED),
+            SelectMenu::SchedulePermission => {
+                self.schedule_choice("permission_mode", &SCHEDULE_PERMISSION)
+            }
             // Dynamic menus open through
             // `toggle_dynamic_select_menu` only.
             _ => self.select_selected,
@@ -7577,6 +7613,10 @@ impl Settings {
                 .map(|(_, l, _)| (*l).to_owned())
                 .collect(),
             SelectMenu::ScheduleMissed => SCHEDULE_MISSED
+                .iter()
+                .map(|(_, l, _)| (*l).to_owned())
+                .collect(),
+            SelectMenu::SchedulePermission => SCHEDULE_PERMISSION
                 .iter()
                 .map(|(_, l, _)| (*l).to_owned())
                 .collect(),
@@ -7737,13 +7777,15 @@ impl Settings {
             }
             SelectMenu::ScheduleThread
             | SelectMenu::ScheduleDelivery
-            | SelectMenu::ScheduleMissed => {
+            | SelectMenu::ScheduleMissed
+            | SelectMenu::SchedulePermission => {
                 // Draft form state only (v1 MenuChip
                 // onChange -> patch); a locked shared
                 // schedule refuses, as schedule_patch did.
                 let (key, choices): (&str, &[(&str, &str, &str)]) = match menu {
                     SelectMenu::ScheduleThread => ("thread_policy", &SCHEDULE_THREAD),
                     SelectMenu::ScheduleDelivery => ("delivery", &SCHEDULE_DELIVERY),
+                    SelectMenu::SchedulePermission => ("permission_mode", &SCHEDULE_PERMISSION),
                     _ => ("missed", &SCHEDULE_MISSED),
                 };
                 if !self.schedule_locked()
@@ -9453,7 +9495,8 @@ impl Settings {
                 "machine": {"kind": "home"}, "timing": timing,
                 "time_zone": self.schedules_time_zone.clone(),
                 "thread_policy": "new_each", "delivery": "queue",
-                "missed": "skip", "enabled": true,
+                "missed": "skip",
+                "permission_mode": "auto", "enabled": true,
             }),
             preset,
             more_open: false,
@@ -14650,6 +14693,7 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
             | SelectMenu::ScheduleThread
             | SelectMenu::ScheduleDelivery
             | SelectMenu::ScheduleMissed
+            | SelectMenu::SchedulePermission
     ) {
         return None;
     }
@@ -30650,12 +30694,142 @@ fn schedule_menu_chip(
     anchor
 }
 
+/// Schedule Permissions picker (v1 composer
+/// `PermissionPicker` in ScheduleEditor More
+/// options): the trigger chip opens its menu
+/// above it (side top, align start, 416 wide,
+/// padding 6, gap 4), each mode an 18px glyph
+/// beside its label over a description, check on
+/// the current mode; Full access paints orange
+/// throughout, Approve for me in the accent when
+/// chosen. An outside press closes without
+/// picking and returns focus to the trigger.
+fn schedule_permission_picker(s: &State, t: Tokens, selected: usize) -> El {
+    let st = &s.settings;
+    let glyphs = [&HAND, &CHECK, &SHIELD, &LOCK_OPEN];
+    let tone = |i: usize, checked: bool| match i {
+        // v1 `fullAccess`: #fe8549 dark, #e25505 light.
+        3 => hue(if t.dark { 0x00FE_8549 } else { 0x00E2_5505 }),
+        2 if checked => t.accent(),
+        _ => t.text,
+    };
+    let mut anchor = el()
+        .key("schedule-permission-anchor")
+        .h(28.0)
+        .child(select_mark(
+            "schedule-permission",
+            PERMISSION_MODES[selected].0,
+            Some((
+                glyphs[selected],
+                match selected {
+                    3 => hue(if t.dark { 0x00FE_8549 } else { 0x00E2_5505 }),
+                    2 => t.accent(),
+                    _ => t.dim(0.62),
+                },
+            )),
+            t,
+            move |s: &mut State| {
+                s.settings
+                    .toggle_select_menu(SelectMenu::SchedulePermission);
+            },
+        ));
+    if st.select_menu != Some(SelectMenu::SchedulePermission) {
+        return anchor;
+    }
+    let mut popup = col()
+        .key("schedule-permission-menu")
+        .w(416.0)
+        .padding(6.0)
+        .gap(4.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    for (i, (wire, label_text, detail)) in SCHEDULE_PERMISSION.iter().enumerate() {
+        let checked = i == selected;
+        let ink = tone(i, checked);
+        popup = popup.child(
+            row()
+                .key(format!("schedule-permission-{wire}"))
+                .role("menuitem")
+                .label((*label_text).to_owned())
+                .a11y_selected(checked)
+                .min_h(44.0)
+                .items_center()
+                .gap(12.0)
+                .px(10.0)
+                .py(5.0)
+                .radius(8.0)
+                .hover(t.wash(0.05))
+                .fill(if i == st.select_active {
+                    t.wash(0.05)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
+                    if hovered {
+                        s.settings.select_active = i;
+                    }
+                })
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.settings.select_active = i;
+                    pick_select_in(s, i);
+                    let trigger = s.settings.select_trigger.clone();
+                    if !trigger.is_empty() {
+                        tx.focus(trigger, true);
+                    }
+                })
+                .child(icon(glyphs[i], 18.0).color(ink))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(2.0)
+                        .child(label(label_text, 14.0, 500.0, ink).truncate())
+                        .child(
+                            label(
+                                detail,
+                                12.0,
+                                400.0,
+                                if i == 3 || (i == 2 && checked) {
+                                    ink
+                                } else {
+                                    t.dim(0.62)
+                                },
+                            )
+                            .truncate(),
+                        ),
+                )
+                .child(if checked {
+                    icon(&CHECK, 15.0).color(ink)
+                } else {
+                    el().size(15.0, 15.0)
+                }),
+        );
+    }
+    anchor = anchor
+        .child(
+            el().key("schedule-permission-scrim")
+                .size(4000.0, 4000.0)
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.settings.select_menu = None;
+                    tx.focus("schedule-permission", true);
+                })
+                .absolute(-2000.0, -2000.0),
+        )
+        // Side top: four 44px rows, three 4px gaps,
+        // 12px padding, 4px above the trigger.
+        .child(popup.absolute(0.0, -204.0));
+    anchor
+}
+
 /// The schedule editor page (v1 ScheduleEditor.tsx):
 /// name, summary, banners, prompt card, When card,
 /// runs-with card, More options, save row, past runs.
 /// The runs-with pickers still cycle on press (their
-/// popovers are owed); the More-options MenuChips open
-/// their detailed menus. Values and wire shapes are v1's.
+/// popovers are owed); the More-options MenuChips and
+/// Permissions picker open their detailed menus.
+/// Values and wire shapes are v1's.
 fn schedule_editor_view(s: &State, t: Tokens) -> El {
     let st = &s.settings;
     let Some(editor) = &st.schedule_editor else {
@@ -30708,12 +30882,6 @@ fn schedule_editor_view(s: &State, t: Tokens) -> El {
         .map(|index| AGENTS[index].to_owned())
         .unwrap_or_else(|| provider_kind.clone());
     let model_name = text(&draft, "model");
-    let permission = text(&draft, "permission_mode");
-    let permission_label = PERMISSION_WIRE
-        .iter()
-        .position(|wire| *wire == permission)
-        .map(|index| PERMISSION_MODES[index].0.to_owned())
-        .unwrap_or_else(|| "Ask".to_owned());
 
     let mut page = col().key("schedule-editor").w(620.0).shrink();
     // Title-bar actions ride the page top in this build
@@ -31813,27 +31981,10 @@ fn schedule_editor_view(s: &State, t: Tokens) -> El {
         ));
         more = more.child(schedule_form_row(
             "Permissions",
-            select(
-                "schedule-permission",
-                &permission_label,
+            schedule_permission_picker(
+                s,
                 t,
-                move |s: &mut State| {
-                    let current = s
-                        .settings
-                        .schedule_editor
-                        .as_ref()
-                        .map(|editor| text(&editor.draft, "permission_mode"))
-                        .unwrap_or_default();
-                    let index = PERMISSION_WIRE
-                        .iter()
-                        .position(|wire| *wire == current)
-                        .map_or(0, |index| (index + 1) % PERMISSION_WIRE.len());
-                    schedule_patch(
-                        s,
-                        "permission_mode",
-                        serde_json::json!(PERMISSION_WIRE[index]),
-                    );
-                },
+                st.schedule_choice("permission_mode", &SCHEDULE_PERMISSION),
             ),
             t,
         ));
@@ -36336,6 +36487,13 @@ mod tests {
             ),
             (SelectMenu::ScheduleDelivery, 1, 0, "delivery", "queue"),
             (SelectMenu::ScheduleMissed, 1, 0, "missed", "run_once"),
+            (
+                SelectMenu::SchedulePermission,
+                2,
+                3,
+                "permission_mode",
+                "full-access",
+            ),
         ] {
             st.toggle_select_menu(menu);
             assert_eq!(st.select_menu, Some(menu));
