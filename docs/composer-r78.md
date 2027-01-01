@@ -36,7 +36,7 @@ three copies on failure; two pastes inlined restore
 two and the cancelled settle adds none; two pastes
 parked restore two copies into the parked (and
 stored) draft, open draft untouched. `rustfmt` on
-the touched file. Local compile/clippy/test not run
+the touched file; `ohmyrust audit` 0 errors. Local compile/clippy/test not run
 (shared 1.5 CPU, 12 lanes), so they are CI's gate,
 not claimed locally. Parity vs `4dcaca7` refs not
 measured in this lane; no parity number claimed.
