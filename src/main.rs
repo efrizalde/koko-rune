@@ -6075,6 +6075,14 @@ struct State {
     /// restarts. Without this the chips leaked
     /// into the arriving thread (r60).
     draft_attachments: Vec<(String, Vec<Attachment>)>,
+    /// Composer refusal lines parked per draft
+    /// key (v1 `failure` state lives in that
+    /// draft's Composer): a parked upload's
+    /// refusal waits there and paints on return,
+    /// never in the open draft; the live line
+    /// parks on switch and returns with its
+    /// draft. Session-only, as in v1.
+    draft_errors: Vec<(String, String)>,
     /// Serialized drafts as last persisted (or
     /// loaded), so a frame saves only on change.
     drafts_saved: String,
@@ -6359,6 +6367,7 @@ impl Default for State {
             free_draft: String::new(),
             stored_drafts: Vec::new(),
             draft_attachments: Vec::new(),
+            draft_errors: Vec::new(),
             drafts_saved: "[]".to_owned(),
             drafts_save_failed: String::new(),
             drafts_blocked: false,
@@ -12611,9 +12620,10 @@ fn settle_paste_conversion(
         // no caret there; the token position is the
         // owed `@pastedN` chip), and the restored
         // line queues for that composer. The refusal
-        // itself has no per-draft surface to land on,
-        // so it is not shown in the open draft.
-        let _ = reason;
+        // parks with that draft (v1 `setError` in
+        // its Composer) and paints on return, never
+        // in the open draft.
+        park_draft_error(s, &identity, reason.clone());
         s.paste_notices.retain(|k| *k != key);
         for (draft, chips) in &mut s.draft_attachments {
             if *draft == identity {
@@ -12701,9 +12711,9 @@ fn land_parked_chip_ready(
 /// draft, and never left uploading until return.
 /// The stored copy already rides name-only, so a
 /// failure restores failed across a restart with
-/// no further write; the refusal reason itself
-/// has no per-draft surface to land on (the same
-/// limit as a parked paste failure, r75).
+/// no further write; the refusal reason parks
+/// with that draft and paints on return (v1
+/// `setError` in its Composer).
 /// Returns whether a parked uploading chip took
 /// the settle.
 fn settle_parked_upload(
@@ -12722,6 +12732,7 @@ fn settle_parked_upload(
     match result {
         Ok(asset) => land_parked_chip_ready(s, &identity, key, &name, asset),
         Err(reason) => {
+            park_draft_error(s, &identity, reason.clone());
             for (draft, chips) in &mut s.draft_attachments {
                 if *draft == identity
                     && let Some(att) = chips.iter_mut().find(|att| att.key == key)
@@ -23740,13 +23751,28 @@ fn stored_attachments(s: &State) -> Vec<stash::StashedAttachment> {
         .collect()
 }
 
+/// Park one refusal line with its draft (v1
+/// `setError`): the newest refusal replaces any
+/// older parked one, as the live state would.
+fn park_draft_error(s: &mut State, key: &str, error: String) {
+    s.draft_errors.retain(|(held, _)| held != key);
+    s.draft_errors.push((key.to_owned(), error));
+}
+
 /// Park the live chips under the leaving
 /// draft's key (v1 draft `keep` on unmount).
+/// The live refusal line parks with them; a
+/// draft with no live line keeps any refusal
+/// already parked for it (a parked upload
+/// settled while another draft was open).
 fn stash_draft_attachments(s: &mut State, key: &str) {
     let chips = std::mem::take(&mut s.attachments);
     s.draft_attachments.retain(|(held, _)| held != key);
     if !chips.is_empty() {
         s.draft_attachments.push((key.to_owned(), chips));
+    }
+    if let Some(error) = s.send_error.take() {
+        park_draft_error(s, key, error);
     }
 }
 
@@ -23754,6 +23780,15 @@ fn stash_draft_attachments(s: &mut State, key: &str) {
 /// parked exact chips in-session, else the
 /// persisted ones (restart, v1 draft `get`).
 fn load_draft_attachments(s: &mut State, key: &str) {
+    // The arriving draft's parked refusal paints
+    // again; no parked line clears the leaving
+    // draft's, so a refusal never leaks across
+    // drafts (v1 per-Composer `failure`).
+    s.send_error = s
+        .draft_errors
+        .iter()
+        .position(|(held, _)| held == key)
+        .map(|at| s.draft_errors.remove(at).1);
     if let Some(at) = s.draft_attachments.iter().position(|(held, _)| held == key) {
         s.attachments = s.draft_attachments.remove(at).1;
         return;
@@ -30200,6 +30235,15 @@ mod tests {
         );
         assert!(s.paste_notices.is_empty());
         assert!(s.paste_conversions.is_empty());
+        assert!(s.send_error.is_none(), "refusal not in the open draft");
+        assert_eq!(
+            s.draft_errors,
+            vec![(
+                drafts::FREE_KEY.to_owned(),
+                "Upload failed (413)".to_owned()
+            )],
+            "refusal parks with its own draft"
+        );
         assert!(s.paste_spoken.pending(), "restored line queued");
         assert!(s.paste_spoken.tick(0.0, drafts::FREE_KEY));
         assert!(s.paste_spoken.tick(0.05, drafts::FREE_KEY));
@@ -30242,6 +30286,12 @@ mod tests {
             "asset-parked"
         );
         assert!(s.paste_conversions.is_empty());
+        // Returning paints the parked refusal; the
+        // stash for the success half (no live line)
+        // did not erase it.
+        load_draft_attachments(&mut s, drafts::FREE_KEY);
+        assert_eq!(s.send_error.as_deref(), Some("Upload failed (413)"));
+        assert!(s.draft_errors.is_empty());
     }
 
     #[test]
@@ -30302,6 +30352,17 @@ mod tests {
         assert!(stored[1].asset_id.is_empty(), "failure rides name-only");
         assert_eq!(s.draft.text, "open draft", "open draft untouched");
         assert!(s.rest.notice.is_none(), "no notice in the open draft");
+        assert!(s.send_error.is_none(), "refusal not in the open draft");
+        // Return paints it; leaving parks the live
+        // line again, another draft never sees it.
+        load_draft_attachments(&mut s, drafts::FREE_KEY);
+        assert_eq!(s.send_error.as_deref(), Some("Upload failed (413)"));
+        stash_draft_attachments(&mut s, drafts::FREE_KEY);
+        assert!(s.send_error.is_none());
+        load_draft_attachments(&mut s, "thread:other");
+        assert!(s.send_error.is_none(), "no leak into another draft");
+        load_draft_attachments(&mut s, drafts::FREE_KEY);
+        assert_eq!(s.send_error.as_deref(), Some("Upload failed (413)"));
     }
 
     #[test]
