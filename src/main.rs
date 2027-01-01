@@ -32168,11 +32168,11 @@ mod tests {
         assert!(s.paste_inline_pending, "shift paste stays inline");
         // A plain paste chord clears the flag again.
         let plain = KeyEvent {
+            key: Key::Command('v'),
             mods: rune::Mods {
                 shift: false,
                 ..chord.mods
             },
-            ..chord
         };
         assert!(stray_key(&mut s, &plain, &mut tx));
         assert!(!s.paste_inline_pending);

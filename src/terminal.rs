@@ -1790,7 +1790,7 @@ pub fn mouse_screen_row(paint_row: usize, history_offset: usize, grid_rows: usiz
 /// The rewinds are v1's: a starter whose continuation
 /// never comes drops alone and the next byte is
 /// re-read as its own start.
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 struct Utf8Decoder {
     interim: [u8; 3],
 }

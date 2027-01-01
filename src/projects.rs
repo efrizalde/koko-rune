@@ -3656,7 +3656,7 @@ fn activity_row(
         has_compare: th.compare_label.is_some(),
         mention_count: mentions,
     });
-    let mut bottom = if mode == crate::thread_cue::SubtitleMode::Cue
+    let bottom = if mode == crate::thread_cue::SubtitleMode::Cue
         && let Some(cue) = &cue
     {
         let mut line = row().items_center().gap(4.0).child(

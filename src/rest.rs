@@ -7312,7 +7312,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 highlights: query.label_ranges(name),
                 meta: String::new(),
                 updated_at: String::new(),
-                keys,
+                keys: keys.iter().map(|key| (*key).to_owned()).collect(),
                 glyph,
                 color: 0x00FF_C740,
                 thread_id: String::new(),
@@ -11267,13 +11267,13 @@ fn palette_tab_labels(s: &State) -> Vec<String> {
 /// Palette shortcut caps (v1 kit Kbd on the popover: no
 /// fill, hairline border). Caps spell Ctrl off macOS and
 /// ⌘ on it, as v1 `platform/keys.ts`.
-fn palette_kbd(keys: &[String], t: Tokens) -> El {
+fn palette_kbd<S: AsRef<str>>(keys: &[S], t: Tokens) -> El {
     let mut row_ = row().items_center().gap(3.0);
     for key in keys {
-        let key = if key == "Ctrl" && cfg!(target_os = "macos") {
+        let key = if key.as_ref() == "Ctrl" && cfg!(target_os = "macos") {
             "\u{2318}"
         } else {
-            key.as_str()
+            key.as_ref()
         };
         row_ = row_.child(
             el().h(18.0)
@@ -27204,7 +27204,14 @@ mod tests {
         // v1 hardcodes the Settings/Capture caps as
         // ⌘, / ⌘⇧N on every platform, not the platform
         // chord spelling the other rows use.
-        let keys_of = |label: &str| items.iter().find(|i| i.label == label).expect("row").keys;
+        let keys_of = |label: &str| {
+            items
+                .iter()
+                .find(|i| i.label == label)
+                .expect("row")
+                .keys
+                .clone()
+        };
         assert_eq!(keys_of("Settings"), ["\u{2318}", ","]);
         assert_eq!(
             keys_of("Capture note\u{2026}"),
@@ -28794,6 +28801,7 @@ mod tests {
                 .find(|i| i.label == label)
                 .unwrap_or_else(|| panic!("{label} paints"))
                 .keys
+                .clone()
         };
         assert_eq!(keys_of("Switch to Space7"), ["Alt", "8"]);
         assert!(keys_of("Switch to Space8").is_empty());

@@ -11313,7 +11313,6 @@ impl Settings {
             // LANDING_HOLD_MS 700 + 0.4s fade-out.
             self.lit_until = now + LANDING_TINT_SECS;
             self.lit_alpha = 0.0;
-            changed = true;
         }
         self.landing_tries = self.landing_tries.saturating_sub(1);
         // Focus after ~80ms (v1) so it cannot pull the
