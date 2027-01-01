@@ -20697,6 +20697,40 @@ fn menu_row(key: &'static str, label: &str, glyph: &'static Icon) -> SidebarMenu
     }
 }
 
+/// The thread menu's settle direction (v1 row
+/// `settle` stamp): `Some(true)` settles, `Some(false)`
+/// reopens, `None` carries no settlement row. Recents
+/// rows (past every project's threads) stamp off the
+/// raw `older_at`; project rows off the grouped
+/// Settled stamp, flat under a filter/bell.
+fn menu_settle_stamp(s: &State, idx: usize, th: &crate::Thread) -> Option<bool> {
+    let recents = idx >= s.projects.iter().map(|p| p.threads.len()).sum::<usize>();
+    let form = if recents {
+        crate::projects::RowForm::Recents
+    } else {
+        crate::projects::RowForm::Projects
+    };
+    if !recents && (th.coordinator() || th.snoozed) {
+        return None;
+    }
+    let mentioned = crate::projects::newest_mention(&s.projects_ui, &th.id).is_some();
+    let dismissed = s.projects_ui.dismissals.get(&th.id).copied();
+    if crate::projects::reopen_stamp(
+        th,
+        form,
+        false,
+        mentioned,
+        dismissed,
+        s.projects_ui.filtering(),
+    ) {
+        Some(false)
+    } else if matches!(th.status, Status::Running | Status::Pending) {
+        None
+    } else {
+        Some(true)
+    }
+}
+
 /// Rows for the open menu, in v1 order. Only rows with
 /// a real backing action paint — split-open
 /// and the rest of v1's long menu stay owed rather
@@ -20722,18 +20756,25 @@ fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
                     ..menu_row("thread-menu-tags", "Tags…", &crate::projects::TAG)
                 },
             ];
-            // v1 settleAction: settled rows reopen, idle
-            // rows settle; running/waiting rows and the
-            // coordinator (model.ts `settleOf`) carry no
-            // settle row at all.
-            if !th.coordinator() && th.settled {
-                rows.push(menu_row("thread-menu-settlement", "Reopen thread", &UNDO));
-            } else if !th.coordinator() && !matches!(th.status, Status::Running | Status::Pending) {
-                rows.push(menu_row(
+            // v1 settleAction rides the row's settle
+            // stamp: only a grouped Settled row (Recents:
+            // raw `older_at`) reopens; a settled-but-
+            // exempt row settles again. Running/waiting
+            // rows, the Projects coordinator and a
+            // Snoozed-group row carry no settle row.
+            // The menu does not record which view opened
+            // it, so an Activity-opened menu reads the
+            // Projects stamp.
+            match idx.and_then(|at| menu_settle_stamp(s, at, th)) {
+                Some(false) => {
+                    rows.push(menu_row("thread-menu-settlement", "Reopen thread", &UNDO));
+                }
+                Some(true) => rows.push(menu_row(
                     "thread-menu-settlement",
                     "Settle thread",
                     &CHECK_CIRCLE,
-                ));
+                )),
+                None => {}
             }
             rows.push(menu_row(
                 "thread-menu-pin",
@@ -20992,29 +21033,52 @@ pub fn start_tags_at(s: &mut State, idx: usize) {
     s.rest.tag_input.focus = s.rest.tag_input.text.len();
 }
 
-/// Settle or reopen a specific row (v1
-/// `setThreadSettled`): optimistic flag, live
-/// `threads.update {settle|move_out_of_older}` queued,
-/// refusal rolls back in main's Palette fold. Settling
-/// also unpins, as v1's settle patch does.
+/// Toggle settle on a specific row (palette, v1
+/// `toggleThreadSettled` reads the raw `older_at`).
 pub(crate) fn settle_at(s: &mut State, idx: usize) {
+    let Some(settled) = s.thread_at(idx).map(|th| th.settled) else {
+        return;
+    };
+    settle_at_to(s, idx, !settled);
+}
+
+/// Settle or reopen a specific row in the direction
+/// its stamp names (v1 `setThreadSettled`): optimistic
+/// flag, live `threads.update {settle|move_out_of_older}`
+/// queued, refusal rolls back in main's Palette fold.
+/// Settling also unpins and clears unread, as v1's
+/// settle patch does, and dismisses a failed row's
+/// claim at its current `last_seq` so it groups at
+/// once. Direction is explicit because a settled-but-
+/// exempt row stamps Settle: settling it again keeps
+/// it settled, never toggles it back out.
+pub(crate) fn settle_at_to(s: &mut State, idx: usize, settle: bool) {
     let Some(th) = s.thread_at(idx) else { return };
-    let (settled, id, title, pinned) = (th.settled, th.id.clone(), th.title.clone(), th.pinned);
+    let (id, title, pinned, failed, last_seq) = (
+        th.id.clone(),
+        th.title.clone(),
+        th.pinned,
+        th.status == Status::Failed,
+        th.last_seq,
+    );
     if s.client.is_some() && id.is_empty() {
         s.rest.notice = Some("Settle failed: this thread is not on the daemon.".to_owned());
         return;
     }
+    if settle && failed && !id.is_empty() {
+        s.projects_ui.dismissals.insert(id.clone(), last_seq);
+    }
     if let Some(th) = s.thread_at_mut(idx) {
-        th.settled = !settled;
+        th.settled = settle;
         // v1's manual settled mark carries its own `at`,
         // so a just-settled row leads Activity's open
         // Settled section before the daemon stamp lands.
-        th.older_at = if settled {
-            String::new()
-        } else {
+        th.older_at = if settle {
             crate::daemon::rfc3339_utc(crate::daemon::now_unix())
+        } else {
+            String::new()
         };
-        if !settled {
+        if settle {
             th.unread = false;
             th.pinned = false;
             if th.status == Status::Pinned {
@@ -21023,11 +21087,7 @@ pub(crate) fn settle_at(s: &mut State, idx: usize) {
         }
     }
     if s.client.is_some() {
-        if settled {
-            s.rest
-                .palette_outbox
-                .push(PaletteCall::Reopen { thread_id: id });
-        } else {
+        if settle {
             if pinned {
                 s.rest.palette_outbox.push(PaletteCall::Pin {
                     thread_id: id.clone(),
@@ -21038,12 +21098,16 @@ pub(crate) fn settle_at(s: &mut State, idx: usize) {
             s.rest
                 .palette_outbox
                 .push(PaletteCall::Settle { thread_id: id });
+        } else {
+            s.rest
+                .palette_outbox
+                .push(PaletteCall::Reopen { thread_id: id });
         }
     } else {
-        s.rest.notice = Some(if settled {
-            format!("“{title}” reopened.")
-        } else {
+        s.rest.notice = Some(if settle {
             format!("“{title}” settled.")
+        } else {
+            format!("“{title}” reopened.")
         });
     }
 }
@@ -21333,7 +21397,14 @@ fn pick_sidebar_menu(s: &mut State, tx: &mut rune::Tx, at: usize) {
                     start_tags_at(s, idx);
                     tx.focus("thread-tags-input", false);
                 }
-                "thread-menu-settlement" => settle_at(s, idx),
+                "thread-menu-settlement" => {
+                    if let Some(settle) = s
+                        .thread_at(idx)
+                        .and_then(|th| menu_settle_stamp(s, idx, th))
+                    {
+                        settle_at_to(s, idx, settle);
+                    }
+                }
                 "thread-menu-pin" => toggle_pin_at(s, idx),
                 "thread-menu-wake" => wake_at(s, idx),
                 "thread-menu-snooze-30m" => snooze_preset_at(s, idx, 0),
@@ -26166,6 +26237,27 @@ mod tests {
                 .iter()
                 .any(|row| row.label == "Reopen thread")
         );
+        // Settled but never-auto-settle: exempt from
+        // grouping, so the stamp reads Settle again
+        // (v1 `settleOf`), and picking it settles in
+        // place rather than toggling back out.
+        s.thread_at_mut(1).unwrap().keep_out_of_older = true;
+        open_thread_menu(&mut s, 1, 40.0, 40.0);
+        let at = sidebar_menu_rows(&s)
+            .iter()
+            .position(|row| row.label == "Settle thread")
+            .expect("exempt settled row settles again");
+        assert!(
+            !sidebar_menu_rows(&s)
+                .iter()
+                .any(|row| row.label == "Reopen thread")
+        );
+        pick_sidebar_menu(&mut s, &mut tx, at);
+        assert!(
+            s.thread_at(1).is_some_and(|th| th.settled),
+            "settle in place"
+        );
+        s.thread_at_mut(1).unwrap().keep_out_of_older = false;
         // Mark unread un-settles; a second menu disables
         // the row while unread (v1).
         let at = sidebar_menu_rows(&s)

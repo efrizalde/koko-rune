@@ -10211,6 +10211,23 @@ fn thread_row(
         Status::Idle => el().size(0.0, 0.0),
     };
     let hovered = s.projects_ui.hover_thread == Some(idx);
+    // v1 settle stamp for this row (`buildRows`): a
+    // project row (stem, or the plain Snoozed group)
+    // reopens only when grouped into Settled and not
+    // listed flat by a filter/bell; a Recents root
+    // stamps off the raw `older_at`. The stamp drives
+    // both the settled dim and the hover action.
+    let form = if stem || nested.is_none() {
+        projects::RowForm::Projects
+    } else {
+        projects::RowForm::Recents
+    };
+    let mentioned = projects::newest_mention(&s.projects_ui, &th.id).is_some();
+    let dismissed = s.projects_ui.dismissals.get(&th.id).copied();
+    let flat = s.projects_ui.filtering();
+    let busy = nested.is_some_and(|nested| nested.busy);
+    let dim =
+        projects::reopen_stamp(th, form, busy, mentioned, dismissed, flat) && !selected && !hovered;
     // Micro-token cue (v1 `rowAttentionCue`): one quiet
     // status word after the title; narrow sidebar, so
     // extras hide while a cue paints (v1
@@ -10384,7 +10401,7 @@ fn thread_row(
                 },
                 14.0,
                 if th.unread { 600.0 } else { 400.0 },
-                if th.settled && !th.coordinator() && !selected {
+                if dim {
                     t.dim(0.52)
                 } else if selected {
                     t.text
@@ -10425,7 +10442,7 @@ fn thread_row(
                     next_turn,
                     11.0,
                     400.0,
-                    if th.settled && !selected {
+                    if dim {
                         t.dim(if t.dark { 0.57 } else { 0.64 })
                     } else {
                         t.dim(0.52)
@@ -10475,11 +10492,7 @@ fn thread_row(
         // working direct child offers Archive, not
         // Settle (v1 `buildRows` busy, r77).
         row_.child(projects::hover_actions(
-            idx,
-            th,
-            projects::RowForm::Projects,
-            nested.is_some_and(|nested| nested.busy),
-            t,
+            idx, th, form, busy, mentioned, dismissed, flat, t,
         ))
     } else {
         row_.child(el().center().child(trailing))
