@@ -766,6 +766,7 @@ pub fn row_el(s: &State, consultation: &Consultation, t: Tokens) -> El {
                 &format!("pal-consultation-body:{}", consultation.id),
                 &consultation.text,
                 t,
+                &s.details_open,
             )
             .w_full(),
         );

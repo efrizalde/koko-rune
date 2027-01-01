@@ -23727,7 +23727,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     Some(pal) => {
                         pals_detail::view(s, pal, pal_mark_live(s, pal), &current_thread_id(s), t)
                     }
-                    None => dock::view(&s.dock, &s.features.follow, t),
+                    None => dock::view(&s.dock, &s.features.follow, &s.details_open, t),
                 },
             });
         }
