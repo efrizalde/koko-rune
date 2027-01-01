@@ -18239,7 +18239,7 @@ fn pr_status_chip(
     };
     let mut chip = row()
         .items_center()
-        .gap(if dot.is_some() { 5.0 } else { 5.0 })
+        .gap(5.0)
         .h(22.0)
         .pl(if glyph.is_some() { 5.0 } else { 7.0 })
         .pr(7.0)
