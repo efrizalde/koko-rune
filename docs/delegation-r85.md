@@ -51,7 +51,18 @@ arms painted no button.
 
 ## Verification
 
-- Pending at first push; filled before final push.
+- `ohmyrust audit --changed`: 0 errors.
+- CI run 53168127253 (linux): `cargo fmt --check`,
+  `cargo clippy --workspace --all-targets
+  -- -D warnings`, and `cargo test --workspace`
+  all passed (first push failed clippy
+  `too_many_arguments`; fixed by bundling the fix
+  target). Windows job still running when this
+  landed. Local targeted `cargo test` was starved
+  by the 12-lane swarm and abandoned for CI.
+- No parity number claimed; no seeded scene covers
+  a failed turn. Not release-ready: unsigned, no
+  device test.
 
 ## Owed
 
