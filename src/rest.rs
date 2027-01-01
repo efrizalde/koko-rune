@@ -6519,6 +6519,10 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             PaletteAction::ClosePane,
         ),
         (
+            // v1 `go-back`: paints only with back history
+            // or Settings open (skipped below); the seeded
+            // palette scene carries a back entry, as the
+            // ref paints the row.
             "Go back",
             &["Alt", "\u{2190}"],
             &UNDO,
@@ -6732,10 +6736,22 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         {
             continue;
         }
-        // v1 `go-forward` paints only when forward
-        // history can move, never inside Settings.
+        // v1 `go-back` paints only in Settings (Back
+        // closes it) or when back history can move
+        // (`canMoveNavHistory`); `go-forward` only when
+        // forward history can move, never in Settings.
+        // Entries naming the current surface cannot
+        // move (`go_back`/`go_forward` skip them), so a
+        // stack of only those paints no row.
+        let current = s.nav_entry();
+        if matches!(action, PaletteAction::GoBack)
+            && !s.settings.open
+            && !s.rest.nav_back.iter().any(|entry| *entry != current)
+        {
+            continue;
+        }
         if matches!(action, PaletteAction::GoForward)
-            && (s.settings.open || s.rest.nav_forward.is_empty())
+            && (s.settings.open || !s.rest.nav_forward.iter().any(|entry| *entry != current))
         {
             continue;
         }
@@ -25351,6 +25367,10 @@ mod tests {
     #[test]
     fn palette_suggested_matches_v1_order_and_actions() {
         let mut state = State::default();
+        // The ref paints Go back: its history can move.
+        let mut back = state.nav_entry();
+        back.selected += 1;
+        state.rest.nav_back.push(back);
         state.rest.open_palette();
         let items = palette_items(&state);
         let labels: Vec<&str> = items.iter().take(10).map(|i| i.label.as_str()).collect();
@@ -25393,6 +25413,15 @@ mod tests {
                 .all(|i| i.label != "Go forward")
         );
         state.rest.nav_forward.push(state.nav_entry());
+        assert!(
+            palette_items(&state)
+                .iter()
+                .all(|i| i.label != "Go forward"),
+            "current-surface entry cannot move"
+        );
+        let mut forward = state.nav_entry();
+        forward.selected += 1;
+        state.rest.nav_forward.push(forward);
         let items = palette_items(&state);
         assert_eq!(items[5].label, "Go forward");
         assert_eq!(items[5].keys, ["Alt", "\u{2192}"]);
@@ -25531,6 +25560,27 @@ mod tests {
         s.thread_at_mut(s.selected).unwrap().settled = true;
         s.thread_at_mut(s.selected).unwrap().status = Status::Running;
         assert!(!has(&s, "Reopen thread"));
+        // Go back (v1 `go-back`): no row without movable
+        // back history, current-surface entries included;
+        // Settings open paints it (Back closes Settings),
+        // and Go forward never paints inside Settings.
+        assert!(!has(&s, "Go back"));
+        s.rest.nav_back.push(s.nav_entry());
+        assert!(!has(&s, "Go back"));
+        let mut back = s.nav_entry();
+        back.selected += 1;
+        s.rest.nav_back.push(back);
+        assert!(has(&s, "Go back"));
+        s.rest.nav_back.clear();
+        s.settings.open = true;
+        assert!(has(&s, "Go back"));
+        let mut forward = s.nav_entry();
+        forward.selected += 1;
+        s.rest.nav_forward.push(forward);
+        assert!(!has(&s, "Go forward"));
+        s.settings.open = false;
+        assert!(has(&s, "Go forward"));
+        assert!(!has(&s, "Go back"));
     }
 
     #[test]

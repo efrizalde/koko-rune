@@ -25712,6 +25712,16 @@ fn seed_rest(s: &mut State, mode: Mode, which: u8) {
                 last.edited_card = true;
             }
             s.rest.palette_open = true;
+            // The palette ref paints Go back, so its back
+            // history can move (v1 `go-back` gate); seed
+            // the previous thread as that entry.
+            s.rest.nav_back.push(rest::NavEntry {
+                selected: SELECTED - 1,
+                page: rest::Page::Home,
+                new_chat: false,
+                settings_open: false,
+                schedules_open: false,
+            });
         }
         1 => {
             // Find ref background: same bottom-anchored
