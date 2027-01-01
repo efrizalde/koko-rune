@@ -107,10 +107,14 @@ fn js_script_value(value: &str) -> bool {
 /// non-JS key. Two JS names Rust lacks rewrite exactly:
 /// `Cs`/`Surrogate` never matches a Rust `char` (and
 /// `\P{Cs}` matches any), and `sc`/`scx` `Unknown`
-/// (`Zzzz`) is the unassigned-plus-private-use union
-/// `Cn`/`Co`. `Changes_When_NFKC_Casefolded` still
+/// (`Zzzz`) is unassigned plus private use, written
+/// with class intersection (`C` minus `Cc`/`Cf`, and
+/// the complement as `\P{Cn}&&\P{Co}`) because this
+/// `regex` build drops U+E000 from a negated
+/// `Cn`/`Co` union. `Changes_When_NFKC_Casefolded`
+/// still
 /// fails to compile here, as before.
-fn js_property(content: &str, negated: bool, in_class: bool) -> Option<String> {
+fn js_property(content: &str, negated: bool) -> Option<String> {
     let verbatim = || format!("\\{}{{{content}}}", if negated { 'P' } else { 'p' });
     let surrogate = || {
         if negated {
@@ -130,10 +134,10 @@ fn js_property(content: &str, negated: bool, in_class: bool) -> Option<String> {
             }
             "sc" | "Script" | "scx" | "Script_Extensions" if js_script_value(value) => {
                 Some(if matches!(value, "Unknown" | "Zzzz") {
-                    match (negated, in_class) {
-                        (false, true) => "\\p{Cn}\\p{Co}".to_owned(),
-                        (false, false) => "[\\p{Cn}\\p{Co}]".to_owned(),
-                        (true, _) => "[^\\p{Cn}\\p{Co}]".to_owned(),
+                    if negated {
+                        "[\\P{Cn}&&\\P{Co}]".to_owned()
+                    } else {
+                        "[\\p{C}&&\\P{Cc}&&\\P{Cf}]".to_owned()
                     }
                 } else {
                     verbatim()
@@ -263,7 +267,7 @@ fn js_pattern(query: &str) -> Option<String> {
                                 None => return None,
                             }
                         }
-                        out.push_str(&js_property(&content, esc == 'P', in_class)?);
+                        out.push_str(&js_property(&content, esc == 'P')?);
                     }
                     _ => {
                         out.push('\\');
@@ -813,6 +817,8 @@ mod tests {
         assert_eq!(count("a\u{e000}\u{378}", r"[\p{scx=Unknown}]"), 2);
         assert_eq!(count("a\u{e000}\u{378}", r"[^\p{sc=Unknown}]"), 1);
         assert_eq!(count("a\u{e000}\u{378}", r"[\P{sc=Unknown}]"), 1);
+        assert_eq!(count("ab", r"[^\p{Cs}]"), 2);
+        assert_eq!(count("ab", r"[\P{Cs}]"), 2);
         // Rust-only property names are a JS `Bad
         // pattern`, not a match: a script alone, loose
         // spelling, `Age`, `Is…`, a non-JS key.
