@@ -8734,14 +8734,21 @@ impl State {
             .collect();
         self.pals_ui.refresh_marks();
         self.pals_ui.fold_desk_live(&lists.threads);
-        // A nested remote child (machine-tagged, parent
-        // named by the merge) lists under its parent;
-        // every other child stays hidden (v1 nav
+        // A child with a named parent lists under it
+        // (local subagent/delegated children loaded
+        // per parent, and nested remote children);
+        // a parentless child stays hidden (v1 nav
         // children vs top-level lists).
         let visible = |t: &daemon::ThreadRow| {
-            (!t.child || (t.machine_id.is_some() && t.parent_thread_id.is_some()))
+            (!t.child || t.parent_thread_id.is_some())
                 && !t.archived
                 && !pal_ids.contains(&t.id)
+                // A Pal thread's children feed the desk
+                // strip, not the ordinary lists.
+                && !t
+                    .parent_thread_id
+                    .as_deref()
+                    .is_some_and(|id| pal_ids.iter().any(|pal| pal == id))
         };
         // Card fold state is a client signal (v1 nav store):
         // a refresh must not reopen every collapsed card.
@@ -8832,7 +8839,7 @@ impl State {
         // Settled threads still on the daemon (v1
         // state `omitted`), replaced whole per read.
         self.projects_ui.omitted.clone_from(&lists.omitted);
-        let all_threads: Vec<daemon::ThreadRow> = merged::nest_children(
+        let mut all_threads: Vec<daemon::ThreadRow> = merged::nest_children(
             lists
                 .threads
                 .iter()
@@ -8842,6 +8849,33 @@ impl State {
             remote_children,
             selected_id.as_deref(),
         );
+        // A child lists in its root's project (v1
+        // children attach by parent, outside the
+        // project lists): walk the parent chain so a
+        // grandchild follows its child parent too. A
+        // parent the lists do not name keeps the
+        // child's own project (orphan child row).
+        for _ in 0..16 {
+            let mut moved = false;
+            for at in 0..all_threads.len() {
+                let Some(parent_id) = all_threads[at].parent_thread_id.clone() else {
+                    continue;
+                };
+                let parent_project = all_threads
+                    .iter()
+                    .find(|row| row.id == parent_id)
+                    .map(|parent| parent.project_id.clone());
+                if let Some(project_id) = parent_project
+                    && project_id != all_threads[at].project_id
+                {
+                    all_threads[at].project_id = project_id;
+                    moved = true;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
         self.projects = project_rows
             .iter()
             .map(|p| {
@@ -10255,11 +10289,12 @@ fn machine_badge(s: &State, th: &Thread, t: Tokens) -> Option<El> {
     )
 }
 
-/// A delegated remote child nested under its parent
-/// (r59): machine-tagged with the delegating thread
-/// named. Paints one depth deeper than its parent.
+/// A child nested under its named parent (local
+/// children loaded per parent; delegated remote
+/// children, r59). Paints one depth deeper than its
+/// parent.
 fn nested_child(th: &Thread) -> bool {
-    th.machine_id.is_some() && th.parent_thread_id.is_some()
+    projects::is_nested_child(th)
 }
 
 /// Custom thread row (kit defaults don't match v1): 28 tall, radius 8,
@@ -33927,6 +33962,96 @@ mod tests {
         assert_eq!(nested.machine_id.as_deref(), Some("m-studio"));
         assert_eq!(nested.parent_thread_id.as_deref(), Some("t-parent"));
         assert!(nested_child(nested));
+    }
+
+    #[test]
+    fn local_child_lists_under_its_parent() {
+        // v1 nav `children`: a local subagent child
+        // loaded per parent lists nested under it in
+        // the parent's project, whatever project the
+        // child row names; a parentless child stays
+        // hidden.
+        let mut s = State::default();
+        let row = |id: &str, project_id: &str, parent: Option<&str>| daemon::ThreadRow {
+            id: id.to_owned(),
+            project_id: project_id.to_owned(),
+            title: id.to_owned(),
+            pinned: false,
+            failed: false,
+            pending: false,
+            running: parent.is_some(),
+            settled: false,
+            snoozed: false,
+            snoozed_until: None,
+            snoozed_indefinitely: false,
+            snooze_woke_at: None,
+            cwd: String::new(),
+            model: String::new(),
+            archived: false,
+            child: parent.is_some() || id == "orphan",
+            parent_thread_id: parent.map(str::to_owned),
+            delegation: false,
+            subagent: parent.is_some() || id == "orphan",
+            machine_id: None,
+            own_project_id: None,
+            own_project_name: None,
+            machine_offline: false,
+            last_seen_at: None,
+            origin: None,
+            worktree_branch: None,
+            worktree_path: None,
+            updated_at: String::new(),
+            provider_kind: String::new(),
+            provider_instance: String::new(),
+            interaction_mode: String::new(),
+            problem: None,
+            comparison_group_id: None,
+            created_at: String::new(),
+            child_started_at: String::new(),
+            inbound: false,
+            last_seq: 0,
+            group_members: false,
+            tags: Vec::new(),
+            recap: None,
+            next_turn_label: None,
+            coordinator_project_id: None,
+            keep_out_of_older: false,
+            older_at: String::new(),
+            branch: None,
+        };
+        s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
+            projects: vec![daemon::ProjectRow {
+                id: "p1".to_owned(),
+                name: "p1".to_owned(),
+                path: "/p1".to_owned(),
+                checkout_machines: None,
+                repo: None,
+                repos: Vec::new(),
+                space_id: None,
+                group: false,
+                is_git: false,
+            }],
+            threads: vec![
+                row("t-parent", "p1", None),
+                row("kid", "elsewhere", Some("t-parent")),
+                row("orphan", "p1", None),
+            ],
+            archived_projects: Vec::new(),
+            head_seq: 3,
+            complete: true,
+            remote: Vec::new(),
+            signals: Vec::new(),
+            omitted: Vec::new(),
+            cursor: false,
+        })));
+        let ids: Vec<&str> = s.projects[0]
+            .threads
+            .iter()
+            .map(|th| th.id.as_str())
+            .collect();
+        assert_eq!(ids, ["t-parent", "kid"]);
+        assert!(nested_child(&s.projects[0].threads[1]));
+        assert!(s.toast_children.contains_key("kid"));
     }
 
     #[test]

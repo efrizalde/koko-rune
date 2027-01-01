@@ -2700,6 +2700,11 @@ enum ListRequest {
 #[derive(Debug, Clone, Default)]
 struct ThreadListState {
     threads: Vec<ThreadRow>,
+    /// Subagent/delegated children (v1 nav `children`):
+    /// `threads.list` leaves them out, so they load per
+    /// parent (`loadChildren`) and follow live events;
+    /// list reads never replace them.
+    children: Vec<ThreadRow>,
     signals: Vec<(String, crate::projects::Signals)>,
     /// Cursor for the next `since_seq` read; `None`
     /// when the daemon has no list cursors.
@@ -2861,6 +2866,100 @@ impl ThreadListState {
             }
         }
     }
+}
+
+impl ThreadListState {
+    /// Fold one parent's loaded children in (v1
+    /// `loadChildren`): only child rows (subagent or
+    /// delegated, v1 `isChildThread`) that are not
+    /// archived land, a row the events already moved
+    /// past (`last_seq`) is never wound back, and
+    /// absence removes nothing. Returns whether the
+    /// sidebar state changed (v1 posts only then).
+    fn fold_children(&mut self, rows: Vec<ThreadRow>) -> bool {
+        let mut changed = false;
+        for row in rows {
+            if !row.child || row.archived || row.inbound {
+                continue;
+            }
+            match self.children.iter_mut().find(|held| held.id == row.id) {
+                Some(held) => {
+                    if held.last_seq <= row.last_seq && *held != row {
+                        *held = row;
+                        changed = true;
+                    }
+                }
+                None => {
+                    self.children.push(row);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Fold one live child event in (v1 `upsertThread`
+    /// child branch): an archived child leaves the map,
+    /// any other child row replaces its held copy. A
+    /// parentless child names no sidebar branch (a
+    /// remote-origin child nests through the merge).
+    fn upsert_child(&mut self, row: ThreadRow) -> bool {
+        if row.parent_thread_id.is_none() {
+            return false;
+        }
+        if row.archived {
+            let held = self.children.len();
+            self.children.retain(|child| child.id != row.id);
+            return self.children.len() != held;
+        }
+        self.fold_children(vec![row])
+    }
+}
+
+/// Parents whose children a list answer says to load
+/// (v1 `applyActivity`): a summary with agents or
+/// delegated children at work. Delegated children are
+/// no runtime tasks of their parent, so they count in
+/// `active_children`, not `active_agents`.
+fn child_parents_of(threads: &Value) -> Vec<String> {
+    threads
+        .get("activity")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| {
+                    row.get("active_agents")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        > 0
+                        || row
+                            .get("active_children")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                            > 0
+                })
+                .map(|row| str_field(row, "thread_id").trim().to_owned())
+                .filter(|id| !id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The parent whose children an agent runtime task
+/// starting or finishing names (v1 `handleLiveEvent`:
+/// `runtime_task_started`/`runtime_task_completed`
+/// with `task.kind === 'agent'` load children; an
+/// update in between does not).
+fn agent_task_parent(event: &Value) -> Option<String> {
+    if !matches!(
+        str_field(event, "kind"),
+        "runtime_task_started" | "runtime_task_completed"
+    ) || event.pointer("/task/kind").and_then(Value::as_str) != Some("agent")
+    {
+        return None;
+    }
+    let parent = str_field(event, "thread_id").trim();
+    (!parent.is_empty()).then(|| parent.to_owned())
 }
 
 /// Other machines whose lists the merged view wants,
@@ -3533,6 +3632,13 @@ struct Client<'a> {
     /// (v1 `activityTimer`); each scheduling event
     /// pushes it out by [`ACTIVITY_DEBOUNCE`].
     activity_at: Option<Instant>,
+    /// Parents whose children wait to load (v1
+    /// `loadChildren` through `ChildLoads`): queued
+    /// from agent task events, activity summaries and
+    /// opening a thread, drained in the session loop
+    /// so a burst coalesces into one read per parent
+    /// and a trigger mid-read queues one trailing read.
+    child_loads: Vec<String>,
     /// Last list answer's projects/archived counts/
     /// completeness, so a fold that posts without a
     /// fresh read (an archive clearing at once) rides
@@ -3659,6 +3765,9 @@ impl Client<'_> {
                 Ok(Command::OpenThread(id)) => {
                     if self.open_thread.as_deref() != Some(id.as_str()) {
                         self.target_dirty = true;
+                        // An opened thread reads its children
+                        // (v1 `loadSelectedChildren`).
+                        self.queue_child_load(&id);
                     }
                     self.open_thread = Some(id);
                     self.transcript_dirty = true;
@@ -3707,16 +3816,62 @@ impl Client<'_> {
                 if schedules_activity(&kind) {
                     self.activity_at = Some(Instant::now() + ACTIVITY_DEBOUNCE);
                 }
+                // An agent task starting or finishing
+                // loads its parent's children (v1
+                // `loadChildren` on the task event).
+                if let Some(parent) = agent_task_parent(event) {
+                    self.queue_child_load(&parent);
+                }
+                // A live child event folds into the held
+                // children at once (v1 `upsertThread`
+                // child branch; an inbound record or an
+                // archived child leaves the map), not
+                // one list read later — the list read
+                // excludes children either way.
+                if matches!(kind.as_str(), "thread_created" | "thread_updated")
+                    && let Some(thread) = event.get("thread")
+                {
+                    let present = |key: &str| thread.get(key).is_some_and(|v| !v.is_null());
+                    let changed = if present("inbound") {
+                        let id = str_field(thread, "id");
+                        let held = self.list_state.children.len();
+                        self.list_state.children.retain(|child| child.id != id);
+                        self.list_state.children.len() != held
+                    } else if present("subagent") || present("delegation") {
+                        parse_lists(&json!({}), &json!({ "threads": [thread] }))
+                            .threads
+                            .into_iter()
+                            .next()
+                            .is_some_and(|row| self.list_state.upsert_child(row))
+                    } else {
+                        false
+                    };
+                    if changed {
+                        let lists = self.lists_from_cache();
+                        self.post(Event::Lists(Box::new(lists)))?;
+                    }
+                }
                 if kind == "thread_archived"
                     && let Some(thread_id) = event.get("thread_id").and_then(Value::as_str)
-                    && fold_archived(
+                {
+                    // The row, its signals and any held
+                    // child copy leave at once (v1
+                    // `thread_archived` clearing nav
+                    // `children` too).
+                    let mut changed = fold_archived(
                         &mut self.list_state.threads,
                         &mut self.list_state.signals,
                         thread_id,
-                    )
-                {
-                    let lists = self.lists_from_cache();
-                    self.post(Event::Lists(Box::new(lists)))?;
+                    );
+                    let held = self.list_state.children.len();
+                    self.list_state
+                        .children
+                        .retain(|child| child.id != thread_id);
+                    changed |= self.list_state.children.len() != held;
+                    if changed {
+                        let lists = self.lists_from_cache();
+                        self.post(Event::Lists(Box::new(lists)))?;
+                    }
                 }
                 // A wake marker on the event itself reminds
                 // now (v1 `upsertThread`), not one list
@@ -4553,6 +4708,37 @@ impl Client<'_> {
         })
     }
 
+    /// Queue one parent's child load, once (v1
+    /// `ChildLoads` coalescing a burst per parent).
+    fn queue_child_load(&mut self, parent: &str) {
+        if !parent.is_empty() && !self.child_loads.iter().any(|held| held == parent) {
+            self.child_loads.push(parent.to_owned());
+        }
+    }
+
+    /// Load queued parents' children (v1
+    /// `loadChildren`): `threads.list` per parent,
+    /// folded into the held children, posting the
+    /// lists only when a row changed. A refused read
+    /// is swallowed (v1's catch); a transport loss
+    /// still ends the session.
+    fn load_children(&mut self) -> Result<(), End> {
+        let parents = std::mem::take(&mut self.child_loads);
+        let mut changed = false;
+        for parent in parents {
+            let answer = self.call_rpc("threads.list", json!({ "parent_thread_id": parent }))?;
+            if let Ok(value) = answer {
+                let rows = parse_lists(&json!({}), &value).threads;
+                changed |= self.list_state.fold_children(rows);
+            }
+        }
+        if changed {
+            let lists = self.lists_from_cache();
+            self.post(Event::Lists(Box::new(lists)))?;
+        }
+        Ok(())
+    }
+
     fn fetch_lists(&mut self) -> Result<Lists, End> {
         self.fetch_lists_fallible()?.map_err(End::Retry)
     }
@@ -4594,6 +4780,11 @@ impl Client<'_> {
             Ok(value) => value,
             Err(reason) => return Ok(Err(reason)),
         };
+        // Summaries with agents/children at work load
+        // those parents' children (v1 `applyActivity`).
+        for parent in child_parents_of(&threads) {
+            self.queue_child_load(&parent);
+        }
         let answer = parse_lists(&projects, &threads);
         self.list_state.apply(&request, &answer);
         self.last_projects = answer.projects.clone();
@@ -4614,9 +4805,19 @@ impl Client<'_> {
     /// threads/signals/omitted from the cursor state
     /// they merged into.
     fn lists_from_cache(&self) -> Lists {
+        // Held children ride the lists (v1 nav
+        // `children` beside the top-level rows); a
+        // daemon that lists a child itself wins, so
+        // no id paints twice.
+        let mut threads = self.list_state.threads.clone();
+        for child in &self.list_state.children {
+            if !threads.iter().any(|row| row.id == child.id) {
+                threads.push(child.clone());
+            }
+        }
         Lists {
             projects: self.last_projects.clone(),
-            threads: self.list_state.threads.clone(),
+            threads,
             archived_projects: self.last_archived.clone(),
             head_seq: self.list_state.head_seq.unwrap_or(self.last_head),
             complete: self.last_complete,
@@ -7721,6 +7922,9 @@ fn session(
         subscription_id: None,
         lists_dirty: false,
         activity_at: None,
+        // The open thread reads its children on connect
+        // (v1 `loadSelectedChildren` at mount).
+        child_loads: open_thread.iter().cloned().collect(),
         last_projects: Vec::new(),
         last_archived: Vec::new(),
         last_complete: true,
@@ -8049,6 +8253,10 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
                 client.remote_activity_at.remove(&machine);
                 client.remote_dirty.insert(machine);
             }
+            continue;
+        }
+        if !client.child_loads.is_empty() {
+            client.load_children()?;
             continue;
         }
         if client.lists_dirty && client.last_refresh.elapsed() >= REFRESH_MIN_GAP {
@@ -8759,6 +8967,66 @@ mod tests {
         signals.push(signal("kid"));
         assert!(fold_archived(&mut threads, &mut signals, "kid"));
         assert_eq!(signals.len(), 1);
+    }
+
+    #[test]
+    fn child_loads_match_v1() {
+        // Triggers: an agent task starting/finishing
+        // names its parent; an update, a process task
+        // and other kinds load nothing.
+        let task = |kind: &str, task_kind: &str| json!({"kind": kind, "thread_id": "t1", "task": {"kind": task_kind}});
+        assert_eq!(
+            agent_task_parent(&task("runtime_task_started", "agent")).as_deref(),
+            Some("t1")
+        );
+        assert_eq!(
+            agent_task_parent(&task("runtime_task_completed", "agent")).as_deref(),
+            Some("t1")
+        );
+        assert!(agent_task_parent(&task("runtime_task_updated", "agent")).is_none());
+        assert!(agent_task_parent(&task("runtime_task_started", "process")).is_none());
+        // Activity summaries: agents or delegated
+        // children at work name the parent.
+        let parents = child_parents_of(&json!({"activity": [
+            {"thread_id": "a", "active_agents": 1},
+            {"thread_id": "b", "active_agents": 0, "active_children": 2},
+            {"thread_id": "c", "active_agents": 0, "active_children": 0},
+            {"thread_id": "", "active_agents": 3},
+        ]}));
+        assert_eq!(parents, ["a", "b"]);
+        // The fold: child rows land, top-level and
+        // archived rows do not, a stale copy never
+        // winds a held row back, absence removes
+        // nothing, and an archived live upsert leaves.
+        let rows = |threads: Value| parse_lists(&json!({}), &json!({ "threads": threads })).threads;
+        let mut state = ThreadListState::default();
+        assert!(state.fold_children(rows(json!([
+            {"id": "kid", "project_id": "p1", "title": "Kid", "status": "running",
+             "parent_thread_id": "t1", "subagent": {"started_at": "2027-01-01T00:00:00Z"},
+             "last_seq": 5},
+            {"id": "top", "project_id": "p1", "title": "Top"},
+            {"id": "gone", "project_id": "p1", "title": "Gone", "status": "archived",
+             "parent_thread_id": "t1", "delegation": {}},
+        ]))));
+        assert_eq!(state.children.len(), 1);
+        assert_eq!(state.children[0].id, "kid");
+        assert!(!state.fold_children(rows(json!([
+            {"id": "kid", "project_id": "p1", "title": "Stale", "status": "idle",
+             "parent_thread_id": "t1", "subagent": {}, "last_seq": 3},
+        ]))));
+        assert_eq!(state.children[0].title, "Kid");
+        assert!(state.fold_children(rows(json!([
+            {"id": "kid", "project_id": "p1", "title": "Done", "status": "idle",
+             "parent_thread_id": "t1", "subagent": {}, "last_seq": 9},
+        ]))));
+        assert_eq!(state.children[0].title, "Done");
+        let archived = rows(json!([
+            {"id": "kid", "project_id": "p1", "title": "Done", "status": "archived",
+             "parent_thread_id": "t1", "subagent": {}, "last_seq": 10},
+        ]))
+        .remove(0);
+        assert!(state.upsert_child(archived));
+        assert!(state.children.is_empty());
     }
 
     #[test]
