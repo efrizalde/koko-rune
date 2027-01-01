@@ -2772,8 +2772,8 @@ impl Dock {
     /// fields: focus claims the key, blur releases it
     /// only if it still holds it, so a late blur from
     /// the previous field never unpaints the next.
-    fn note_search_focus(&mut self, key: &str, focused: bool) {
-        if focused {
+    fn note_search_focus(&mut self, key: &str, focused: On) {
+        if focused == On::Yes {
             self.search_focused = key.to_owned();
         } else if self.search_focused == key {
             self.search_focused.clear();
@@ -7005,18 +7005,22 @@ fn segmented(
 /// 16px clear circle once there is a value. Serves
 /// diff find/filter, history, explorer, links, and
 /// the branch-base search.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "field paint inputs; a params struct would only rename them"
+)]
 fn search(
     key: &str,
     edit: &TextEdit,
     label: &str,
     placeholder: &str,
     height: f32,
-    focused: bool,
+    focused: On,
     t: Tokens,
     on_edit: impl Fn(&mut State) -> &mut TextEdit + Clone + 'static,
 ) -> El {
     let small = height < 28.0;
-    let shell = crate::field_shell(t, field_fill(t), focused, false);
+    let shell = crate::field_shell(t, field_fill(t), focused == On::Yes, false);
     let focus_key = key.to_owned();
     let clear_edit = on_edit.clone();
     let clear_key = format!("{key}-input");
@@ -7056,7 +7060,7 @@ fn search(
                 )
                 .on_edit(on_edit)
                 .on_focus_change(move |s: &mut State, focused, _: &mut rune::Tx| {
-                    s.dock.note_search_focus(&focus_key, focused);
+                    s.dock.note_search_focus(&focus_key, On::from(focused));
                 })
                 .grow(1.0)
                 .shrink(),
@@ -8777,7 +8781,7 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
             "Search history",
             "Message, author, or hash",
             24.0,
-            dock.search_focused == "history-search",
+            On::from(dock.search_focused == "history-search"),
             t,
             |s: &mut State| &mut s.dock.history_search,
         ))
@@ -9838,7 +9842,7 @@ fn base_menu(dock: &Dock, t: Tokens) -> El {
                 "Search branches",
                 "Search branches",
                 24.0,
-                dock.search_focused == "diff-base-search",
+                On::from(dock.search_focused == "diff-base-search"),
                 t,
                 |s: &mut State| {
                     s.dock.base_picker.base_page = 0;
@@ -10178,7 +10182,7 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             "Filter files",
             "Filter files",
             24.0,
-            dock.search_focused == "diff-files-filter",
+            On::from(dock.search_focused == "diff-files-filter"),
             t,
             |s: &mut State| &mut s.dock.changes_filter,
         )
@@ -10218,7 +10222,7 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             "Find in diff",
             "Find in diff",
             24.0,
-            dock.search_focused == "diff-find",
+            On::from(dock.search_focused == "diff-find"),
             t,
             |s: &mut State| &mut s.dock.find_query,
         ));
@@ -10617,7 +10621,7 @@ fn diff_pane(dock: &Dock, t: Tokens) -> El {
             "Filter files",
             "Filter files",
             24.0,
-            dock.search_focused == "diff-files-filter",
+            On::from(dock.search_focused == "diff-files-filter"),
             t,
             |s: &mut State| &mut s.dock.changes_filter,
         ));
@@ -10643,7 +10647,7 @@ fn diff_pane(dock: &Dock, t: Tokens) -> El {
             "Find in diff",
             "Find in diff",
             24.0,
-            dock.search_focused == "diff-find",
+            On::from(dock.search_focused == "diff-find"),
             t,
             |s: &mut State| &mut s.dock.find_query,
         ));
@@ -12189,7 +12193,7 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
                     "Search files",
                     "Search files\u{2026}",
                     28.0,
-                    dock.search_focused == "dock-file-search",
+                    On::from(dock.search_focused == "dock-file-search"),
                     t,
                     |s: &mut State| &mut s.dock.file_search,
                 ));
@@ -16596,7 +16600,7 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
                 "Search issues"
             },
             24.0,
-            dock.search_focused == "dock-links-search",
+            On::from(dock.search_focused == "dock-links-search"),
             t,
             |s: &mut State| &mut s.dock.links_search,
         )
@@ -20555,12 +20559,12 @@ mod tests {
         // previous field keeps the next one's edge.
         let mut dock = Dock::default();
         assert!(dock.search_focused.is_empty());
-        dock.note_search_focus("diff-find", true);
+        dock.note_search_focus("diff-find", On::Yes);
         assert_eq!(dock.search_focused, "diff-find");
-        dock.note_search_focus("diff-files-filter", true);
-        dock.note_search_focus("diff-find", false);
+        dock.note_search_focus("diff-files-filter", On::Yes);
+        dock.note_search_focus("diff-find", On::No);
         assert_eq!(dock.search_focused, "diff-files-filter");
-        dock.note_search_focus("diff-files-filter", false);
+        dock.note_search_focus("diff-files-filter", On::No);
         assert!(dock.search_focused.is_empty());
     }
 
