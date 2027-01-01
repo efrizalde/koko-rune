@@ -256,14 +256,17 @@ impl TurnFailure {
     pub fn fix(&self, provider_kind: &str, read_only: bool) -> Option<ProblemFix> {
         let problem = self.problem.as_ref()?;
         let tool = tool_of(provider_kind);
-        match (problem.kind.as_str(), problem.subject.as_deref()) {
-            // v1 secondary; leads while sign-in cannot run.
-            ("signed_out", Some(subject)) if subject == tool => account_fix(provider_kind),
-            ("permission", Some("rate_limit")) => account_fix(provider_kind),
-            ("not_found", Some(subject)) if subject == tool && !read_only => {
-                Some(ProblemFix::ChooseModel)
-            }
-            _ => None,
+        let subject = problem.subject.as_deref();
+        // Signed-out's v1 secondary; it leads while
+        // sign-in cannot run.
+        let account_arm = (problem.kind == "signed_out" && subject == Some(tool))
+            || (problem.kind == "permission" && subject == Some("rate_limit"));
+        if account_arm {
+            account_fix(provider_kind)
+        } else if problem.kind == "not_found" && subject == Some(tool) && !read_only {
+            Some(ProblemFix::ChooseModel)
+        } else {
+            None
         }
     }
 
