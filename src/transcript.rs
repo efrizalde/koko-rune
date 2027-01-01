@@ -3001,7 +3001,7 @@ fn member_rows(tools: &[ToolCall], t: Tokens, find: &mut Option<FindPaint>, tens
                 col()
                     .pl(indent)
                     .pb(4.0)
-                    .child(diff_block(diff, ctx.t, find)),
+                    .child(diff_block("diff", diff, ctx.t, find, None, None, None)),
             );
         }
         // Tool result card (v1 rows.tsx ToolResult on

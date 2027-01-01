@@ -1430,6 +1430,11 @@ pub struct Dock {
     /// Autosave idle delay (v1 `editor.autosaveDelayMs`,
     /// normalized); mirrored from settings by main poll.
     pub autosave_delay_ms: u32,
+    /// Wrap long lines in file tabs (v1 `koko.files.wrap`,
+    /// default on, `dock/filePrefs.ts`); mirrored from
+    /// settings by the main poll, toggled from the
+    /// file-actions menu.
+    pub wrap_lines: bool,
     /// The open file vanished from disk (2s poll read
     /// failed not-found): gone bar over the kept buffer.
     file_gone: bool,
@@ -1677,6 +1682,7 @@ impl Default for Dock {
             conflict_read: false,
             autosave: false,
             autosave_delay_ms: AUTOSAVE_DEFAULT_MS,
+            wrap_lines: true,
             file_gone: false,
             confirm_close: false,
             close_after_save: false,
@@ -12700,11 +12706,18 @@ fn copy_file_menu_enabled(thread_open: bool, gone: bool) -> bool {
     thread_open && !gone
 }
 
+/// Whether the menu's Wrap lines row is enabled (v1
+/// `disabled={!!file?.binary}`: only a landed binary
+/// read disables it, no read yet stays enabled).
+fn wrap_menu_enabled(binary: bool) -> bool {
+    !binary
+}
+
 /// Editor file-actions menu (v1 FileViewer menu subset:
-/// Save, separator, Open, Reveal, Copy file, Copy
-/// relative path, Copy absolute path, Copy contents, in
-/// v1's order; Send-to and the Wrap/Reopen-as rows are
-/// not ported yet, docs/delta-141-b.md). Save hides for
+/// Save, Wrap lines, separator, Open, Reveal, Copy file,
+/// Copy relative path, Copy absolute path, Copy
+/// contents, in v1's order; Send-to and the Reopen-as
+/// row are not ported yet, docs/delta-141-b.md). Save hides for
 /// PDFs (their row is Reload, not ported) and disables
 /// unless the buffer is dirty and not saving, with the
 /// \u{2318}S shortcut shown as v1. Open/Reveal disable
@@ -12774,6 +12787,48 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
         .border(1.0, t.wash(0.10))
         .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
     if !is_pdf_path(&dock.file_path) {
+        // Wrap lines (v1 `MenuCheckboxItem`): trailing
+        // 12px check slot, reserved while unchecked;
+        // selecting toggles the persisted pref and keeps
+        // the menu open.
+        let wrap_on = dock.wrap_lines;
+        let wrap_enabled = wrap_menu_enabled(dock.file.data().is_some_and(|file| file.binary));
+        let mut wrap_row = row()
+            .key("file-action-wrap".to_owned())
+            .role("menuitemcheckbox")
+            .label("Wrap lines".to_owned())
+            .checked(wrap_on)
+            .h(28.0)
+            .items_center()
+            .gap(8.0)
+            .px(8.0)
+            .radius(6.0)
+            .child(
+                label(
+                    "Wrap lines",
+                    13.0,
+                    400.0,
+                    if wrap_enabled { t.text } else { t.dim(0.45) },
+                )
+                .grow(1.0),
+            )
+            .child(el().size(12.0, 12.0).center().child(if wrap_on {
+                icon(&CHECK, 12.0).color(t.text)
+            } else {
+                el().size(12.0, 12.0)
+            }));
+        if wrap_enabled {
+            wrap_row = wrap_row.hover(t.wash(0.05)).on_press(|s: &mut State| {
+                s.settings.wrap_lines = !s.settings.wrap_lines;
+                let value = if s.settings.wrap_lines {
+                    "true"
+                } else {
+                    "false"
+                };
+                s.settings.patch("wrap_lines", value);
+                s.dock.wrap_lines = s.settings.wrap_lines;
+            });
+        }
         menu = menu
             .child(item(
                 "file-action-save",
@@ -12782,6 +12837,7 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
                 save_enabled,
                 Box::new(move |s: &mut State| s.dock.save_file(On::No)),
             ))
+            .child(wrap_row)
             .child(tab_menu_separator(t));
     }
     menu = menu
@@ -13602,7 +13658,7 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
     if dock.seeded {
         let mut code = col().key("dock-file-content").w_full().pt(4.0);
         for (i, line) in WEBHOOK_RS.lines().chain([""]).enumerate() {
-            code = code.child(code_line(i, line, t));
+            code = code.child(code_line(i, line, t, None));
         }
         return pane.child(code.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
     }
@@ -13888,7 +13944,11 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                         ),
                     );
                 }
-                let field = text_input(&buffer.edit, font(12.0, 400.0).mono().lh(20.0))
+                // Wrap lines on: the field soft-wraps at
+                // the pane width (v1 FileEditor `wrap`).
+                // Off: lines break only at newlines and
+                // the pane scrolls sideways too.
+                let mut field = text_input(&buffer.edit, font(12.0, 400.0).mono().lh(20.0))
                     .key("dock-file-input")
                     .label(format!("Edit {name}"))
                     .color(t.text)
@@ -13897,24 +13957,29 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                         &mut s.dock.buffer.get_or_insert_with(FileBuffer::empty).edit
                     })
                     .grow(1.0)
-                    .shrink()
                     .min_h(f32::from(u16::try_from(lines).unwrap_or(5000)) * 20.0);
-                pane.child(
-                    row()
-                        .key("dock-file-content")
-                        .w_full()
-                        .pt(4.0)
-                        // items_start: cross-axis stretch would
-                        // clamp gutter/field to the viewport
-                        // height and zero the scroll range
-                        // (same bug as transcript-scroll).
-                        .items_start()
-                        .child(gutter)
-                        .child(field)
-                        .scroll(ScrollSpec::default())
-                        .grow(1.0)
-                        .min_h(0.0),
-                )
+                field = if dock.wrap_lines {
+                    field.wrap().shrink()
+                } else {
+                    field.nowrap()
+                };
+                let mut content = row()
+                    .key("dock-file-content")
+                    .w_full()
+                    .pt(4.0)
+                    // items_start: cross-axis stretch would
+                    // clamp gutter/field to the viewport
+                    // height and zero the scroll range
+                    // (same bug as transcript-scroll).
+                    .items_start()
+                    .child(gutter)
+                    .child(field);
+                content = if dock.wrap_lines {
+                    content.scroll(ScrollSpec::default())
+                } else {
+                    content.scroll_xy()
+                };
+                pane.child(content.grow(1.0).min_h(0.0))
             }
             None => pane.child(loading_lines("dock-file-loading", t).grow(1.0)),
         },
@@ -13937,14 +14002,17 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
             } else {
                 "Only part of this file could be read".to_owned()
             };
-            let mut code = col().key("dock-file-content").w_full().pt(4.0);
+            let mut code = col().key("dock-file-content").pt(4.0);
+            if dock.wrap_lines {
+                code = code.w_full();
+            }
             let mut count = 0;
             for (i, line) in data.content.lines().enumerate() {
                 if i >= MAX_LINES {
                     break;
                 }
                 count = i + 1;
-                code = code.child(code_line(i, line, t));
+                code = code.child(code_line(i, line, t, Some(dock.wrap_lines)));
             }
             if data.truncated || data.content.lines().count() > count {
                 code = code.child(
@@ -13976,7 +14044,15 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                         .wrap(),
                     ),
             )
-            .child(code.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+            .child(
+                if dock.wrap_lines {
+                    code.scroll(ScrollSpec::default())
+                } else {
+                    code.scroll_xy()
+                }
+                .grow(1.0)
+                .min_h(0.0),
+            )
         }
         None => {
             if dock.file.error().is_some() {
@@ -15507,15 +15583,48 @@ fn fm_add_key(s: &mut State) {
     }
 }
 
-fn code_line(index: usize, line: &str, t: Tokens) -> El {
+/// One painted code row. `wrap` is the Wrap lines pref
+/// for live read-only files (v1 FileCode: soft-wrap, or
+/// sideways scroll); `None` is the seeded scene, which
+/// keeps its truncating rows for parity.
+fn code_line(index: usize, line: &str, t: Tokens, wrap: Option<bool>) -> El {
     // Gutter 44: v1 code ink starts x786 in the 49fe014
     // refs (dock x742 + 44); at 43 every mono glyph sat
     // 1px left of its ref stem.
-    row()
-        .h(20.0)
-        .items_center()
-        .child(
-            row().w(44.0).pr(10.0).justify_end().child(
+    let mut row_ = row();
+    row_ = if wrap == Some(true) {
+        // The number stays on the line's first wrapped
+        // row; the row grows with the wrapped text.
+        row_.min_h(20.0).items_start()
+    } else {
+        row_.h(20.0).items_center()
+    };
+    let text = rich(line.to_owned(), highlight(line, t))
+        .mt(-1.0)
+        .font(font(12.0, 400.0).mono().lh(20.0))
+        // Plain code ink is the text token in v1;
+        // ref cores sit a step under it (hinted
+        // solid stems vs v1 LCD spread): dark dim
+        // 0.94, light alpha 0.985 (r19; dim 0.98
+        // measured worse in an earlier round).
+        .color(if t.dark {
+            t.dim(0.94)
+        } else {
+            t.text.alpha(0.985)
+        });
+    let text = match wrap {
+        Some(true) => text.wrap().grow(1.0).shrink().min_w(0.0),
+        Some(false) => text.nowrap(),
+        None => text.truncate(),
+    };
+    row_.child(
+        row()
+            .w(44.0)
+            .h(20.0)
+            .items_center()
+            .pr(10.0)
+            .justify_end()
+            .child(
                 // Mono digits at code size: ref two-digit
                 // numbers span x754-767, y138-146 on line 1
                 // (11.5px sat a column right and a row
@@ -15530,23 +15639,8 @@ fn code_line(index: usize, line: &str, t: Tokens) -> El {
                 )
                 .font(font(12.0, 400.0).mono()),
             ),
-        )
-        .child(
-            rich(line.to_owned(), highlight(line, t))
-                .mt(-1.0)
-                .font(font(12.0, 400.0).mono().lh(20.0))
-                // Plain code ink is the text token in v1;
-                // ref cores sit a step under it (hinted
-                // solid stems vs v1 LCD spread): dark dim
-                // 0.94, light alpha 0.985 (r19; dim 0.98
-                // measured worse in an earlier round).
-                .color(if t.dark {
-                    t.dim(0.94)
-                } else {
-                    t.text.alpha(0.985)
-                })
-                .truncate(),
-        )
+    )
+    .child(text)
 }
 
 // --- PRs & issues ------------------------------------------------
@@ -20767,6 +20861,11 @@ mod tests {
         assert!(copy_file_menu_enabled(true, false));
         assert!(!copy_file_menu_enabled(false, false));
         assert!(!copy_file_menu_enabled(true, true));
+        // Wrap lines disables only on a binary read and
+        // starts on (v1 `koko.files.wrap` default).
+        assert!(wrap_menu_enabled(false));
+        assert!(!wrap_menu_enabled(true));
+        assert!(live_dock().wrap_lines);
     }
 
     #[test]
