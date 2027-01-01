@@ -52,8 +52,13 @@ other settle releases nothing, refusal re-offers under
 the error, retry clears it, landed records + stays
 locked); the decline-note test now settles the claimed
 send before asserting the follow-up message.
-Verification actually run: see commit; CI on the pushed
-branch gates merge, not claimed green here.
+Verification actually run: `rustfmt --edition 2024` on
+the three touched files, then `rustfmt --check` on them
+(passed), and `ohmyrust audit --changed` — 0 errors,
+196 warnings repo-wide. In-crate test/clippy not run
+locally under 12-lane CPU starvation; CI on the pushed
+branch gates merge, stated plainly — not claimed green
+here.
 
 Still owed, named plainly: StatusRow surfaces,
 AccountCards / Activity / PlanStrip / ScheduleCard /

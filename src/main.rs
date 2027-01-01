@@ -7158,7 +7158,14 @@ impl State {
                 // landed keeps its lock and returns a
                 // declined draft, failed re-offers the
                 // rows under the SEND_ERROR line.
-                if let Some(ret) = self.settings.settle_request_send(&id, result.is_ok()) {
+                if let Some(ret) = self.settings.settle_request_send(
+                    &id,
+                    if result.is_ok() {
+                        settings::SendSettled::Landed
+                    } else {
+                        settings::SendSettled::Failed
+                    },
+                ) {
                     apply_declined(self, &ret);
                 }
             }
@@ -24884,7 +24891,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                         .settle_request_cancel(thread_id, settings::CancelSettled::Failed);
                 }
                 if let Some(id) = &respond_id {
-                    s.settings.settle_request_send(id, false);
+                    s.settings
+                        .settle_request_send(id, settings::SendSettled::Failed);
                 }
             }
             if let Some(command) = command
@@ -24896,7 +24904,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                         .settle_request_cancel(thread_id, settings::CancelSettled::Failed);
                 }
                 if let Some(id) = &respond_id {
-                    s.settings.settle_request_send(id, false);
+                    s.settings
+                        .settle_request_send(id, settings::SendSettled::Failed);
                 }
                 s.client = None;
                 s.conn = daemon::Conn::Unavailable {

@@ -3905,6 +3905,14 @@ pub struct PendingSend {
     declined: Option<DeclinedReturn>,
 }
 
+/// How a claimed send settled (v1 `send` landed /
+/// refused).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendSettled {
+    Landed,
+    Failed,
+}
+
 /// How a claimed turn cancel settled (v1
 /// `settleCardCancel(id, landed)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8190,14 +8198,18 @@ impl Settings {
     /// releases the claim, paints `REQUEST_SEND_ERROR`
     /// and the rows re-offer (the typed note is kept).
     /// Another card's settle releases nothing.
-    pub fn settle_request_send(&mut self, id: &str, landed: bool) -> Option<DeclinedReturn> {
+    pub fn settle_request_send(
+        &mut self,
+        id: &str,
+        settled: SendSettled,
+    ) -> Option<DeclinedReturn> {
         if self.request_sending_for.is_empty() || self.request_sending_for != id {
             return None;
         }
         let pending = self.pending_send.take().filter(|held| held.id == id);
         self.request_sending_for = String::new();
         self.request_sending_row = None;
-        if !landed {
+        if settled == SendSettled::Failed {
             self.request_send_error_for = id.to_owned();
             return None;
         }
@@ -30838,9 +30850,15 @@ mod tests {
         assert_eq!(st.outbox.len(), 1);
         // Another card's settle releases nothing; a
         // refused send re-offers under the error line.
-        assert!(st.settle_request_send("other", false).is_none());
+        assert!(
+            st.settle_request_send("other", SendSettled::Failed)
+                .is_none()
+        );
         assert_eq!(st.request_sending_row, Some(0));
-        assert!(st.settle_request_send("r4-approval-1", false).is_none());
+        assert!(
+            st.settle_request_send("r4-approval-1", SendSettled::Failed)
+                .is_none()
+        );
         assert_eq!(st.request_sending_row, None);
         assert_eq!(st.request_send_error_for, "r4-approval-1");
         assert!(st.answered.is_empty());
@@ -30849,7 +30867,10 @@ mod tests {
         // locked while the card leaves.
         assert!(st.answer(0).is_none());
         assert!(st.request_send_error_for.is_empty());
-        assert!(st.settle_request_send("r4-approval-1", true).is_none());
+        assert!(
+            st.settle_request_send("r4-approval-1", SendSettled::Landed)
+                .is_none()
+        );
         assert_eq!(st.answered, vec!["allow_once".to_owned()]);
         assert!(st.answer(1).is_none(), "sent stays locked");
         assert!(!st.cancel_turn());
@@ -31031,7 +31052,7 @@ mod tests {
         assert_eq!(s.settings.outbox.len(), 1);
         assert!(
             s.settings
-                .settle_request_send("r4-approval-1", true)
+                .settle_request_send("r4-approval-1", SendSettled::Landed)
                 .is_none()
         );
         assert_eq!(s.settings.answered, vec!["decline".to_owned()]);
@@ -31063,7 +31084,10 @@ mod tests {
         st.answer(2);
         st.request_note = TextEdit::new("nope");
         assert!(st.send_decline());
-        assert!(st.settle_request_send("r4-approval-1", true).is_none());
+        assert!(
+            st.settle_request_send("r4-approval-1", SendSettled::Landed)
+                .is_none()
+        );
         assert_eq!(st.outbox.len(), 1, "forwarded, no follow-up");
         let mut codex = seed_requests().remove(0);
         name_request_agent(&mut codex, "codex");
