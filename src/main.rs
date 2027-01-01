@@ -43,6 +43,7 @@ mod attached;
 mod attachment_name;
 mod attention;
 mod background;
+mod branch_notice;
 mod bundle;
 mod computer_rpc;
 mod copy_file;
@@ -1100,6 +1101,11 @@ struct Thread {
     /// Empty for seed/unsettled rows. Activity's
     /// Settled section orders by it, newest first.
     older_at: String,
+    /// Branch the thread last ran on (wire `branch`);
+    /// the composer branch-resume notice compares it
+    /// with the checkout's current branch (v1
+    /// `BranchNotice`). `None` when unrecorded.
+    branch: Option<String>,
 }
 
 impl Thread {
@@ -1215,6 +1221,7 @@ impl From<&SeedThread> for Thread {
             coordinator_project_id: None,
             keep_out_of_older: false,
             older_at: String::new(),
+            branch: None,
         }
     }
 }
@@ -8568,6 +8575,7 @@ impl State {
                 } else {
                     String::new()
                 },
+                branch: t.branch.clone(),
             }
         };
         // Child rows feed the toast children map (v1
@@ -12375,7 +12383,6 @@ fn startup_failed(s: &State, t: Tokens, failure: &startup_recovery::Failure) -> 
                     "Show details"
                 })
                 .px(8.0)
-                .py(4.0)
                 .radius(6.0)
                 .hover(t.wash(0.05))
                 .on_press(|s: &mut State| s.startup_details = !s.startup_details)
@@ -13445,6 +13452,129 @@ fn attachments_row(s: &State, t: Tokens) -> El {
 /// only, so one pair paints. Open carries the hover
 /// fill at rest; the tip names the summary. `None`
 /// when no queued rows stand on this thread.
+/// The open thread's branch-notice watch + facts, when
+/// it could show the notice (v1 `BranchNotice`:
+/// `!active && !isFreeChatProject(thread.project_id) &&
+/// branchNoticeEligible(thread, remote)`; the read keys
+/// on `ownProjectId`). `None` for a new chat, a free
+/// chat, a remote/worktree/group thread, a running or
+/// unrecorded one.
+fn branch_notice_open(s: &State) -> Option<(branch_notice::Watch, branch_notice::Facts<'_>)> {
+    if s.new_chat {
+        return None;
+    }
+    let thread_id = current_thread_id(s);
+    if thread_id.is_empty() {
+        return None;
+    }
+    let mut found = None;
+    for project in &s.projects {
+        if let Some(th) = project.threads.iter().find(|th| th.id == thread_id) {
+            found = Some((
+                th,
+                th.own_project_id
+                    .clone()
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| (!project.id.is_empty()).then(|| project.id.clone())),
+            ));
+            break;
+        }
+    }
+    let (th, project_id) = match found {
+        Some(found) => found,
+        None => {
+            let th = s.recents.iter().find(|th| th.id == thread_id)?;
+            (th, th.own_project_id.clone().filter(|id| !id.is_empty()))
+        }
+    };
+    let project_id = project_id?;
+    if project_id == daemon::FREE_CHAT_PROJECT_ID {
+        return None;
+    }
+    let facts = branch_notice::Facts {
+        settled_status: matches!(th.status, Status::Idle | Status::Failed | Status::Pinned),
+        worktree: th.worktree_path.is_some(),
+        group: th.group_members,
+        branch: th.branch.as_deref(),
+    };
+    if !branch_notice::eligible(&facts, th.machine_id.is_some()) {
+        return None;
+    }
+    Some((
+        branch_notice::Watch {
+            thread_id,
+            branch: th.branch.clone().unwrap_or_default(),
+            project_id,
+        },
+        facts,
+    ))
+}
+
+/// Branch-resume tray above the composer (v1
+/// `BranchNoticeView` in a `TrayFrame`): branch glyph +
+/// the mismatch line, full sentence as tip/label. It
+/// never blocks sending; the send records the current
+/// branch and the notice clears on the next list.
+fn branch_notice_tray(s: &State, t: Tokens) -> El {
+    let Some((watch, facts)) = branch_notice_open(s) else {
+        return el().size(0.0, 0.0);
+    };
+    let Some(shown) = branch_notice::mismatch(
+        &facts,
+        s.features.branch_reads.current(&watch.project_id),
+        false,
+    ) else {
+        return el().size(0.0, 0.0);
+    };
+    let text = branch_notice::text(&shown);
+    // TrayFrame: 93.33% wide (1:28:1 spacers), backing
+    // fill, top corners at the composer radius, open at
+    // the bottom where the card continues it.
+    row()
+        .key("branch-notice")
+        .w_full()
+        .child(el().grow(1.0))
+        .child(
+            row()
+                .grow(28.0)
+                .items_center()
+                .gap(6.0)
+                .min_h(40.0)
+                .px(8.0)
+                .py(4.0)
+                .corners([19.2, 19.2, 0.0, 0.0])
+                .fill(if t.dark {
+                    t.pack(0x0022_2222)
+                } else {
+                    t.composer
+                })
+                .child(
+                    row()
+                        .key("branch-notice-text")
+                        .role("status")
+                        .label(text.clone())
+                        .help(text)
+                        .help_side(rune::Side::Top)
+                        .grow(1.0)
+                        .shrink()
+                        .min_h(32.0)
+                        .items_center()
+                        .gap(8.0)
+                        .px(4.0)
+                        .radius(6.0)
+                        .child(icon(&BRANCH, 14.0).color(t.dim(0.62)))
+                        .child(
+                            label(&branch_notice::line(&shown), 12.0, 400.0, t.dim(0.62))
+                                .font(font(12.0, 400.0).lh(16.0))
+                                .grow(1.0)
+                                .shrink()
+                                .truncate(),
+                        ),
+                ),
+        )
+        .child(el().grow(1.0))
+}
+
 fn activity_toggle(s: &State, t: Tokens) -> Option<El> {
     let f = &s.features;
     if f.queued.is_empty() || f.queued_thread != current_thread_id(s) {
@@ -15243,6 +15373,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                 .child(save),
         );
     }
+    composer_col = composer_col.child(branch_notice_tray(s, t));
     composer_col = composer_col.child(secret_catch_tray(s, t));
     composer_col = composer_col.child(stash_tray(s, t));
     composer_col = composer_col.child(queued_tray(s, t));
@@ -25924,6 +26055,28 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 .outbox
                 .push(features::Call::GoalGet { thread_id: tid });
         }
+        // Branch-resume notice (v1 `BranchNotice`
+        // effect): read on open/identity change, forced
+        // on becoming visible and on the 15s settled
+        // tick; the poll stays awake while a watch
+        // stands so the tick lands.
+        let branch_watch = if composer_mounted(s) && current_pal(s).is_none() {
+            branch_notice_open(s).map(|(watch, _)| watch)
+        } else {
+            None
+        };
+        if branch_watch.is_some() {
+            tx.request_poll();
+        }
+        if let Some(project_id) =
+            s.features
+                .branch_reads
+                .poll(branch_watch, s.window_visible, thread_cue::now_ms())
+        {
+            s.features
+                .outbox
+                .push(features::Call::BranchCurrent { project_id });
+        }
         let tid = current_thread_id(s);
         if !tid.is_empty()
             && (s.features.queued_thread != tid || !s.features.queue_requested)
@@ -26561,6 +26714,7 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             coordinator_project_id: None,
             keep_out_of_older: false,
             older_at: String::new(),
+            branch: None,
         })
         .collect();
 }
@@ -31977,6 +32131,7 @@ mod tests {
                     coordinator_project_id: None,
                     keep_out_of_older: false,
                     older_at: String::new(),
+                    branch: None,
                 },
                 daemon::ThreadRow {
                     id: "t2".to_owned(),
@@ -32022,6 +32177,7 @@ mod tests {
                     coordinator_project_id: None,
                     keep_out_of_older: false,
                     older_at: String::new(),
+                    branch: None,
                 },
                 daemon::ThreadRow {
                     id: "t3".to_owned(),
@@ -32067,6 +32223,7 @@ mod tests {
                     coordinator_project_id: None,
                     keep_out_of_older: false,
                     older_at: String::new(),
+                    branch: None,
                 },
             ],
             archived_projects: vec!["p1".to_owned()],
@@ -32244,6 +32401,7 @@ mod tests {
             coordinator_project_id: None,
             keep_out_of_older: false,
             older_at: String::new(),
+            branch: None,
         };
         // A persisted finished-unseen mark (v1 prefs
         // `unread`) seeds the newly listed row.
@@ -32339,6 +32497,7 @@ mod tests {
             coordinator_project_id: None,
             keep_out_of_older: false,
             older_at: String::new(),
+            branch: None,
         };
         // t1 is the selected row: its wake is silent.
         // (The seed selection index clamps onto t2 in a
@@ -32477,6 +32636,7 @@ mod tests {
                 coordinator_project_id: None,
                 keep_out_of_older: false,
                 older_at: String::new(),
+                branch: None,
             };
         let finished = |id: &str| daemon::Event::RemoteFinished {
             thread_id: id.to_owned(),
@@ -32591,6 +32751,7 @@ mod tests {
             coordinator_project_id: None,
             keep_out_of_older: false,
             older_at: String::new(),
+            branch: None,
         };
         let mut s = State::default();
         s.apply(lists(vec![row("t1"), row("t2")]));
@@ -32706,6 +32867,7 @@ mod tests {
             coordinator_project_id: coordinator.then(|| "p1".to_owned()),
             keep_out_of_older: false,
             older_at: String::new(),
+            branch: None,
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: vec![daemon::ProjectRow {
@@ -32813,6 +32975,7 @@ mod tests {
             coordinator_project_id: None,
             keep_out_of_older: false,
             older_at: String::new(),
+            branch: None,
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: vec![project("p-local", "root-1")],
@@ -32953,6 +33116,7 @@ mod tests {
             coordinator_project_id: None,
             keep_out_of_older: false,
             older_at: String::new(),
+            branch: None,
         };
         let remote = |machine_id: &str, projects, threads| merged::MachineLists {
             machine_id: machine_id.to_owned(),
@@ -33104,6 +33268,7 @@ mod tests {
             coordinator_project_id: None,
             keep_out_of_older: false,
             older_at: String::new(),
+            branch: None,
         };
         let child = |id: &str, running: bool| {
             let mut row = thread(id, "p-there");
@@ -33278,6 +33443,7 @@ mod tests {
             coordinator_project_id: None,
             keep_out_of_older: false,
             older_at: String::new(),
+            branch: None,
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: Vec::new(),
@@ -34405,6 +34571,57 @@ mod tests {
         // 150ms; out opacity back to 0 over 100ms.
         assert_eq!(queued_reveal_motion(QueuedReveal::Shown), (1.0, 0.0, 0.15));
         assert_eq!(queued_reveal_motion(QueuedReveal::Hidden), (0.0, 4.0, 0.10));
+    }
+
+    #[test]
+    fn branch_notice_tray_paints_only_on_a_mismatch() {
+        // v1 BranchNotice: a settled local thread whose
+        // checkout moved branches shows the tray above
+        // the composer; matching or running hides it.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State::default();
+        seed_queued_tray(&mut state, Mode::Light);
+        state.projects[1].id = "p1".to_owned();
+        if let Some(thread) = state.thread_at_mut(state.selected) {
+            thread.branch = Some("feat/a".to_owned());
+            thread.worktree_path = None;
+            thread.status = Status::Idle;
+        }
+        state
+            .features
+            .branch_reads
+            .settle("p1", Some("main".to_owned()), 1_000);
+        assert_eq!(
+            branch_notice_open(&state).map(|(watch, _)| watch.project_id),
+            Some("p1".to_owned())
+        );
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.find("branch-notice-text").is_some(),
+            "mismatch tray paints"
+        );
+        if let Some(thread) = rt.state.thread_at_mut(rt.state.selected) {
+            thread.branch = Some("main".to_owned());
+        }
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find("branch-notice-text").is_none(),
+            "matching branch hides the tray"
+        );
+        if let Some(thread) = rt.state.thread_at_mut(rt.state.selected) {
+            thread.branch = Some("feat/a".to_owned());
+            thread.status = Status::Running;
+        }
+        rt.frame(2.0 / 60.0);
+        assert!(
+            rt.find("branch-notice-text").is_none(),
+            "running thread hides the tray"
+        );
+        assert!(branch_notice_open(&rt.state).is_none());
     }
 
     #[test]

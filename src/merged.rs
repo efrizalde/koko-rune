@@ -727,6 +727,7 @@ mod tests {
             coordinator_project_id: None,
             keep_out_of_older: false,
             older_at: String::new(),
+            branch: None,
         }
     }
 

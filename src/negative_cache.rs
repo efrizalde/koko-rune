@@ -168,10 +168,6 @@ pub fn git_status_miss_key(device: &str, thread_id: &str, root_id: Option<&str>)
 
 /// The cache key of a project's branch read (#479), scoped
 /// to the account (the cache itself) and the project.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "v1 model port; surface wiring owed")
-)]
 pub fn branch_miss_key(project_id: &str) -> String {
     format!("branches:{project_id}")
 }

@@ -5446,6 +5446,15 @@ pub enum Call {
         /// Question.
         question: String,
     },
+    /// `git.branches {project_id}` for the composer
+    /// branch-resume notice (v1 `BranchNotice`): the
+    /// daemon arm applies the negative-cache rule, so
+    /// the settle carries `current` or keeps the stale
+    /// branch on a transient failure.
+    BranchCurrent {
+        /// Own project whose checkout is read.
+        project_id: String,
+    },
     /// `threads.goal.get {thread_id}`.
     GoalGet {
         /// Thread whose goal loads.
@@ -5922,6 +5931,9 @@ impl Call {
                 "threads.aside",
                 json!({ "thread_id": thread_id, "question": question }),
             ),
+            Self::BranchCurrent { project_id } => {
+                ("git.branches", json!({ "project_id": project_id }))
+            }
             Self::GoalGet { thread_id } => ("threads.goal.get", json!({ "thread_id": thread_id })),
             Self::GoalSet {
                 thread_id,
@@ -6743,6 +6755,9 @@ pub struct Features {
     /// Thread header actions menu open (the dots
     /// button; merge row gated in main).
     pub thread_menu_open: bool,
+    /// Composer branch-notice reads (v1
+    /// `BranchNotice` cache/refresh state).
+    pub branch_reads: crate::branch_notice::Reads,
     /// Queued calls for poll to drain.
     pub outbox: Vec<Call>,
 }
@@ -6869,6 +6884,7 @@ impl Default for Features {
             report_scratch: TextEdit::default(),
             export_pending_save: None,
             thread_menu_open: false,
+            branch_reads: crate::branch_notice::Reads::default(),
             outbox: Vec::new(),
         }
     }
@@ -9287,6 +9303,25 @@ impl Features {
                 if let Some(aside) = self.asides.iter_mut().find(|a| a.id == *card) {
                     aside.state = AsideState::Failed(reason);
                 }
+                None
+            }
+            (Call::BranchCurrent { project_id }, Ok(value)) => {
+                let current = value
+                    .get("current")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|branch| !branch.is_empty())
+                    .map(str::to_owned);
+                self.branch_reads
+                    .settle(project_id, current, crate::thread_cue::now_ms());
+                None
+            }
+            (Call::BranchCurrent { project_id }, Err(_)) => {
+                // Transient (or connection lost): the last
+                // known branch stays, as v1's read returns
+                // the cached hit.
+                self.branch_reads
+                    .settle_keep(project_id, crate::thread_cue::now_ms());
                 None
             }
             (Call::GoalGet { thread_id }, Ok(value)) => {
