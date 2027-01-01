@@ -11168,20 +11168,27 @@ mod tests {
             CodeWrap::new(),
             CodeWrap::new(),
         );
-        let reader = |copied: &CopiedAt| ReaderState {
+        let reader = ReaderState {
             details: &details,
             wrap: &wrap,
             expanded: &expanded,
             diff_collapsed: &collapsed,
-            copied,
+            copied: &copied,
         };
-        let _ = markdown_el("preview", src, t, &reader(&copied));
+        let _ = markdown_el("preview", src, t, &reader);
         copied.insert(
             key.clone(),
             (epoch_now_ms() - COPIED_FLASH_MS, COPIED_FLASH_MS),
         );
         assert!(!is_copied(Some(&copied), &key));
-        let _ = markdown_el("preview", src, t, &reader(&copied));
+        let reader = ReaderState {
+            details: &details,
+            wrap: &wrap,
+            expanded: &expanded,
+            diff_collapsed: &collapsed,
+            copied: &copied,
+        };
+        let _ = markdown_el("preview", src, t, &reader);
     }
 
     #[test]
