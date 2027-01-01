@@ -417,6 +417,11 @@ pub struct Ui {
     /// persisted in nav prefs under that key), oldest
     /// first; the bell menu reads them newest first.
     pub mentions: Vec<crate::attention::MentionReminder>,
+    /// Last deadline wake reminded about per thread
+    /// (v1 nav `snoozeWokeSeen`, persisted in nav
+    /// prefs under that key): one reminder per snooze,
+    /// however many restarts see the marker.
+    pub snooze_woke_seen: std::collections::BTreeMap<String, String>,
     /// Bell right-click menu anchor (window points, v1
     /// `ContextMenu at`); `None` = closed.
     pub bell_menu: Option<(f32, f32)>,
@@ -721,6 +726,14 @@ pub fn prefs_json(ui: &Ui) -> serde_json::Value {
             .iter()
             .map(crate::attention::reminder_json)
             .collect::<Vec<_>>(),
+        // v1 prefs `snoozeWokeSeen`, same document.
+        // BTreeMap keys sort, so the dedupe string is
+        // stable like `attentionDismissals`.
+        "snoozeWokeSeen": ui
+            .snooze_woke_seen
+            .iter()
+            .map(|(id, woke)| (id.clone(), serde_json::json!(woke)))
+            .collect::<serde_json::Map<String, serde_json::Value>>(),
         "attentionDismissals": ui
             .dismissals
             .iter()
@@ -860,6 +873,22 @@ pub fn prefs_parse(ui: &mut Ui, value: &serde_json::Value) {
     // sequences, blank ids and junk drop.
     if let Some(reminders) = value.get("mentionReminders") {
         ui.mentions = crate::attention::parse_reminders(reminders);
+    }
+    // v1 `snoozeWokeSeen: prefs.snoozeWokeSeen ?? {}`;
+    // blank ids and non-string markers drop.
+    if let Some(seen) = value
+        .get("snoozeWokeSeen")
+        .and_then(serde_json::Value::as_object)
+    {
+        ui.snooze_woke_seen = seen
+            .iter()
+            .filter(|(id, _)| !id.trim().is_empty())
+            .filter_map(|(id, woke)| {
+                woke.as_str()
+                    .filter(|woke| !woke.trim().is_empty())
+                    .map(|woke| (id.clone(), woke.to_owned()))
+            })
+            .collect();
     }
     if let Some(dismissals) = value
         .get("attentionDismissals")
@@ -4370,6 +4399,8 @@ mod tests {
         // junk drops, settling clears the record.
         let mut ui = Ui::default();
         ui.dismissals.insert("t-failed".to_owned(), 5);
+        ui.snooze_woke_seen
+            .insert("t-woke".to_owned(), "2026-12-31T09:00:00Z".to_owned());
         ui.mentions.push(crate::attention::MentionReminder {
             id: "g:m".to_owned(),
             group_id: "g".to_owned(),
@@ -4382,11 +4413,13 @@ mod tests {
         });
         let doc = prefs_json(&ui);
         assert_eq!(doc["attentionDismissals"]["t-failed"], 5);
+        assert_eq!(doc["snoozeWokeSeen"]["t-woke"], "2026-12-31T09:00:00Z");
         assert_eq!(doc["mentionReminders"][0]["turn_id"], "t");
         assert_eq!(doc["mentionReminders"][0]["role"], "user");
         let mut back = Ui::default();
         prefs_parse(&mut back, &doc);
         assert_eq!(back.dismissals.get("t-failed"), Some(&5));
+        assert_eq!(back.snooze_woke_seen, ui.snooze_woke_seen);
         assert_eq!(back.mentions, ui.mentions);
         crate::attention::settle_reminder(&mut back.mentions, "g:m");
         assert!(
@@ -4399,11 +4432,14 @@ mod tests {
             &mut bad,
             &serde_json::json!({
                 "attentionDismissals": { "t1": "5", "": 3, "t2": 4 },
+                "snoozeWokeSeen": { "t1": 5, "": "x", "t2": "2026-12-31T09:00:00Z" },
                 "mentionReminders": [{ "id": "x" }],
             }),
         );
         assert_eq!(bad.dismissals.len(), 1);
         assert_eq!(bad.dismissals.get("t2"), Some(&4));
+        assert_eq!(bad.snooze_woke_seen.len(), 1);
+        assert!(bad.snooze_woke_seen.contains_key("t2"));
         assert!(bad.mentions.is_empty());
     }
 

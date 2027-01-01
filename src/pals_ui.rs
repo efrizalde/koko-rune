@@ -9771,6 +9771,7 @@ mod tests {
             snoozed: false,
             snoozed_until: None,
             snoozed_indefinitely: false,
+            snooze_woke_at: None,
             cwd: String::new(),
             model: String::new(),
             archived: status == "archived",
