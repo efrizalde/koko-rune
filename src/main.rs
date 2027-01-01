@@ -5928,6 +5928,16 @@ struct State {
     /// Set by the editor's key preview, taken by
     /// the paste intake that follows it.
     paste_inline_pending: bool,
+    /// Spoken large-paste results waiting for
+    /// their draft's composer (v1
+    /// `pasteNoticeSpoken` queue): attached,
+    /// kept, inlined, removed, restored.
+    paste_spoken: pasted_text::PasteSpokenQueue,
+    /// Converted pastes kept while their upload
+    /// still runs (v1 `keptPastes`): the kept
+    /// line waits for the settle, so a failure
+    /// speaks restored instead.
+    paste_kept: Vec<u64>,
     /// Group composer attach batch in flight (v1
     /// `uploadGroupFiles`): picks upload one at a
     /// time in order; the batch lands as chips only
@@ -6236,6 +6246,8 @@ impl Default for State {
             paste_conversions: Vec::new(),
             cancelled_pastes: Vec::new(),
             paste_inline_pending: false,
+            paste_spoken: pasted_text::PasteSpokenQueue::default(),
+            paste_kept: Vec::new(),
             group_attach: None,
             quotes: Vec::new(),
             next_quote_key: 1,
@@ -12088,11 +12100,67 @@ fn save_quote_comment(s: &mut State) {
     }
 }
 
-/// End a paste notice (v1 `finishPaste` /
-/// Keep file): keep leaves the chip in the strip,
-/// inline puts the text back in the draft at the
-/// caret and drops the chip, remove drops both.
+/// The draft a spoken paste line belongs to (v1
+/// `pasteSpokenIdentity`): Rune has one composer
+/// and no panes, so the draft key is the
+/// identity — a line offered before switching
+/// threads speaks on return, in that draft only.
+fn paste_spoken_identity(s: &State) -> String {
+    if s.new_chat {
+        drafts::FREE_KEY.to_owned()
+    } else {
+        drafts::thread_key(&current_thread_id(s))
+    }
+}
+
+/// Offer one spoken paste result to the open
+/// draft's queue (v1 `offerPasteSpoken`).
+fn offer_paste_spoken(s: &mut State, event: &pasted_text::PasteSpoken) {
+    let identity = paste_spoken_identity(s);
+    s.paste_spoken.offer(&identity, event);
+}
+
+/// End a paste notice from its row (v1
+/// `finishPaste` / Keep file): keep leaves the
+/// chip in the strip, inline puts the text back
+/// in the draft at the caret and drops the chip,
+/// remove drops both. Each result is spoken
+/// (v1 `pasteNoticeSpoken`); keep while the
+/// upload runs holds its line for the settle.
 fn finish_paste_notice(s: &mut State, key: u64, action: PasteNoticeAction) {
+    let name = s
+        .attachments
+        .iter()
+        .find(|att| att.key == key)
+        .map(|att| att.name.clone());
+    finish_paste_notice_quiet(s, key, action);
+    let Some(name) = name else {
+        return;
+    };
+    match action {
+        PasteNoticeAction::Keep => {
+            let pending = s.paste_conversions.iter().any(|(k, _)| *k == key);
+            match pasted_text::paste_keep_spoken(pending, &name) {
+                Some(event) => offer_paste_spoken(s, &event),
+                None if !s.paste_kept.contains(&key) => s.paste_kept.push(key),
+                None => {}
+            }
+        }
+        PasteNoticeAction::Inline => {
+            offer_paste_spoken(s, &pasted_text::PasteSpoken::Inline { name });
+        }
+        PasteNoticeAction::Remove => {
+            offer_paste_spoken(s, &pasted_text::PasteSpoken::Removed { name });
+        }
+    }
+}
+
+/// The notice mechanics without the spoken line:
+/// the strip's remove and a failed upload's
+/// restore end a notice in v1 without speaking
+/// the row's result (the failure speaks
+/// `Restored` instead, from the settle).
+fn finish_paste_notice_quiet(s: &mut State, key: u64, action: PasteNoticeAction) {
     s.paste_notices.retain(|k| *k != key);
     match action {
         // Keeping the file does not settle the
@@ -12100,6 +12168,7 @@ fn finish_paste_notice(s: &mut State, key: u64, action: PasteNoticeAction) {
         // the text inline (v1 kept pastes).
         PasteNoticeAction::Keep => {}
         PasteNoticeAction::Inline | PasteNoticeAction::Remove => {
+            s.paste_kept.retain(|k| *k != key);
             // Inlining/removing before the upload
             // settles cancels the conversion (v1
             // `cancelledPastes`): its failure must
@@ -12155,21 +12224,55 @@ fn settle_paste_conversion(
     if !s.paste_conversions.iter().any(|(k, _)| *k == key) {
         return false;
     }
+    // The chip and its draft, open or parked: the
+    // spoken line waits for that draft's composer
+    // (v1 queue identity), and a cancelled paste
+    // never reaches here — its conversion was
+    // taken when it was inlined or removed, so
+    // the settle speaks nothing more for it.
+    let chip = s
+        .attachments
+        .iter()
+        .find(|att| att.key == key)
+        .map(|att| (paste_spoken_identity(s), att.name.clone()))
+        .or_else(|| {
+            s.draft_attachments.iter().find_map(|(draft, chips)| {
+                chips
+                    .iter()
+                    .find(|att| att.key == key)
+                    .map(|att| (draft.clone(), att.name.clone()))
+            })
+        });
+    let kept = s.paste_kept.contains(&key);
+    s.paste_kept.retain(|k| *k != key);
     let Err(reason) = result else {
-        take_paste_conversion(s, key);
+        let bytes = take_paste_conversion(s, key)
+            .map_or(0, |text| u64::try_from(text.len()).unwrap_or(u64::MAX));
+        if let Some((identity, name)) = chip
+            && let Some(event) =
+                pasted_text::paste_upload_settled_spoken(pasted_text::PasteUploadSettled {
+                    ok: true,
+                    cancelled: false,
+                    kept,
+                    name: &name,
+                    bytes,
+                })
+        {
+            s.paste_spoken.offer(&identity, &event);
+        }
         return false;
     };
     if s.attachments.iter().any(|att| att.key == key) {
         let reason = reason.clone();
-        finish_paste_notice(s, key, PasteNoticeAction::Inline);
+        finish_paste_notice_quiet(s, key, PasteNoticeAction::Inline);
         s.rest.notice = Some(reason);
+        offer_paste_spoken(s, &pasted_text::PasteSpoken::Restored);
         true
     } else {
-        let parked = s
-            .draft_attachments
-            .iter()
-            .any(|(_, chips)| chips.iter().any(|att| att.key == key));
-        if !parked {
+        // Parked: no restore into the wrong draft,
+        // so no restored line either; the parked
+        // chip's settle is the pre-existing limit.
+        if chip.is_none() {
             take_paste_conversion(s, key);
         }
         false
@@ -12188,7 +12291,8 @@ enum PasteNoticeAction {
 /// with lines/bytes meta, one-line preview, then
 /// Edit / Paste inline / Keep file / remove. Edit
 /// waits for the upload to land, as v1's preview
-/// does; the spoken announcer is still owed.
+/// does; the spoken announcer mounts with the
+/// pill whether a notice is showing or not.
 fn paste_notices(s: &State, t: Tokens) -> El {
     let mut col_ = col().key("paste-notices").w_full().gap(6.0).pb(8.0);
     for att in s
@@ -12402,9 +12506,11 @@ fn attachments_row(s: &State, t: Tokens) -> El {
                             // chip still uploading
                             // cancels its conversion
                             // (v1 `cancelledPastes`),
-                            // like the notice's remove.
+                            // like the notice's remove
+                            // but silent, as v1's strip
+                            // remove speaks nothing.
                             if s.paste_conversions.iter().any(|(k, _)| *k == att_key) {
-                                finish_paste_notice(s, att_key, PasteNoticeAction::Remove);
+                                finish_paste_notice_quiet(s, att_key, PasteNoticeAction::Remove);
                             } else if i < s.attachments.len() {
                                 s.attachments.remove(i);
                             }
@@ -13772,6 +13878,16 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     if !current_quotes(s).is_empty() {
         pill = pill.child(quote_chips(s, t));
     }
+    // The one spoken source for large-paste
+    // results (v1 `PasteNoticeAnnouncer`, testId
+    // `paste-notice-announcer`): zero-size polite
+    // live region, mounted whether a notice is
+    // showing or not, so kept/inlined/restored
+    // lines still land after the row goes.
+    pill = pill.child(spoken::announcer(
+        "paste-notice-announcer",
+        s.paste_spoken.shown(&paste_spoken_identity(s)).to_owned(),
+    ));
     if s.attachments
         .iter()
         .any(|att| s.paste_notices.contains(&att.key))
@@ -23337,6 +23453,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if thread_cue::peek_pending(s) {
         tx.request_poll();
     }
+    // Paste announcer queue (v1 claim/deliver/
+    // finish timers): clear, land, finish, next.
+    let paste_spoken_changed = s.paste_spoken.tick(now, &paste_spoken_identity(s));
+    if s.paste_spoken.pending() {
+        tx.request_poll();
+    }
     // OS-notification clicks (src/notify.rs): a followed
     // pull opens the dock PRs pane (v1 openFollowed).
     let mut clicks_changed = false;
@@ -23492,7 +23614,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     } else {
         dock::Link::Offline
     };
-    let mut changed = clicks_changed || peek_changed || scroll_changed;
+    let mut changed = clicks_changed || peek_changed || scroll_changed || paste_spoken_changed;
     changed |= s.dock.set_context(
         &thread_id,
         &project_id,
@@ -29440,6 +29562,124 @@ mod tests {
         ));
         assert_eq!(s.attachments.len(), 2);
         assert!(!s.paste_inline_pending, "flag taken even when attaching");
+    }
+
+    #[test]
+    fn paste_notice_results_are_spoken() {
+        // v1 `pasteNoticeSpoken`: attached waits
+        // for the upload, keep during upload speaks
+        // kept only once it lands (restored when it
+        // fails, never kept), inline/remove speak
+        // at once and the cancelled settle adds
+        // nothing.
+        let mut s = State::default();
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        let drain = |s: &mut State| {
+            let identity = paste_spoken_identity(s);
+            let mut lines = Vec::new();
+            let mut now = 0.0;
+            while s.paste_spoken.pending() {
+                s.paste_spoken.tick(now, &identity);
+                s.paste_spoken.tick(now + 0.05, &identity);
+                lines.push(s.paste_spoken.shown(&identity).to_owned());
+                s.paste_spoken.tick(now + 0.15, &identity);
+                now += 1.0;
+            }
+            lines
+        };
+        let settle_ok = |s: &mut State, key: u64, name: &str| {
+            s.apply(daemon::Event::UploadSettled {
+                key,
+                result: Ok(daemon::AssetRow {
+                    id: "asset-paste".to_owned(),
+                    name: name.to_owned(),
+                    media_type: "text/plain".to_owned(),
+                    size: LARGE_PASTE_BYTES as u64,
+                }),
+            });
+        };
+        // Attached on settle, kept on Keep after it.
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new("a".repeat(LARGE_PASTE_BYTES))
+        ));
+        let key = s.attachments.last().unwrap().key;
+        let _ = commands_rx.try_recv().unwrap();
+        assert!(drain(&mut s).is_empty(), "nothing before the upload lands");
+        settle_ok(&mut s, key, "pasted-text.txt");
+        assert_eq!(
+            drain(&mut s),
+            [
+                "Large paste attached as pasted-text.txt, 4 KB. Paste inline, keep the file, or remove it."
+            ]
+        );
+        finish_paste_notice(&mut s, key, PasteNoticeAction::Keep);
+        assert_eq!(drain(&mut s), ["Kept pasted-text.txt as a file."]);
+        // Keep during upload: held until it lands.
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new("b".repeat(LARGE_PASTE_BYTES))
+        ));
+        let key = s.attachments.last().unwrap().key;
+        let _ = commands_rx.try_recv().unwrap();
+        finish_paste_notice(&mut s, key, PasteNoticeAction::Keep);
+        assert!(drain(&mut s).is_empty(), "kept held while uploading");
+        settle_ok(&mut s, key, "pasted-text-2.txt");
+        assert_eq!(drain(&mut s), ["Kept pasted-text-2.txt as a file."]);
+        assert!(s.paste_kept.is_empty());
+        // Inline during upload speaks at once; the
+        // cancelled settle speaks nothing more.
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new("c".repeat(LARGE_PASTE_BYTES))
+        ));
+        let key = s.attachments.last().unwrap().key;
+        let name = s.attachments.last().unwrap().name.clone();
+        let _ = commands_rx.try_recv().unwrap();
+        finish_paste_notice(&mut s, key, PasteNoticeAction::Inline);
+        assert_eq!(
+            drain(&mut s),
+            [format!("Pasted text is back inline. {name} removed.")]
+        );
+        s.apply(daemon::Event::UploadSettled {
+            key,
+            result: Err("Upload failed (500)".to_owned()),
+        });
+        assert!(drain(&mut s).is_empty(), "cancelled settle is silent");
+        // Keep during upload, then failure: restored
+        // only, the text back inline.
+        let failed = "d".repeat(LARGE_PASTE_BYTES);
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new(failed.clone())
+        ));
+        let key = s.attachments.last().unwrap().key;
+        let _ = commands_rx.try_recv().unwrap();
+        finish_paste_notice(&mut s, key, PasteNoticeAction::Keep);
+        s.apply(daemon::Event::UploadSettled {
+            key,
+            result: Err("Upload failed (413)".to_owned()),
+        });
+        assert_eq!(drain(&mut s), ["Pasted text is back inline."]);
+        assert!(s.draft.text.contains(&failed));
+        assert!(s.paste_kept.is_empty());
+        // Remove speaks removed; its settle is silent.
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new("e".repeat(LARGE_PASTE_BYTES))
+        ));
+        let key = s.attachments.last().unwrap().key;
+        let name = s.attachments.last().unwrap().name.clone();
+        let _ = commands_rx.try_recv().unwrap();
+        finish_paste_notice(&mut s, key, PasteNoticeAction::Remove);
+        assert_eq!(drain(&mut s), [format!("Removed {name}.")]);
+        settle_ok(&mut s, key, &name);
+        assert!(drain(&mut s).is_empty(), "removed settle is silent");
     }
 
     #[test]
