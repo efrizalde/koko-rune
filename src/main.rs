@@ -1551,6 +1551,69 @@ pub(crate) fn stash_current(s: &mut State) -> bool {
     true
 }
 
+/// Send every queued features call in order, as the
+/// poll drain does: offline or a dead client settles
+/// each call named, never faked. True when a settle
+/// changed state. Calls queued by a settle wait for
+/// the next drain.
+fn drain_features_outbox(s: &mut State) -> bool {
+    let mut changed = false;
+    let outbox = std::mem::take(&mut s.features.outbox);
+    for call in outbox {
+        if s.conn != daemon::Conn::Connected {
+            let mut prefs = s.settings.notify.clone();
+            prefs.master = s.settings.notifications;
+            if let Some(announce) = s.features.apply(
+                &call,
+                Err("Not connected to kokod — change not sent.".to_owned()),
+                &prefs,
+            ) {
+                announce_notice(s, announce);
+            }
+            changed = true;
+            continue;
+        }
+        let sent = s.client.as_ref().is_some_and(|client| {
+            client
+                .commands
+                .send(daemon::Command::Feature(Box::new(call.clone())))
+                .is_ok()
+        });
+        if !sent {
+            s.client = None;
+            s.conn = daemon::Conn::Unavailable {
+                reason: "daemon client stopped".to_owned(),
+            };
+            let mut prefs = s.settings.notify.clone();
+            prefs.master = s.settings.notifications;
+            if let Some(announce) =
+                s.features
+                    .apply(&call, Err("daemon client stopped".to_owned()), &prefs)
+            {
+                announce_notice(s, announce);
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Window closing (v1 `beforeExit` -> `releaseAll`):
+/// release every queued-edit hold and send the
+/// unlocks at once, in outbox order, instead of
+/// waiting for a poll that may never come. The
+/// quit-cleanup grace then holds the process open
+/// until they land or its bound runs out; offline,
+/// nothing can land and the daemon lease frees the
+/// rows, as in v1.
+fn release_queued_holds_on_quit(s: &mut State) {
+    s.features.release_all_queued_holds();
+    drain_features_outbox(s);
+    if s.conn != daemon::Conn::Connected {
+        s.features.abandon_quit_unlocks();
+    }
+}
+
 /// Load a queued follow-up for editing (v1
 /// `editQueuedItem`): a draft in the way is stashed
 /// first so nothing is overwritten, attachment parts
@@ -24982,45 +25045,14 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
         }
     }
-    if !s.features.outbox.is_empty() {
-        let outbox = std::mem::take(&mut s.features.outbox);
-        for call in outbox {
-            if s.conn != daemon::Conn::Connected {
-                let mut prefs = s.settings.notify.clone();
-                prefs.master = s.settings.notifications;
-                if let Some(announce) = s.features.apply(
-                    &call,
-                    Err("Not connected to kokod — change not sent.".to_owned()),
-                    &prefs,
-                ) {
-                    announce_notice(s, announce);
-                }
-                changed = true;
-                continue;
-            }
-            let sent = s.client.as_ref().is_some_and(|client| {
-                client
-                    .commands
-                    .send(daemon::Command::Feature(Box::new(call.clone())))
-                    .is_ok()
-            });
-            if !sent {
-                s.client = None;
-                s.conn = daemon::Conn::Unavailable {
-                    reason: "daemon client stopped".to_owned(),
-                };
-                let mut prefs = s.settings.notify.clone();
-                prefs.master = s.settings.notifications;
-                if let Some(announce) =
-                    s.features
-                        .apply(&call, Err("daemon client stopped".to_owned()), &prefs)
-                {
-                    announce_notice(s, announce);
-                }
-                changed = true;
-            }
-        }
+    if !s.features.outbox.is_empty() && drain_features_outbox(s) {
+        changed = true;
     }
+    // Quit grace: an unlock owed at quit landing (or
+    // a settling lock queueing its unlock, drained
+    // above) moves the settled signal the cleanup
+    // worker waits on.
+    s.features.note_quit_unlocks_settled();
     // Export Save fetches (v1 ExportThread): offline /
     // stopped settles as the save toast, dialog ready
     // again; never a faked archive.
@@ -27382,6 +27414,34 @@ fn main() {
             open_prompt_link(s, link);
         }
     })
+    // Window closing releases queued-edit holds on
+    // the way out (v1 `beforeExit` -> `releaseAll`;
+    // the daemon lease is the backstop). `on_quit`
+    // fires the unlocks; the bounded cleanup grace
+    // holds the process open until they land, and
+    // finishes at once when none are owed.
+    .on_quit(|s: &mut State, _tx: &mut Tx| {
+        release_queued_holds_on_quit(s);
+    })
+    .on_quit_cleanup(
+        std::time::Duration::from_millis(2_000),
+        |s: &mut State, cleanup: rune::QuitCleanup, _tx: &mut Tx| {
+            let settled = std::sync::Arc::clone(&s.features.quit_unlocks_settled);
+            if settled.load(std::sync::atomic::Ordering::SeqCst) {
+                cleanup.finish();
+                return;
+            }
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1_900);
+                while !settled.load(std::sync::atomic::Ordering::SeqCst)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                cleanup.finish();
+            });
+        },
+    )
     .run();
 }
 
@@ -31804,6 +31864,102 @@ mod tests {
             "refusal named"
         );
         assert!(!s.features.queue_requested, "tray re-reads");
+    }
+
+    #[test]
+    fn quitting_releases_every_queued_edit_hold() {
+        // v1 `beforeExit` -> `releaseAll`: closing the
+        // window unlocks every hold at once; the quit
+        // grace waits until each unlock is answered,
+        // including a lock still landing at quit.
+        use std::sync::atomic::Ordering;
+        let mut s = State::default();
+        s.features
+            .queued_holds
+            .acquire("thread-1", "q1", None, "session-1".into(), 0);
+        s.features
+            .queued_holds
+            .lock_settled("thread-1", "q1", "session-1", Ok("v7".into()), 0);
+        // A second hold whose lock is still landing.
+        s.features
+            .queued_holds
+            .acquire("thread-2", "q2", None, "session-2".into(), 0);
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        s.conn = daemon::Conn::Connected;
+        release_queued_holds_on_quit(&mut s);
+        assert!(!s.features.queued_holds.has("thread-1", "q1"));
+        assert!(!s.features.queued_holds.has("thread-2", "q2"));
+        // The confirmed hold's unlock went out at once,
+        // not at the next poll.
+        let daemon::Command::Feature(call) = commands_rx.try_recv().unwrap() else {
+            unreachable!("expected feature command");
+        };
+        assert!(matches!(
+            *call,
+            features::Call::QueueEditUnlock { ref receipt }
+                if receipt.id == "q1" && receipt.queue_version == "v7"
+        ));
+        assert!(s.features.outbox.is_empty());
+        // Grace holds: q1 unlock in flight, q2 settling.
+        assert!(!s.features.quit_unlocks_settled.load(Ordering::SeqCst));
+        s.apply(daemon::Event::Feature {
+            call,
+            result: Ok(serde_json::json!({})),
+        });
+        s.features.note_quit_unlocks_settled();
+        assert!(
+            !s.features.quit_unlocks_settled.load(Ordering::SeqCst),
+            "q2 still settling"
+        );
+        // q2's lock confirms during the grace: its
+        // unlock queues, drains, and its answer ends
+        // the wait.
+        s.apply(daemon::Event::Feature {
+            call: Box::new(features::Call::QueueEditLock {
+                thread_id: "thread-2".into(),
+                id: "q2".into(),
+                session_id: "session-2".into(),
+            }),
+            result: Ok(serde_json::json!({ "queue_version": "v8" })),
+        });
+        drain_features_outbox(&mut s);
+        let daemon::Command::Feature(call) = commands_rx.try_recv().unwrap() else {
+            unreachable!("expected feature command");
+        };
+        assert!(matches!(
+            *call,
+            features::Call::QueueEditUnlock { ref receipt }
+                if receipt.id == "q2" && receipt.queue_version == "v8"
+        ));
+        s.apply(daemon::Event::Feature {
+            call,
+            result: Ok(serde_json::json!({})),
+        });
+        s.features.note_quit_unlocks_settled();
+        assert!(s.features.quit_unlocks_settled.load(Ordering::SeqCst));
+        assert!(s.features.queued_holds.quiescent());
+        // Offline at quit: the unlock cannot land, the
+        // grace does not wait, the lease is backstop.
+        let mut s = State::default();
+        s.features
+            .queued_holds
+            .acquire("thread-1", "q1", None, "session-1".into(), 0);
+        s.features
+            .queued_holds
+            .lock_settled("thread-1", "q1", "session-1", Ok("v7".into()), 0);
+        release_queued_holds_on_quit(&mut s);
+        assert!(!s.features.queued_holds.has("thread-1", "q1"));
+        assert!(s.features.quit_unlocks_settled.load(Ordering::SeqCst));
+        // No holds: nothing owed, no wait.
+        let mut s = State::default();
+        release_queued_holds_on_quit(&mut s);
+        assert!(s.features.quit_unlocks_settled.load(Ordering::SeqCst));
+        assert!(s.features.outbox.is_empty());
     }
 
     #[test]
