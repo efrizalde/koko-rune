@@ -10360,10 +10360,10 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
                 return false;
             }
             match command.id {
-                // Steer while running, send in place
-                // while idle; the advance half is the
-                // named comp-r52 delta. A held secret
-                // is never sent by habit.
+                // Steer while running; idle it sends
+                // and advances to the next thread
+                // once accepted (#256, r88). A held
+                // secret is never sent by habit.
                 "steer-or-send-and-advance" => {
                     return crate::send_chord(s);
                 }

@@ -117,6 +117,7 @@ mod report_dialog;
 mod rest;
 mod search_rpc;
 mod secret;
+mod send_advance;
 mod sessions;
 mod settings;
 mod skill_text;
@@ -2152,21 +2153,359 @@ fn pick_delivery(s: &mut State, pick: DeliveryPick) {
 /// ⌘↵ / Ctrl+Enter in the composer (v1
 /// `isAdvanceKey`): while a turn runs it steers this
 /// one send without changing the picked mode, even
-/// with a completion menu open. Idle it is
-/// send-and-advance in v1; the advance half (move to
-/// the next thread after the send settles) is not
-/// ported yet, so idle the chord sends in place —
-/// named delta, docs/comp-r52.md. A held secret is
-/// never sent by habit: the chord is not claimed
-/// while one is held (v1 keeps it as text first).
-/// True = key consumed.
+/// with a completion menu open. Idle in an existing
+/// thread it is send-and-advance (#256): send, then
+/// move to the next thread in visible sidebar order
+/// once the send settles accepted (a failed send
+/// keeps the reader here; see `advance_settled`).
+/// A new chat's background-start leg and a Pal
+/// thread send in place for now (docs/composer-r88.md).
+/// A held secret is never sent by habit: the chord
+/// is not claimed while one is held (v1 keeps it
+/// as text first). True = key consumed.
 pub(crate) fn send_chord(s: &mut State) -> bool {
     if !s.secret_queue.is_empty() {
         return false;
     }
     s.delivery_menu_open = false;
+    let thread_id = current_thread_id(s);
+    let advance =
+        !thread_id.is_empty() && !s.new_chat && !composer_running(s) && current_pal(s).is_none();
+    let dispatched = s.send_order.len();
     send_with(s, Some(DeliveryPick::Steer));
+    // Only a plain send that actually left advances:
+    // a slash command, a refused draft, or no client
+    // dispatches nothing (or queues, while running).
+    if advance
+        && s.send_order.len() > dispatched
+        && s.send_order.back() == Some(&daemon::Delivery::Send)
+    {
+        s.advance_pending = Some((thread_id, s.send_order.len(), daemon::now_unix() + 60));
+    }
     true
+}
+
+/// Top-level thread ids in visible sidebar order
+/// (v1 `visibleSidebarRows` + `visibleThreadIds`):
+/// the rows the sidebar paints, child rows never
+/// included. Projects view: each visible project
+/// card's plain list (capped, worktree clusters
+/// after the main rows when grouped), then its
+/// open Snoozed group in wake order, then its open
+/// Settled group; Recents last, newest first,
+/// capped. Activity view: Pinned / Active /
+/// Working / Snoozed / Settled sections in paint
+/// order, a folded section's rows left out.
+fn visible_thread_ids(s: &State) -> Vec<String> {
+    let ui = &s.projects_ui;
+    let mut ids: Vec<String> = Vec::new();
+    let mut push = |th: &Thread| {
+        if !th.id.is_empty() && !ids.contains(&th.id) {
+            ids.push(th.id.clone());
+        }
+    };
+    if ui.view == projects::View::Activity {
+        let mut sections: [Vec<&Thread>; 5] = Default::default();
+        for p in &s.projects {
+            if !s.project_in_space(p) {
+                continue;
+            }
+            for th in &p.threads {
+                if s.thread_on_machine(th) && !nested_child(th) && projects::shown(th, ui) {
+                    let mentioned = projects::newest_mention(ui, &th.id).is_some();
+                    let section = projects::activity_section(
+                        th,
+                        mentioned,
+                        false,
+                        ui.dismissals.get(&th.id).copied(),
+                        ui.settled_mark(th, mentioned),
+                        ui.signals(&th.id),
+                    );
+                    sections[section as usize].push(th);
+                }
+            }
+        }
+        for th in &s.recents {
+            if s.thread_on_machine(th) && !nested_child(th) && projects::shown(th, ui) {
+                let mentioned = projects::newest_mention(ui, &th.id).is_some();
+                let section = projects::activity_section(
+                    th,
+                    mentioned,
+                    false,
+                    ui.dismissals.get(&th.id).copied(),
+                    ui.settled_mark(th, mentioned),
+                    ui.signals(&th.id),
+                );
+                sections[section as usize].push(th);
+            }
+        }
+        // Snoozed wakes first, mentions lead Active,
+        // an open Settled lists newest-settled first
+        // (the `activity_list` paint orders).
+        sections[3].sort_by(|a, b| {
+            let wake = |th: &Thread| {
+                if th.snoozed_indefinitely {
+                    i64::MAX
+                } else {
+                    th.snoozed_until
+                        .as_deref()
+                        .and_then(rest::rfc3339_secs)
+                        .unwrap_or(i64::MAX)
+                }
+            };
+            wake(a)
+                .cmp(&wake(b))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        sections[1].sort_by(|a, b| {
+            projects::newest_mention(ui, &b.id)
+                .unwrap_or("")
+                .cmp(projects::newest_mention(ui, &a.id).unwrap_or(""))
+        });
+        if ui.activity_settled_open {
+            let stamps: Vec<i64> = sections[4]
+                .iter()
+                .map(|th| {
+                    let mentioned = projects::newest_mention(ui, &th.id).is_some();
+                    ui.settled_mark(th, mentioned).at.unwrap_or_else(|| {
+                        rest::rfc3339_secs(&th.older_at)
+                            .map_or(i64::MIN, |secs| secs.saturating_mul(1000))
+                    })
+                })
+                .collect();
+            sections[4] = projects::settled_by_stamp(&stamps)
+                .into_iter()
+                .map(|at| sections[4][at])
+                .collect();
+        }
+        for (at, section) in ["pinned", "active", "working", "snoozed", "settled"]
+            .iter()
+            .enumerate()
+        {
+            let open = if *section == "settled" {
+                ui.activity_settled_open
+            } else {
+                !ui.activity_collapsed.contains(section)
+            };
+            if open {
+                for th in &sections[at] {
+                    push(th);
+                }
+            }
+        }
+        return ids;
+    }
+    for p in &s.projects {
+        if !projects::project_visible(p, ui) || !s.project_on_machine(p) || !s.project_in_space(p) {
+            continue;
+        }
+        if p.collapsed && !ui.filtering() {
+            continue;
+        }
+        let visible = |th: &Thread| projects::shown(th, ui) && s.thread_on_machine(th);
+        let snoozed_grouped = |th: &Thread| {
+            projects::snoozed_grouped(
+                th.snoozed,
+                th.status == Status::Pending,
+                ui.filtering(),
+                th.coordinator(),
+                ui.signals(&th.id).waiting(),
+            )
+        };
+        let settled_grouped = |th: &Thread| {
+            projects::settled_grouped(
+                th,
+                projects::newest_mention(ui, &th.id).is_some(),
+                ui.dismissals.get(&th.id).copied(),
+                daemon::now_unix(),
+                ui.signals(&th.id).waiting(),
+            )
+        };
+        let listed: Vec<usize> = p
+            .threads
+            .iter()
+            .enumerate()
+            .filter(|(_, th)| visible(th) && !settled_grouped(th) && !snoozed_grouped(th))
+            .map(|(i, _)| i)
+            .collect();
+        // Worktree clusters paint after the main
+        // rows, each open cluster's rows in list
+        // order (a shut cluster's rows are not
+        // visible, so never next).
+        let grouped = (ui.group_by_worktree && !ui.filtering()).then(|| {
+            let places: Vec<_> = listed
+                .iter()
+                .map(|&i| {
+                    let th = &p.threads[i];
+                    projects::worktree_place(
+                        th.worktree_branch.as_deref(),
+                        th.worktree_path.as_deref(),
+                        &th.cwd,
+                    )
+                })
+                .collect();
+            projects::worktree_clusters(
+                &places,
+                &listed
+                    .iter()
+                    .map(|&i| usize::from(nested_child(&p.threads[i])))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let grouped = grouped.flatten();
+        let plain: Vec<usize> = (0..listed.len()).collect();
+        let head: &[usize] = match &grouped {
+            Some((main, _)) => main,
+            None => &plain,
+        };
+        let (kept, _hidden) = projects::capped_rows(
+            &head
+                .iter()
+                .map(|&row| !nested_child(&p.threads[listed[row]]))
+                .collect::<Vec<_>>(),
+            p.show_all || ui.filtering(),
+        );
+        for at in kept {
+            let th = &p.threads[listed[head[at]]];
+            if !nested_child(th) {
+                push(th);
+            }
+        }
+        if let Some((_, clusters)) = &grouped {
+            for cluster in clusters {
+                if ui.worktree_open(&p.id, &cluster.key) {
+                    for &row in &cluster.rows {
+                        let th = &p.threads[listed[row]];
+                        if !nested_child(th) {
+                            push(th);
+                        }
+                    }
+                }
+            }
+        }
+        if p.snoozed_open {
+            let snoozed: Vec<usize> = p
+                .threads
+                .iter()
+                .enumerate()
+                .filter(|(_, th)| visible(th) && snoozed_grouped(th))
+                .map(|(i, _)| i)
+                .collect();
+            let order = projects::snoozed_order(
+                &snoozed
+                    .iter()
+                    .map(|&i| {
+                        let th = &p.threads[i];
+                        (
+                            th.snoozed_indefinitely,
+                            th.snoozed_until.as_deref(),
+                            th.updated_at.as_str(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            for at in order {
+                let th = &p.threads[snoozed[at]];
+                if !nested_child(th) {
+                    push(th);
+                }
+            }
+        }
+        let settled_open = p.settled_open
+            || ui.filtering()
+            || p.threads
+                .iter()
+                .any(|th| settled_grouped(th) && th.id == current_thread_id(s));
+        if settled_open {
+            for th in &p.threads {
+                if visible(th) && settled_grouped(th) && !snoozed_grouped(th) && !nested_child(th) {
+                    push(th);
+                }
+            }
+        }
+    }
+    if ui.filtering() || !ui.recents_collapsed {
+        let mut roots: Vec<&Thread> = s
+            .recents
+            .iter()
+            .filter(|th| s.thread_on_machine(th) && projects::shown(th, ui) && !nested_child(th))
+            .collect();
+        roots.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        roots.truncate(projects::MAX_PROJECT_THREADS);
+        for th in roots {
+            push(th);
+        }
+    }
+    ids
+}
+
+/// Move on after an accepted advance send (v1
+/// `advanceToNextThread`): the next visible
+/// thread, or a new draft in the sent-from
+/// thread's project after the last one (a free
+/// chat's draft is a free chat).
+fn advance_to_next_thread(s: &mut State, from: &str) {
+    let visible = visible_thread_ids(s);
+    let all: Vec<&str> = s
+        .projects
+        .iter()
+        .flat_map(|p| p.threads.iter())
+        .chain(s.recents.iter())
+        .filter(|th| !th.id.is_empty())
+        .map(|th| th.id.as_str())
+        .collect();
+    let visible_refs: Vec<&str> = visible.iter().map(String::as_str).collect();
+    if let Some(next) = send_advance::next_visible(&visible_refs, &all, from) {
+        let next = next.to_owned();
+        open_thread_by_id(s, &next);
+        return;
+    }
+    let project = s.projects.iter().position(|p| {
+        p.id != daemon::FREE_CHAT_PROJECT_ID
+            && p.threads.iter().any(|th| {
+                th.id == from && th.own_project_id.as_deref().is_none_or(|own| own == p.id)
+            })
+    });
+    match project {
+        Some(pi) => rest::new_thread_in_project(s, pi),
+        None => {
+            s.record_nav();
+            s.rest.page = rest::Page::Home;
+            s.settings.open = false;
+            s.settings.schedules_open = false;
+            enter_new_chat(s);
+            s.pals_ui.close_group();
+            s.transcript.clear();
+            s.picker_open = false;
+            s.perm_open = false;
+            s.interaction_open = false;
+        }
+    }
+}
+
+/// One send settled: count the advance wait down
+/// the FIFO; on its own settle, advance only when
+/// the send was accepted inside the deadline and
+/// the reader is still on the thread sent from
+/// (v1 `onAdvance`: a failed bubble keeps the
+/// reader here, and moving on meanwhile is never
+/// yanked back).
+fn advance_settled(s: &mut State, send_ok: bool) {
+    let Some((thread_id, left, deadline)) = s.advance_pending.take() else {
+        return;
+    };
+    if left > 1 {
+        s.advance_pending = Some((thread_id, left - 1, deadline));
+        return;
+    }
+    if send_ok
+        && daemon::now_unix() <= deadline
+        && !s.new_chat
+        && s.rest.page == rest::Page::Home
+        && current_thread_id(s) == thread_id
+    {
+        advance_to_next_thread(s, &thread_id);
+    }
 }
 
 /// Plain Escape stops the running turn (v1 #735
@@ -6617,6 +6956,14 @@ struct State {
     /// follow-ups cannot jump them — v1
     /// `queueChain` + `inflight`).
     send_order: std::collections::VecDeque<daemon::Delivery>,
+    /// Send-and-advance waiting on its send's
+    /// settle (v1 `waitForSendSettlement` +
+    /// `onAdvance`): the thread sent from, how
+    /// many FIFO settles remain until that send's
+    /// own (itself included), and the unix-second
+    /// deadline past which the send counts as
+    /// failed for advance purposes (v1 60s).
+    advance_pending: Option<(String, usize, i64)>,
     /// Queued follow-ups still delivering, for the
     /// optimistic row's settle (drop + restore on
     /// failure, never overwrite a newer draft).
@@ -6868,6 +7215,7 @@ impl Default for State {
             pending_catalog_refresh: false,
             send_busy: false,
             send_order: std::collections::VecDeque::new(),
+            advance_pending: None,
             queued_pending: std::collections::VecDeque::new(),
             delivery_steer: false,
             delivery_thread: String::new(),
@@ -7695,6 +8043,10 @@ impl State {
                         }
                     }
                 }
+                // Send-and-advance (#256): move on
+                // only once this send settles
+                // accepted, never on a failure.
+                advance_settled(self, send_ok);
             }
             daemon::Event::TargetState {
                 thread_id,
@@ -15743,10 +16095,26 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         // a turn runs, a typed follow-up queues
         // beside Stop; with nothing typed the one
         // button is Stop.
+        // v1 SendButton tip: idle in a thread it
+        // names the advance chord ("Send ↵ · Send
+        // & next ⌘↵"); the chord is rebindable, so
+        // the bound label rides the line.
+        let send_tip = if !s.new_chat && !composer_running(s) && pal.is_none() {
+            keybindings::COMMANDS
+                .iter()
+                .find(|command| command.id == "steer-or-send-and-advance")
+                .and_then(|command| s.settings.keybindings.chord(command))
+                .map(|chord| format!("Send \u{21b5} \u{b7} Send & next {}", chord.label()))
+                .unwrap_or_else(|| "Send \u{21b5}".to_owned())
+        } else {
+            "Send \u{21b5}".to_owned()
+        };
         let send_btn = el()
             .key("send")
             .role("button")
             .label(if s.send_busy { "Sending" } else { "Send" })
+            .help(send_tip)
+            .help_side(rune::Side::Top)
             .size(30.0, 30.0)
             .radius(15.0)
             .center()
@@ -31272,6 +31640,67 @@ mod tests {
             queued: false,
         })));
         assert!(!s.send_busy);
+    }
+
+    #[test]
+    fn idle_send_chord_advances_after_accepted_settle_only() {
+        // v1 #256: idle ⌘↵ sends, then opens the
+        // next visible thread once accepted; a
+        // failed send and a reader who moved on
+        // both stay put.
+        let mut s = State::default();
+        s.projects.clear();
+        s.recents.truncate(2);
+        s.recents[0].id = "t-one".to_owned();
+        s.recents[0].status = Status::Idle;
+        s.recents[0].updated_at = "2027-01-02T00:00:00Z".to_owned();
+        s.recents[1].id = "t-two".to_owned();
+        s.recents[1].status = Status::Idle;
+        s.recents[1].updated_at = "2027-01-01T00:00:00Z".to_owned();
+        s.selected = 0;
+        s.open_thread = "t-one".to_owned();
+        s.new_chat = false;
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        s.draft = TextEdit::new("advance me");
+        assert!(send_chord(&mut s));
+        assert!(s.send_busy);
+        assert_eq!(
+            s.advance_pending
+                .as_ref()
+                .map(|(id, left, _)| (id.as_str(), *left)),
+            Some(("t-one", 1))
+        );
+        drop(commands_rx.try_recv().unwrap());
+        // Accepted: Recents paint newest first, so
+        // t-one's next visible thread is t-two.
+        s.apply(daemon::Event::SendSettled(Ok(daemon::SendOutcome {
+            thread_id: "t-one".to_owned(),
+            queued: false,
+        })));
+        assert_eq!(current_thread_id(&s), "t-two");
+        assert!(s.advance_pending.is_none());
+        // Failed: the reader stays on t-two.
+        s.draft = TextEdit::new("stay here");
+        assert!(send_chord(&mut s));
+        drop(commands_rx.try_recv().unwrap());
+        s.apply(daemon::Event::SendSettled(Err("refused".to_owned())));
+        assert_eq!(current_thread_id(&s), "t-two");
+        assert!(s.advance_pending.is_none());
+        // Moved on meanwhile: never yanked back.
+        s.draft = TextEdit::new("moved on");
+        assert!(send_chord(&mut s));
+        drop(commands_rx.try_recv().unwrap());
+        s.select_thread(0);
+        s.apply(daemon::Event::SendSettled(Ok(daemon::SendOutcome {
+            thread_id: "t-two".to_owned(),
+            queued: false,
+        })));
+        assert_eq!(current_thread_id(&s), "t-one");
     }
 
     #[test]
