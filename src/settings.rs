@@ -3197,6 +3197,17 @@ fn clamp_command_rows(rows: Vec<CodeRow>, max: Option<usize>) -> (Vec<CodeRow>, 
     (shown, total, true)
 }
 
+/// Whether a tool asks a question card (v1 userInput.ts
+/// `isUserInput` question tools): Claude, Codex,
+/// OpenCode and Cursor all paint the same card, only
+/// their harness response shape differs.
+fn is_question_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "AskUserQuestion" | "request_user_input" | "opencode_question" | "cursor_ask_question"
+    )
+}
+
 /// Maps one daemon `ApprovalRequest` to a request card
 /// (requests/model.ts subset: command, edit, question,
 /// generic). `chip` is the thread cwd folder label.
@@ -3816,10 +3827,11 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
             options.push(decline);
             options
         })
-    } else if tool == "AskUserQuestion" {
+    } else if is_question_tool(tool) {
         // Normalized `questions` win over the harness
         // input shape (v1 `questionsFor`); both carry
-        // `question` + option `label`s.
+        // `question` + option `label`s (a bare string
+        // option is its own label, v1 `option`).
         let q = v
             .pointer("/questions/0")
             .or_else(|| input.pointer("/questions/0"));
@@ -3833,7 +3845,10 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
             .and_then(serde_json::Value::as_array)
             .map(|opts| {
                 opts.iter()
-                    .filter_map(|o| o.get("label").and_then(serde_json::Value::as_str))
+                    .filter_map(|o| {
+                        o.as_str()
+                            .or_else(|| o.get("label").and_then(serde_json::Value::as_str))
+                    })
                     .map(str::to_owned)
                     .collect()
             })
@@ -3885,36 +3900,55 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
                 .any(|key| spec.get(key).and_then(serde_json::Value::as_bool) == Some(true))
         })
     };
-    let secret = flag(&["secret", "isSecret"])
-        || (tool == "koko_askpass"
-            && input.get("secret").and_then(serde_json::Value::as_bool) == Some(true));
+    let normalized = v
+        .get("questions")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|questions| !questions.is_empty());
+    // Normalized specs name their flags `secret` /
+    // `multi_select` / `allow_custom`; the harness shape
+    // names them `isSecret` / `multiSelect`|`multiple` /
+    // `custom`|`isOther` (v1 `questionsFor`, exact).
+    let secret = if normalized {
+        flag(&["secret"])
+    } else {
+        flag(&["isSecret"])
+    } || (tool == "koko_askpass"
+        && input.get("secret").and_then(serde_json::Value::as_bool) == Some(true));
     let custom = if tool == "koko_askpass" {
         // Closed form: field paints, value never kept.
         card.as_ref()
             .is_some_and(|card| !card.placeholder.is_empty())
     } else if tool == "ui_input" || tool == "ui_editor" {
         !secret
-    } else if tool == "AskUserQuestion" {
+    } else if is_question_tool(tool) {
         !secret
-            && spec.is_none_or(|spec| {
-                spec.get("allow_custom")
-                    .and_then(serde_json::Value::as_bool)
-                    != Some(false)
-                    && spec.get("custom").and_then(serde_json::Value::as_bool) != Some(false)
-                    && spec.get("isOther").and_then(serde_json::Value::as_bool) != Some(false)
-            })
+            && if normalized {
+                flag(&["allow_custom"])
+            } else {
+                // Cursor's harness shape takes no written
+                // answer (v1 `questionsFor`).
+                tool != "cursor_ask_question"
+                    && spec.is_none_or(|spec| {
+                        spec.get("custom").and_then(serde_json::Value::as_bool) != Some(false)
+                            && spec.get("isOther").and_then(serde_json::Value::as_bool)
+                                != Some(false)
+                    })
+            }
     } else {
         false
     };
-    let normalized = v
-        .get("questions")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|questions| !questions.is_empty());
-    let multiple = flag(&["multi_select", "multiSelect", "multiple"]);
-    let question_id = if normalized {
+    let multiple = if normalized {
+        flag(&["multi_select"])
+    } else {
+        flag(&["multiSelect", "multiple"])
+    };
+    // The answer's key (v1 `QuestionSpec.id`): the
+    // normalized/harness id, else the question index.
+    let question_id = if is_question_tool(tool) {
         spec.and_then(|spec| spec.get("id"))
             .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
+            .filter(|id| !id.is_empty())
+            .unwrap_or("0")
             .to_owned()
     } else {
         String::new()
@@ -3953,9 +3987,13 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
 /// beside it where a written answer is accepted
 /// (`custom && !secret`); a typed answer alone stands
 /// by itself. Normalized questions ride `koko_answers`
-/// under the question id; the harness shape keys by
-/// question title, a note in `annotations`, a
-/// multi-select answer as a list.
+/// under the question id; the harness shape is each
+/// tool's own (v1 `questionResponse`): Claude keys by
+/// question title with a note in `annotations` and a
+/// multi-select answer as a list, Codex keys by
+/// question id, OpenCode sends the ordered answer
+/// lists, Cursor sends selected option ids (the label
+/// where no normalized value map rode along).
 fn question_submit_response(
     front: &Request,
     picked: Option<&str>,
@@ -3974,6 +4012,26 @@ fn question_submit_response(
         return serde_json::json!({
             "koko_answers": [{ "id": front.question_id, "answers": answers }],
         });
+    }
+    match front.tool.as_str() {
+        "opencode_question" => return serde_json::json!({ "answers": [answers] }),
+        "cursor_ask_question" => {
+            return serde_json::json!({
+                "answers": [{
+                    "questionId": front.question_id,
+                    "selectedOptionIds": answers,
+                }],
+            });
+        }
+        "request_user_input" => {
+            let mut by_id = serde_json::Map::new();
+            by_id.insert(
+                front.question_id.clone(),
+                serde_json::json!({ "answers": answers }),
+            );
+            return serde_json::json!({ "answers": by_id });
+        }
+        _ => {}
     }
     let mut by_title = serde_json::Map::new();
     if front.multiple {
@@ -4036,9 +4094,10 @@ pub fn name_request_agent(request: &mut Request, provider: &str) {
 /// own buttons.
 fn decline_opens_note(front: &Request) -> bool {
     !front.custom
+        && !is_question_tool(&front.tool)
         && !matches!(
             front.tool.as_str(),
-            "AskUserQuestion" | "ui_input" | "ui_editor" | "koko_askpass"
+            "ui_input" | "ui_editor" | "koko_askpass"
         )
         && front
             .card
@@ -10257,8 +10316,10 @@ impl Settings {
             };
             let id = if front.tool == "ui_input" || front.tool == "ui_editor" {
                 "form"
-            } else {
+            } else if front.question_id.is_empty() {
                 "0"
+            } else {
+                &front.question_id
             };
             if let Some(answer) = draft.answers.first_mut() {
                 answer.title = title;
@@ -10317,7 +10378,7 @@ impl Settings {
     pub fn answer_typed(&mut self) -> bool {
         self.sync_request_custom();
         let ready = self.requests.first().is_some_and(|front| {
-            front.tool == "AskUserQuestion"
+            is_question_tool(&front.tool)
                 && front.custom
                 && !front.secret
                 && !self.request_custom.text.trim().is_empty()
@@ -26908,7 +26969,7 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
             front.id.clone(),
             front.options.len(),
             front.custom,
-            front.custom && front.tool == "AskUserQuestion",
+            front.custom && is_question_tool(&front.tool),
             request_well_expandable(st, front),
             st.request_well_expanded_for == front.id && !front.id.is_empty(),
             request_highlight(st, front),
@@ -27630,7 +27691,10 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                                             "ui_input" => {
                                                 crate::answer_request(s, 0);
                                             }
-                                            "AskUserQuestion" => {
+                                            "AskUserQuestion"
+                                            | "request_user_input"
+                                            | "opencode_question"
+                                            | "cursor_ask_question" => {
                                                 s.settings.answer_typed();
                                             }
                                             _ => {}
@@ -31691,6 +31755,103 @@ mod tests {
                 response: Some(serde_json::json!({"value": "feat/delta "})),
                 reason: None,
             }]
+        );
+    }
+
+    #[test]
+    fn other_question_tools_map_and_answer_like_v1() {
+        // Codex/OpenCode/Cursor questions paint the
+        // question card, not a generic approval (v1
+        // `isUserInput` + `questionsFor`), and each
+        // harness shape answers in its own encoding
+        // (v1 `questionResponse`).
+        let card = |tool: &str, input: serde_json::Value| {
+            request_from_approval(
+                &serde_json::json!({
+                    "id": "x1", "tool_name": tool, "thread_id": "t1",
+                    "input": input,
+                }),
+                "/seed",
+            )
+        };
+        // Codex: keyed by question id, typed note beside
+        // the pick; a bare string option is its label.
+        let codex = card(
+            "request_user_input",
+            serde_json::json!({"questions": [{"id": "sections",
+                "question": "Which sections?", "multiple": true,
+                "options": ["Intro", {"label": "Body"}]}]}),
+        );
+        assert_eq!(codex.title, "Which sections?");
+        assert!(codex.custom && codex.multiple);
+        assert_eq!(codex.options[0].1, "submit_answer");
+        assert_eq!(
+            question_submit_response(&codex, Some("Intro"), "Custom section"),
+            serde_json::json!({"answers": {
+                "sections": {"answers": ["Intro", "Custom section"]},
+            }})
+        );
+        // No id in the harness shape: the index keys it.
+        let codex = card(
+            "request_user_input",
+            serde_json::json!({"questions": [{"question": "Name?",
+                "custom": false, "options": [{"label": "A"}]}]}),
+        );
+        assert!(!codex.custom, "custom:false closes the field");
+        assert_eq!(
+            question_submit_response(&codex, Some("A"), "ignored"),
+            serde_json::json!({"answers": {"0": {"answers": ["A"]}}})
+        );
+        // OpenCode: ordered answer lists.
+        let opencode = card(
+            "opencode_question",
+            serde_json::json!({"questions": [{"question": "Which?",
+                "options": [{"label": "A"}]}]}),
+        );
+        assert!(opencode.custom);
+        assert_eq!(
+            question_submit_response(&opencode, Some("A"), "note"),
+            serde_json::json!({"answers": [["A", "note"]]})
+        );
+        // Cursor: no written answer in the harness
+        // shape, selected option ids out, and Decline
+        // answers at once instead of opening a note.
+        let cursor = card(
+            "cursor_ask_question",
+            serde_json::json!({"questions": [{"id": "scope",
+                "question": "Which scope?",
+                "options": [{"label": "Workspace"}]}]}),
+        );
+        assert!(!cursor.custom);
+        assert!(!decline_opens_note(&cursor));
+        assert_eq!(
+            question_submit_response(&cursor, Some("Workspace"), "typed"),
+            serde_json::json!({"answers": [{
+                "questionId": "scope",
+                "selectedOptionIds": ["Workspace"],
+            }]})
+        );
+        // Normalized questions ride `koko_answers` for
+        // every question tool, and `allow_custom: false`
+        // closes the field (v1 `questionsFor`).
+        let normalized = request_from_approval(
+            &serde_json::json!({
+                "id": "c1", "tool_name": "cursor_ask_question",
+                "thread_id": "t1",
+                "questions": [{"id": "scope", "question": "Which scope?",
+                    "multi_select": false, "allow_custom": false,
+                    "secret": false,
+                    "options": [{"label": "Workspace", "value": "w"}]}],
+                "input": {},
+            }),
+            "/seed",
+        );
+        assert!(!normalized.custom && normalized.normalized);
+        assert_eq!(
+            question_submit_response(&normalized, Some("Workspace"), ""),
+            serde_json::json!({"koko_answers": [{
+                "id": "scope", "answers": ["Workspace"],
+            }]})
         );
     }
 
