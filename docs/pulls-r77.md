@@ -50,12 +50,17 @@ from page 1 up to the wanted extent.
 
 ## Verification
 
-`rustfmt --edition 2024 src/dock.rs` applied (only
-this slice's hunks changed). Local compile/test and
-ohmyrust results are recorded in the lane report;
-branch CI gates clippy/test. Parity vs `4dcaca7`
-refs not measured in this lane (no visual change:
-same timeline, restored extent).
+`rustfmt --edition 2024 src/dock.rs` applied, then
+`--check` clean; `ohmyrust audit`: 0 errors, 198
+pre-existing warnings. Targeted `CARGO_BUILD_JOBS=2
+cargo test --bin koko-rune
+pr_timeline_pages_restore_save_and_stop_on_error`
+timed out at 540s still compiling dependencies on
+the shared box (no errors in the log) — no local
+pass claimed; branch CI run 53086143060 queued at
+push gates clippy/test. Parity vs `4dcaca7` refs
+not measured in this lane (no visual change: same
+timeline, restored extent).
 
 ## Owed still
 
