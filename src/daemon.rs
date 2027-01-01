@@ -3517,6 +3517,7 @@ struct Client<'a> {
     last_archived: Vec<String>,
     last_complete: bool,
     last_cursor: bool,
+    last_head: i64,
     /// The bounded/cursor thread list this connection
     /// holds (v1 `listState`); reset with the socket,
     /// so a reconnect re-reads the bounded first list.
@@ -4579,6 +4580,7 @@ impl Client<'_> {
         // daemon's own completeness word stands.
         self.last_complete = answer.cursor || answer.complete;
         self.last_cursor = answer.cursor;
+        self.last_head = answer.head_seq;
         Ok(Ok(self.lists_from_cache()))
     }
 
@@ -4592,7 +4594,7 @@ impl Client<'_> {
             projects: self.last_projects.clone(),
             threads: self.list_state.threads.clone(),
             archived_projects: self.last_archived.clone(),
-            head_seq: self.list_state.head_seq.unwrap_or(self.last_seq),
+            head_seq: self.list_state.head_seq.unwrap_or(self.last_head),
             complete: self.last_complete,
             remote: self.remote_lists.clone(),
             signals: self.list_state.signals.clone(),
@@ -7633,6 +7635,7 @@ fn session(
         last_archived: Vec::new(),
         last_complete: true,
         last_cursor: false,
+        last_head: 0,
         list_state: ThreadListState::default(),
         spaces_dirty: false,
         last_refresh: Instant::now(),
