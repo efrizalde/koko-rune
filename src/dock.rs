@@ -18320,7 +18320,8 @@ fn avatar_disc(login: &str) -> El {
 /// draft wins the word, open (non-draft) is green,
 /// merged purple, everything else secondary on the
 /// quiet ink wash. `None` until a state loads.
-fn pr_state_word(state: &str, draft: bool) -> Option<(&'static str, u8)> {
+fn pr_state_word(fetched: &PrDetail) -> Option<(&'static str, u8)> {
+    let (state, draft) = (fetched.state.as_str(), fetched.draft);
     if state.is_empty() {
         return None;
     }
@@ -18350,8 +18351,8 @@ fn pr_state_word(state: &str, draft: bool) -> Option<(&'static str, u8)> {
 
 /// The state pill itself: h20 radius6, glyph + word at
 /// 12/500, tone at 12% behind (secondary: ink 7%).
-fn pr_state_pill(state: &str, draft: bool, t: Tokens) -> Option<El> {
-    let (word, tone) = pr_state_word(state, draft)?;
+fn pr_state_pill(fetched: &PrDetail, t: Tokens) -> Option<El> {
+    let (word, tone) = pr_state_word(fetched)?;
     let (ink, fill) = match tone {
         0 => (t.green, t.green.alpha(0.12)),
         1 => (t.pr_merged, t.pr_merged.alpha(0.12)),
@@ -18714,7 +18715,7 @@ fn link_detail_pane(
         .child(title_block);
     if !detail.issue
         && let Some(fetched) = fetched
-        && let Some(pill) = pr_state_pill(&fetched.state, fetched.draft, t)
+        && let Some(pill) = pr_state_pill(fetched, t)
     {
         body = body.child(pill);
     }
@@ -22258,11 +22259,16 @@ mod tests {
         // State pill (v1 `StatePill`): draft wins the
         // word, open green, merged purple, else
         // secondary; no state, no pill.
-        assert_eq!(pr_state_word("OPEN", false), Some(("Open", 0)));
-        assert_eq!(pr_state_word("OPEN", true), Some(("Draft", 2)));
-        assert_eq!(pr_state_word("MERGED", false), Some(("Merged", 1)));
-        assert_eq!(pr_state_word("CLOSED", false), Some(("Closed", 2)));
-        assert_eq!(pr_state_word("", false), None);
+        let state = |state: &str, draft: bool| PrDetail {
+            state: state.to_owned(),
+            draft,
+            ..PrDetail::default()
+        };
+        assert_eq!(pr_state_word(&state("OPEN", false)), Some(("Open", 0)));
+        assert_eq!(pr_state_word(&state("OPEN", true)), Some(("Draft", 2)));
+        assert_eq!(pr_state_word(&state("MERGED", false)), Some(("Merged", 1)));
+        assert_eq!(pr_state_word(&state("CLOSED", false)), Some(("Closed", 2)));
+        assert_eq!(pr_state_word(&state("", false)), None);
         // Expanded state toggles per event and resets
         // with the detail (v1 `Body` local state).
         let mut dock = live_dock();
