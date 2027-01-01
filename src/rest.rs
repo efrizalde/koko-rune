@@ -143,9 +143,9 @@ use crate::search_rpc::{
 };
 use crate::update_run::{UpdateMachine, UpdatePhase, UpdateRunRow};
 use crate::{
-    ARCHIVE, CALENDAR, CHAT_PLUS, CHECK, CHEV_D, CHEV_R, DOWNLOAD, FEATHER, FOLDER, GEAR, HISTORY,
-    LAPTOP, MARK, PANEL_R, PIN, PLUS, SEARCH, State, Status, TASKS, Thread, Tokens, X, font, glyph,
-    hue, label, reconnect, term_font,
+    ARCHIVE, CALENDAR, CHAT_PLUS, CHECK, CHEV_D, CHEV_R, DOWNLOAD, FEATHER, FOLDER, FOLDER_OPEN,
+    GEAR, HISTORY, LAPTOP, MARK, PANEL_R, PIN, PLUS, SEARCH, State, Status, TASKS, Thread, Tokens,
+    X, font, glyph, hue, label, reconnect, term_font,
 };
 
 static TERM: Icon = glyph(
@@ -7294,20 +7294,22 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             }
         }
         for (i, p) in s.projects.iter().enumerate() {
-            // Another space's projects stay out (v1
-            // palette `inSpace`).
-            if !s.project_in_space(p) {
+            // Another space's projects and free chat stay
+            // out (v1 palette `projectItems`: `inSpace`,
+            // never `isFreeChatProject`); the row names
+            // the project path, and searches by it.
+            if !s.project_in_space(p) || p.id == crate::daemon::FREE_CHAT_PROJECT_ID {
                 continue;
             }
             let item = PaletteItem {
                 group: "Projects",
                 label: p.name.clone(),
-                keywords: p.name.clone(),
+                keywords: format!("{} {}", p.name, p.path),
                 highlights: query.label_ranges(&p.name),
-                meta: format!("{} threads", p.threads.len()),
+                meta: p.path.clone(),
                 updated_at: String::new(),
                 keys: &[],
-                glyph: &FOLDER,
+                glyph: &FOLDER_OPEN,
                 color: 0x00FE_C844,
                 thread_id: String::new(),
                 snippet: String::new(),
@@ -9542,15 +9544,10 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
                 s.rest.jump_to_search_hit(&id, jump);
             }
         }
-        PaletteAction::Project(pi) => {
-            if let Some(p) = s.projects.get_mut(pi) {
-                p.collapsed = false;
-            }
-            let first: usize = s.projects[..pi].iter().map(|p| p.threads.len()).sum();
-            if s.projects.get(pi).is_some_and(|p| !p.threads.is_empty()) {
-                s.select_thread(first);
-            }
-        }
+        // v1 `project:{id}` runs `newThread(p.id)`: a
+        // new chat scoped to the project, never a jump
+        // to its first thread.
+        PaletteAction::Project(pi) => new_thread_in_project(s, pi),
         PaletteAction::Task(i) => {
             s.record_nav();
             s.rest.page = Page::Tasks;
@@ -26514,6 +26511,32 @@ mod tests {
                 .iter()
                 .any(|i| i.label == "newer task")
         );
+        // Project rows (v1 `projectItems`): meta and
+        // keywords carry the path, free chat never
+        // lists, and running one starts a new chat
+        // scoped to the project (`newThread(p.id)`),
+        // not a jump to its first thread.
+        state.projects[0].id = "p-alpha".to_owned();
+        state.projects[0].path = "/work/alpha".to_owned();
+        state.projects[1].id = crate::daemon::FREE_CHAT_PROJECT_ID.to_owned();
+        state.rest.palette_query.text = "work/alpha".to_owned();
+        let project = palette_items(&state)
+            .into_iter()
+            .find(|i| i.group == "Projects")
+            .expect("project row by path");
+        assert_eq!(project.label, "Alpha Service");
+        assert_eq!(project.meta, "/work/alpha");
+        state.rest.palette_query.text.clear();
+        assert!(
+            palette_items(&state)
+                .iter()
+                .all(|i| i.group != "Projects" || i.label != "Beta Mobile"),
+            "free chat never lists as a project row"
+        );
+        state.projects[1].id.clear();
+        run_palette(&mut state, PaletteAction::Project(0));
+        assert!(state.new_chat);
+        assert_eq!(state.draft_project.as_deref(), Some("p-alpha"));
         // Themes toggle flips mode + settings slot, meta
         // naming the destination.
         state.rest.palette_query.text.clear();
