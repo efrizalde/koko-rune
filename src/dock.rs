@@ -2951,7 +2951,7 @@ impl Dock {
     /// the other app-root prefs (v1 `koko.fileDrafts` in
     /// the saved UI state), read once live; copies older
     /// than 30 days prune on this first read (v1).
-    fn load_kept_drafts(&mut self) {
+    pub fn load_kept_drafts(&mut self) {
         if self.kept_drafts_path.is_some() {
             return;
         }

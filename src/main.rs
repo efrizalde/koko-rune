@@ -4037,6 +4037,7 @@ fn send_with(s: &mut State, steer_once: Option<DeliveryPick>) {
         return;
     }
     s.send_busy = true;
+    s.send_thread.clone_from(&thread_id);
     s.send_text = s.draft.text.trim().to_owned();
     s.send_keys = s.attachments.iter().map(|a| a.key).collect();
     s.send_quote_ids = current_quotes(s).iter().map(|quote| quote.id).collect();
@@ -6656,14 +6657,19 @@ pub(crate) fn step_effort_key(s: &mut State, direction: i8) -> bool {
         .and_then(|id| choices.iter().find(|choice| &choice.id == id))
         .or_else(|| choices.iter().find(|choice| choice.is_default))
         .or_else(|| choices.first());
-    let Some(chosen) = chosen else {
-        return false;
+    // No catalog row yet (the seeded rail: only Codex
+    // names models) or a model naming no efforts steps
+    // the same seeded six the picker slider paints in
+    // that state, never a dead key over a live slider.
+    let steps: Vec<String> = match chosen {
+        Some(choice) if !choice.efforts.is_empty() => choice.efforts.clone(),
+        _ => EFFORTS.iter().map(|e| e.to_lowercase()).collect(),
     };
-    if chosen.efforts.is_empty() {
-        return false;
-    }
-    let value = s.effort.as_deref().or(chosen.default_effort.as_deref());
-    let Some(next) = effort_step::step_effort(&chosen.efforts, &[], value, direction) else {
+    let value = s
+        .effort
+        .as_deref()
+        .or_else(|| chosen.and_then(|choice| choice.default_effort.as_deref()));
+    let Some(next) = effort_step::step_effort(&steps, &[], value, direction) else {
         return false;
     };
     pick_effort(s, &next)
@@ -7024,6 +7030,11 @@ struct State {
     /// Text/chips the in-flight send carries; typing or
     /// attaching while busy is the next draft, not this one.
     send_text: String,
+    /// Thread the in-flight send was sent from (empty =
+    /// a new-chat create): its settle opens the outcome
+    /// thread only while the reader is still there, so
+    /// moving on meanwhile is never yanked back.
+    send_thread: String,
     send_keys: Vec<u64>,
     /// Quote chips the in-flight send carries;
     /// cleared only on success, like attachments.
@@ -7266,6 +7277,7 @@ impl Default for State {
             delivery_menu_open: false,
             send_seq: 0,
             send_text: String::new(),
+            send_thread: String::new(),
             send_keys: Vec::new(),
             send_quote_ids: Vec::new(),
             send_error: None,
@@ -8051,17 +8063,26 @@ impl State {
                                 self.quote_editing = None;
                             }
                             self.send_error = None;
-                            self.new_chat = false;
                             if outcome.queued {
                                 // Landed in the queue: re-read it
                                 // so the tray shows the row (v1
                                 // loadQueue after queue.add).
                                 self.features.queue_requested = false;
                             }
-                            if outcome.thread_id != self.open_thread {
-                                self.open_thread = outcome.thread_id.clone();
-                                self.pending_open = Some(outcome.thread_id);
-                                self.transcript.clear();
+                            // Open the outcome thread (a create
+                            // landing, or the sent-from thread)
+                            // only while the reader is still
+                            // where the send left from: moving
+                            // on meanwhile is never yanked back
+                            // (v1 `onAdvance` moved-on leg; the
+                            // advance below re-checks the same).
+                            if current_thread_id(self) == self.send_thread {
+                                self.new_chat = false;
+                                if outcome.thread_id != self.open_thread {
+                                    self.open_thread = outcome.thread_id.clone();
+                                    self.pending_open = Some(outcome.thread_id);
+                                    self.transcript.clear();
+                                }
                             }
                         }
                         Err(reason) => {
@@ -25533,6 +25554,10 @@ fn setup(s: &mut State, waker: rune::Waker) {
     s.settings.load_suggestions();
     // Persisted note tabs (device-prefs.json) load live only.
     s.dock.load_note_tabs();
+    // Kept file drafts (file-drafts.json) load live only,
+    // once at startup (v1 store init; the dock's context
+    // poll re-asks and the once-guard stands it down).
+    s.dock.load_kept_drafts();
     // Active color themes (theme-studio.json) load live
     // only; seeded scenes keep the default Koko theme.
     s.settings.theme_studio = theme::ThemeState::load();
