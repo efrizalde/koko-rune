@@ -16962,6 +16962,17 @@ fn is_gitlab_merge_request(url: &str) -> bool {
         })
 }
 
+/// Request noun (v1 Timeline `requestName`): GitLab
+/// merge requests read "merge request" in headlines
+/// and the empty text, everything else "pull request".
+fn pr_request_name(url: &str) -> &'static str {
+    if is_gitlab_merge_request(url) {
+        "merge request"
+    } else {
+        "pull request"
+    }
+}
+
 /// Host word for the timeline-cap link (v1 Timeline
 /// footer): GitLab, Bitbucket, else GitHub.
 fn pr_host_word(url: &str) -> &'static str {
@@ -17545,7 +17556,7 @@ fn link_detail_pane(
                         &opened.author
                     };
                     body = body.child(timeline_headline(
-                        &format!("{author} {}", opened.headline()),
+                        &format!("{author} {}", opened.headline(pr_request_name(&url))),
                         t.text,
                         &opened.created_at,
                         t,
@@ -17555,12 +17566,13 @@ fn link_detail_pane(
                 if items.is_empty() && opened.is_none() && !dock.pr_timeline.loading() {
                     // v1 `emptyText`, per filter.
                     let filter = dock.pr_timeline_filter;
+                    let name = pr_request_name(&url);
                     let text = if filter == TimelineFilter::All {
-                        "Nothing has happened on this pull request yet.".to_owned()
+                        format!("Nothing has happened on this {name} yet.")
                     } else if timeline.has_more {
                         format!("No {} in what has loaded so far.", filter.value())
                     } else {
-                        format!("No {} on this pull request.", filter.value())
+                        format!("No {} on this {name}.", filter.value())
                     };
                     body = body.child(label(&text, 12.0, 400.0, t.dim(0.62)).wrap());
                 }
@@ -17608,7 +17620,8 @@ fn link_detail_pane(
                             } else {
                                 &event.author
                             };
-                            let mut headline = format!("{author} {}", event.headline());
+                            let mut headline =
+                                format!("{author} {}", event.headline(pr_request_name(&url)));
                             if event.kind == "force_push" && !event.before_sha.is_empty() {
                                 let before: String = event.before_sha.chars().take(7).collect();
                                 let after: String = event.sha.chars().take(7).collect();
@@ -20177,6 +20190,42 @@ mod tests {
             "https://gitlab.com/o/r/-/issues/7"
         ));
         assert!(!is_gitlab_merge_request("not a url"));
+        // Request noun (v1 Timeline `requestName` +
+        // `describe`): GitLab headlines and empty text
+        // read "merge request", other hosts keep "pull
+        // request".
+        assert_eq!(
+            pr_request_name("https://gitlab.com/o/r/-/merge_requests/7"),
+            "merge request"
+        );
+        assert_eq!(
+            pr_request_name("https://github.com/o/r/pull/7"),
+            "pull request"
+        );
+        assert_eq!(pr_request_name(""), "pull request");
+        for (kind, id, want) in [
+            ("ready_for_review", "opened:7", "opened this merge request"),
+            (
+                "ready_for_review",
+                "e1",
+                "marked this merge request as ready for review",
+            ),
+            (
+                "converted_to_draft",
+                "e2",
+                "converted this merge request to a draft",
+            ),
+            ("merged", "e3", "merged this merge request"),
+            ("closed", "e4", "closed this merge request"),
+            ("reopened", "e5", "reopened this merge request"),
+        ] {
+            let event = TimelineEvent {
+                id: id.into(),
+                kind: kind.into(),
+                ..TimelineEvent::default()
+            };
+            assert_eq!(event.headline("merge request"), want);
+        }
         // Expanded state toggles per event and resets
         // with the detail (v1 `Body` local state).
         let mut dock = live_dock();
