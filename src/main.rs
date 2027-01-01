@@ -5101,13 +5101,16 @@ fn open_text_editor(s: &mut State, key: u64) {
     });
 }
 
-/// Read-only attachment text preview (v1
-/// `AttachmentTextPreview` with no saver): the
+/// Attachment text preview (v1
+/// `AttachmentTextPreview` on a draft chip): the
 /// bounded head loads from the daemon, then reads
 /// as text (truncated named), binary, or failed
-/// with a retry. Copy takes the shown text.
+/// with a retry. Copy takes the shown text; Edit
+/// copy reads the full file into the editor.
 #[derive(Debug, Clone)]
 struct TextAttachmentPreview {
+    /// Chip being previewed; Edit copy edits it.
+    key: u64,
     /// Asset being read; a settle naming another
     /// asset is stale and drops.
     asset_id: String,
@@ -5116,6 +5119,10 @@ struct TextAttachmentPreview {
     /// Chip size at open (the footer's byte note
     /// when the preview is whole).
     size: u64,
+    /// Full size the head named (0 until it
+    /// settles); Edit copy expects the larger of
+    /// this and the chip size (v1 `edit`).
+    total: u64,
     /// Load state.
     state: TextPreviewState,
     /// Copy landed; the check shows until the
@@ -5123,6 +5130,11 @@ struct TextAttachmentPreview {
     copied: bool,
     /// Dialog expanded to the window (v1 Expand).
     expanded: bool,
+    /// Edit copy's full-file fetch in flight; the
+    /// dialog cannot close meanwhile (v1 `busy`).
+    busy: bool,
+    /// Last Edit copy refusal, named in the dialog.
+    error: String,
 }
 
 #[derive(Debug, Clone)]
@@ -5154,12 +5166,16 @@ fn open_text_preview(s: &mut State, key: u64) {
         return;
     }
     let preview = TextAttachmentPreview {
+        key,
         asset_id: asset_id.clone(),
         name: chip_title(att).to_owned(),
         size: *size,
+        total: 0,
         state: TextPreviewState::Loading,
         copied: false,
         expanded: false,
+        busy: false,
+        error: String::new(),
     };
     s.text_preview = Some(preview);
     fetch_text_preview(s);
@@ -5173,6 +5189,7 @@ fn fetch_text_preview(s: &mut State) {
     };
     preview.state = TextPreviewState::Loading;
     preview.copied = false;
+    preview.error.clear();
     let asset_id = preview.asset_id.clone();
     let queued = s.client.as_ref().is_some_and(|client| {
         client
@@ -5198,6 +5215,32 @@ fn copy_text_preview(s: &mut State) {
         return;
     }
     preview.copied = copy_file::write_clipboard_text(text).is_ok();
+}
+
+/// Edit copy (v1 `edit` with a saver): read the
+/// full file, never the bounded head, so saving
+/// cannot replace the whole file with its first
+/// 256 KB. The settle opens the editor.
+fn edit_text_preview(s: &mut State) {
+    let Some(preview) = &mut s.text_preview else {
+        return;
+    };
+    if preview.busy || !matches!(preview.state, TextPreviewState::Text { .. }) {
+        return;
+    }
+    preview.busy = true;
+    preview.error.clear();
+    let asset_id = preview.asset_id.clone();
+    let queued = s.client.as_ref().is_some_and(|client| {
+        client
+            .commands
+            .send(daemon::Command::AssetBytes { asset_id })
+            .is_ok()
+    });
+    if !queued && let Some(preview) = &mut s.text_preview {
+        preview.busy = false;
+        preview.error = "Couldn\u{2019}t load the full file. Try again.".to_owned();
+    }
 }
 
 /// Close the editor; dirty asks first (v1 `close`).
@@ -8416,6 +8459,9 @@ impl State {
                     && preview.asset_id == asset_id
                     && matches!(preview.state, TextPreviewState::Loading)
                 {
+                    if let Some((_, total)) = &result {
+                        preview.total = *total;
+                    }
                     preview.state = match result {
                         None => TextPreviewState::Failed,
                         Some((bytes, total)) => match pasted_text::text_preview_of(&bytes, total) {
@@ -8433,6 +8479,51 @@ impl State {
                             }
                         },
                     };
+                }
+            }
+            daemon::Event::AssetBytes { asset_id, result } => {
+                // Edit copy's full file (v1 `edit`):
+                // only the preview still waiting on
+                // this asset takes it. The bytes must
+                // be the whole lossless text; a
+                // refusal names itself and the
+                // preview stays up.
+                let settled = match &mut self.text_preview {
+                    Some(preview) if preview.asset_id == asset_id && preview.busy => {
+                        preview.busy = false;
+                        let expected = preview.size.max(preview.total);
+                        match result {
+                            None => {
+                                preview.error =
+                                    "Couldn\u{2019}t load the full file. Try again.".to_owned();
+                                None
+                            }
+                            Some(bytes) => {
+                                match attached::editable_attachment_text(&bytes, expected) {
+                                    Ok(text) => Some((preview.key, preview.name.clone(), text)),
+                                    Err(reason) => {
+                                        preview.error = reason;
+                                        None
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((key, name, text)) = settled
+                    && self.attachments.iter().any(|att| att.key == key)
+                {
+                    self.text_preview = None;
+                    self.text_editor = Some(TextAttachmentEditor {
+                        key,
+                        name,
+                        draft: TextEdit::new(&text),
+                        original: text,
+                        busy: false,
+                        error: String::new(),
+                        discard: false,
+                    });
                 }
             }
             daemon::Event::SkillText { call, result } => match *call {
@@ -18040,30 +18131,37 @@ fn text_editor_overlay(s: &State, t: Tokens) -> Option<El> {
     )
 }
 
-/// Read-only attachment text preview dialog (v1
+/// Attachment text preview dialog (v1
 /// `AttachmentTextPreview` at `4dcaca7`): file
 /// glyph + name header with copy/expand/close,
-/// mono preview body, footer byte/truncated note;
-/// binary and failed read plainly, failed retries.
-/// The spoken line names each settled state.
+/// mono preview body, footer byte/truncated note
+/// with Edit copy; binary and failed read plainly,
+/// failed retries. The spoken line names each
+/// settled state.
 fn text_preview_overlay(s: &State, t: Tokens) -> Option<El> {
     let preview = s.text_preview.as_ref()?;
-    let spoken = pasted_text::preview_spoken_line(&match &preview.state {
-        TextPreviewState::Loading => pasted_text::PreviewSpoken::Loading,
-        TextPreviewState::Failed => pasted_text::PreviewSpoken::Failed {
-            name: &preview.name,
-        },
-        TextPreviewState::Binary => pasted_text::PreviewSpoken::Binary {
-            name: &preview.name,
-        },
-        TextPreviewState::Text { .. } if preview.copied => pasted_text::PreviewSpoken::Copied {
-            name: &preview.name,
-        },
-        TextPreviewState::Text { note, .. } => pasted_text::PreviewSpoken::Ready {
-            name: &preview.name,
-            note,
-        },
-    });
+    // An Edit copy refusal is the spoken line
+    // (v1 `error || ...`).
+    let spoken = if preview.error.is_empty() {
+        pasted_text::preview_spoken_line(&match &preview.state {
+            TextPreviewState::Loading => pasted_text::PreviewSpoken::Loading,
+            TextPreviewState::Failed => pasted_text::PreviewSpoken::Failed {
+                name: &preview.name,
+            },
+            TextPreviewState::Binary => pasted_text::PreviewSpoken::Binary {
+                name: &preview.name,
+            },
+            TextPreviewState::Text { .. } if preview.copied => pasted_text::PreviewSpoken::Copied {
+                name: &preview.name,
+            },
+            TextPreviewState::Text { note, .. } => pasted_text::PreviewSpoken::Ready {
+                name: &preview.name,
+                note,
+            },
+        })
+    } else {
+        preview.error.clone()
+    };
     let mut body = col()
         .key("attachment-text-preview")
         .radius(12.0)
@@ -18147,7 +18245,12 @@ fn text_preview_overlay(s: &State, t: Tokens) -> Option<El> {
                 .radius(6.0)
                 .center()
                 .hover(t.wash(0.07))
-                .on_press(|s: &mut State| s.text_preview = None)
+                .on_press(|s: &mut State| {
+                    // Busy stands close down (v1).
+                    if s.text_preview.as_ref().is_some_and(|p| !p.busy) {
+                        s.text_preview = None;
+                    }
+                })
                 .child(icon(&X, 12.0).color(t.dim(0.62))),
         );
     body = body.child(header);
@@ -18188,6 +18291,9 @@ fn text_preview_overlay(s: &State, t: Tokens) -> Option<El> {
                 .child(label("Loading preview", 13.0, 400.0, t.dim(0.62)))
         }
     });
+    if !preview.error.is_empty() {
+        body = body.child(label(&preview.error, 12.0, 400.0, t.red).padding(10.0));
+    }
     if let TextPreviewState::Text { note, .. } = &preview.state {
         body = body.child(
             row()
@@ -18201,7 +18307,15 @@ fn text_preview_overlay(s: &State, t: Tokens) -> Option<El> {
                         .grow(1.0)
                         .shrink()
                         .truncate(),
-                ),
+                )
+                .child(dialog_button(
+                    "attachment-text-edit",
+                    "Edit copy",
+                    DialogButton::Secondary,
+                    (!preview.busy).into(),
+                    t,
+                    |s: &mut State| edit_text_preview(s),
+                )),
         );
     }
     Some(
@@ -35632,6 +35746,88 @@ mod tests {
         s.attachments[0].text = Some("local".to_owned());
         open_text_preview(&mut s, 9);
         assert!(s.text_preview.is_none());
+    }
+
+    #[test]
+    fn preview_edit_copy_reads_full_file_into_editor() {
+        // v1 AttachmentTextPreview `edit` (draft
+        // chip, onSave): Edit copy fetches the full
+        // bytes, validates them whole, and opens
+        // the editor; refusals keep the preview up.
+        let mut s = State::default();
+        s.attachments.push(Attachment {
+            key: 9,
+            name: "notes.txt".to_owned(),
+            image: false,
+            state: AttachState::Ready {
+                asset_id: "a-notes".to_owned(),
+                media_type: "text/plain".to_owned(),
+                size: 11,
+            },
+            borrowed: true,
+            text: None,
+            hash: None,
+        });
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        open_text_preview(&mut s, 9);
+        let _ = commands_rx.try_recv().expect("head fetch queued");
+        // Edit copy is not offered before text reads.
+        edit_text_preview(&mut s);
+        assert!(commands_rx.try_recv().is_err());
+        s.apply(daemon::Event::AssetTextHead {
+            asset_id: "a-notes".to_owned(),
+            result: Some((b"hello world".to_vec(), 11)),
+        });
+        edit_text_preview(&mut s);
+        assert!(s.text_preview.as_ref().is_some_and(|p| p.busy));
+        assert!(matches!(
+            commands_rx.try_recv().expect("full fetch queued"),
+            daemon::Command::AssetBytes { asset_id } if asset_id == "a-notes"
+        ));
+        // A stale asset's bytes drop; still busy.
+        s.apply(daemon::Event::AssetBytes {
+            asset_id: "a-other".to_owned(),
+            result: Some(b"nope".to_vec()),
+        });
+        assert!(s.text_preview.as_ref().is_some_and(|p| p.busy));
+        // A failed fetch refuses by name, preview up.
+        s.apply(daemon::Event::AssetBytes {
+            asset_id: "a-notes".to_owned(),
+            result: None,
+        });
+        assert_eq!(
+            s.text_preview.as_ref().map(|p| p.error.as_str()),
+            Some("Couldn\u{2019}t load the full file. Try again.")
+        );
+        // Short bytes refuse whole-file, preview up.
+        edit_text_preview(&mut s);
+        let _ = commands_rx.try_recv().expect("retry queued");
+        s.apply(daemon::Event::AssetBytes {
+            asset_id: "a-notes".to_owned(),
+            result: Some(b"hello".to_vec()),
+        });
+        assert_eq!(
+            s.text_preview.as_ref().map(|p| p.error.as_str()),
+            Some("The full file could not be loaded. Try again.")
+        );
+        // The whole text opens the editor on the
+        // chip; the preview closes.
+        edit_text_preview(&mut s);
+        let _ = commands_rx.try_recv().expect("retry queued");
+        s.apply(daemon::Event::AssetBytes {
+            asset_id: "a-notes".to_owned(),
+            result: Some(b"hello world".to_vec()),
+        });
+        assert!(s.text_preview.is_none());
+        let editor = s.text_editor.as_ref().expect("editor opened");
+        assert_eq!(editor.key, 9);
+        assert_eq!(editor.original, "hello world");
+        assert_eq!(editor.draft.text, "hello world");
     }
 
     #[test]
