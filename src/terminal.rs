@@ -2211,11 +2211,6 @@ impl Session {
         }
     }
 
-    /// Tab label of the first tab; see `Session::label_at`.
-    pub fn label(&self) -> String {
-        self.label_at(0)
-    }
-
     /// What a notice calls this terminal (v1 notify
     /// `nameOf`): an agent-CLI tab keeps its daemon
     /// title, a shell reads through `terminalTabLabel`.
@@ -8035,7 +8030,7 @@ mod tests {
         term.apply(In::Created(Ok(info("term-9"))));
         assert!(!term.loading);
         assert_eq!(term.active.as_deref(), Some("term-9"));
-        assert_eq!(term.active_session().unwrap().label(), "alpha-service");
+        assert_eq!(term.active_session().unwrap().label_at(0), "alpha-service");
         // Input queues; failure restores the line + names it.
         assert!(term.send_input("cargo test"));
         term.outbox.clear();
@@ -8573,7 +8568,7 @@ mod tests {
         let session = term.active_session().unwrap();
         assert!(!session.bracketed_paste);
         assert_eq!(session.partial, "$ ");
-        assert_eq!(session.label(), "koko");
+        assert_eq!(session.label_at(0), "koko");
         // DCS payload and charset sequences print nothing.
         out(&mut term, b"\x1bPz$rg\x1b\\\x1b(Bok");
         assert_eq!(term.active_session().unwrap().partial, "$ ok");
@@ -8588,7 +8583,7 @@ mod tests {
         assert!(!session.focus_reporting);
         // v1 `fullReset` leaves the title standing
         // (r70, c90d53b); only modes/grid reset.
-        assert_eq!(session.label(), "koko", "title stands across RIS");
+        assert_eq!(session.label_at(0), "koko", "title stands across RIS");
         // Shell-executable titles shorten (v1 title.ts).
         assert_eq!(short_title(r"C:\WINDOWS\system32\cmd.exe"), "cmd");
         assert_eq!(short_title("Administrator: pwsh.exe"), "PowerShell");
