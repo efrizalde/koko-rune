@@ -2657,8 +2657,9 @@ impl Session {
             if row.id <= self.announced_up_to {
                 continue;
             }
-            self.announced_up_to = self.announced_up_to.max(row.id);
+            let id = row.id;
             let text = Self::readable_text(row);
+            self.announced_up_to = self.announced_up_to.max(id);
             if !text.trim_matches(js_space).is_empty() {
                 self.pending_announcement.push(text);
                 queued = true;
@@ -2669,12 +2670,12 @@ impl Session {
             // after the last batch (v1 coalescing timer).
             self.announce_due = Some(self.tick_now + 0.6);
         }
-        if let Some((at, before)) = &self.pending_recall {
+        if let Some((at, before)) = self.pending_recall.clone() {
             if self.tick_now - at > 1.5 {
                 // A recall the shell never answered expires.
                 self.pending_recall = None;
                 self.recall_due = None;
-            } else if self.caret_line() != *before {
+            } else if self.caret_line() != before {
                 // The redraw can arrive in pieces; announce
                 // the settled line once, 120 ms on.
                 self.recall_due = Some(self.tick_now + 0.12);
