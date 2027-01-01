@@ -1855,7 +1855,7 @@ fn code_block(
         // v1 `CodeMore`: borderLight rule over a
         // padding-4 row holding the stretch ghost
         // button that expands the fence.
-        let more_key = key.clone();
+        let more_key = key;
         shell = shell
             .child(el().h(1.0).w_full().fill(t.border_light()))
             .child(col().key("code-more").padding(4.0).child(code_ghost_button(
@@ -1878,7 +1878,7 @@ fn code_block(
 /// suggestion. Outer `None` = ordinary fence, inner =
 /// the range as written (`None` when absent/empty).
 fn suggestion_range(lang: &str) -> Option<Option<String>> {
-    let first = lang.trim().split_whitespace().next().unwrap_or("");
+    let first = lang.split_whitespace().next().unwrap_or("");
     let lower = first.to_lowercase();
     if lower == "suggestion" {
         return Some(None);
@@ -2301,6 +2301,11 @@ fn details_key(summary: &str, body: &str) -> String {
 /// toggle flips the reader state when the surface
 /// carries one (the transcript; previews paint the
 /// default only).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_arguments,
+    reason = "v1-shaped flag and paint inputs; a struct would only rename them"
+)]
 fn details_block(
     summary: &str,
     body: &str,

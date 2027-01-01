@@ -2416,6 +2416,10 @@ fn folder_label(cwd: &str, home: &str) -> String {
 /// Clamped well text (v1 CodeWell 6 rows / TextWell 8 /
 /// PlanWell 6, expanded plan capped at 60): shown text
 /// plus total lines when an ExpandLink paints.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn clamped_well(well: &str, limit: usize, expanded: bool) -> (String, Option<usize>) {
     let lines: Vec<&str> = well.split('\n').collect();
     if lines.len() <= limit {
@@ -2978,12 +2982,13 @@ fn shell_tokens(line: &str) -> Vec<(String, ShellTokenKind)> {
     words
         .into_iter()
         .map(|w| {
-            let kind = if w.starts_with('#') {
-                ShellTokenKind::Comment
-            } else if {
+            let redirect = {
                 let rest = w.trim_start_matches(|ch: char| ch.is_ascii_digit());
                 rest.starts_with('>') || rest.starts_with('<') || rest.starts_with("&>")
-            } {
+            };
+            let kind = if w.starts_with('#') {
+                ShellTokenKind::Comment
+            } else if redirect {
                 ShellTokenKind::Op
             } else if w.starts_with('"') || w.starts_with('\'') {
                 ShellTokenKind::Str
@@ -6916,6 +6921,10 @@ impl Settings {
 
     fn commit_delegation_text(&mut self, at: usize, text: &str) {
         let value = self.delegation_value(at);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "delegation count, clamped to 1..=16 below"
+        )]
         let next = if text.trim().is_empty() {
             value as f64
         } else {
@@ -9910,6 +9919,10 @@ impl Settings {
         self.answered.len() > before
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     fn answer_row(
         &mut self,
         i: usize,
@@ -9960,18 +9973,19 @@ impl Settings {
         // field in place (v1 `chooseRow`); only Return
         // in the field sends the deny (`send_decline`).
         // Picking it again while open does nothing.
-        if kind_probe == "decline" && !sending_decline {
-            let front = self.requests.first().expect("checked non-empty");
-            if decline_opens_note(front) {
-                if self.request_note_text_for != front.id {
-                    self.request_note = TextEdit::default();
-                    self.request_note_text_for = front.id.clone();
-                }
-                self.request_note_for = front.id.clone();
-                self.request_highlight = i;
-                self.request_highlight_for = front.id.clone();
-                return None;
+        if kind_probe == "decline"
+            && !sending_decline
+            && let Some(front) = self.requests.first()
+            && decline_opens_note(front)
+        {
+            if self.request_note_text_for != front.id {
+                self.request_note = TextEdit::default();
+                self.request_note_text_for = front.id.clone();
             }
+            self.request_note_for = front.id.clone();
+            self.request_highlight = i;
+            self.request_highlight_for = front.id.clone();
+            return None;
         }
         let front = self.requests.remove(0);
         let kind = front
@@ -10815,6 +10829,12 @@ const ROTATION_BUDGET: [(u64, &str); 4] = [
 
 /// v1 `formatTokens`: "200k", "1.5M", "950"; a count
 /// rounding up to the next unit takes that unit.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "v1 formatTokens float rounding; display only"
+)]
 fn format_tokens(tokens: u64) -> String {
     if tokens == 0 {
         return "0".to_owned();
@@ -26350,6 +26370,10 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
             // question's cursor clamps (v1 QuestionCard
             // `Math.min(total - 1, Math.max(0, cursor ± 1))`).
             let dir: isize = if ev.key == Key::Down { 1 } else { -1 };
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "clamped/rem_euclid result is never negative"
+            )]
             let next = if question {
                 (highlight as isize + dir).clamp(0, count as isize - 1) as usize
             } else {
@@ -33468,8 +33492,10 @@ mod tests {
             "terminal-history"
         );
         assert_eq!(search_entries("release history")[0].tab, ABOUT_TAB);
-        let mut st = Settings::default();
-        st.query = TextEdit::new("vacuum");
+        let mut st = Settings {
+            query: TextEdit::new("vacuum"),
+            ..Settings::default()
+        };
         assert!(st.visible_tabs().contains(&STORAGE_TAB));
         st.query = TextEdit::new("goose");
         assert!(st.visible_tabs().contains(&AGENTS_TAB));

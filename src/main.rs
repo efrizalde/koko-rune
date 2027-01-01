@@ -539,6 +539,10 @@ pub(crate) struct FieldShell {
     pub(crate) hover_edge: Color,
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub(crate) fn field_shell(
     t: Tokens,
     resting_fill: Color,
@@ -9729,6 +9733,10 @@ fn nested_child(th: &Thread) -> bool {
 
 /// Custom thread row (kit defaults don't match v1): 28 tall, radius 8,
 /// 16 mark slot + 4 gap, 14px truncated title, status glyph trailing.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn thread_row(
     idx: usize,
     th: &Thread,
@@ -16669,7 +16677,7 @@ fn migrate_overlay(s: &State, t: Tokens) -> Option<El> {
                         project_id: project_id.clone(),
                         from_name,
                         to_name: target.name.clone(),
-                        to_path: target.path.clone(),
+                        to_path: target.path,
                         archive: s.features.migrate_archive,
                     });
                 })
@@ -29790,10 +29798,7 @@ mod tests {
                 size: LARGE_PASTE_BYTES as u64,
             }),
         });
-        assert!(paste_into_composer(
-            &mut s,
-            &ClipboardContent::new(large.clone())
-        ));
+        assert!(paste_into_composer(&mut s, &ClipboardContent::new(large)));
         assert_eq!(s.attachments.len(), 1);
         assert!(commands_rx.try_recv().is_err(), "no second upload");
         // A picked file's text carries no hash in

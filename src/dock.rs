@@ -749,6 +749,10 @@ fn diff_repo_empty_label(selected: Option<&str>, total: usize) -> Option<String>
 /// by path, or both speaks how many of the loaded changed
 /// files remain on screen. `total` is every loaded file,
 /// not the repository scope.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn diff_files_spoken(
     ready: bool,
     shown: usize,
@@ -773,6 +777,10 @@ fn diff_files_spoken(
 /// so the spoken count waits for the last one instead of
 /// announcing partial totals; the visible label shows the
 /// running count either way.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn find_spoken(searching: bool, loading: bool, count_text: &str) -> String {
     if !searching {
         String::new()
@@ -814,6 +822,10 @@ fn spoken_announcer(key: &str, spoken: String) -> El {
 /// query names which search the rows belong to, so the
 /// debounce and round trip speak one searching line
 /// instead of the previous count under the new query.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn file_search_spoken(
     query: &str,
     settled_query: &str,
@@ -4873,7 +4885,7 @@ impl Dock {
                     .is_some_and(|open| !open.issue && open.number == *number) =>
             {
                 let head_sha = detail.head_sha.clone();
-                self.pr_detail = Load::Ready(detail);
+                self.pr_detail = Load::Ready(*detail);
                 self.queue_pr_reports(&head_sha);
             }
             (
@@ -12690,6 +12702,10 @@ fn find_option_btn(
 /// labelled, and truly disabled — no hover, press, or
 /// tab stop — while `disabled` (prev/next with no
 /// matches), glyph in the disabled ink.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn find_icon_btn(
     key: &str,
     glyph: &'static Icon,
@@ -16023,11 +16039,16 @@ fn pr_checks_section(dock: &Dock, fetched: &PrDetail, t: Tokens) -> El {
     );
     let mut bar = row().key("dock-link-checks-bar").gap(2.0).h(4.0);
     for (bucket, count) in summary.bar_segments() {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "check count; bar proportion only"
+        )]
+        let grow = count as f32;
         bar = bar.child(
             el().h(4.0)
                 .radius(2.0)
                 .fill(check_bucket_color(bucket, t))
-                .grow(count as f32),
+                .grow(grow),
         );
     }
     section = section.child(bar);
@@ -18746,19 +18767,19 @@ mod tests {
                 number: 8,
                 repo: None,
             },
-            Ok(DockData::PullDetail(PrDetail {
+            Ok(DockData::PullDetail(Box::new(PrDetail {
                 title: "Other".into(),
                 ..PrDetail::default()
-            })),
+            }))),
         );
         assert!(dock.pr_detail.data().is_none());
         dock.apply(
             &fetch,
-            Ok(DockData::PullDetail(PrDetail {
+            Ok(DockData::PullDetail(Box::new(PrDetail {
                 title: "Retry".into(),
                 state: "OPEN".into(),
                 ..PrDetail::default()
-            })),
+            }))),
         );
         assert_eq!(
             dock.pr_detail.data().map(|d| d.state.as_str()),
@@ -18847,11 +18868,11 @@ mod tests {
         let landed = |dock: &mut Dock, head: &str| {
             dock.apply(
                 &detail_fetch,
-                Ok(DockData::PullDetail(PrDetail {
+                Ok(DockData::PullDetail(Box::new(PrDetail {
                     state: "OPEN".into(),
                     head_sha: head.into(),
                     ..PrDetail::default()
-                })),
+                }))),
             );
         };
         landed(&mut dock, "abc123");

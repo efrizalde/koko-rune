@@ -2090,7 +2090,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::panic, reason = "test asserts the queued call shape")]
     fn store_feed_take_hands_and_status_line() {
         let mut store = Store::default();
         store.set_enabled("t1", true);

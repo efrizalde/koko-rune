@@ -5513,7 +5513,7 @@ impl Client<'_> {
                 self.call_rpc("github.pr.detail", params)?
                     .and_then(|result| {
                         crate::dock_rpc::parse_pr_detail(&result)
-                            .map(DockData::PullDetail)
+                            .map(|detail| DockData::PullDetail(Box::new(detail)))
                             .ok_or_else(|| "the daemon returned no pull request".to_owned())
                     })
             }

@@ -534,7 +534,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::panic, reason = "test asserts the queued unlock shape")]
     fn an_unlock_that_cannot_land_is_resent_unlock_only_until_the_daemon_answers() {
         let mut holds = QueuedEditHolds::new(10_000, 5);
         holds.acquire("thread-1", "q1", None, "session-1".into(), 0);

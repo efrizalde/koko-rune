@@ -880,6 +880,10 @@ impl Ui {
     /// list keeps its recorded folds (v1 prefs
     /// entries outlive the list that omitted them),
     /// while unfolding a present card clears it.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     pub fn record_project_folds(&mut self, id: &str, collapsed: bool, older: bool, snoozed: bool) {
         for (set, on) in [
             (&mut self.collapsed_projects, collapsed),
@@ -896,6 +900,10 @@ impl Ui {
 
     /// Record one present row's unread flag into
     /// the persisted set (see `automatic_unread`).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     pub fn record_unread(&mut self, id: &str, unread: bool) {
         if id.is_empty() {
             return;
@@ -1148,6 +1156,10 @@ pub const MAX_PROJECT_THREADS: usize = 8;
 /// filter/bell lists every match) paints all.
 /// Returns kept row positions and the hidden
 /// top-level count for the Show-more label.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn capped_rows(top_level: &[bool], show_all: bool) -> (Vec<usize>, usize) {
     let top = top_level.iter().filter(|&&top| top).count();
     if show_all || top <= MAX_PROJECT_THREADS {
@@ -1194,18 +1206,18 @@ pub fn snoozed_grouped(
 /// ISO stamps, so text order is time order.
 pub fn snoozed_order(rows: &[(bool, Option<&str>, &str)]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..rows.len()).collect();
-    fn wake<'a>(indef: bool, until: Option<&'a str>) -> (i32, &'a str) {
-        match until {
-            Some(until) if !indef => (0, until),
-            _ => (1, ""),
-        }
-    }
     order.sort_by(|&a, &b| {
         let (a_indef, a_until, a_updated) = rows[a];
         let (b_indef, b_until, b_updated) = rows[b];
-        wake(a_indef, a_until)
-            .cmp(&wake(b_indef, b_until))
-            .then_with(|| b_updated.cmp(a_updated))
+        let a_wake = match a_until {
+            Some(until) if !a_indef => (0, until),
+            _ => (1, ""),
+        };
+        let b_wake = match b_until {
+            Some(until) if !b_indef => (0, until),
+            _ => (1, ""),
+        };
+        a_wake.cmp(&b_wake).then_with(|| b_updated.cmp(a_updated))
     });
     order
 }
@@ -1948,13 +1960,18 @@ pub enum RowForm {
     Projects,
 }
 
+#[cfg(test)]
 pub fn hover_second(th: &crate::Thread, form: RowForm) -> HoverSecond {
     hover_second_busy(th, form, false)
 }
 
-/// [`hover_second`] with v1 `activityRows` `canSettle`:
+/// `hover_second` with v1 `activityRows` `canSettle`:
 /// a root whose delegated child is still working
 /// offers no Settle in Activity (the pin stays).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn hover_second_busy(th: &crate::Thread, form: RowForm, busy: bool) -> HoverSecond {
     if busy && form == RowForm::Activity && !th.snoozed && !th.settled {
         return HoverSecond::None;
@@ -2006,13 +2023,17 @@ fn hover_button(
 }
 
 /// Hover reveal cluster (v1 `Reveal` in `TRAILING`):
-/// pin/unpin, then the [`hover_second`] action, each
+/// pin/unpin, then the `hover_second` action, each
 /// a 24px button with a 15px glyph. Presses ride the
 /// same rest actions as the context menu.
 pub fn hover_actions(idx: usize, th: &crate::Thread, form: RowForm, t: Tokens) -> El {
     hover_actions_busy(idx, th, form, false, t)
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn hover_actions_busy(idx: usize, th: &crate::Thread, form: RowForm, busy: bool, t: Tokens) -> El {
     let id = if th.id.is_empty() {
         idx.to_string()
@@ -2228,6 +2249,10 @@ pub fn child_working(th: &crate::Thread) -> bool {
 /// viewed stays listed even if dismissed earlier,
 /// and a child that works again comes back — a
 /// dismissal ends its last run, not the child.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn child_dismissed(
     th: &crate::Thread,
     dismissed: &std::collections::BTreeSet<String>,
@@ -2240,6 +2265,10 @@ pub fn child_dismissed(
 /// `ChildRow` `canLeave`): not while it works, not
 /// while it is being viewed, and not while it still
 /// has nested children of its own to anchor.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn can_dismiss_child(th: &crate::Thread, selected: bool, child_count: usize) -> bool {
     !child_working(th) && !selected && child_count == 0
 }
@@ -2312,6 +2341,10 @@ pub fn activity_children(
             .copied()
             .collect()
     }
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     fn walk(
         parent_id: &str,
         depth: usize,
@@ -2684,6 +2717,10 @@ fn provider_mark_el(th: &crate::Thread, size: f32, t: Tokens) -> El {
 /// inset (right 2); pressing records the dismissal
 /// and the row leaves the list. The timed hold +
 /// Leave collapse before that is not ported yet.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn child_row(
     idx: usize,
     th: &crate::Thread,
@@ -2837,6 +2874,10 @@ pub fn recents_child_row(
     child_row(idx, th, false, nested, 2.0, s, t)
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn activity_row(
     idx: usize,
     th: &crate::Thread,
@@ -4035,8 +4076,7 @@ mod tests {
         // 3..=10 roots 2..=9 (the 9th root caps
         // out), 11 child of the capped-out root,
         // 12 grandchild under 1, 13 unshown root.
-        for at in 0..14 {
-            let th = &mut s.projects[0].threads[at];
+        for (at, th) in s.projects[0].threads.iter_mut().take(14).enumerate() {
             th.id = format!("t{at}");
             th.parent_thread_id = None;
             th.machine_id = None;

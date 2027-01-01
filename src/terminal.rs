@@ -2604,11 +2604,9 @@ fn scan_input(pending: &str, text: &str) -> (String, String) {
                     buf.clear();
                     mode = ScanMode::Ground;
                 }
-                ch if code >= 0x20 => {
-                    if osc_units < 65536 {
-                        osc_units += ch.len_utf16();
-                        buf.push(ch);
-                    }
+                ch if code >= 0x20 && osc_units < 65536 => {
+                    osc_units += ch.len_utf16();
+                    buf.push(ch);
                 }
                 _ => {}
             },
@@ -4491,15 +4489,15 @@ impl Session {
             // VPA-relative (v1 `e`): plain moveCursor, no
             // margin clamp.
             "e" => {
-                let n = i64::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                let n = param_at(&params, 0, 1);
                 self.grid.move_cursor(0, n);
             }
             "C" | "a" => {
-                let n = i64::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                let n = param_at(&params, 0, 1);
                 self.grid.move_cursor(n, 0);
             }
             "D" => {
-                let n = i64::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                let n = param_at(&params, 0, 1);
                 self.grid.move_cursor(-n, 0);
             }
             "E" => {
@@ -8923,7 +8921,7 @@ mod tests {
             session.grid.buf().screen[at].text()
         }
         fn fg(session: &Session, y: usize, x: usize) -> Option<TermColor> {
-            session.grid.buf().screen[y].cells[x].pen.fg.clone()
+            session.grid.buf().screen[y].cells[x].pen.fg
         }
         // CAN/SUB cancel a CSI whole: no SGR, and the
         // join is cleared so a following repeat is inert.

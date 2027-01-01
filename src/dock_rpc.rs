@@ -1179,12 +1179,13 @@ fn clean_check_name(name: &str) -> String {
 /// drops, so shards share one row.
 fn check_base_name(name: &str) -> String {
     let cleaned = clean_check_name(name);
-    if let Some(open) = cleaned.rfind(" (") {
-        if cleaned.ends_with(')') && !cleaned[open + 2..cleaned.len() - 1].contains(['(', ')']) {
-            let stripped = cleaned[..open].trim();
-            if !stripped.is_empty() {
-                return stripped.to_owned();
-            }
+    if let Some(open) = cleaned.rfind(" (")
+        && cleaned.ends_with(')')
+        && !cleaned[open + 2..cleaned.len() - 1].contains(['(', ')'])
+    {
+        let stripped = cleaned[..open].trim();
+        if !stripped.is_empty() {
+            return stripped.to_owned();
         }
     }
     cleaned
@@ -1824,6 +1825,7 @@ impl PrDetail {
 
     /// Checks whose conclusion failed (v1 `checkBucket`
     /// failed arm, shared wording with pull-follow).
+    #[cfg(test)]
     pub fn failing_checks(&self) -> usize {
         self.checks
             .iter()
@@ -2013,7 +2015,7 @@ pub enum DockData {
     /// PRs/issues page.
     Links(LinksData),
     /// One pull request's detail (`github.pr.detail`).
-    PullDetail(PrDetail),
+    PullDetail(Box<PrDetail>),
     /// One timeline page (`github.pr.page` timeline).
     PullTimeline(PrTimeline),
     /// Report artifacts / one artifact's report files
