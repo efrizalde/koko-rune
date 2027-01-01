@@ -197,7 +197,7 @@ pub(crate) fn default_editor<'a>(editors: &'a [Editor], saved: Option<&str>) -> 
 /// Percent-encode like JS `encodeURI` (keeps the URI
 /// punctuation) or `encodeURIComponent` (keeps only
 /// unreserved marks), over UTF-8 bytes.
-fn encode_js(text: &str, component: bool) -> String {
+fn encode_js(text: &str, extra_keep: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
         let keep = byte.is_ascii_alphanumeric()
@@ -205,11 +205,7 @@ fn encode_js(text: &str, component: bool) -> String {
                 byte,
                 b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
             )
-            || (!component
-                && matches!(
-                    byte,
-                    b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
-                ));
+            || extra_keep.as_bytes().contains(&byte);
         if keep {
             out.push(byte as char);
         } else {
@@ -219,6 +215,16 @@ fn encode_js(text: &str, component: bool) -> String {
     out
 }
 
+/// JS `encodeURI`: URI punctuation stays.
+fn encode_uri(text: &str) -> String {
+    encode_js(text, ";/?:@&=+$,#")
+}
+
+/// JS `encodeURIComponent`: only unreserved marks stay.
+fn encode_component(text: &str) -> String {
+    encode_js(text, "")
+}
+
 /// `vscode://file/C:/Users/ada/a.ts:12:1`: a Windows
 /// path needs the slash after `file` and forward
 /// slashes (v1 `editorUrl`).
@@ -226,10 +232,10 @@ fn editor_url(scheme: &str, file: &str, line: usize, platform: &str) -> String {
     if platform == "windows" {
         format!(
             "{scheme}://file/{}:{line}:1",
-            encode_js(&file.replace('\\', "/"), false)
+            encode_uri(&file.replace('\\', "/"))
         )
     } else {
-        format!("{scheme}://file{}:{line}:1", encode_js(file, false))
+        format!("{scheme}://file{}:{line}:1", encode_uri(file))
     }
 }
 
@@ -293,21 +299,21 @@ fn plan(
                 "open",
                 vec![format!(
                     "nova://open?path={}&line={line}",
-                    encode_js(file, true)
+                    encode_component(file)
                 )],
             ),
             "bbedit" => launch(
                 "open",
                 vec![format!(
                     "x-bbedit://open?url={}&line={line}",
-                    encode_js(&format!("file://{file}"), true)
+                    encode_component(&format!("file://{file}"))
                 )],
             ),
             "textmate" => launch(
                 "open",
                 vec![format!(
                     "txmt://open?url={}&line={line}",
-                    encode_js(&format!("file://{file}"), true)
+                    encode_component(&format!("file://{file}"))
                 )],
             ),
             "intellij" | "webstorm" => launch(
