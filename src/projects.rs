@@ -398,9 +398,9 @@ pub struct Ui {
     /// threads needing attention paint, in both views.
     pub attention: bool,
     /// Waved-off attention claims by thread id: the
-    /// `last_seq` at dismissal (v1 `attentionDismissals`);
-    /// newer events bring a blocked/failed claim back.
-    /// Session-only for now.
+    /// `last_seq` at dismissal (v1 `attentionDismissals`,
+    /// persisted in nav prefs under that key); newer
+    /// events bring a blocked/failed claim back.
     pub dismissals: std::collections::HashMap<String, i64>,
     /// Finished-unseen marks by thread id (v1 nav
     /// `automaticUnread`, persisted as prefs `unread`):
@@ -413,9 +413,9 @@ pub struct Ui {
     /// `threads.unread.set` lands (v1's fallback for
     /// a daemon without the method).
     pub automatic_unread: std::collections::BTreeSet<String>,
-    /// Unsettled `@you` reminders (v1 `mentionReminders`),
-    /// oldest first; the bell menu reads them newest
-    /// first. Session-only for now.
+    /// Unsettled `@you` reminders (v1 `mentionReminders`,
+    /// persisted in nav prefs under that key), oldest
+    /// first; the bell menu reads them newest first.
     pub mentions: Vec<crate::attention::MentionReminder>,
     /// Bell right-click menu anchor (window points, v1
     /// `ContextMenu at`); `None` = closed.
@@ -711,6 +711,23 @@ pub fn prefs_json(ui: &Ui) -> serde_json::Value {
         // v1 prefs `unread`: this device's
         // finished-unseen marks (`automaticUnread`).
         "unread": true_map(ui.automatic_unread.iter().map(String::as_str)),
+        // v1 prefs `mentionReminders` +
+        // `attentionDismissals`, same document: an
+        // unsettled `@you` and a waved-off claim both
+        // survive a relaunch. Dismissal keys sort so
+        // the poll dedupe string is stable.
+        "mentionReminders": ui
+            .mentions
+            .iter()
+            .map(crate::attention::reminder_json)
+            .collect::<Vec<_>>(),
+        "attentionDismissals": ui
+            .dismissals
+            .iter()
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into_iter()
+            .map(|(id, seq)| (id.clone(), serde_json::json!(seq)))
+            .collect::<serde_json::Map<String, serde_json::Value>>(),
     })
 }
 
@@ -836,6 +853,23 @@ pub fn prefs_parse(ui: &mut Ui, value: &serde_json::Value) {
     }
     if let Some(unread) = true_keys(value, "unread") {
         ui.automatic_unread = unread;
+    }
+    // v1 `mentionReminders: parseMentionReminders(...)`,
+    // `attentionDismissals: prefs.attentionDismissals
+    // ?? {}`; dismissal values must be event
+    // sequences, blank ids and junk drop.
+    if let Some(reminders) = value.get("mentionReminders") {
+        ui.mentions = crate::attention::parse_reminders(reminders);
+    }
+    if let Some(dismissals) = value
+        .get("attentionDismissals")
+        .and_then(serde_json::Value::as_object)
+    {
+        ui.dismissals = dismissals
+            .iter()
+            .filter(|(id, _)| !id.trim().is_empty())
+            .filter_map(|(id, seq)| seq.as_i64().map(|seq| (id.clone(), seq)))
+            .collect();
     }
 }
 
@@ -4147,6 +4181,51 @@ mod tests {
     }
 
     #[test]
+    fn attention_prefs_survive_relaunch() {
+        // v1 prefs `mentionReminders` +
+        // `attentionDismissals`: an unsettled `@you`
+        // and a waved-off claim survive a relaunch;
+        // junk drops, settling clears the record.
+        let mut ui = Ui::default();
+        ui.dismissals.insert("t-failed".to_owned(), 5);
+        ui.mentions.push(crate::attention::MentionReminder {
+            id: "g:m".to_owned(),
+            group_id: "g".to_owned(),
+            message_id: "m".to_owned(),
+            turn_id: "t".to_owned(),
+            seq: 7,
+            role: "user".to_owned(),
+            preview: "@you ping".to_owned(),
+            at: "2026-12-31T00:00:00Z".to_owned(),
+        });
+        let doc = prefs_json(&ui);
+        assert_eq!(doc["attentionDismissals"]["t-failed"], 5);
+        assert_eq!(doc["mentionReminders"][0]["turn_id"], "t");
+        assert_eq!(doc["mentionReminders"][0]["role"], "user");
+        let mut back = Ui::default();
+        prefs_parse(&mut back, &doc);
+        assert_eq!(back.dismissals.get("t-failed"), Some(&5));
+        assert_eq!(back.mentions, ui.mentions);
+        crate::attention::settle_reminder(&mut back.mentions, "g:m");
+        assert!(
+            prefs_json(&back)["mentionReminders"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        );
+        let mut bad = Ui::default();
+        prefs_parse(
+            &mut bad,
+            &serde_json::json!({
+                "attentionDismissals": { "t1": "5", "": 3, "t2": 4 },
+                "mentionReminders": [{ "id": "x" }],
+            }),
+        );
+        assert_eq!(bad.dismissals.len(), 1);
+        assert_eq!(bad.dismissals.get("t2"), Some(&4));
+        assert!(bad.mentions.is_empty());
+    }
+
+    #[test]
     fn order_and_move_match_v1_sidebar_organize() {
         // v1 sidebarOrganize.test cases, verbatim.
         let card = |id: &str, name: &str| crate::Project {
@@ -4577,7 +4656,9 @@ mod tests {
                 id: "group-1:m1".to_owned(),
                 group_id: "group-1".to_owned(),
                 message_id: "m1".to_owned(),
+                turn_id: "t1".to_owned(),
                 seq: 1,
+                role: "user".to_owned(),
                 preview: "@you".to_owned(),
                 at: "2026-12-31T00:00:00Z".to_owned(),
             });

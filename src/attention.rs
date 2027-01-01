@@ -31,8 +31,14 @@ pub struct MentionReminder {
     pub group_id: String,
     /// The mentioning message (the jump target).
     pub message_id: String,
+    /// The turn holding that message (v1 `turn_id`,
+    /// for the jump's row lookup).
+    pub turn_id: String,
     /// Event sequence of the mentioning message.
     pub seq: i64,
+    /// `assistant` reply or inbound `user` row (v1
+    /// `role`); validated on prefs read.
+    pub role: String,
     /// The mentioning line, collapsed and bounded.
     pub preview: String,
     /// When the mention landed (RFC 3339).
@@ -134,8 +140,10 @@ pub fn reminder_from_event(event: &Value, group_members: On) -> Option<MentionRe
     let message_id = event.get("message_id")?.as_str()?.to_owned();
     let seq = event.get("seq")?.as_i64()?;
     let at = event.get("at")?.as_str()?.to_owned();
-    let preview = match event.get("kind")?.as_str()? {
-        "assistant_message_completed" => mention_preview(event.get("text")?.as_str()?)?,
+    let (role, preview) = match event.get("kind")?.as_str()? {
+        "assistant_message_completed" => {
+            ("assistant", mention_preview(event.get("text")?.as_str()?)?)
+        }
         "turn_started" => {
             let parts = event.get("message")?.get("parts")?.as_array()?;
             let mut found = None;
@@ -175,7 +183,7 @@ pub fn reminder_from_event(event: &Value, group_members: On) -> Option<MentionRe
                     break;
                 }
             }
-            found?
+            ("user", found?)
         }
         _ => return None,
     };
@@ -183,7 +191,9 @@ pub fn reminder_from_event(event: &Value, group_members: On) -> Option<MentionRe
         id: format!("{group_id}:{message_id}"),
         group_id,
         message_id,
+        turn_id: turn_id.to_owned(),
         seq,
+        role: role.to_owned(),
         preview,
         at,
     })
@@ -237,6 +247,54 @@ pub fn ordered(reminders: &[MentionReminder]) -> Vec<MentionReminder> {
     let mut ordered = reminders.to_vec();
     ordered.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.seq.cmp(&a.seq)));
     ordered
+}
+
+/// One reminder as persisted in nav prefs (v1
+/// `MentionReminder` record, field for field).
+pub fn reminder_json(reminder: &MentionReminder) -> Value {
+    serde_json::json!({
+        "id": reminder.id,
+        "group_id": reminder.group_id,
+        "message_id": reminder.message_id,
+        "turn_id": reminder.turn_id,
+        "seq": reminder.seq,
+        "role": reminder.role,
+        "preview": reminder.preview,
+        "at": reminder.at,
+    })
+}
+
+/// Validate a persisted reminder list (v1
+/// `parseMentionReminders`): anything malformed
+/// drops, never fatal; the newest `TOTAL` survive.
+pub fn parse_reminders(value: &Value) -> Vec<MentionReminder> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut out: Vec<MentionReminder> = items
+        .iter()
+        .filter_map(|item| {
+            let text = |key: &str| item.get(key)?.as_str().map(str::to_owned);
+            let role = text("role")?;
+            if role != "assistant" && role != "user" {
+                return None;
+            }
+            Some(MentionReminder {
+                id: text("id")?,
+                group_id: text("group_id")?,
+                message_id: text("message_id")?,
+                turn_id: text("turn_id")?,
+                seq: item.get("seq")?.as_i64()?,
+                role,
+                preview: text("preview")?,
+                at: text("at")?,
+            })
+        })
+        .collect();
+    if out.len() > TOTAL {
+        out.drain(..out.len() - TOTAL);
+    }
+    out
 }
 
 /// What the below-the-fold pill names (v1
@@ -309,7 +367,9 @@ mod tests {
             id: format!("{group}:m{n}"),
             group_id: group.to_owned(),
             message_id: format!("m{n}"),
+            turn_id: format!("t{n}"),
             seq: n as i64,
+            role: "assistant".to_owned(),
             preview: format!("@you {n}"),
             at: format!("2026-12-27T00:00:{n:02}Z"),
         }
@@ -373,5 +433,25 @@ mod tests {
         assert!(list.is_empty());
         let ordered = ordered(&[reminder("g1", 1), reminder("g1", 3), reminder("g1", 2)]);
         assert_eq!(ordered[0].message_id, "m3", "newest first");
+    }
+
+    #[test]
+    fn persisted_reminders_validate_like_v1() {
+        // v1 `parseMentionReminders`: round-trip keeps
+        // turn/role; malformed entries drop; a
+        // non-array reads empty; newest TOTAL survive.
+        let kept = reminder("g1", 1);
+        let doc = json!([reminder_json(&kept), {"id": "x"}, "junk",
+            {"id": "g:m", "group_id": "g", "message_id": "m",
+             "turn_id": "t", "seq": 2, "role": "system",
+             "preview": "@you", "at": "2026-12-27T00:00:00Z"}]);
+        assert_eq!(parse_reminders(&doc), [kept]);
+        assert!(parse_reminders(&json!({"id": "x"})).is_empty());
+        let many: Vec<Value> = (0..TOTAL + 3)
+            .map(|n| reminder_json(&reminder("g1", n)))
+            .collect();
+        let capped = parse_reminders(&Value::Array(many));
+        assert_eq!(capped.len(), TOTAL);
+        assert_eq!(capped[0].message_id, "m3", "oldest drop first");
     }
 }

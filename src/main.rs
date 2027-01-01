@@ -27695,7 +27695,9 @@ mod tests {
             id: "g:m".to_owned(),
             group_id: "g".to_owned(),
             message_id: "m".to_owned(),
+            turn_id: "t".to_owned(),
             seq: 1,
+            role: "assistant".to_owned(),
             preview: "@you".to_owned(),
             at: "2026-12-27T00:00:00Z".to_owned(),
         });
