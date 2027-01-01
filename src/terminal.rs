@@ -1622,6 +1622,30 @@ pub struct Session {
     /// Last tick-clock seconds seen, so focus/typing
     /// restarts between ticks use the same clock.
     tick_now: f64,
+    /// Screen-reader announcer (v1 `screenReader.ts` +
+    /// TerminalPane): line-id watermark past which
+    /// completed lines announce, the coalescing batch,
+    /// the settled announcement the live region holds,
+    /// and when each timer settles (tick-clock secs).
+    announced_up_to: u64,
+    pending_announcement: Vec<String>,
+    announcement: String,
+    announce_due: Option<f64>,
+    /// Up/Down recall awaiting the shell's redraw: the
+    /// caret line before the key and when it was pressed.
+    pending_recall: Option<(f64, CaretLine)>,
+    recall_due: Option<f64>,
+}
+
+/// The logical line the caret sits in (v1 `CaretLine`):
+/// soft-wrapped rows joined, `offset` characters before
+/// the caret, prompt included.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CaretLine {
+    /// Readable line text, trailing space trimmed.
+    pub text: String,
+    /// Characters before the caret in `text`'s line.
+    pub offset: usize,
 }
 
 /// The frame paint keeps during a synchronized
@@ -1648,6 +1672,28 @@ fn js_space(ch: char) -> bool {
                 | '\u{3000}'
                 | '\u{feff}'
     )
+}
+
+/// What the live region says for a batch of new lines
+/// (v1 `announcementText`): the last three, capped at
+/// 600 UTF-16 units from the tail. A cut through a
+/// surrogate pair drops the split character where JS
+/// would keep a lone surrogate.
+fn announcement_text(texts: &[String]) -> String {
+    let tail = texts[texts.len().saturating_sub(3)..].join("\n");
+    if tail.encode_utf16().count() <= 600 {
+        return tail;
+    }
+    let mut units = 0_usize;
+    let mut start = tail.len();
+    for (at, ch) in tail.char_indices().rev() {
+        units += ch.len_utf16();
+        if units > 600 {
+            break;
+        }
+        start = at;
+    }
+    tail[start..].to_owned()
 }
 
 /// JS regex `.`: anything but a line terminator.
@@ -2197,6 +2243,16 @@ impl Session {
 
     fn new(info: Info) -> Self {
         let grid = Grid::new(info.cols, info.rows);
+        // Announcer watermark starts past the blank
+        // screen (v1 mount effect), so only lines that
+        // complete after the pane exists announce.
+        let announced_up_to = grid
+            .buf()
+            .screen
+            .iter()
+            .map(|row| row.id)
+            .max()
+            .unwrap_or(0);
         Self {
             info,
             lines: Vec::new(),
@@ -2224,6 +2280,12 @@ impl Session {
             blink_on: true,
             blink_at: 0.0,
             tick_now: 0.0,
+            announced_up_to,
+            pending_announcement: Vec::new(),
+            announcement: String::new(),
+            announce_due: None,
+            pending_recall: None,
+            recall_due: None,
         }
     }
 
@@ -2319,6 +2381,7 @@ impl Session {
         } else {
             self.held_frame = None;
         }
+        self.note_output();
     }
 
     /// Syncs the legacy lines/partial view from the grid:
@@ -2407,6 +2470,269 @@ impl Session {
         self.grid.paint_rows_range(range)
     }
 
+    /// One cell as readable text (v1 `readableCell`):
+    /// unwritten and concealed (SGR 8) cells are spaces,
+    /// never their characters.
+    fn readable_cell(cell: &Cell) -> &str {
+        if cell.pen.hidden || cell.text.is_empty() {
+            " "
+        } else {
+            &cell.text
+        }
+    }
+
+    /// One grid row as readable text, trailing space
+    /// trimmed (v1 `terminalLineText`, JS `\s+$`).
+    fn readable_text(row: &GridRow) -> String {
+        let mut text = String::new();
+        for cell in &row.cells {
+            text.push_str(Self::readable_cell(cell));
+        }
+        text.trim_end_matches(js_space).to_owned()
+    }
+
+    /// Row `index` of v1 `lines()`: history + screen, or
+    /// the alternate screen alone.
+    fn v1_line(&self, index: usize) -> Option<&GridRow> {
+        if self.grid.alternate {
+            self.grid.buf().screen.get(index)
+        } else if index < self.grid.history.len() {
+            self.grid.history.get(index)
+        } else {
+            self.grid.buf().screen.get(index - self.grid.history.len())
+        }
+    }
+
+    /// The visible rows in paint `range` as readable
+    /// lines for the screen-reader mirror (v1
+    /// `visibleTerminalLines` over the mounted window):
+    /// trailing blank rows dropped, a finished command's
+    /// row names its exit code. Concealed cells read
+    /// blank, as everywhere here.
+    pub fn readable_lines(&self, range: std::ops::Range<usize>) -> Vec<(u64, String)> {
+        let mut rows: Vec<(u64, String)> = Vec::new();
+        if self.seeded() {
+            let mut texts: Vec<(u64, String, Option<ExitCode>)> = self
+                .lines
+                .iter()
+                .enumerate()
+                .map(|(i, line)| ((1_u64 << 62) | i as u64, line.text.clone(), line.exit_code))
+                .collect();
+            if !self.partial.is_empty() {
+                let i = texts.len();
+                texts.push((
+                    (1_u64 << 62) | i as u64,
+                    self.partial.clone(),
+                    self.partial_exit_code,
+                ));
+            }
+            let start = range.start.min(texts.len());
+            let end = range.end.clamp(start, texts.len());
+            rows = texts[start..end]
+                .iter()
+                .map(|(id, text, exit)| {
+                    let suffix =
+                        exit.map_or_else(String::new, |code| format!(" (exit code {code})"));
+                    (*id, format!("{}{suffix}", text.trim_end_matches(js_space)))
+                })
+                .collect();
+        } else {
+            let history_len = if self.grid.alternate {
+                0
+            } else {
+                self.grid.history.len()
+            };
+            let total = self.paint_row_count();
+            let start = range.start.min(total);
+            let end = range.end.clamp(start, total);
+            for at in start..end {
+                let row = if at < history_len {
+                    &self.grid.history[at]
+                } else {
+                    &self.grid.buf().screen[at - history_len]
+                };
+                let suffix = row
+                    .exit_code
+                    .map_or_else(String::new, |code| format!(" (exit code {code})"));
+                rows.push((row.id, format!("{}{suffix}", Self::readable_text(row))));
+            }
+        }
+        while rows.last().is_some_and(|(_, text)| text.is_empty()) {
+            rows.pop();
+        }
+        rows
+    }
+
+    /// The caret's logical line (v1 `caretLine` over
+    /// `lines()`, alternate/mouse-tracking index as v1
+    /// passes it): wrapped rows joined, offset in
+    /// characters. Exposed on the screen for reading on
+    /// demand; never announced by itself.
+    pub fn caret_line(&self) -> CaretLine {
+        if self.seeded() {
+            let text = if self.partial.is_empty() {
+                self.lines.last().map_or("", |line| line.text.as_str())
+            } else {
+                &self.partial
+            };
+            let text = text.trim_end_matches(js_space).to_owned();
+            return CaretLine {
+                offset: text.chars().count(),
+                text,
+            };
+        }
+        let count = if self.grid.alternate {
+            self.grid.buf().screen.len()
+        } else {
+            self.grid.history.len() + self.grid.buf().screen.len()
+        };
+        if count == 0 {
+            return CaretLine::default();
+        }
+        let cursor = if self.grid.alternate || self.grid.mouse_tracking != 0 {
+            self.grid.y
+        } else {
+            self.grid.history.len() + self.grid.y
+        };
+        let row = cursor.min(count - 1);
+        let mut start = row;
+        while start > 0 && self.v1_line(start).is_some_and(|line| line.wrapped) {
+            start -= 1;
+        }
+        let mut end = row;
+        while end + 1 < count && self.v1_line(end + 1).is_some_and(|line| line.wrapped) {
+            end += 1;
+        }
+        let mut text = String::new();
+        let mut offset = 0_usize;
+        for index in start..=end {
+            let Some(line) = self.v1_line(index) else {
+                continue;
+            };
+            // A wrapped row is full width: its trailing
+            // blanks are part of the line.
+            let width = line
+                .cells
+                .len()
+                .max(if index == row { self.grid.x } else { 0 });
+            for column in 0..width {
+                let cell = line.cells.get(column).map_or(" ", Self::readable_cell);
+                text.push_str(cell);
+                if index < row || (index == row && column < self.grid.x) {
+                    offset += cell.chars().count();
+                }
+            }
+        }
+        CaretLine {
+            text: text.trim_end_matches(js_space).to_owned(),
+            offset,
+        }
+    }
+
+    /// The settled announcement the live region holds
+    /// (v1 `terminal-announcer`).
+    pub fn announcement(&self) -> &str {
+        &self.announcement
+    }
+
+    /// Output landed: newly completed lines queue for
+    /// the announcer (v1 `newCompletedLines` effect),
+    /// watermarked by line id so scrolling, resizing or
+    /// re-rendering never re-announces, and a pending
+    /// recall checks whether the shell redrew its line.
+    fn note_output(&mut self) {
+        if self.seeded() {
+            return;
+        }
+        let cursor_line = if self.grid.alternate || self.grid.mouse_tracking != 0 {
+            self.grid.y
+        } else {
+            self.grid.history.len() + self.grid.y
+        };
+        let mut queued = false;
+        for index in 0..cursor_line {
+            let Some(row) = self.v1_line(index) else {
+                break;
+            };
+            if row.id <= self.announced_up_to {
+                continue;
+            }
+            self.announced_up_to = self.announced_up_to.max(row.id);
+            let text = Self::readable_text(row);
+            if !text.trim_matches(js_space).is_empty() {
+                self.pending_announcement.push(text);
+                queued = true;
+            }
+        }
+        if queued {
+            // Bulk output announces its tail once, 600 ms
+            // after the last batch (v1 coalescing timer).
+            self.announce_due = Some(self.tick_now + 0.6);
+        }
+        if let Some((at, before)) = &self.pending_recall {
+            if self.tick_now - at > 1.5 {
+                // A recall the shell never answered expires.
+                self.pending_recall = None;
+                self.recall_due = None;
+            } else if self.caret_line() != *before {
+                // The redraw can arrive in pieces; announce
+                // the settled line once, 120 ms on.
+                self.recall_due = Some(self.tick_now + 0.12);
+            }
+        }
+    }
+
+    /// Settle due announcer timers; true when the live
+    /// region's text changed.
+    fn tick_announcements(&mut self, now: f64) -> bool {
+        let mut changed = false;
+        if self.announce_due.is_some_and(|due| now >= due) {
+            self.announce_due = None;
+            self.announcement = announcement_text(&self.pending_announcement);
+            self.pending_announcement.clear();
+            changed = true;
+        }
+        if self.recall_due.is_some_and(|due| now >= due) {
+            self.recall_due = None;
+            self.pending_recall = None;
+            let text = self.caret_line().text;
+            if !text.is_empty() {
+                self.announcement = text;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// The pane (re)mounted on this session (v1 tab
+    /// switch): the watermark starts past everything
+    /// already drawn, nothing pending announces.
+    fn reset_announcer(&mut self) {
+        let count = if self.grid.alternate {
+            self.grid.buf().screen.len()
+        } else {
+            self.grid.history.len() + self.grid.buf().screen.len()
+        };
+        self.announced_up_to = (0..count)
+            .filter_map(|index| self.v1_line(index))
+            .map(|row| row.id)
+            .max()
+            .unwrap_or(0);
+        self.pending_announcement.clear();
+        self.announcement.clear();
+        self.announce_due = None;
+        self.pending_recall = None;
+        self.recall_due = None;
+    }
+
+    /// Plain Up/Down at a shell prompt: remember the
+    /// line before the keypress so the redrawn recall
+    /// announces once (v1 `pendingRecall`).
+    fn note_recall_key(&mut self) {
+        self.pending_recall = Some((self.tick_now, self.caret_line()));
+        self.recall_due = None;
+    }
+
     /// Seeded scene (no output ever landed): paint reads
     /// the seeded lines, not the blank grid.
     fn seeded(&self) -> bool {
@@ -2448,18 +2774,20 @@ impl Session {
         reduced_motion: bool,
     ) -> bool {
         self.tick_now = now;
+        // The announcer timers ride the same tick.
+        let announced = self.tick_announcements(now);
         if !self.cursor_blinking(focused, reduced_motion) {
             let changed = !self.blink_on;
             self.blink_on = true;
             self.blink_at = now;
-            return changed;
+            return changed || announced;
         }
         if window_visible && now - self.blink_at >= 0.6 {
             self.blink_on = !self.blink_on;
             self.blink_at = now;
             return true;
         }
-        false
+        announced
     }
 
     /// Typing restarts the cursor solid (v1
@@ -5933,6 +6261,12 @@ impl Terminals {
             blink_on: true,
             blink_at: 0.0,
             tick_now: 0.0,
+            announced_up_to: 0,
+            pending_announcement: Vec::new(),
+            announcement: String::new(),
+            announce_due: None,
+            pending_recall: None,
+            recall_due: None,
         }];
         self.active = Some(String::new());
     }
@@ -6081,6 +6415,7 @@ impl Terminals {
             if let Some(session) = self.sessions.get_mut(index) {
                 session.grid.cursor_initialized = false;
                 session.restart_blink();
+                session.reset_announcer();
             }
             // v1 fits the PTY to the pane before the
             // replay starts (`attach`), so scrollback
@@ -6706,6 +7041,19 @@ impl Terminals {
         // Typing restarts the cursor solid (v1).
         if let Some(session) = self.active_session_mut() {
             session.restart_blink();
+            // Plain Up/Down recalls history at a shell
+            // prompt; the redraw announces for screen
+            // readers. Full-screen programs keep theirs.
+            if matches!(event.key, rune::Key::Up | rune::Key::Down)
+                && !event.mods.shift
+                && !event.mods.alt
+                && !event.mods.ctrl
+                && !session.grid.alternate
+                && session.grid.mouse_tracking == 0
+                && session.info.alive
+            {
+                session.note_recall_key();
+            }
         }
         self.send_raw(&bytes)
     }
@@ -8646,6 +8994,86 @@ mod tests {
         assert!(term.history_pending(), "second ask still out");
         term.apply(In::History(Err("down".into())));
         assert!(!term.history_pending());
+    }
+
+    #[test]
+    fn screen_reader_matches_v1() {
+        // v1 screenReader.test.ts cases, through a live
+        // session: mirror, announcer, caret, concealed.
+        let sized = |cols, rows| {
+            let mut info = info("term-1");
+            info.cols = cols;
+            info.rows = rows;
+            Session::new(info)
+        };
+        let texts = |session: &Session| {
+            session
+                .readable_lines(0..usize::MAX)
+                .into_iter()
+                .map(|(_, text)| text)
+                .collect::<Vec<_>>()
+        };
+        let mut session = sized(20, 4);
+        session.push_bytes(b"bun test\r\n 3 pass\r\n$ ");
+        assert_eq!(texts(&session), ["bun test", " 3 pass", "$"]);
+        // Only newly completed lines announce, coalesced
+        // 600 ms after the batch; the prompt never does,
+        // and re-ticking the same screen stays silent.
+        assert_eq!(session.announcement(), "");
+        assert!(session.tick_announcements(0.6));
+        assert_eq!(session.announcement(), "bun test\n 3 pass");
+        session.push_bytes(b"ls\r\nfile.txt\r\n$ ");
+        assert!(session.tick_announcements(1.2));
+        assert_eq!(session.announcement(), "$ ls\nfile.txt");
+        assert!(!session.tick_announcements(2.0));
+        // Bulk output announces only its tail, capped.
+        let bulk: Vec<String> = (0..500)
+            .map(|i| format!("line {i} {}", "x".repeat(100)))
+            .collect();
+        let said = announcement_text(&bulk);
+        assert!(said.encode_utf16().count() <= 600);
+        assert!(said.contains("line 499") && !said.contains("line 400"));
+        // The caret line joins wrapped rows and counts
+        // characters before the caret.
+        let mut session = sized(10, 4);
+        session.push_bytes(b"$ echo abcdefghij");
+        assert_eq!(
+            session.caret_line(),
+            CaretLine {
+                text: "$ echo abcdefghij".into(),
+                offset: 17,
+            }
+        );
+        // Concealed cells read as blank everywhere.
+        let mut session = sized(20, 4);
+        session.push_bytes(b"Password: \x1b[8msecret\x1b[28m\r\n$ ");
+        assert_eq!(texts(&session), ["Password:", "$"]);
+        assert!(session.tick_announcements(0.6));
+        assert_eq!(session.announcement(), "Password:");
+        let mut session = sized(20, 4);
+        session.push_bytes(b"$ \x1b[8msecret");
+        assert_eq!(
+            session.caret_line(),
+            CaretLine {
+                text: "$".into(),
+                offset: 8,
+            }
+        );
+        // A finished command row names its exit code.
+        let mut session = sized(40, 4);
+        session.push_bytes(b"$ false\r\n\x1b]133;C\x07\x1b]133;D;1\x07$ ");
+        assert_eq!(texts(&session), ["$ false (exit code 1)", "$"]);
+        // A recall announces the redrawn line once; an
+        // unchanged redraw stays silent.
+        let mut session = sized(20, 4);
+        session.push_bytes(b"$ ");
+        session.note_recall_key();
+        session.push_bytes(b"git status");
+        assert!(session.tick_announcements(0.12));
+        assert_eq!(session.announcement(), "$ git status");
+        session.note_recall_key();
+        session.push_bytes(b"");
+        assert!(!session.tick_announcements(1.0));
     }
 
     #[test]
