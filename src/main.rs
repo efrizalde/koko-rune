@@ -5936,6 +5936,9 @@ struct State {
     /// Reader expand toggles for long code fences
     /// (v1 row state); absent = first chunk only.
     code_expanded: transcript::CodeWrap,
+    /// Reader collapse toggles for diff fences
+    /// (v1 row state); absent = expanded.
+    diff_collapsed: transcript::CodeWrap,
     /// Silence-notice Stop sent, awaiting its settle
     /// (v1 "Stopping…"); cleared on settle/error.
     stopping: bool,
@@ -6299,6 +6302,7 @@ impl Default for State {
             details_open: transcript::DetailsOpen::new(),
             code_wrap: transcript::CodeWrap::new(),
             code_expanded: transcript::CodeWrap::new(),
+            diff_collapsed: transcript::CodeWrap::new(),
             stopping: false,
             image_viewer: None,
             output_view: None,

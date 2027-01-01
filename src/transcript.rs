@@ -2075,8 +2075,243 @@ fn highlight(line: &str, t: Tokens) -> (String, Vec<Span>) {
     (line.to_owned(), spans)
 }
 
-/// Unified diff rows: + green wash, - red wash, mono 12.5/19.
-fn diff_block(diff: &str, t: Tokens, find: &mut Option<FindPaint>) -> El {
+/// The fence tags that mean a diff (v1
+/// `isDiffLanguage`, diffFence.ts at 4dcaca7): the
+/// first whitespace token, case-insensitive, is
+/// `diff` or `patch`.
+fn is_diff_language(lang: &str) -> bool {
+    let tag = lang.split_whitespace().next().unwrap_or("");
+    tag.eq_ignore_ascii_case("diff") || tag.eq_ignore_ascii_case("patch")
+}
+
+/// What a diff fence's header names (v1
+/// `patchSummary`, patchInfo.ts at 4dcaca7).
+struct PatchSummary {
+    added: usize,
+    removed: usize,
+    name: String,
+    directory: String,
+}
+
+/// v1 `patchSummary`: `+`/`-` line counts with the
+/// paired `--- `/`+++ ` file headers excluded, and
+/// the one file the patch touches (its basename and
+/// directory), `N files` for several, `Patch` when
+/// no header names one. A `/dev/null` side names
+/// the other side's path; `a/`/`b/` prefixes and
+/// tab-separated stamps drop.
+fn patch_summary(text: &str) -> PatchSummary {
+    let mut paths: Vec<String> = Vec::new();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut previous = "";
+    for line in text.split('\n') {
+        if line.starts_with('-') {
+            removed += 1;
+        } else if line.starts_with('+') {
+            if line.starts_with("+++ ") && previous.starts_with("--- ") {
+                removed -= 1;
+                let next = header_path(line);
+                let file = if next == "/dev/null" {
+                    header_path(previous)
+                } else {
+                    next
+                };
+                let file = file
+                    .strip_prefix("a/")
+                    .or_else(|| file.strip_prefix("b/"))
+                    .unwrap_or(file)
+                    .to_owned();
+                if !paths.contains(&file) {
+                    paths.push(file);
+                }
+            } else {
+                added += 1;
+            }
+        }
+        previous = line;
+    }
+    let path = if paths.len() == 1 {
+        paths[0].as_str()
+    } else {
+        ""
+    };
+    let (directory, base) = match path.rfind('/') {
+        Some(slash) => (&path[..slash], &path[slash + 1..]),
+        None => ("", path),
+    };
+    PatchSummary {
+        added,
+        removed,
+        name: if paths.len() > 1 {
+            format!("{} files", paths.len())
+        } else if base.is_empty() {
+            "Patch".to_owned()
+        } else {
+            base.to_owned()
+        },
+        directory: directory.to_owned(),
+    }
+}
+
+/// The path a `--- `/`+++ ` header line names: past
+/// the four-char marker, before any tab stamp, a
+/// trailing carriage return dropped.
+fn header_path(line: &str) -> &str {
+    let rest = line[4..].strip_suffix('\r').unwrap_or(&line[4..]);
+    rest.split('\t').next().unwrap_or(rest)
+}
+
+/// A `diff`/`patch` fence (v1 `DiffFence` +
+/// `InlineDiffHeader`, markdown.tsx / InlineDiff.tsx
+/// at 4dcaca7): the code shell under a header naming
+/// the file (chevron collapse toggle, file glyph,
+/// name, directory), the `+N`/`−N` counts, a wrap
+/// toggle that starts on, and Copy diff. A fence
+/// longer than one `line_chunks` piece paints only
+/// the first until expanded (footer `CodeMore`,
+/// header Show less once expanded), and collapsing
+/// leaves the header alone. Reader state is keyed
+/// by content in the shared wrap/expanded maps plus
+/// the collapse map; preview surfaces carry none,
+/// so there the fence paints whole, wrapped, and
+/// open, its toggles inert. Not ported here, named
+/// not faked: the full-patch dialog behind v1's
+/// expand button, and `DiffChunk`'s own body
+/// metrics/ink/gutters (rows keep the seeded
+/// 12.5/19 paint, now soft-wrapping when wrap is
+/// on instead of truncating).
+fn diff_block(
+    lang: &str,
+    diff: &str,
+    t: Tokens,
+    find: &mut Option<FindPaint>,
+    wrap_state: Option<&CodeWrap>,
+    expanded_state: Option<&CodeWrap>,
+    collapsed_state: Option<&CodeWrap>,
+) -> El {
+    let key = code_key(lang, diff);
+    // v1 DiffFence: wrap starts on, expanded and
+    // collapsed start off.
+    let wrap = wrap_state
+        .and_then(|state| state.get(&key))
+        .copied()
+        .unwrap_or(true);
+    let chunks = line_chunks(diff);
+    let chunked = chunks.len() > 1 && expanded_state.is_some();
+    let expanded = expanded_state
+        .and_then(|state| state.get(&key))
+        .copied()
+        .unwrap_or(false);
+    let collapsed = collapsed_state
+        .and_then(|state| state.get(&key))
+        .copied()
+        .unwrap_or(false);
+    let summary = patch_summary(diff);
+    // v1 InlineDiffHeader over codeBar with pl6: the
+    // toggle row grows (gap8, pl6, min-height 32,
+    // radius 6, hover wash), then counts, Show less,
+    // wrap, copy at gap6.
+    let chevron: &'static Icon = if collapsed {
+        &crate::CHEV_R
+    } else {
+        &crate::CHEV_D
+    };
+    let mut toggle = row()
+        .key("diff-toggle")
+        .role("button")
+        .label(format!(
+            "{} {}",
+            if collapsed { "Expand" } else { "Collapse" },
+            summary.name
+        ))
+        .grow(1.0)
+        .shrink()
+        .min_h(32.0)
+        .items_center()
+        .gap(8.0)
+        .pl(6.0)
+        .radius(6.0)
+        .hover(t.wash(0.06))
+        .child(icon(chevron, 13.0).color(t.dim(0.58)))
+        .child(icon(&FILE_ICON, 15.0).color(t.accent_fg()))
+        .child(label(&summary.name, 13.0, 500.0, t.text).truncate());
+    if !summary.directory.is_empty() {
+        toggle = toggle.child(
+            label(&summary.directory, 12.0, 400.0, t.dim(0.45))
+                .truncate()
+                .shrink(),
+        );
+    }
+    if collapsed_state.is_some() {
+        let collapse_key = key.clone();
+        toggle = toggle.on_press(move |s: &mut State| {
+            s.diff_collapsed.insert(collapse_key.clone(), !collapsed);
+        });
+    }
+    let mut header = row()
+        .key("code-header")
+        .h(38.0)
+        .items_center()
+        .gap(6.0)
+        .pl(6.0)
+        .pr(8.0)
+        .child(toggle)
+        .child(label(&format!("+{}", summary.added), 12.0, 400.0, t.green))
+        .child(label(
+            &format!("\u{2212}{}", summary.removed),
+            12.0,
+            400.0,
+            t.red,
+        ));
+    if expanded && !collapsed && chunked {
+        let expand_key = key.clone();
+        header = header.child(code_ghost_button(
+            "code-expand",
+            "Show less".to_owned(),
+            t,
+            CodeGhostWidth::Inline,
+            move |s: &mut State| {
+                s.code_expanded.insert(expand_key.clone(), false);
+            },
+        ));
+    }
+    if !collapsed {
+        let mut wrap_button = code_icon_button(
+            t,
+            if wrap {
+                CodeIconState::Active
+            } else {
+                CodeIconState::Rest
+            },
+        )
+        .label(if wrap {
+            "Disable line wrap"
+        } else {
+            "Wrap lines"
+        })
+        .child(icon(&WRAP_ICON, 13.0).color(if wrap {
+            t.accent_fg()
+        } else {
+            t.dim(0.58)
+        }));
+        if wrap_state.is_some() {
+            let wrap_key = key.clone();
+            wrap_button = wrap_button.on_press(move |s: &mut State| {
+                s.code_wrap.insert(wrap_key.clone(), !wrap);
+            });
+        }
+        header = header.child(wrap_button);
+    }
+    let header = header.child(
+        code_icon_button(t, CodeIconState::Rest)
+            .label("Copy diff")
+            .on_press({
+                let body = diff.to_owned();
+                move |_: &mut State, tx: &mut rune::Tx| tx.copy(body.clone())
+            })
+            .child(icon(&COPY, 13.5).color(t.dim(0.58))),
+    );
     // Unified shell (feac857): radius 12, 1px
     // borderLight rim, codeSurface well (was r8, no rim).
     let mut block = col()
@@ -2086,8 +2321,18 @@ fn diff_block(diff: &str, t: Tokens, find: &mut Option<FindPaint>) -> El {
         .border(1.0, t.border_light())
         .clip_rounded(crate::output_view::CARD_RADIUS)
         .fill(t.code_bg)
-        .py(6.0);
-    for line in diff.lines() {
+        .child(header);
+    if collapsed {
+        return block;
+    }
+    block = block.child(el().h(1.0).w_full().fill(t.border_light()));
+    let shown: &str = if chunked && !expanded {
+        chunks[0]
+    } else {
+        diff
+    };
+    let mut body_el = col().key("diff-body").py(6.0);
+    for line in shown.lines() {
         let (fill, color) = if line.starts_with('+') {
             (hue(0x0000_BC7D).alpha(0.13), t.text)
         } else if line.starts_with('-') {
@@ -2095,21 +2340,42 @@ fn diff_block(diff: &str, t: Tokens, find: &mut Option<FindPaint>) -> El {
         } else {
             (Color::TRANSPARENT, t.dim(0.78))
         };
-        block = block.child(
-            row()
-                .h(19.0)
-                .items_center()
-                .px(10.0)
-                .fill(fill)
-                .child(paint_find(
-                    text(line.to_owned())
-                        .font(font(12.5, 400.0).mono().lh(19.0))
-                        .color(color)
-                        .truncate(),
-                    line,
-                    find,
-                )),
+        let line_el = paint_find(
+            text(line.to_owned())
+                .font(font(12.5, 400.0).mono().lh(19.0))
+                .color(color),
+            line,
+            find,
         );
+        // Wrapped lines soft-wrap and the row grows;
+        // unwrapped lines keep the seeded fixed row
+        // and truncate (v1 scrolls them horizontally
+        // in the native code node, still owed here).
+        let (row_el, line_el) = if wrap {
+            (
+                row().items_start().px(10.0),
+                line_el.wrap().grow(1.0).shrink(),
+            )
+        } else {
+            (row().h(19.0).items_center().px(10.0), line_el.truncate())
+        };
+        body_el = body_el.child(row_el.fill(fill).child(line_el));
+    }
+    block = block.child(body_el);
+    if chunked && !expanded {
+        // v1 `CodeMore`, as on a code fence.
+        let more_key = key;
+        block = block
+            .child(el().h(1.0).w_full().fill(t.border_light()))
+            .child(col().key("code-more").padding(4.0).child(code_ghost_button(
+                "code-more-button",
+                code_more_label(diff, chunks[0]),
+                t,
+                CodeGhostWidth::Stretch,
+                move |s: &mut State| {
+                    s.code_expanded.insert(more_key.clone(), true);
+                },
+            )));
     }
     block
 }
@@ -2177,7 +2443,7 @@ pub(crate) fn markdown_el(key: &str, src: &str, t: Tokens) -> El {
         // No row state in the preview surfaces: a
         // details block paints its `open` default and
         // its toggle carries no press there.
-        body = body.child(block_el(&block, t, &mut find, None, None, None));
+        body = body.child(block_el(&block, t, &mut find, None, None, None, None));
     }
     body
 }
@@ -2199,6 +2465,7 @@ fn block_el(
     details: Option<&DetailsOpen>,
     code_wrap: Option<&CodeWrap>,
     code_expanded: Option<&CodeWrap>,
+    diff_collapsed: Option<&CodeWrap>,
 ) -> El {
     match block {
         Block::Para(src) => prose(src, t, 14.0, t.text, find),
@@ -2251,8 +2518,16 @@ fn block_el(
         Block::Code { lang, body } => {
             if let Some(range) = suggestion_range(lang) {
                 suggestion_block(range.as_deref(), body, t, find)
-            } else if lang == "diff" {
-                diff_block(body, t, find)
+            } else if is_diff_language(lang) {
+                diff_block(
+                    lang,
+                    body,
+                    t,
+                    find,
+                    code_wrap,
+                    code_expanded,
+                    diff_collapsed,
+                )
             } else {
                 code_block(lang, body, t, find, code_wrap, code_expanded)
             }
@@ -2271,6 +2546,7 @@ fn block_el(
             details,
             code_wrap,
             code_expanded,
+            diff_collapsed,
         ),
         Block::Rule => el().h(1.0).w_full().fill(t.border_light()),
     }
@@ -2315,6 +2591,7 @@ fn details_block(
     details: Option<&DetailsOpen>,
     code_wrap: Option<&CodeWrap>,
     code_expanded: Option<&CodeWrap>,
+    diff_collapsed: Option<&CodeWrap>,
 ) -> El {
     let key = details_key(summary, body);
     let expanded = details
@@ -2365,7 +2642,15 @@ fn details_block(
             .pt(2.0)
             .pb(10.0);
         for block in parse_blocks(body) {
-            inner = inner.child(block_el(&block, t, find, details, code_wrap, code_expanded));
+            inner = inner.child(block_el(
+                &block,
+                t,
+                find,
+                details,
+                code_wrap,
+                code_expanded,
+                diff_collapsed,
+            ));
         }
         shell = shell.child(inner);
     }
@@ -3430,6 +3715,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
             Some(&s.details_open),
             Some(&s.code_wrap),
             Some(&s.code_expanded),
+            Some(&s.diff_collapsed),
         ));
     }
     col_el = col_el.child(body);
@@ -9107,6 +9393,40 @@ mod tests {
         assert_ne!(code_key("rust", "x"), code_key("go", "x"));
         assert_ne!(code_key("rust", "x"), code_key("rust", "y"));
         assert_ne!(code_key("rust", "x"), details_key("rust", "x"));
+    }
+
+    #[test]
+    fn diff_fence_tag_and_patch_summary_follow_v1() {
+        // v1 isDiffLanguage: first token, any case.
+        assert!(is_diff_language("diff"));
+        assert!(is_diff_language("Patch"));
+        assert!(is_diff_language("diff linenos"));
+        assert!(!is_diff_language("diffx"));
+        assert!(!is_diff_language(""));
+        // One file: paired headers excluded from the
+        // counts, a/ b/ prefixes dropped, name and
+        // directory split.
+        let one = patch_summary(
+            "diff --git a/src/orders.ts b/src/orders.ts\n\
+             --- a/src/orders.ts\n+++ b/src/orders.ts\n\
+             @@ -1,2 +1,2 @@\n-old\n+new\n same\n",
+        );
+        assert_eq!((one.added, one.removed), (1, 1));
+        assert_eq!(one.name, "orders.ts");
+        assert_eq!(one.directory, "src");
+        // A deletion names the --- side, tab stamp
+        // dropped; an unpaired --- stays a removal.
+        let gone = patch_summary("--- a/old.txt\t2026-01-01\n+++ /dev/null\n--- comment\n");
+        assert_eq!((gone.added, gone.removed), (0, 1));
+        assert_eq!(gone.name, "old.txt");
+        assert_eq!(gone.directory, "");
+        // Several files, and no header at all.
+        let many = patch_summary("--- a/x.rs\n+++ b/x.rs\n--- a/y.rs\n+++ b/y.rs\n+z\n");
+        assert_eq!(many.name, "2 files");
+        assert_eq!(many.directory, "");
+        let bare = patch_summary("+a\n-b\n-c\n");
+        assert_eq!((bare.added, bare.removed), (1, 2));
+        assert_eq!(bare.name, "Patch");
     }
 
     #[test]
