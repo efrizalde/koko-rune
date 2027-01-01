@@ -4283,7 +4283,11 @@ fn pals_detail_action(s: &mut State, action: pals_detail::Action) {
                 s.pending_open = Some(thread_id.clone());
                 s.transcript.clear();
             }
-            s.pals_detail.pin_jump = Some(pals_detail::PinJump::new(thread_id, target, false));
+            s.pals_detail.pin_jump = Some(pals_detail::PinJump::new(
+                thread_id,
+                target,
+                pals_detail::ComposerFocus::Leave,
+            ));
         }
         pals_detail::Action::UnpinPin {
             thread_id,
@@ -11166,7 +11170,7 @@ fn jump_to_mention(s: &mut State, reminder: &attention::MentionReminder) {
                 seq: reminder.seq,
                 role: reminder.role.clone(),
             },
-            true,
+            pals_detail::ComposerFocus::Take,
         ));
     }
 }
@@ -24874,14 +24878,20 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // snapshot lands, one refetch is queued and the
     // jump keeps polling instead of dropping silently.
     if let Some(jump) = s.pals_detail.pin_jump.clone() {
-        if jump.thread_id == s.open_thread && jump.focus_composer {
+        if jump.thread_id == s.open_thread
+            && jump.focus_composer == pals_detail::ComposerFocus::Take
+        {
             if let Some(waiting) = &mut s.pals_detail.pin_jump {
-                waiting.focus_composer = false;
+                waiting.focus_composer = pals_detail::ComposerFocus::Leave;
             }
             tx.focus("composer-editor", false);
         }
-        let found = transcript::message_jump_key(&s.transcript, &jump.target).is_some();
-        match jump.step(&s.open_thread, found, s.client.is_some()) {
+        let daemon = if s.client.is_some() {
+            pals_detail::JumpDaemon::Reachable
+        } else {
+            pals_detail::JumpDaemon::Offline
+        };
+        match jump.step(&s.open_thread, &s.transcript, daemon) {
             pals_detail::PinJumpStep::Drop => {
                 s.pals_detail.pin_jump = None;
             }

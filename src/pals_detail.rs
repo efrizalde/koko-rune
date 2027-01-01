@@ -785,7 +785,7 @@ pub struct PinJump {
     /// press does not). Consumed by the first tick on
     /// the thread, landed or not, as v1 focuses in a
     /// microtask before the landing settles.
-    pub focus_composer: bool,
+    pub focus_composer: ComposerFocus,
     /// The post-jump refetch has been queued; cleared
     /// `snapshot_seen` when it was, so a snapshot seen
     /// after it is the fresh proof.
@@ -793,6 +793,28 @@ pub struct PinJump {
     /// A transcript snapshot for the thread landed
     /// since the refetch was queued.
     snapshot_seen: bool,
+}
+
+/// Whether a jump hands the keyboard to the composer
+/// on arrival (v1 `focusThreadComposer`, mention jumps
+/// only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerFocus {
+    /// Take the keyboard (mention jump, first tick).
+    Take,
+    /// Leave focus where it is (pin press; consumed).
+    Leave,
+}
+
+/// Whether a daemon can still answer a jump's fresh
+/// snapshot refetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JumpDaemon {
+    /// Connected; absence needs the fresh proof.
+    Reachable,
+    /// Seeded/offline; the loaded transcript is the
+    /// whole of it, so absence needs no proof.
+    Offline,
 }
 
 /// What one tick does with a [`PinJump`].
@@ -815,7 +837,7 @@ impl PinJump {
     pub fn new(
         thread_id: String,
         target: crate::transcript::MessageJump,
-        focus_composer: bool,
+        focus_composer: ComposerFocus,
     ) -> Self {
         Self {
             thread_id,
@@ -826,18 +848,22 @@ impl PinJump {
         }
     }
 
-    /// One tick's verdict: `found` is the landing
-    /// lookup over the loaded transcript, `connected`
-    /// whether a daemon can still answer a refetch
-    /// (seeded/offline, the loaded transcript is the
-    /// whole of it, so absence needs no proof).
+    /// One tick's verdict over the loaded transcript:
+    /// land when the message is in it, prove absence
+    /// against a fresh snapshot while a daemon can
+    /// answer one, else call the source gone.
     #[must_use]
-    pub fn step(&self, open_thread: &str, found: bool, connected: bool) -> PinJumpStep {
+    pub fn step(
+        &self,
+        open_thread: &str,
+        turns: &[crate::transcript::Turn],
+        daemon: JumpDaemon,
+    ) -> PinJumpStep {
         if self.thread_id != open_thread {
             PinJumpStep::Drop
-        } else if found {
+        } else if crate::transcript::message_jump_key(turns, &self.target).is_some() {
             PinJumpStep::Land
-        } else if !connected || (self.refetch_queued && self.snapshot_seen) {
+        } else if daemon == JumpDaemon::Offline || (self.refetch_queued && self.snapshot_seen) {
             PinJumpStep::Gone
         } else {
             PinJumpStep::Wait {
@@ -3124,36 +3150,51 @@ mod tests {
                 seq: 5,
                 role: "assistant".into(),
             },
-            true,
+            ComposerFocus::Take,
         );
-        assert!(jump.focus_composer, "mention jump focuses");
-        assert_eq!(jump.step("other", true, true), PinJumpStep::Drop);
-        assert_eq!(jump.step("group-1", true, true), PinJumpStep::Land);
+        assert_eq!(jump.focus_composer, ComposerFocus::Take);
+        let loaded = [crate::transcript::Turn {
+            assistant_id: "m1".into(),
+            assistant: "answer".into(),
+            ..crate::transcript::Turn::default()
+        }];
+        let absent: &[crate::transcript::Turn] = &[];
         assert_eq!(
-            jump.step("group-1", false, true),
+            jump.step("other", &loaded, JumpDaemon::Reachable),
+            PinJumpStep::Drop
+        );
+        assert_eq!(
+            jump.step("group-1", &loaded, JumpDaemon::Reachable),
+            PinJumpStep::Land
+        );
+        assert_eq!(
+            jump.step("group-1", absent, JumpDaemon::Reachable),
             PinJumpStep::Wait { refetch: true }
         );
         jump.note_snapshot("group-1");
         assert_eq!(
-            jump.step("group-1", false, true),
+            jump.step("group-1", absent, JumpDaemon::Reachable),
             PinJumpStep::Wait { refetch: true },
             "pre-jump snapshot proves nothing"
         );
         jump.queue_refetch();
         assert_eq!(
-            jump.step("group-1", false, true),
+            jump.step("group-1", absent, JumpDaemon::Reachable),
             PinJumpStep::Wait { refetch: false }
         );
         jump.note_snapshot("other");
         assert_eq!(
-            jump.step("group-1", false, true),
+            jump.step("group-1", absent, JumpDaemon::Reachable),
             PinJumpStep::Wait { refetch: false },
             "another thread's snapshot proves nothing"
         );
         jump.note_snapshot("group-1");
-        assert_eq!(jump.step("group-1", false, true), PinJumpStep::Gone);
         assert_eq!(
-            jump.step("group-1", false, false),
+            jump.step("group-1", absent, JumpDaemon::Reachable),
+            PinJumpStep::Gone
+        );
+        assert_eq!(
+            jump.step("group-1", absent, JumpDaemon::Offline),
             PinJumpStep::Gone,
             "offline, the loaded transcript is all of it"
         );
