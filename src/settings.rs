@@ -27514,12 +27514,13 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                                         // answer alone (v1 field
                                         // Enter). ui_editor keeps
                                         // Return for its lines.
-                                        match s
+                                        let tool = s
                                             .settings
                                             .requests
                                             .first()
-                                            .map(|front| front.tool.as_str())
-                                        {
+                                            .map(|front| front.tool.clone())
+                                            .unwrap_or_default();
+                                        match tool.as_str() {
                                             Some("koko_askpass") => {
                                                 crate::answer_request(s, 1);
                                             }
