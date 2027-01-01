@@ -2452,6 +2452,10 @@ fn numbered_tool_rows<'a>(lines: &[&'a str]) -> Option<Vec<DiffRow<'a>>> {
 /// gutter never drops for length. Not ported here,
 /// named not faked: the full-patch dialog behind
 /// v1's expand button.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reader state maps plus the tool flag; bundling them hides the call sites"
+)]
 fn diff_block(
     lang: &str,
     diff: &str,
@@ -2695,12 +2699,12 @@ fn diff_block(
                     ),
                 );
             }
-            if single {
+            if let Some(marker) = diff_row.sign {
                 // v1 sign column: 8px centred, 12px
                 // mono, diff ink or textSecondary.
-                let sign = match diff_row.kind {
-                    DiffKind::Add => "+",
-                    DiffKind::Del => "\u{2212}",
+                let sign = match marker {
+                    '+' => "+",
+                    '-' => "\u{2212}",
                     _ => " ",
                 };
                 gutter = gutter.child(
