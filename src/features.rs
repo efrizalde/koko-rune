@@ -6571,6 +6571,9 @@ pub struct Features {
     pub handoff_busy: Option<String>,
     /// Hand-off error line.
     pub handoff_error: Option<String>,
+    /// Thread a settled migrate/hand-off created; main
+    /// selects it (v1 `selectThread(created.id)`).
+    pub created_thread: Option<String>,
     /// Queued follow-ups of `queued_thread`.
     pub queued: Vec<QueuedItem>,
     /// Thread `queued` belongs to.
@@ -6785,6 +6788,7 @@ impl Default for Features {
             handoff_thread: None,
             handoff_busy: None,
             handoff_error: None,
+            created_thread: None,
             queued: Vec::new(),
             queued_thread: String::new(),
             queued_hold: None,
@@ -9671,6 +9675,11 @@ impl Features {
                 None
             }
             (Call::Migrate { .. }, Ok(value)) => {
+                self.created_thread = value
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
                 self.migrate_busy = None;
                 self.migrate_open = false;
                 self.migrate_error = None;
@@ -9690,7 +9699,12 @@ impl Features {
                 self.migrate_error = Some(format!("Couldn't migrate the thread. {reason}"));
                 None
             }
-            (Call::HandOff { .. }, Ok(_)) => {
+            (Call::HandOff { .. }, Ok(value)) => {
+                self.created_thread = value
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
                 self.handoff_busy = None;
                 self.handoff_open = false;
                 self.handoff_error = None;

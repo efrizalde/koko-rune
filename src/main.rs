@@ -5895,6 +5895,10 @@ struct State {
     open_thread: String,
     /// Thread id to fetch via the client on the next poll.
     pending_open: Option<String>,
+    /// Created thread (migrate/hand-off) to select once
+    /// a list refresh names it (v1 `selectThread` on the
+    /// created row, which v1 inserts optimistically).
+    pending_select: Option<String>,
     // R2 composer.
     draft: TextEdit,
     attachments: Vec<Attachment>,
@@ -6238,6 +6242,7 @@ impl Default for State {
             shield_since: None,
             open_thread: String::new(),
             pending_open: None,
+            pending_select: None,
             draft: TextEdit::default(),
             attachments: Vec::new(),
             next_attach_key: 1,
@@ -6488,6 +6493,9 @@ impl State {
     }
 
     fn select_thread_inner(&mut self, idx: usize, mode: SelectChat) {
+        // Any explicit pick supersedes a created thread
+        // still waiting for its list row.
+        self.pending_select = None;
         let quiet = mode == SelectChat::BehindPage;
         if idx >= self.thread_count() {
             return;
@@ -7563,6 +7571,17 @@ impl State {
                 }
                 // Pricing save returned the saved document
                 // (v1 setSettings): adopt it whole.
+                // Migrate/hand-off created a thread: v1
+                // inserts it and selects it at once. Here
+                // the row arrives with the list refresh
+                // the daemon already queued, so select
+                // now if listed, else on that refresh.
+                if let Some(created) = self.features.created_thread.take() {
+                    match known_thread(self, &created) {
+                        Some((idx, _, _)) => self.select_thread(idx),
+                        None => self.pending_select = Some(created),
+                    }
+                }
                 if let Some(doc) = self.features.saved_settings.take() {
                     self.features.untracked = untracked_of(&doc);
                     self.features.apply_local_defaults(&doc);
@@ -8351,6 +8370,20 @@ impl State {
             self.rest.panes.clear();
             self.rest.split_cache.clear();
             self.rest.active_pane = 0;
+        }
+        // A created thread waiting for its row selects
+        // as soon as a refresh names it; a complete
+        // list without it means it is gone, so the
+        // wait ends instead of yanking a later pick.
+        if let Some(created) = self.pending_select.clone() {
+            match rest::flat_thread_index(self, &created) {
+                Some(idx) => {
+                    self.pending_select = None;
+                    self.select_thread(idx);
+                }
+                None if lists.complete => self.pending_select = None,
+                None => {}
+            }
         }
         // First-run gate (v1 `useOnboardingGate`): lists
         // have landed, so brand-new installs open the flow
@@ -30525,6 +30558,134 @@ mod tests {
         assert!(!s.projects[0].threads[1].unread, "clear does not reseed");
         s.apply(lists(true, vec![row("t1")]));
         assert_eq!(s.projects[0].threads.len(), 1, "complete list prunes");
+    }
+
+    #[test]
+    fn migrate_and_handoff_select_the_created_thread() {
+        // v1 handOff/migrateThread insert the created
+        // thread and `selectThread(created.id)`; here
+        // the row lands with the queued list refresh,
+        // so the settle waits for it, then selects.
+        let lists = |threads: Vec<daemon::ThreadRow>| {
+            daemon::Event::Lists(Box::new(daemon::Lists {
+                projects: vec![daemon::ProjectRow {
+                    id: "p1".to_owned(),
+                    name: "Live".to_owned(),
+                    path: "/repos/live".to_owned(),
+                    checkout_machines: Some(Vec::new()),
+                    space_id: None,
+                    group: false,
+                    is_git: false,
+                    repo: None,
+                    repos: Vec::new(),
+                }],
+                threads,
+                archived_projects: Vec::new(),
+                head_seq: 1,
+                complete: true,
+                remote: Vec::new(),
+            }))
+        };
+        let row = |id: &str| daemon::ThreadRow {
+            id: id.to_owned(),
+            project_id: "p1".to_owned(),
+            title: id.to_owned(),
+            pinned: false,
+            failed: false,
+            pending: false,
+            running: false,
+            settled: false,
+            snoozed: false,
+            snoozed_until: None,
+            snoozed_indefinitely: false,
+            cwd: String::new(),
+            model: String::new(),
+            archived: false,
+            child: false,
+            parent_thread_id: None,
+            delegation: false,
+            subagent: false,
+            machine_id: None,
+            own_project_id: None,
+            own_project_name: None,
+            machine_offline: false,
+            last_seen_at: None,
+            origin: None,
+            worktree_branch: None,
+            worktree_path: None,
+            updated_at: String::new(),
+            provider_kind: String::new(),
+            interaction_mode: String::new(),
+            problem: None,
+            comparison_group_id: None,
+            created_at: String::new(),
+            inbound: false,
+            last_seq: 0,
+            group_members: false,
+            tags: Vec::new(),
+            recap: None,
+            next_turn_label: None,
+            coordinator_project_id: None,
+            keep_out_of_older: false,
+        };
+        let mut s = State::default();
+        s.apply(lists(vec![row("t1"), row("t2")]));
+        s.select_thread(0);
+        assert_eq!(current_thread_id(&s), "t1");
+        // Hand-off settles before its row lists:
+        // selection holds, then the refresh selects
+        // the created thread and opens it.
+        s.apply(daemon::Event::Feature {
+            call: Box::new(features::Call::HandOff {
+                thread_id: "t1".to_owned(),
+                kind: "codex".to_owned(),
+                model: None,
+            }),
+            result: Ok(serde_json::json!({ "thread_id": "t3" })),
+        });
+        assert_eq!(current_thread_id(&s), "t1", "row not listed yet");
+        assert_eq!(s.pending_select.as_deref(), Some("t3"));
+        s.apply(lists(vec![row("t1"), row("t2"), row("t3")]));
+        assert_eq!(current_thread_id(&s), "t3", "created thread selected");
+        assert_eq!(s.open_thread, "t3");
+        assert!(s.pending_select.is_none());
+        // Migrate to an already-listed row selects at
+        // settle; a refused migrate selects nothing.
+        s.apply(daemon::Event::Feature {
+            call: Box::new(features::Call::Migrate {
+                thread_id: "t3".to_owned(),
+                project_id: "p1".to_owned(),
+                from_name: None,
+                to_name: "Live".to_owned(),
+                to_path: "/repos/live".to_owned(),
+                archive: false,
+            }),
+            result: Ok(serde_json::json!({ "thread_id": "t2" })),
+        });
+        assert_eq!(current_thread_id(&s), "t2");
+        s.apply(daemon::Event::Feature {
+            call: Box::new(features::Call::HandOff {
+                thread_id: "t2".to_owned(),
+                kind: "codex".to_owned(),
+                model: None,
+            }),
+            result: Err("nope".to_owned()),
+        });
+        assert_eq!(current_thread_id(&s), "t2", "refusal moves nothing");
+        assert!(s.pending_select.is_none());
+        // An explicit pick while waiting supersedes.
+        s.apply(daemon::Event::Feature {
+            call: Box::new(features::Call::HandOff {
+                thread_id: "t2".to_owned(),
+                kind: "codex".to_owned(),
+                model: None,
+            }),
+            result: Ok(serde_json::json!({ "thread_id": "t4" })),
+        });
+        assert_eq!(s.pending_select.as_deref(), Some("t4"));
+        s.select_thread(0);
+        s.apply(lists(vec![row("t1"), row("t2"), row("t3"), row("t4")]));
+        assert_eq!(current_thread_id(&s), "t1", "explicit pick stands");
     }
 
     #[test]
