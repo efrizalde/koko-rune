@@ -518,6 +518,25 @@ pub struct Turn {
     /// Turn the retry row belongs to; output
     /// in another turn never clears it.
     pub retry_turn_id: String,
+    /// When the daemon recorded the retry notice,
+    /// epoch ms (v1 block `at`); 0 unparseable, so
+    /// no countdown is invented from it.
+    pub retry_at_ms: i64,
+    /// Reported wait before the next attempt
+    /// (v1 `retry_delay_ms` under `api_retry` or
+    /// `retry`); `None` when the harness reported
+    /// no delay, so the settled words stand.
+    pub retry_delay_ms: Option<i64>,
+    /// Reported attempt / cap (v1 `attempt` /
+    /// `max_retries`), for the gained suffix when
+    /// the words state no wait of their own.
+    pub retry_attempt: Option<i64>,
+    /// Reported attempt cap (v1 `max_retries`).
+    pub retry_max: Option<i64>,
+    /// Last retry line the poll tick saw painted;
+    /// the tick reports a change when the live
+    /// countdown moves to its next second.
+    pub retry_shown: String,
 }
 
 /// One running-turn checklist step (#1590).
@@ -2089,6 +2108,184 @@ pub(crate) fn copied_tick(s: &mut State) -> bool {
 /// poll keeps running until it expires.
 pub(crate) fn copied_pending(s: &State) -> bool {
     !s.copied_at.is_empty()
+}
+
+// ------------------------------------------------------------ retry countdown
+
+/// A reported wait longer than this is not a
+/// countdown a person watches (v1
+/// `MAX_COUNTDOWN_MS`, retryNotice.ts at 4dcaca7).
+const RETRY_MAX_COUNTDOWN_MS: i64 = 60 * 60 * 1000;
+
+/// Milliseconds until the next attempt (v1
+/// `retryRemainingMs`): clamped to the reported
+/// delay so clock skew between daemon and client
+/// never shows a negative or absurd wait. `None`
+/// when there is nothing to count down: no
+/// reported delay, a delay too long to watch, an
+/// unparseable stamp, or a turn no longer running.
+fn retry_remaining_ms(turn: &Turn, now_ms: i64, live: bool) -> Option<i64> {
+    if !live || turn.retry_at_ms == 0 {
+        return None;
+    }
+    let delay = turn.retry_delay_ms?;
+    if delay > RETRY_MAX_COUNTDOWN_MS {
+        return None;
+    }
+    Some(delay.min((turn.retry_at_ms + delay - now_ms).max(0)))
+}
+
+/// The reason on one clipped line (v1 `oneLine`):
+/// first line, whitespace collapsed, cut at 180
+/// graphemes with an ellipsis so a long provider
+/// error never pushes the thread around and the
+/// cut never splits a cluster.
+fn retry_one_line(text: &str) -> String {
+    let line: String = text
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if crate::text::exceeds_graphemes(&line, 180) {
+        format!("{}\u{2026}", crate::text::grapheme_prefix(&line, 179))
+    } else {
+        line
+    }
+}
+
+/// The stated wait in the daemon's words, as a byte
+/// range (v1's `/\b[Rr]etrying (?:now|in under a
+/// second|in \d+ (?:s|min))\b/`): the countdown
+/// rewrites this span in place and keeps the rest
+/// of the sentence, attempt included.
+fn retry_stated_wait(text: &str) -> Option<std::ops::Range<usize>> {
+    let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    for (at, _) in text.match_indices("etrying ") {
+        if at == 0 {
+            continue;
+        }
+        let start = at - 1;
+        if !matches!(text.as_bytes()[start], b'R' | b'r')
+            || (start > 0 && word(text.as_bytes()[start - 1]))
+        {
+            continue;
+        }
+        let rest = &text[at + "etrying ".len()..];
+        let tail = if let Some(after) = rest.strip_prefix("now") {
+            rest.len() - after.len()
+        } else if let Some(after) = rest.strip_prefix("in under a second") {
+            rest.len() - after.len()
+        } else if let Some(after) = rest.strip_prefix("in ") {
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+            let unit = &after[digits..];
+            if digits == 0 || !(unit.starts_with(" s") || unit.starts_with(" min")) {
+                continue;
+            }
+            rest.len() - unit.len() + if unit.starts_with(" min") { 4 } else { 2 }
+        } else {
+            continue;
+        };
+        let end = at + "etrying ".len() + tail;
+        if end == text.len() || !word(text.as_bytes()[end]) {
+            return Some(start..end);
+        }
+    }
+    None
+}
+
+/// The notice line at `now_ms` (v1
+/// `retryNoticeText`): counting down while live,
+/// retrying now once due, settled text after. A
+/// delay with no stated wait gains one, with its
+/// attempt; an attempt with no delay never
+/// invents a wait.
+fn retry_notice_text(turn: &Turn, now_ms: i64, live: bool) -> String {
+    let text = retry_one_line(&turn.retry_notice);
+    let Some(remaining) = retry_remaining_ms(turn, now_ms, live) else {
+        return text;
+    };
+    let wait = if remaining <= 0 {
+        "now".to_owned()
+    } else if remaining <= 59_000 {
+        format!("in {} s", (remaining + 999) / 1000)
+    } else {
+        format!("in {} min", (remaining + 59_999) / 60_000)
+    };
+    if let Some(stated) = retry_stated_wait(&text) {
+        let verb = &text[stated.start..stated.start + 1];
+        return format!(
+            "{}{verb}etrying {wait}{}",
+            &text[..stated.start],
+            &text[stated.end..]
+        );
+    }
+    let suffix = match turn.retry_attempt {
+        Some(attempt) => {
+            let of = match turn.retry_max {
+                Some(max) if max >= attempt => format!(" of {max}"),
+                _ => String::new(),
+            };
+            format!("Retrying {wait} (attempt {attempt}{of}).")
+        }
+        None => format!("Retrying {wait}."),
+    };
+    if text.is_empty() {
+        suffix
+    } else {
+        format!("{text} {suffix}")
+    }
+}
+
+/// Whether the selected thread's turn `idx` paints
+/// live, for the retry row and its poll tick.
+fn retry_live(s: &State, idx: usize) -> bool {
+    let thread = if s
+        .thread_at(s.selected)
+        .is_some_and(|th| th.status == crate::Status::Running)
+    {
+        ThreadRun::Running
+    } else {
+        ThreadRun::Settled
+    };
+    turn_is_live(&s.transcript, idx, thread)
+        && !s
+            .transcript
+            .get(idx)
+            .is_some_and(crate::pal_consult::pal_only_turn)
+}
+
+/// Poll tick for the retry countdown (v1
+/// `useLoaderSecond` while a wait stands): report
+/// whether any live row's line moved to its next
+/// second, so the poll repaints it once a second
+/// instead of leaving the daemon's settled words.
+pub(crate) fn retry_tick(s: &mut State) -> bool {
+    let now = epoch_now_ms();
+    let mut changed = false;
+    for idx in 0..s.transcript.len() {
+        if s.transcript[idx].retry_notice.is_empty() {
+            continue;
+        }
+        let live = retry_live(s, idx);
+        let line = retry_notice_text(&s.transcript[idx], now, live);
+        if s.transcript[idx].retry_shown != line {
+            s.transcript[idx].retry_shown = line;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Whether a retry wait is still counting down, so
+/// the poll keeps running until it comes due.
+pub(crate) fn retry_pending(s: &State) -> bool {
+    let now = epoch_now_ms();
+    s.transcript.iter().enumerate().any(|(idx, turn)| {
+        !turn.retry_notice.is_empty()
+            && retry_remaining_ms(turn, now, retry_live(s, idx)).is_some_and(|left| left > 0)
+    })
 }
 
 /// A code-header copy button (v1 `CopyAction code`):
@@ -4630,24 +4827,20 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
         }
         col_el = col_el.child(bubble_row);
     }
+    // Working indicators only on the latest turn (cf90a56):
+    // older segments settle into the fold even when their
+    // end marker is missing, never as live work. The retry
+    // row counts down on the same liveness (v1 rows.tsx
+    // `running`).
+    let live = retry_live(s, idx);
     if !turn.retry_notice.is_empty() {
         // Provider retry row (v1 rows.tsx notice
         // arm): alert glyph in a 20px box, muted
-        // words on one clipped line (180 chars,
-        // v1 `retryNoticeText` oneLine), py4 gap8.
-        // The live countdown is not ported yet;
-        // the daemon's settled words paint as-is.
-        let line: String = turn
-            .retry_notice
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(180)
-            .collect();
+        // words on one clipped line, py4 gap8. While
+        // the turn runs the stated wait counts down
+        // each second (v1 `retryNoticeText`); settled
+        // history keeps the daemon's words.
+        let line = retry_notice_text(turn, epoch_now_ms(), live);
         col_el = col_el.child(
             row()
                 .key(format!("retry-notice-{idx}"))
@@ -4667,18 +4860,6 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
                 ),
         );
     }
-    // Working indicators only on the latest turn (cf90a56):
-    // older segments settle into the fold even when their
-    // end marker is missing, never as live work.
-    let thread = if s
-        .thread_at(s.selected)
-        .is_some_and(|th| th.status == crate::Status::Running)
-    {
-        ThreadRun::Running
-    } else {
-        ThreadRun::Settled
-    };
-    let live = turn_is_live(&s.transcript, idx, thread) && !crate::pal_consult::pal_only_turn(turn);
     if live {
         col_el = col_el
             .child(el().h(14.0))
@@ -9828,6 +10009,58 @@ fn prompt_token(part: &serde_json::Value, seen: &mut Vec<(String, String)>) -> S
     }
 }
 
+/// A positive integer field, as v1 `positiveInt`:
+/// only a whole number above zero counts.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "range-checked to a positive whole number well inside i64"
+)]
+fn retry_positive_int(value: Option<&serde_json::Value>) -> Option<i64> {
+    let number = value?.as_f64()?;
+    (number.fract() == 0.0 && number > 0.0 && number <= 9.0e15).then_some(number as i64)
+}
+
+/// The countdown fields a retry notice carries
+/// (v1 `retryFields`): Claude Code's ride under
+/// `api_retry`, a daemon-written retry's under
+/// `retry`, either way the harness's own names;
+/// the outer record is the fallback. Only fields
+/// actually reported are used.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "delay clamped to 9e15 ms, well inside i64"
+)]
+fn retry_fields(data: Option<&serde_json::Value>) -> (Option<i64>, Option<i64>, Option<i64>) {
+    fn record<'a>(value: Option<&'a serde_json::Value>) -> Option<&'a serde_json::Value> {
+        value.filter(|v| v.is_object())
+    }
+    let inner = record(data.and_then(|d| d.get("api_retry")))
+        .or_else(|| record(data.and_then(|d| d.get("retry"))))
+        .or_else(|| record(data));
+    let delay = inner
+        .and_then(|d| d.get("retry_delay_ms"))
+        .and_then(serde_json::Value::as_f64)
+        .filter(|delay| delay.is_finite() && *delay >= 0.0)
+        .map(|delay| delay.round().min(9.0e15) as i64);
+    (
+        delay,
+        retry_positive_int(inner.and_then(|d| d.get("attempt"))),
+        retry_positive_int(inner.and_then(|d| d.get("max_retries"))),
+    )
+}
+
+/// Clear a turn's whole retry row, countdown
+/// fields included, so no stale wait outlives it.
+fn clear_retry(turn: &mut Turn) {
+    turn.retry_notice.clear();
+    turn.retry_turn_id.clear();
+    turn.retry_at_ms = 0;
+    turn.retry_delay_ms = None;
+    turn.retry_attempt = None;
+    turn.retry_max = None;
+    turn.retry_shown.clear();
+}
+
 /// Drop a turn's provider retry row once the retry
 /// has landed (v1 `clearRetryNotices`, 4dcaca7):
 /// root output in the row's own turn clears it,
@@ -9855,8 +10088,7 @@ fn clear_retry_notice(turns: &mut [Turn], entry: &serde_json::Value) {
                 || (turn_id.is_empty() && idx == last)
                 || (turn.retry_turn_id.is_empty() && idx == last))
         {
-            turn.retry_notice.clear();
-            turn.retry_turn_id.clear();
+            clear_retry(turn);
         }
     }
 }
@@ -10165,6 +10397,10 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                     }
                     if let Some(turn) = turns.last_mut() {
                         turn.retry_notice = text.to_owned();
+                        turn.retry_at_ms = at_ms;
+                        (turn.retry_delay_ms, turn.retry_attempt, turn.retry_max) =
+                            retry_fields(entry.get("data"));
+                        turn.retry_shown.clear();
                         turn.retry_turn_id = entry
                             .get("turn_id")
                             .and_then(serde_json::Value::as_str)
@@ -10201,8 +10437,7 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                     // row; a failed turn keeps it beside
                     // the failure (4dcaca7).
                     if !turn.failed {
-                        turn.retry_notice.clear();
-                        turn.retry_turn_id.clear();
+                        clear_retry(turn);
                     }
                     if turn.failed
                         && let Some(failure) = TurnFailure::parse(entry, "error")
@@ -11065,6 +11300,141 @@ mod tests {
                 "at":"2026-12-17T00:00:01Z","text":"child"}),
         ]);
         assert_eq!(turns[0].retry_notice, row);
+    }
+
+    #[test]
+    fn retry_countdown_counts_down_then_reads_now() {
+        // v1 retryNotice.test (4dcaca7): a reported
+        // wait counts down each second in place, then
+        // reads retrying now; settled history and an
+        // absurd delay keep the daemon's words, clock
+        // skew clamps to the reported delay.
+        let start = 1_700_000_000_000;
+        let turn = Turn {
+            retry_notice:
+                "Claude Code's request was rate limited. Retrying in 13 s (attempt 3 of 10)."
+                    .to_owned(),
+            retry_at_ms: start,
+            retry_delay_ms: Some(12_400),
+            retry_attempt: Some(3),
+            retry_max: Some(10),
+            ..Turn::default()
+        };
+        assert!(
+            retry_notice_text(&turn, start, true).contains("Retrying in 13 s (attempt 3 of 10).")
+        );
+        assert!(
+            retry_notice_text(&turn, start + 5_000, true)
+                .contains("Retrying in 8 s (attempt 3 of 10).")
+        );
+        assert!(
+            retry_notice_text(&turn, start + 12_400, true)
+                .contains("Retrying now (attempt 3 of 10).")
+        );
+        assert_eq!(retry_remaining_ms(&turn, start + 12_400, true), Some(0));
+        assert_eq!(
+            retry_remaining_ms(&turn, start - 60_000, true),
+            Some(12_400)
+        );
+        assert_eq!(retry_remaining_ms(&turn, start + 5_000, false), None);
+        assert_eq!(
+            retry_notice_text(&turn, start + 60_000, false),
+            turn.retry_notice
+        );
+        let absurd = Turn {
+            retry_delay_ms: Some(999_999_999),
+            ..turn.clone()
+        };
+        assert_eq!(retry_remaining_ms(&absurd, start, true), None);
+        assert_eq!(retry_notice_text(&absurd, start, true), absurd.retry_notice);
+        // A wait just under a minute reads in minutes.
+        let minute = Turn {
+            retry_delay_ms: Some(59_500),
+            ..turn.clone()
+        };
+        assert!(retry_notice_text(&minute, start, true).contains("Retrying in 1 min"));
+        let under = Turn {
+            retry_delay_ms: Some(59_000),
+            ..turn
+        };
+        assert!(retry_notice_text(&under, start, true).contains("Retrying in 59 s"));
+    }
+
+    #[test]
+    fn retry_countdown_gains_a_wait_and_clips_one_line() {
+        // v1 retryNotice.test (4dcaca7): a delay with
+        // no stated wait gains one with its attempt; a
+        // bare retry looks exactly as written; the
+        // reason is one grapheme-clipped line.
+        let start = 1_700_000_000_000;
+        let turn = Turn {
+            retry_notice: "Temporary network block.".to_owned(),
+            retry_at_ms: start,
+            retry_delay_ms: Some(30_000),
+            retry_attempt: Some(1),
+            retry_max: Some(3),
+            ..Turn::default()
+        };
+        assert_eq!(
+            retry_notice_text(&turn, start + 10_000, true),
+            "Temporary network block. Retrying in 20 s (attempt 1 of 3)."
+        );
+        let bare = Turn {
+            retry_notice: "retrying (provider error)".to_owned(),
+            retry_at_ms: start,
+            ..Turn::default()
+        };
+        assert_eq!(
+            retry_notice_text(&bare, start + 5_000, true),
+            "retrying (provider error)"
+        );
+        let woman = "\u{1F469}\u{200D}\u{1F4BB}";
+        let long = Turn {
+            retry_notice: format!("{}{woman}{}\nsecond line", "a".repeat(178), "b".repeat(20)),
+            retry_at_ms: start,
+            ..Turn::default()
+        };
+        assert_eq!(
+            retry_notice_text(&long, start, true),
+            format!("{}{woman}\u{2026}", "a".repeat(178))
+        );
+    }
+
+    #[test]
+    fn fold_retry_notice_carries_countdown_fields() {
+        // v1 `retryFields`: Claude Code's fields ride
+        // under `api_retry`, a daemon retry's under
+        // `retry`; only reported fields are used.
+        let user = json!({"role":"user","turn_id":"turn-1",
+            "at":"2026-12-17T00:00:00Z",
+            "message":{"parts":[{"type":"text","text":"hi"}]}});
+        let notice = |data: serde_json::Value| {
+            json!({"role":"notice","turn_id":"turn-1","seq":2,
+                "at":"2026-12-17T00:00:00Z","level":"warning",
+                "text":"Retrying in 13 s (attempt 2 of 5): 529 overloaded",
+                "data":data})
+        };
+        let turns = fold_entries(&[
+            user.clone(),
+            notice(json!({"kind":"provider_retry","key":"529 overloaded",
+                "retry":{"attempt":2,"max_retries":5,"retry_delay_ms":12400}})),
+        ]);
+        assert_eq!(turns[0].retry_delay_ms, Some(12_400));
+        assert_eq!(turns[0].retry_attempt, Some(2));
+        assert_eq!(turns[0].retry_max, Some(5));
+        assert!(turns[0].retry_at_ms > 0);
+        let turns = fold_entries(&[
+            user,
+            notice(json!({"kind":"provider_retry","key":"rate_limit",
+                "api_retry":{"attempt":3,"max_retries":10,"retry_delay_ms":12400}})),
+        ]);
+        assert_eq!(turns[0].retry_attempt, Some(3));
+        // A non-integer attempt and a negative delay
+        // report nothing.
+        assert_eq!(
+            retry_fields(Some(&json!({"attempt":1.5,"retry_delay_ms":-5}))),
+            (None, None, None)
+        );
     }
 
     #[test]

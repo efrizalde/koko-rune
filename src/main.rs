@@ -24853,6 +24853,13 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if transcript::copied_pending(s) {
         tx.request_poll();
     }
+    // Retry countdown (v1 `useLoaderSecond`): repaint
+    // the row as its wait ticks down, keep polling
+    // while a wait still stands.
+    let retry_changed = transcript::retry_tick(s);
+    if transcript::retry_pending(s) {
+        tx.request_poll();
+    }
     // Paste announcer queue (v1 claim/deliver/
     // finish timers): clear, land, finish, next.
     // Unmounted with the composer under a
@@ -25044,8 +25051,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     } else {
         dock::Link::Offline
     };
-    let mut changed =
-        clicks_changed || peek_changed || scroll_changed || paste_spoken_changed || copied_changed;
+    let mut changed = clicks_changed
+        || peek_changed
+        || scroll_changed
+        || paste_spoken_changed
+        || copied_changed
+        || retry_changed;
     changed |= s.dock.set_context(
         &thread_id,
         &project_id,
