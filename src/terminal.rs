@@ -1812,7 +1812,7 @@ impl Utf8Decoder {
             };
         }
         let mut out = String::new();
-        let mut push = |out: &mut String, cp: u32| {
+        let push = |out: &mut String, cp: u32| {
             if let Some(ch) = char::from_u32(cp) {
                 out.push(ch);
             }
