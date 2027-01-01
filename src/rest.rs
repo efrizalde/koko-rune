@@ -14938,11 +14938,33 @@ pub fn terminal_view(s: &State, t: Tokens, reduced_motion: bool) -> El {
             crate::terminal::HistoryScope::Project => "This project",
             crate::terminal::HistoryScope::All => "All projects",
         };
+        // v1 `terminal-history-announcer`: the live query
+        // speaks, pending while the debounce or the read
+        // itself is still out, so the previous count
+        // never stands for the new filter.
+        let history_query = &s.rest.term_history_query.text;
+        let history_empty = if history_query.trim().is_empty() && !term.history_failures {
+            "No commands recorded yet. Commands you run in Koko terminals appear here."
+        } else {
+            "No commands match."
+        };
+        let history_spoken = crate::terminal::history_spoken(
+            history_query,
+            term.history_failures,
+            term.history_pending() || history_query.trim() != term.history_query.trim(),
+            term.history_error.is_some(),
+            term.history.len(),
+            history_empty,
+        );
         let mut panel = col()
             .key("terminal-history-panel")
             .gap(6.0)
             .px(8.0)
             .py(6.0)
+            .child(crate::spoken::announcer(
+                "terminal-history-announcer",
+                history_spoken,
+            ))
             .child(
                 row()
                     .items_center()

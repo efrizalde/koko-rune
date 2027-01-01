@@ -222,6 +222,57 @@ pub enum HistoryPick {
     Run,
 }
 
+/// What the history panel speaks for its search and
+/// Failures filter (v1 `historySpoken`, history.ts):
+/// browsing stays silent, a pending read speaks
+/// searching so the previous count never stands for
+/// the new filter, a settled read names only loaded
+/// rows, and a full page may hide older matches.
+#[must_use]
+pub fn history_spoken(
+    query: &str,
+    failures: bool,
+    pending: bool,
+    failed: bool,
+    count: usize,
+    empty_text: &str,
+) -> String {
+    let query = query.trim_matches(js_space);
+    if (query.is_empty() && !failures) || failed {
+        return String::new();
+    }
+    if pending {
+        return "Searching command history.".to_owned();
+    }
+    if count == 0 {
+        return empty_text.to_owned();
+    }
+    let noun = if failures {
+        "failed command"
+    } else {
+        "command"
+    };
+    let plural = if count == 1 {
+        noun.to_owned()
+    } else {
+        format!("{noun}s")
+    };
+    if count >= HISTORY_LIMIT as usize {
+        if query.is_empty() {
+            format!("Showing {count} {plural}. More may be available.")
+        } else {
+            format!(
+                "Showing {count} {plural} matching \u{201c}{query}\u{201d}. More may be available."
+            )
+        }
+    } else if query.is_empty() {
+        format!("{count} {plural}.")
+    } else {
+        let verb = if count == 1 { "matches" } else { "match" };
+        format!("{count} {plural} {verb} \u{201c}{query}\u{201d}.")
+    }
+}
+
 /// One `terminals.history.list` answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryPage {
@@ -5737,6 +5788,11 @@ pub struct Terminals {
     /// Highlighted history row (v1 `historyIndex`: reset
     /// on open and on every answer, ↑↓ move it).
     pub history_index: usize,
+    /// Panel history asks not yet settled (v1
+    /// `historySettled !== historyKey`): the announcer
+    /// speaks searching while any stands, so a stale
+    /// count never stands for the new filter.
+    history_asks: usize,
     /// Requests queued for the daemon client.
     pub outbox: Vec<Out>,
     /// Thread scope the pane last listed for.
@@ -6748,10 +6804,17 @@ impl Terminals {
         self.ask_history();
     }
 
+    /// A panel history read is still out (v1 pending).
+    #[must_use]
+    pub fn history_pending(&self) -> bool {
+        self.history_asks > 0
+    }
+
     fn ask_history(&mut self) {
         if self.seeded {
             return;
         }
+        self.history_asks += 1;
         self.history_error = None;
         let query = self.history_query.trim();
         self.outbox.push(Out::History {
@@ -7010,6 +7073,7 @@ impl Terminals {
                 None
             }
             In::History(Ok(page)) => {
+                self.history_asks = self.history_asks.saturating_sub(1);
                 self.history = page.entries;
                 self.history_total = Some((page.total, page.cap));
                 self.history_error = None;
@@ -7017,6 +7081,7 @@ impl Terminals {
                 None
             }
             In::History(Err(reason)) => {
+                self.history_asks = self.history_asks.saturating_sub(1);
                 self.history_error = Some(format!("Command history failed: {reason}"));
                 None
             }
@@ -8526,6 +8591,61 @@ mod tests {
                 .contains("clear failed")
         );
         assert_eq!(parse_history_cleared(&json!({ "cleared": 7 })), 7);
+    }
+
+    #[test]
+    fn history_announcer_matches_v1() {
+        // v1 history.test.ts spoken cases, verbatim.
+        let spoken = |query, failures, pending, failed, count| {
+            history_spoken(
+                query,
+                failures,
+                pending,
+                failed,
+                count,
+                "No commands match.",
+            )
+        };
+        assert_eq!(spoken("", false, false, false, 3), "");
+        assert_eq!(spoken("  ", false, false, false, 3), "");
+        assert_eq!(
+            spoken("git", false, true, false, 3),
+            "Searching command history."
+        );
+        assert_eq!(spoken("git", false, false, true, 3), "");
+        assert_eq!(
+            spoken(" git ", false, false, false, 1),
+            "1 command matches \u{201c}git\u{201d}."
+        );
+        assert_eq!(
+            spoken("git", true, false, false, 2),
+            "2 failed commands match \u{201c}git\u{201d}."
+        );
+        assert_eq!(spoken("", true, false, false, 1), "1 failed command.");
+        assert_eq!(
+            spoken("git", false, false, false, 100),
+            "Showing 100 commands matching \u{201c}git\u{201d}. More may be available."
+        );
+        assert_eq!(
+            spoken("", true, false, false, 100),
+            "Showing 100 failed commands. More may be available."
+        );
+        assert_eq!(spoken("git", false, false, false, 0), "No commands match.");
+        // Pending tracks unsettled panel asks, in order:
+        // two asks out, the first answer still leaves one.
+        let mut term = Terminals::default();
+        assert!(!term.history_pending());
+        term.load_history();
+        term.set_history_query("git");
+        assert!(term.history_pending());
+        term.apply(In::History(Ok(HistoryPage {
+            entries: Vec::new(),
+            total: 0,
+            cap: 500,
+        })));
+        assert!(term.history_pending(), "second ask still out");
+        term.apply(In::History(Err("down".into())));
+        assert!(!term.history_pending());
     }
 
     #[test]
