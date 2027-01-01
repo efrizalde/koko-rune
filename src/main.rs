@@ -18015,7 +18015,7 @@ fn text_preview_overlay(s: &State, t: Tokens) -> Option<El> {
         TextPreviewState::Binary => pasted_text::PreviewSpoken::Binary {
             name: &preview.name,
         },
-        TextPreviewState::Text { note, .. } if preview.copied => {
+        TextPreviewState::Text { .. } if preview.copied => {
             pasted_text::PreviewSpoken::Copied {
                 name: &preview.name,
             }
