@@ -60,7 +60,24 @@ frames bound the surface, not this slice.
 
 ## Verification
 
-Pending in this lane.
+`cargo fmt --check` clean; `ohmyrust audit`
+0 errors. `src/branch_notice.rs` tests are v1's
+`branchNotice.test.ts` cases (settled mismatch +
+exact text, matching/worktree/remote/running/
+group/unrecorded/unknown show nothing) plus the
+read-cache clock (mount read, in-flight absorb,
+5s cache, 15s forced tick, visibility force,
+hidden beats pass, transient keep, eligibility
+loss/regain); they pass standalone
+(`rustc --test`). `branch_notice_tray_paints_
+only_on_a_mismatch` (`src/main.rs`) covers the
+painted tray and its matching/running hides.
+Local clippy/test builds blocked by disk quota
+(os error 122, in `ring`'s cc step) on this VM,
+and CI was still queued behind the r83 swarm at
+lane end — clippy/test verdict owed from that
+run. Parity vs `4dcaca7` refs not measured in
+this lane, no parity number claimed.
 
 ## Remaining (exact)
 
