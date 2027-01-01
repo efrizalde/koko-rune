@@ -6072,7 +6072,7 @@ struct PaletteItem {
     /// (`byPaletteActivity`). ISO strings sort as time.
     updated_at: String,
     /// Shortcut caps (Suggested commands); empty = meta text.
-    keys: &'static [&'static str],
+    keys: Vec<String>,
     glyph: &'static Icon,
     color: u32,
     /// Thread id for thread rows: a Pal-owned thread
@@ -6893,39 +6893,36 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         // No spaces known = no rows, so the seeded
         // palette snap is unchanged.
         if matches!(action, PaletteAction::NewSpace) && !archived_tab {
-            // Off-mac space chords are Alt+digit (v1
-            // `space-N`, keybindings `default_off_mac`);
-            // the digit is the space's index in the full
-            // list, capped as v1: 1-8, and 9 for the
-            // last when there are more than eight.
-            const SPACE_CAPS: [&[&str]; 9] = [
-                &["Alt", "1"],
-                &["Alt", "2"],
-                &["Alt", "3"],
-                &["Alt", "4"],
-                &["Alt", "5"],
-                &["Alt", "6"],
-                &["Alt", "7"],
-                &["Alt", "8"],
-                &["Alt", "9"],
-            ];
+            // Caps read the chord in force (v1
+            // `kbd(chordCaps(commandChord('space-N')))`):
+            // macOS Ctrl+digit, Alt+digit off mac, a
+            // rebound chord as rebound, none when
+            // unbound. The digit is the space's index
+            // in the full list, capped as v1: 1-8, and
+            // 9 for the last when there are more than
+            // eight.
             let count = s.rest.spaces.len();
             for (index, space) in s.rest.spaces.iter().enumerate() {
                 if s.rest.active_space.as_deref() == Some(space.id.as_str()) {
                     continue;
                 }
                 let label = format!("Switch to {}", space.name);
-                let keys: &'static [&'static str] =
-                    if count >= 2 && (index < 8 || index + 1 == count) {
-                        let digit = if count > 8 && index + 1 == count {
-                            9
-                        } else {
-                            index + 1
-                        };
-                        SPACE_CAPS[digit - 1]
+                let keys: Vec<String> = if count >= 2 && (index < 8 || index + 1 == count) {
+                    let digit = if count > 8 && index + 1 == count {
+                        9
                     } else {
-                        &[]
+                        index + 1
                     };
+                    let id = format!("space-{digit}");
+                    crate::keybindings::COMMANDS
+                        .iter()
+                        .find(|command| command.id == id)
+                        .and_then(|command| s.settings.keybindings.chord(command))
+                        .map(|chord| chord.cap_parts())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 let item = PaletteItem {
                     group: "Suggested",
                     keywords: format!("switch space {}", space.name),
@@ -6963,7 +6960,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                     highlights: query.label_ranges("Rename space\u{2026}"),
                     meta: String::new(),
                     updated_at: String::new(),
-                    keys: &[],
+                    keys: Vec::new(),
                     glyph: &RENAME_SPACE,
                     color: 0x0070_B8F3,
                     thread_id: String::new(),
@@ -6989,7 +6986,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             highlights: query.label_ranges(name),
             meta: String::new(),
             updated_at: String::new(),
-            keys,
+            keys: keys.iter().map(|key| (*key).to_owned()).collect(),
             glyph,
             color,
             thread_id: String::new(),
@@ -7042,7 +7039,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                         keywords: format!("{} {project}", th.title),
                         meta: project,
                         updated_at: th.updated_at.clone(),
-                        keys: &[],
+                        keys: Vec::new(),
                         glyph: &MARK,
                         color: 0x00D9_7757,
                         thread_id: th.id.clone(),
@@ -7068,7 +7065,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 keywords: format!("{} Free chat", th.title),
                 meta: "Free chat".to_owned(),
                 updated_at: th.updated_at.clone(),
-                keys: &[],
+                keys: Vec::new(),
                 glyph: &MARK,
                 color: 0x00D9_7757,
                 thread_id: th.id.clone(),
@@ -7153,7 +7150,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                         label,
                         meta,
                         updated_at: row.updated_at.clone(),
-                        keys: &[],
+                        keys: Vec::new(),
                         glyph: &MARK,
                         color: 0x00D9_7757,
                         thread_id: row.id.clone(),
@@ -7238,7 +7235,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                     label,
                     meta,
                     updated_at: row.updated_at.clone(),
-                    keys: &[],
+                    keys: Vec::new(),
                     glyph: &ARCHIVE,
                     color: 0x0083_BEEE,
                     thread_id: row.id.clone(),
@@ -7352,7 +7349,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                     label,
                     meta: String::new(),
                     updated_at: note.updated_at.clone(),
-                    keys: &[],
+                    keys: Vec::new(),
                     glyph: &NOTE,
                     color: 0x00FF_C740,
                     thread_id: String::new(),
@@ -7399,7 +7396,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 highlights: query.label_ranges(&task.title),
                 meta: task.key.clone(),
                 updated_at: task.updated_at.clone(),
-                keys: &[],
+                keys: Vec::new(),
                 glyph: &TASKS,
                 color: 0x0069_AFEC,
                 thread_id: String::new(),
@@ -7433,7 +7430,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 highlights: query.label_ranges(&p.name),
                 meta: p.path.clone(),
                 updated_at: String::new(),
-                keys: &[],
+                keys: Vec::new(),
                 glyph: &FOLDER_OPEN,
                 color: 0x00FE_C844,
                 thread_id: String::new(),
@@ -7472,7 +7469,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 "Switch to dark".to_owned()
             },
             updated_at: String::new(),
-            keys: &[],
+            keys: Vec::new(),
             glyph: if dark { &SUN } else { &MOON },
             color: 0x00FA_CE63,
             thread_id: String::new(),
@@ -7505,7 +7502,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                     String::new()
                 },
                 updated_at: String::new(),
-                keys: &[],
+                keys: Vec::new(),
                 glyph: &SWATCH,
                 color: def.accent,
                 thread_id: String::new(),
@@ -7528,7 +7525,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 highlights: query.label_ranges("Clear background"),
                 meta: String::new(),
                 updated_at: String::new(),
-                keys: &[],
+                keys: Vec::new(),
                 glyph: &SWATCH,
                 color: 0x009A_9AA0,
                 thread_id: String::new(),
@@ -11270,13 +11267,13 @@ fn palette_tab_labels(s: &State) -> Vec<String> {
 /// Palette shortcut caps (v1 kit Kbd on the popover: no
 /// fill, hairline border). Caps spell Ctrl off macOS and
 /// ⌘ on it, as v1 `platform/keys.ts`.
-fn palette_kbd(keys: &[&str], t: Tokens) -> El {
+fn palette_kbd(keys: &[String], t: Tokens) -> El {
     let mut row_ = row().items_center().gap(3.0);
     for key in keys {
-        let key = if *key == "Ctrl" && cfg!(target_os = "macos") {
+        let key = if key == "Ctrl" && cfg!(target_os = "macos") {
             "\u{2318}"
         } else {
-            key
+            key.as_str()
         };
         row_ = row_.child(
             el().h(18.0)
@@ -11630,7 +11627,7 @@ fn palette(s: &State, t: Tokens) -> El {
                         )
                 })
                 .child(if !item.keys.is_empty() {
-                    palette_kbd(item.keys, t)
+                    palette_kbd(&item.keys, t)
                 } else if let Some((archived, project, when)) =
                     palette_thread_meta(item, crate::daemon::now_unix())
                 {
@@ -28801,6 +28798,35 @@ mod tests {
         assert_eq!(keys_of("Switch to Space7"), ["Alt", "8"]);
         assert!(keys_of("Switch to Space8").is_empty());
         assert_eq!(keys_of("Switch to Space9"), ["Alt", "9"]);
+        // Caps read the chord in force (v1
+        // `chordCaps(commandChord('space-N'))`): a
+        // rebound space-2 paints as rebound, an
+        // unbound one paints no caps.
+        s.settings
+            .keybindings
+            .set("space-2", crate::keybindings::parse_chord("alt+shift+2"));
+        let items = palette_items(&s);
+        let keys_of = |label: &str| {
+            items
+                .iter()
+                .find(|i| i.label == label)
+                .unwrap_or_else(|| panic!("{label} paints"))
+                .keys
+                .clone()
+        };
+        assert_eq!(keys_of("Switch to Space1"), ["Alt", "Shift", "2"]);
+        s.settings.keybindings.set("space-2", None);
+        let items = palette_items(&s);
+        assert!(
+            items
+                .iter()
+                .find(|i| i.label == "Switch to Space1")
+                .expect("row paints")
+                .keys
+                .is_empty(),
+            "unbound space chord paints no caps"
+        );
+        s.settings.keybindings.reset("space-2");
         // Back to two spaces for the run checks below.
         s.rest.spaces = vec![
             default_space("sp-home", "Personal", "blue"),
