@@ -63,10 +63,13 @@ entities and wrapped app markup), plus
 (`src/main.rs`: restore lands in the draft,
 Shift and disagreeing flavors stay the
 editor's plain insert, a large rich paste chips
-the Markdown). Targeted run and CI verdict
-recorded in the lane report; parity vs
-`4dcaca7` refs not measured in this lane, no
-parity number claimed.
+the Markdown). CI run 53127644755 linux job
+green: `cargo fmt --check`, `cargo clippy
+--workspace --all-targets -- -D warnings`,
+`cargo test --workspace`, and the JS/TS +
+Python gate; `ohmyrust audit` 0 errors. Parity
+vs `4dcaca7` refs not measured in this lane,
+no parity number claimed.
 
 ## Remaining (exact)
 
