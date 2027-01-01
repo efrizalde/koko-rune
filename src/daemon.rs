@@ -731,6 +731,11 @@ pub enum Delivery {
     Queue,
     /// `threads.steer`: join the running turn (#1587).
     Steer,
+    /// A failed turn's Try again (v1 `resend`):
+    /// `threads.send` with the exact parts and no
+    /// message id; its settle is swallowed, never
+    /// the composer's.
+    Resend,
 }
 
 /// A settled send.
@@ -3168,12 +3173,17 @@ fn send_call(req: &SendRequest) -> (&'static str, Value) {
             }
             // message_id idempotency: a repeat send is
             // answered from the first delivery (v1).
-            Delivery::Send => {
+            Delivery::Send | Delivery::Resend => {
                 let mut params = json!({
                     "thread_id": thread_id,
                     "message": message,
-                    "message_id": req.message_id,
                 });
+                // v1 `resend` names no message id.
+                if req.delivery == Delivery::Send
+                    && let Some(object) = params.as_object_mut()
+                {
+                    object.insert("message_id".into(), json!(req.message_id));
+                }
                 if let Some(mode) = &req.interaction_mode
                     && let Some(object) = params.as_object_mut()
                 {
@@ -8957,6 +8967,30 @@ mod tests {
         };
         let (_, params) = send_call(&queued_tagged);
         assert!(params.get("pal_mentions").is_none());
+        // A failed turn's resend (v1 `resend`): exact
+        // parts verbatim, no message id, no pal field.
+        let resend = SendRequest {
+            delivery: Delivery::Resend,
+            structured_parts: vec![
+                json!({"type": "attachment", "asset_id": "a1"}),
+                json!({"type": "text", "text": "again"}),
+            ],
+            attachments: Vec::new(),
+            pal_mentions: Vec::new(),
+            message_id: String::new(),
+            ..queued_tagged
+        };
+        let (method, params) = send_call(&resend);
+        assert_eq!(method, "threads.send");
+        assert!(params.get("message_id").is_none());
+        assert!(params.get("pal_mentions").is_none());
+        assert_eq!(
+            params["message"]["parts"],
+            json!([
+                {"type": "attachment", "asset_id": "a1"},
+                {"type": "text", "text": "again"}
+            ])
+        );
     }
 
     #[test]

@@ -159,7 +159,8 @@ pub struct TurnFailure {
 }
 
 /// A problem-row fix this app can run (v1 action ids
-/// `sign_in` / `use_another_account` / `choose_model`).
+/// `sign_in` / `use_another_account` / `choose_model` /
+/// `retry`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProblemFix {
     /// Account sheet signing the thread's own account
@@ -170,6 +171,13 @@ pub enum ProblemFix {
     AnotherAccount,
     /// The composer's model picker.
     ChooseModel,
+    /// Resend the failed turn's exact user parts as a
+    /// new message (v1 `retry`, labelled Try again).
+    TryAgain,
+    /// The same resend beside an update fix this app
+    /// cannot run yet (v1 `retry` labelled Check
+    /// again; it leads while Update agent paints none).
+    CheckAgain,
 }
 
 impl ProblemFix {
@@ -180,6 +188,8 @@ impl ProblemFix {
             Self::SignIn => "Sign in",
             Self::AnotherAccount => "Use another account",
             Self::ChooseModel => "Choose another model",
+            Self::TryAgain => "Try again",
+            Self::CheckAgain => "Check again",
         }
     }
 }
@@ -272,12 +282,14 @@ impl TurnFailure {
     /// (primary, secondary) (v1 `describeTurnFailure`
     /// action/secondary through `problems/props.ts`:
     /// an action that cannot run is left out and the
-    /// second one then leads). Try again stays out
-    /// until the exact resend parts are stored, and
-    /// Update agent until an update sheet exists;
+    /// second one then leads). Update agent stays out
+    /// until an update sheet exists, so its Check
+    /// again secondary leads;
     /// those arms paint no button rather than a wrong
     /// one. `read_only` is a subagent thread (v1 drops
-    /// choose-model there).
+    /// choose-model there); `can_resend` is the failed
+    /// turn's exact user parts being stored (v1 passes
+    /// `retry` only when `parts?.length`).
     #[must_use]
     #[expect(
         clippy::fn_params_excessive_bools,
@@ -287,6 +299,7 @@ impl TurnFailure {
         &self,
         provider_kind: &str,
         read_only: bool,
+        can_resend: bool,
     ) -> (Option<ProblemFix>, Option<ProblemFix>) {
         let Some(problem) = self.problem.as_ref() else {
             return (None, None);
@@ -302,6 +315,15 @@ impl TurnFailure {
             (account_fix(provider_kind), None)
         } else if problem.kind == "not_found" && subject == Some(tool) && !read_only {
             (Some(ProblemFix::ChooseModel), None)
+        } else if problem.kind == "offline"
+            && matches!(subject, Some("network" | "network_edge"))
+            && can_resend
+        {
+            (Some(ProblemFix::TryAgain), None)
+        } else if problem.kind == "update_needed" && subject == Some(tool) && can_resend {
+            // Primary is Update agent (no sheet here);
+            // the Check again resend leads in its place.
+            (None, Some(ProblemFix::CheckAgain))
         } else {
             (None, None)
         }
@@ -433,6 +455,11 @@ pub struct Turn {
     /// walks this; empty on seeded/continuation
     /// turns and attachment-only prompts.
     pub prompt: String,
+    /// The user message's exact wire parts (v1
+    /// `group.user.message.parts`): a failed turn's
+    /// Try again resends these verbatim as a new
+    /// message. Empty on seeded/continuation turns.
+    pub user_parts: Vec<serde_json::Value>,
     /// User footer clock, e.g. "9:15 AM" (hover overlay).
     pub user_at: String,
     /// Assistant markdown body.
@@ -4694,6 +4721,8 @@ fn problem_fix_button(
     variant: FixVariant,
     provider: String,
     instance: String,
+    thread_id: String,
+    parts: Vec<serde_json::Value>,
     t: Tokens,
 ) -> El {
     let button = row()
@@ -4756,6 +4785,42 @@ fn problem_fix_button(
                 s.picker_open = true;
                 s.perm_open = false;
                 s.interaction_open = false;
+            }
+            ProblemFix::TryAgain | ProblemFix::CheckAgain => {
+                // v1 `resend`: the same parts as a new
+                // message, fire-and-forget (a refusal is
+                // swallowed there; the settle here is
+                // named Resend so it never clears the
+                // composer's draft or busy state).
+                if thread_id.is_empty() || parts.is_empty() {
+                    return;
+                }
+                let req = crate::daemon::SendRequest {
+                    thread_id: Some(thread_id.clone()),
+                    project_id: None,
+                    provider_kind: String::new(),
+                    provider_instance: String::new(),
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    interaction_mode: None,
+                    text: String::new(),
+                    structured_parts: parts.clone(),
+                    pal_mentions: Vec::new(),
+                    attachments: Vec::new(),
+                    delivery: crate::daemon::Delivery::Resend,
+                    message_id: String::new(),
+                    expected_turn_id: None,
+                };
+                let sent = s.client.as_ref().is_some_and(|client| {
+                    client
+                        .commands
+                        .send(crate::daemon::Command::Send(Box::new(req)))
+                        .is_ok()
+                });
+                if sent {
+                    s.send_order.push_back(crate::daemon::Delivery::Resend);
+                }
             }
         })
         .child(if variant == FixVariant::Primary {
@@ -4981,8 +5046,13 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
         let provider = thread.map_or("", |th| th.provider_kind.as_str());
         let instance = thread.map_or("", |th| th.provider_instance.as_str());
         let read_only = thread.is_some_and(|th| th.subagent);
+        let thread_id = thread.map_or("", |th| th.id.as_str()).to_owned();
         let (title, body) = failure.view(provider);
-        let fixes = failure.fixes(provider, read_only);
+        let fixes = failure.fixes(
+            provider,
+            read_only,
+            !turn.user_parts.is_empty() && !thread_id.is_empty(),
+        );
         let provider = provider.to_owned();
         let instance = instance.to_owned();
         let mut card = col()
@@ -5021,6 +5091,8 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
                     FixVariant::Primary,
                     provider.clone(),
                     instance.clone(),
+                    thread_id.clone(),
+                    turn.user_parts.clone(),
                     t,
                 ));
             }
@@ -5031,6 +5103,8 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
                     FixVariant::Secondary,
                     provider,
                     instance,
+                    thread_id,
+                    turn.user_parts.clone(),
                     t,
                 ));
             }
@@ -10176,11 +10250,13 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                 let mut prompt = String::new();
                 let mut prompt_seen: Vec<(String, String)> = Vec::new();
                 let mut attachment = false;
+                let mut user_parts: Vec<serde_json::Value> = Vec::new();
                 if let Some(parts) = entry
                     .get("message")
                     .and_then(|m| m.get("parts"))
                     .and_then(serde_json::Value::as_array)
                 {
+                    user_parts.clone_from(parts);
                     for part in parts {
                         // Recall text (v1 `partsToDraft`):
                         // chips rebuild as their tokens,
@@ -10207,6 +10283,7 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                 turns.push(Turn {
                     user: text,
                     prompt,
+                    user_parts,
                     user_at: at,
                     attachment,
                     user_seq: seq,
@@ -13033,54 +13110,91 @@ mod tests {
         // unknown kind keeps Sign in only, landing in
         // Settings > Accounts on press.
         assert_eq!(
-            failure("signed_out", "claude").fixes("claude-code", false),
+            failure("signed_out", "claude").fixes("claude-code", false, true),
             (Some(ProblemFix::SignIn), Some(ProblemFix::AnotherAccount))
         );
         assert_eq!(
-            failure("signed_out", "pi").fixes("pi", false),
+            failure("signed_out", "pi").fixes("pi", false, true),
             (Some(ProblemFix::SignIn), Some(ProblemFix::AnotherAccount))
         );
         assert_eq!(
-            failure("signed_out", "acp").fixes("acp", false),
+            failure("signed_out", "acp").fixes("acp", false, true),
             (Some(ProblemFix::SignIn), None)
         );
         assert_eq!(
-            failure("permission", "rate_limit").fixes("claude-code", false),
+            failure("permission", "rate_limit").fixes("claude-code", false, true),
             (Some(ProblemFix::AnotherAccount), None)
         );
         assert_eq!(
-            failure("permission", "rate_limit").fixes("acp", false),
+            failure("permission", "rate_limit").fixes("acp", false, true),
             (None, None)
         );
         // A signed-out subject naming another tool is
         // not this thread's fix.
         assert_eq!(
-            failure("signed_out", "codex").fixes("claude-code", false),
+            failure("signed_out", "codex").fixes("claude-code", false, true),
             (None, None)
         );
         // Model fix opens the picker, never on a
         // subagent (read-only) thread.
         assert_eq!(
-            failure("not_found", "codex").fixes("codex", false),
+            failure("not_found", "codex").fixes("codex", false, true),
             (Some(ProblemFix::ChooseModel), None)
         );
         assert_eq!(
-            failure("not_found", "codex").fixes("codex", true),
+            failure("not_found", "codex").fixes("codex", true, true),
             (None, None)
         );
-        // Arms whose fix cannot run here yet paint none.
+        // Offline resends the exact parts (Try again);
+        // update-needed's Check again leads while
+        // Update agent cannot run. Without stored
+        // parts neither paints (v1 `parts?.length`).
         assert_eq!(
-            failure("offline", "network").fixes("codex", false),
+            failure("offline", "network").fixes("codex", false, true),
+            (Some(ProblemFix::TryAgain), None)
+        );
+        assert_eq!(
+            failure("offline", "network_edge").fixes("codex", false, true),
+            (Some(ProblemFix::TryAgain), None)
+        );
+        assert_eq!(
+            failure("offline", "network").fixes("codex", false, false),
             (None, None)
         );
         assert_eq!(
-            failure("update_needed", "codex").fixes("codex", false),
+            failure("update_needed", "codex").fixes("codex", false, true),
+            (None, Some(ProblemFix::CheckAgain))
+        );
+        assert_eq!(
+            failure("update_needed", "codex").fixes("codex", false, false),
             (None, None)
         );
-        assert_eq!(TurnFailure::default().fixes("codex", false), (None, None));
+        assert_eq!(
+            failure("update_needed", "claude").fixes("codex", false, true),
+            (None, None)
+        );
+        assert_eq!(
+            TurnFailure::default().fixes("codex", false, true),
+            (None, None)
+        );
         assert_eq!(ProblemFix::SignIn.label(), "Sign in");
         assert_eq!(ProblemFix::AnotherAccount.label(), "Use another account");
         assert_eq!(ProblemFix::ChooseModel.label(), "Choose another model");
+        // The fold keeps the user parts verbatim for
+        // the resend, attachment parts included.
+        let turns = fold_entries(&[json!({"role":"user",
+            "message":{"parts":[
+                {"type":"attachment","asset_id":"a1"},
+                {"type":"text","text":"again"}]}})]);
+        assert_eq!(
+            turns[0].user_parts,
+            vec![
+                json!({"type":"attachment","asset_id":"a1"}),
+                json!({"type":"text","text":"again"}),
+            ]
+        );
+        assert_eq!(ProblemFix::TryAgain.label(), "Try again");
+        assert_eq!(ProblemFix::CheckAgain.label(), "Check again");
     }
 
     #[test]

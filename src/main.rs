@@ -7367,7 +7367,13 @@ impl State {
                 // or yanks the open thread.
                 let delivery = self.send_order.pop_front();
                 let send_ok = result.is_ok();
-                if delivery == Some(daemon::Delivery::Queue) {
+                if delivery == Some(daemon::Delivery::Resend) {
+                    // v1 `resend` is fire-and-forget: a
+                    // refusal is swallowed and success
+                    // arrives as thread events, so the
+                    // composer's draft/busy state and
+                    // error line stay untouched.
+                } else if delivery == Some(daemon::Delivery::Queue) {
                     let pending = self.queued_pending.pop_front();
                     if let Some(pending) = &pending {
                         self.features.queueing.retain(|id| id != &pending.id);
