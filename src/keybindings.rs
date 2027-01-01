@@ -218,6 +218,22 @@ pub const COMMANDS: &[Command] = &[
         "Everywhere",
         "mod+alt+shift+0",
     ),
+    // Reasoning effort (v1 `EFFORT_COMMANDS`,
+    // #494): Control+Shift+comma / period on every
+    // platform, listed last like v1; the composer
+    // handler owns the surface guards.
+    cmd(
+        "lower-reasoning-effort",
+        "Lower reasoning effort",
+        "Composer",
+        "ctrl+shift+,",
+    ),
+    cmd(
+        "raise-reasoning-effort",
+        "Raise reasoning effort",
+        "Composer",
+        "ctrl+shift+.",
+    ),
 ];
 
 /// Built-in chords a custom binding can shadow (v1
@@ -779,7 +795,7 @@ mod tests {
                 command.id
             );
         }
-        assert_eq!(COMMANDS.len(), 45);
+        assert_eq!(COMMANDS.len(), 47);
     }
 
     #[test]
