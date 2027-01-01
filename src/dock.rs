@@ -30,7 +30,7 @@ use crate::dock_rpc::{
     BranchRow, ChangeRow, ChangesData, CheckBucket, CheckGroup, CheckRows, ChecksSummary,
     CommitRow, DiffSettings, DiffSource, DockData, DockFetch, EntryRow, FIND_FILE_CAP, FileData,
     FileVerb, FindLineKind, FindMatch, GitAction, GitFileStatus, GitRow, LINKED_SORTS, LinkedSort,
-    LinksData, LinksKind, NoteDetail, NoteRow, PatchRow, PrDetail, PrTimeline, ReasonTone,
+    LinksData, LinksKind, NoteDetail, NoteRow, PatchRow, PrDetail, PrLabel, PrTimeline, ReasonTone,
     ReportArtifact, ReportFile, SelectionClick, TIMELINE_LIMIT, TimelineCounts, TimelineEvent,
     Truncated, TurnRow, append_issues_page, append_timeline_page, base_matches, batch_verb_label,
     binary_status_label, cap_report_headings, commit_date, diff_file_open, diff_range_for,
@@ -1252,7 +1252,7 @@ struct LinkDetail {
     reason: String,
     additions: Option<u64>,
     deletions: Option<u64>,
-    labels: Vec<String>,
+    labels: Vec<PrLabel>,
     linked: Vec<u64>,
 }
 
@@ -17445,13 +17445,13 @@ fn pull_row(
 fn issue_row(
     number: u64,
     title: &str,
-    labels: &[String],
+    labels: &[PrLabel],
     linked: &[u64],
     project: &str,
     detail: LinkDetail,
     t: Tokens,
 ) -> El {
-    let mut meta = row().items_center().gap(6.0).child(
+    let mut meta = row().items_center().gap(8.0).child(
         row()
             .h(18.0)
             .items_center()
@@ -17467,13 +17467,26 @@ fn issue_row(
             })))
             .child(label(project, 11.5, 500.0, t.dim(0.62))),
     );
-    for name in labels.iter().take(2) {
-        meta = meta.child(label(name, 11.5, 400.0, t.dim(0.62)).truncate());
+    // v1 `IssueRow`: the first two labels as a 7px
+    // colour dot 5px before the name at 12px
+    // secondary; the rest is a tertiary count.
+    for label_row in labels.iter().take(2) {
+        meta = meta.child(
+            row()
+                .items_center()
+                .gap(5.0)
+                .child(
+                    el().size(7.0, 7.0)
+                        .radius(3.5)
+                        .fill(label_row.color.map_or_else(|| t.dim(0.72), Color::srgb)),
+                )
+                .child(label(&label_row.name, 12.0, 400.0, t.dim(0.62)).truncate()),
+        );
     }
     if labels.len() > 2 {
         meta = meta.child(label(
             &format!("+{}", labels.len() - 2),
-            11.5,
+            12.0,
             400.0,
             t.dim(0.45),
         ));
@@ -18471,6 +18484,23 @@ fn pr_reviewer_chip(state: &str, word: &str, t: Tokens) -> El {
     pr_status_chip(word, tone, Some(glyph), None, t)
 }
 
+/// Label chips (v1 `StatusChip` with a colour dot):
+/// neutral chips wrapping, dot neutral when the wire
+/// colour did not read as one.
+fn pr_label_chips(labels: &[PrLabel], t: Tokens) -> El {
+    let mut chips = row().flex_wrap().items_center().gap(6.0);
+    for label_row in labels {
+        chips = chips.child(pr_status_chip(
+            &label_row.name,
+            None,
+            None,
+            Some(label_row.color.map_or_else(|| t.dim(0.72), Color::srgb)),
+            t,
+        ));
+    }
+    chips
+}
+
 /// Inspector row (v1 `InspectorRow`): 76px secondary
 /// label column, values wrapping beside it, min 32px.
 fn pr_inspector_row(name: &str, values: El, t: Tokens) -> El {
@@ -18763,8 +18793,15 @@ fn link_detail_pane(
         body = body.child(pill);
     }
     body = body.child(label(&meta.join(" \u{b7} "), 12.0, 400.0, t.dim(0.62)).wrap());
-    if !detail.labels.is_empty() {
-        body = body.child(label(&detail.labels.join(" \u{b7} "), 12.0, 400.0, t.dim(0.62)).wrap());
+    if detail.issue {
+        // v1 issue `Sidebar`: the Labels row always
+        // paints, chips with colour dots or `None`.
+        let values = if detail.labels.is_empty() {
+            row().child(label("None", 13.0, 400.0, t.dim(0.72)))
+        } else {
+            pr_label_chips(&detail.labels, t)
+        };
+        body = body.child(pr_inspector_row("Labels", values, t));
     }
     if !detail.linked.is_empty() {
         let linked: Vec<String> = detail
@@ -18892,18 +18929,12 @@ fn link_detail_pane(
                 }
                 body = body.child(pr_inspector_row("Assignees", people, t));
             }
-            if detail.labels.is_empty() && !fetched.labels.is_empty() {
-                let mut chips = row().flex_wrap().items_center().gap(6.0);
-                for label_row in &fetched.labels {
-                    chips = chips.child(pr_status_chip(
-                        &label_row.name,
-                        None,
-                        None,
-                        Some(label_row.color.map_or_else(|| t.dim(0.72), Color::srgb)),
-                        t,
-                    ));
-                }
-                body = body.child(pr_inspector_row("Labels", chips, t));
+            if !fetched.labels.is_empty() {
+                body = body.child(pr_inspector_row(
+                    "Labels",
+                    pr_label_chips(&fetched.labels, t),
+                    t,
+                ));
             }
             if let Some(queue) = &fetched.merge_queue {
                 let mut text = format!("#{}", queue.position);
