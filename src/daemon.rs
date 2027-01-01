@@ -66,6 +66,12 @@ const READ_TICK: Duration = Duration::from_millis(250);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const HEARTBEAT: Duration = Duration::from_secs(20);
 const REFRESH_MIN_GAP: Duration = Duration::from_millis(500);
+/// Live activity/pending re-read debounce (v1
+/// `ACTIVITY_DEBOUNCE_MS`, `nav/live.ts` and
+/// `nav/remoteLive.ts`): a burst of runtime-task or
+/// request events folds into one list read after a
+/// quiet moment, per socket/machine.
+const ACTIVITY_DEBOUNCE: Duration = Duration::from_millis(600);
 /// Seeded `providers.list` re-reads (v1 `providerFollowUp`:
 /// 2s apart, at most 15, fresh answer resets the count).
 const PROVIDER_FOLLOW_UP: Duration = Duration::from_secs(2);
@@ -2887,6 +2893,49 @@ fn refreshes_lists(kind: &str) -> bool {
     )
 }
 
+/// Event kinds that move the live activity/pending
+/// summaries without naming a whole thread (v1
+/// `handleLiveEvent`/`remoteLive.ts` `onEvent` ->
+/// `scheduleActivity`/`scheduleRead`): a request
+/// raised or answered anywhere (a delegated agent's
+/// included) and every runtime-task change re-read
+/// the summaries after [`ACTIVITY_DEBOUNCE`], and
+/// an archive schedules the read that confirms the
+/// Archived count. V1 also schedules on unarchive;
+/// here `thread_updated` already re-reads the
+/// lists, signals included, so it needs no twin.
+fn schedules_activity(kind: &str) -> bool {
+    matches!(
+        kind,
+        "approval_requested"
+            | "user_input_requested"
+            | "approval_resolved"
+            | "runtime_task_started"
+            | "runtime_task_updated"
+            | "runtime_task_completed"
+            | "thread_archived"
+    )
+}
+
+/// Fold one `thread_archived` into a held list at
+/// once (v1 `thread_archived` in `live.ts`/
+/// `remoteLive.ts`): the row leaves and its busy/
+/// needs-attention signals clear, not one debounced
+/// re-read later. Returns whether anything changed,
+/// so the caller posts only then (v1 publishes the
+/// cleared maps only when the row had any).
+fn fold_archived(
+    threads: &mut Vec<ThreadRow>,
+    signals: &mut Vec<(String, crate::projects::Signals)>,
+    thread_id: &str,
+) -> bool {
+    let rows = threads.len();
+    threads.retain(|row| row.id != thread_id);
+    let had = signals.len();
+    signals.retain(|(id, _)| id != thread_id);
+    threads.len() != rows || signals.len() != had
+}
+
 /// The deadline wake one live thread event carries
 /// (v1 `upsertThread` → `noteSnoozeWake`): only
 /// `thread_created`/`thread_updated` name a whole
@@ -3464,6 +3513,19 @@ struct Client<'a> {
     /// client.ts named-subscription resync).
     subscription_id: Option<String>,
     lists_dirty: bool,
+    /// When the debounced activity re-read falls due
+    /// (v1 `activityTimer`); each scheduling event
+    /// pushes it out by [`ACTIVITY_DEBOUNCE`].
+    activity_at: Option<Instant>,
+    /// Last list answer's projects/archived counts/
+    /// completeness, so a fold that posts without a
+    /// fresh read (an archive clearing at once) rides
+    /// the same lists the UI last folded.
+    last_projects: Vec<ProjectRow>,
+    last_archived: Vec<String>,
+    last_complete: bool,
+    last_cursor: bool,
+    last_head: i64,
     /// The bounded/cursor thread list this connection
     /// holds (v1 `listState`); reset with the socket,
     /// so a reconnect re-reads the bounded first list.
@@ -3502,6 +3564,11 @@ struct Client<'a> {
     /// Machines whose own event stream said their lists
     /// moved; refetch just those.
     remote_dirty: HashSet<String>,
+    /// Per-machine debounced activity re-reads (v1
+    /// `remoteLive.ts` `reads`): due machines join
+    /// `remote_dirty`, so the sync refetches just
+    /// that machine's lists, signals included.
+    remote_activity_at: HashMap<String, Instant>,
     /// Idle-compaction turns running on other
     /// machines, oldest first (v1 `remoteLive.ts`
     /// `IdleCompactionTurns`): their end marks no
@@ -3620,6 +3687,20 @@ impl Client<'_> {
                 }
                 if refreshes_lists(&kind) {
                     self.lists_dirty = true;
+                }
+                if schedules_activity(&kind) {
+                    self.activity_at = Some(Instant::now() + ACTIVITY_DEBOUNCE);
+                }
+                if kind == "thread_archived"
+                    && let Some(thread_id) = event.get("thread_id").and_then(Value::as_str)
+                    && fold_archived(
+                        &mut self.list_state.threads,
+                        &mut self.list_state.signals,
+                        thread_id,
+                    )
+                {
+                    let lists = self.lists_from_cache();
+                    self.post(Event::Lists(Box::new(lists)))?;
                 }
                 // A wake marker on the event itself reminds
                 // now (v1 `upsertThread`), not one list
@@ -4016,6 +4097,23 @@ impl Client<'_> {
                 }
                 if refreshes_lists(kind) {
                     self.remote_dirty.insert(machine.to_owned());
+                }
+                if schedules_activity(kind) {
+                    self.remote_activity_at
+                        .insert(machine.to_owned(), Instant::now() + ACTIVITY_DEBOUNCE);
+                }
+                if kind == "thread_archived"
+                    && let Some(thread_id) = event
+                        .and_then(|event| event.get("thread_id"))
+                        .and_then(Value::as_str)
+                    && let Some(cached) = self
+                        .remote_lists
+                        .iter_mut()
+                        .find(|cached| cached.machine_id == machine)
+                    && fold_archived(&mut cached.threads, &mut cached.signals, thread_id)
+                {
+                    let lists = self.lists_from_cache();
+                    return self.post(Event::Lists(Box::new(lists)));
                 }
                 // v1 `remoteLive.ts` patches the merged
                 // lists from this event, so its wake
@@ -4440,7 +4538,29 @@ impl Client<'_> {
     }
 
     fn fetch_lists(&mut self) -> Result<Lists, End> {
-        let projects = self.call_or_end("projects.list", json!({}))?;
+        self.fetch_lists_fallible()?.map_err(End::Retry)
+    }
+
+    /// The debounced activity re-read (v1
+    /// `refreshActivity`): the lists through the
+    /// cursor state, so working/monitoring and
+    /// pending summaries land between CRUD reads.
+    /// A refused read is swallowed — the next task
+    /// or request change tries again (v1's catch);
+    /// a transport loss still ends the session.
+    fn refresh_activity(&mut self) -> Result<(), End> {
+        if let Ok(lists) = self.fetch_lists_fallible()? {
+            self.last_seq = self.last_seq.max(lists.head_seq);
+            self.post(Event::Lists(Box::new(lists)))?;
+        }
+        Ok(())
+    }
+
+    fn fetch_lists_fallible(&mut self) -> Result<Result<Lists, String>, End> {
+        let projects = match self.call_rpc("projects.list", json!({}))? {
+            Ok(value) => value,
+            Err(reason) => return Ok(Err(reason)),
+        };
         // The first read of a connection is bounded
         // (active and pinned plus the newest settled
         // per project); later reads ask only for rows
@@ -4454,30 +4574,40 @@ impl Client<'_> {
                 ListRequest::Full,
             ),
         };
-        let threads = self.call_or_end("threads.list", params)?;
+        let threads = match self.call_rpc("threads.list", params)? {
+            Ok(value) => value,
+            Err(reason) => return Ok(Err(reason)),
+        };
         let answer = parse_lists(&projects, &threads);
         self.list_state.apply(&request, &answer);
-        Ok(self.lists_from(&answer))
+        self.last_projects = answer.projects.clone();
+        self.last_archived = answer.archived_projects.clone();
+        // The merged set is authoritative for the rows
+        // it holds (archived changed rows already left
+        // it), so it posts complete; a cursorless
+        // daemon's own completeness word stands.
+        self.last_complete = answer.cursor || answer.complete;
+        self.last_cursor = answer.cursor;
+        self.last_head = answer.head_seq;
+        Ok(Ok(self.lists_from_cache()))
     }
 
     /// The lists the UI folds: projects and archived
-    /// counts from the latest answer, threads/signals/
-    /// omitted from the cursor state they merged
-    /// into. The merged set is authoritative for the
-    /// rows it holds (archived changed rows already
-    /// left it), so it posts complete; a cursorless
-    /// daemon's own completeness word stands.
-    fn lists_from(&self, answer: &Lists) -> Lists {
+    /// counts from the latest answer (cached, so an
+    /// archive fold can post without a fresh read),
+    /// threads/signals/omitted from the cursor state
+    /// they merged into.
+    fn lists_from_cache(&self) -> Lists {
         Lists {
-            projects: answer.projects.clone(),
+            projects: self.last_projects.clone(),
             threads: self.list_state.threads.clone(),
-            archived_projects: answer.archived_projects.clone(),
-            head_seq: self.list_state.head_seq.unwrap_or(answer.head_seq),
-            complete: answer.cursor || answer.complete,
+            archived_projects: self.last_archived.clone(),
+            head_seq: self.list_state.head_seq.unwrap_or(self.last_head),
+            complete: self.last_complete,
             remote: self.remote_lists.clone(),
             signals: self.list_state.signals.clone(),
             omitted: self.list_state.omitted.clone(),
-            cursor: answer.cursor,
+            cursor: self.last_cursor,
         }
     }
 
@@ -7552,6 +7682,12 @@ fn session(
         last_seq: 0,
         subscription_id: None,
         lists_dirty: false,
+        activity_at: None,
+        last_projects: Vec::new(),
+        last_archived: Vec::new(),
+        last_complete: true,
+        last_cursor: false,
+        last_head: 0,
         list_state: ThreadListState::default(),
         spaces_dirty: false,
         last_refresh: Instant::now(),
@@ -7564,6 +7700,7 @@ fn session(
         remote_sync: false,
         network_reread: false,
         remote_dirty: HashSet::new(),
+        remote_activity_at: HashMap::new(),
         remote_idle_turns: Vec::new(),
         task_owners: Vec::new(),
     };
@@ -7856,6 +7993,24 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
         if client.spaces_dirty {
             client.spaces_dirty = false;
             client.fetch_spaces()?;
+            continue;
+        }
+        if client.activity_at.is_some_and(|at| Instant::now() >= at) {
+            client.activity_at = None;
+            client.refresh_activity()?;
+            continue;
+        }
+        let remote_due: Vec<String> = client
+            .remote_activity_at
+            .iter()
+            .filter(|(_, at)| Instant::now() >= **at)
+            .map(|(machine, _)| machine.clone())
+            .collect();
+        if !remote_due.is_empty() {
+            for machine in remote_due {
+                client.remote_activity_at.remove(&machine);
+                client.remote_dirty.insert(machine);
+            }
             continue;
         }
         if client.lists_dirty && client.last_refresh.elapsed() >= REFRESH_MIN_GAP {
@@ -8498,6 +8653,68 @@ mod tests {
     fn list_refresh_kinds_are_the_sidebar_ones() {
         assert!(refreshes_lists("thread_updated"));
         assert!(!refreshes_lists("message_delta"));
+    }
+
+    #[test]
+    fn activity_reread_kinds_match_v1() {
+        // v1 `scheduleActivity`/`scheduleRead` kinds:
+        // requests raised/answered, runtime tasks, and
+        // the archive confirmation read.
+        for kind in [
+            "approval_requested",
+            "user_input_requested",
+            "approval_resolved",
+            "runtime_task_started",
+            "runtime_task_updated",
+            "runtime_task_completed",
+            "thread_archived",
+        ] {
+            assert!(schedules_activity(kind), "{kind}");
+        }
+        // CRUD kinds re-read whole lists already;
+        // steady ticks and text deltas schedule nothing.
+        for kind in [
+            "thread_updated",
+            "thread_created",
+            "message_delta",
+            "turn_started",
+        ] {
+            assert!(!schedules_activity(kind), "{kind}");
+        }
+        assert_eq!(ACTIVITY_DEBOUNCE, Duration::from_millis(600));
+        // The archive fold: row and signals leave at
+        // once, neighbours stand, a repeat is a no-op
+        // (so nothing posts twice).
+        let row = |id: &str| {
+            parse_lists(
+                &json!({}),
+                &json!({"threads": [{"id": id, "project_id": "p1", "title": id}]}),
+            )
+            .threads
+            .remove(0)
+        };
+        let signal = |id: &str| {
+            (
+                id.to_owned(),
+                crate::projects::Signals {
+                    activity: Some(crate::projects::ActivityState::Working),
+                    pending: None,
+                },
+            )
+        };
+        let mut threads = vec![row("t1"), row("t2")];
+        let mut signals = vec![signal("t1"), signal("t2")];
+        assert!(fold_archived(&mut threads, &mut signals, "t1"));
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].id, "t2");
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].0, "t2");
+        assert!(!fold_archived(&mut threads, &mut signals, "t1"));
+        // A signal-only row (delegated child summary)
+        // still clears and reports the change.
+        signals.push(signal("kid"));
+        assert!(fold_archived(&mut threads, &mut signals, "kid"));
+        assert_eq!(signals.len(), 1);
     }
 
     #[test]
