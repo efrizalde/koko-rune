@@ -149,6 +149,10 @@ pub fn paste_spoken_line(event: &PasteSpoken) -> String {
 /// the upload still runs the kept result is held,
 /// so a failure can restore the text inline with
 /// no kept line to take back.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1 model port; bool mirrors v1"
+)]
 pub fn paste_keep_spoken(pending: bool, name: &str) -> Option<PasteSpoken> {
     if pending {
         None
