@@ -209,6 +209,12 @@ static PENCIL: Icon = glyph(
     "pencil",
     r#"<path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4.2 1.2L5 16Z" fill="currentColor" fill-opacity="0.55" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="m14.5 6.5 3 3" stroke="currentColor" stroke-width="2.1"/>"#,
 );
+/// Rename space (v1 `renameSpace` = `edit-03`
+/// artwork, actionGlyphs.ts): palette space-rename row.
+static RENAME_SPACE: Icon = glyph(
+    "rename-space",
+    r#"<path d="M3.78181 16.3092L3 21L7.69086 20.2182C8.50544 20.0825 9.25725 19.6956 9.84119 19.1116L20.4198 8.53288C21.1934 7.75922 21.1934 6.5049 20.4197 5.73126L18.2687 3.58024C17.495 2.80658 16.2406 2.80659 15.4669 3.58027L4.88841 14.159C4.30447 14.7429 3.91757 15.4947 3.78181 16.3092Z" stroke-linecap="round" stroke-linejoin="round" fill="currentColor" opacity="0.34" stroke="none"/><path d="M3.78181 16.3092L3 21L7.69086 20.2182C8.50544 20.0825 9.25725 19.6956 9.84119 19.1116L20.4198 8.53288C21.1934 7.75922 21.1934 6.5049 20.4197 5.73126L18.2687 3.58024C17.495 2.80658 16.2406 2.80659 15.4669 3.58027L4.88841 14.159C4.30447 14.7429 3.91757 15.4947 3.78181 16.3092Z" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke="currentColor" stroke-width="2.66"/><path d="M14 6L18 10" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke="currentColor" stroke-width="2.66"/>"#,
+);
 static SERVER: Icon = glyph(
     "server",
     r#"<rect x="3.5" y="4" width="17" height="7" rx="2" fill="currentColor" fill-opacity="0.45" stroke="currentColor" stroke-width="2.1"/><rect x="3.5" y="13" width="17" height="7" rx="2" fill="currentColor" fill-opacity="0.45" stroke="currentColor" stroke-width="2.1"/><circle cx="7" cy="7.5" r="1" fill="currentColor"/><circle cx="7" cy="16.5" r="1" fill="currentColor"/>"#,
@@ -6050,6 +6056,12 @@ struct PaletteItem {
     /// Message excerpt second line (#2325 `snippet`,
     /// whitespace-collapsed at paint); empty = one line.
     snippet: String,
+    /// Space switch rows only: v1 `SpaceLogo` tile at
+    /// 16px (initials, swatch fill, ink) instead of a
+    /// glyph; `None` paints the glyph as before. The
+    /// space model carries no logo yet, so the tile is
+    /// the initials arm, as on the rail.
+    space_tile: Option<(String, u32, u32)>,
     action: PaletteAction,
 }
 
@@ -6514,7 +6526,9 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             // the seeded scene is unchanged.
             "Close pane",
             &["Ctrl", "Shift", "W"],
-            &X,
+            // v1 `closePane` is identity `cancel-01`,
+            // the FIND_X artwork, not the plain X.
+            &FIND_X,
             0x0070_B8F3,
             PaletteAction::ClosePane,
         ),
@@ -6874,6 +6888,10 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                     color: space_swatch(&space.color).0,
                     thread_id: String::new(),
                     snippet: String::new(),
+                    space_tile: {
+                        let (fill, ink) = space_swatch(&space.color);
+                        Some((space_initials(&space.name), fill, ink))
+                    },
                     action: PaletteAction::SwitchSpace(space.id.clone()),
                 };
                 if let Some((_, item)) = palette_ranked(&query, item) {
@@ -6893,10 +6911,11 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                     meta: String::new(),
                     updated_at: String::new(),
                     keys: &[],
-                    glyph: &PENCIL,
+                    glyph: &RENAME_SPACE,
                     color: 0x0070_B8F3,
                     thread_id: String::new(),
                     snippet: String::new(),
+                    space_tile: None,
                     action: PaletteAction::RenameSpace,
                 };
                 if let Some((_, item)) = palette_ranked(&query, item) {
@@ -6919,6 +6938,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             color,
             thread_id: String::new(),
             snippet: String::new(),
+            space_tile: None,
             action,
         };
         if !archived_tab && let Some((_, item)) = palette_ranked(&query, item) {
@@ -6961,6 +6981,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                         color: 0x00D9_7757,
                         thread_id: th.id.clone(),
                         snippet: String::new(),
+                        space_tile: None,
                         action: PaletteAction::Thread(idx),
                     });
                 }
@@ -6984,6 +7005,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 color: 0x00D9_7757,
                 thread_id: th.id.clone(),
                 snippet: String::new(),
+                space_tile: None,
                 action: PaletteAction::Thread(idx),
             });
             idx += 1;
@@ -7065,6 +7087,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                         color: 0x00D9_7757,
                         thread_id: row.id.clone(),
                         snippet: row.snippet.clone().unwrap_or_default(),
+                        space_tile: None,
                         action: PaletteAction::HistoryThread(row.id.clone(), jump),
                     };
                     // v1 `activePaletteThreads` puts the hit
@@ -7139,6 +7162,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                     color: 0x0083_BEEE,
                     thread_id: row.id.clone(),
                     snippet: row.snippet.clone().unwrap_or_default(),
+                    space_tile: None,
                     action: PaletteAction::HistoryThread(
                         row.id.clone(),
                         row.jump_target(&s.rest.palette_query.text),
@@ -7212,6 +7236,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 color: 0x00FF_C740,
                 thread_id: String::new(),
                 snippet: String::new(),
+                space_tile: None,
                 action,
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -7245,6 +7270,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                     color: 0x00FF_C740,
                     thread_id: String::new(),
                     snippet: String::new(),
+                    space_tile: None,
                     action: PaletteAction::Note {
                         id: note.id.clone(),
                         title: note.title.clone(),
@@ -7288,6 +7314,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 color: 0x0069_AFEC,
                 thread_id: String::new(),
                 snippet: String::new(),
+                space_tile: None,
                 action: PaletteAction::Task(i),
             })
             .collect();
@@ -7318,6 +7345,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 color: 0x00FE_C844,
                 thread_id: String::new(),
                 snippet: String::new(),
+                space_tile: None,
                 action: PaletteAction::Project(i),
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -7353,6 +7381,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             color: 0x00FA_CE63,
             thread_id: String::new(),
             snippet: String::new(),
+            space_tile: None,
             action: PaletteAction::ToggleTheme,
         };
         if let Some((_, item)) = palette_ranked(&query, item) {
@@ -7382,6 +7411,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 color: def.accent,
                 thread_id: String::new(),
                 snippet: String::new(),
+                space_tile: None,
                 action: PaletteAction::SelectTheme(def.id),
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -7401,6 +7431,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 color: 0x009A_9AA0,
                 thread_id: String::new(),
                 snippet: String::new(),
+                space_tile: None,
                 action: PaletteAction::ClearBackground,
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -11363,8 +11394,28 @@ fn palette(s: &State, t: Tokens) -> El {
                 })
                 .child(
                     el().size(20.0, 20.0).center().child(
-                        crate::pals_ui::thread_avatar(&s.pals_ui, &item.thread_id, 14.0, t)
-                            .unwrap_or_else(|| icon(item.glyph, 15.0).color(t.pack(item.color))),
+                        // v1 `SpaceLogo` at 16: radius 5,
+                        // initials 9/600 on the swatch fill
+                        // (`initialsSize` floors at 9 here).
+                        match &item.space_tile {
+                            Some((initials, fill, ink)) => el()
+                                .size(16.0, 16.0)
+                                .radius(5.0)
+                                .center()
+                                .fill(crate::hue(*fill))
+                                .child(label(
+                                    if initials.is_empty() { "?" } else { initials },
+                                    9.0,
+                                    600.0,
+                                    crate::hue(*ink),
+                                )),
+                            None => {
+                                crate::pals_ui::thread_avatar(&s.pals_ui, &item.thread_id, 14.0, t)
+                                    .unwrap_or_else(|| {
+                                        icon(item.glyph, 15.0).color(t.pack(item.color))
+                                    })
+                            }
+                        },
                     ),
                 )
                 .child(if item.snippet.is_empty() {
@@ -25457,6 +25508,8 @@ mod tests {
         let items = palette_items(&state);
         assert_eq!(items[4].label, "Close pane");
         assert_eq!(items[4].keys, ["Ctrl", "Shift", "W"]);
+        // v1 `closePane` artwork is `cancel-01`.
+        assert_eq!(items[4].glyph.name, "find-cancel");
         run_palette(&mut state, PaletteAction::ClosePane);
         assert!(state.rest.panes.is_empty());
         assert!(state.rest.closed_pane.is_some());
@@ -28039,6 +28092,15 @@ mod tests {
             "rename edit space name color icon"
         );
         assert!(items[at("Rename space…")].meta.is_empty());
+        // v1 space rows: switch wears the `SpaceLogo`
+        // tile (Work initials on the green swatch),
+        // rename the `renameSpace` edit-03 glyph.
+        assert_eq!(
+            items[at("Switch to Work")].space_tile,
+            Some(("W".to_owned(), 0x0017_8A49, 0x00FF_FFFF))
+        );
+        assert_eq!(items[at("Rename space…")].glyph.name, "rename-space");
+        assert!(items[at("Rename space…")].space_tile.is_none());
         // More than eight spaces: 1-8 keep their digit,
         // the ninth (index 8, not last) gets no caps,
         // the last gets Alt+9 (v1 cap rule).
