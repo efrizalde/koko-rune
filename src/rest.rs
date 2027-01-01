@@ -11429,6 +11429,19 @@ fn palette_thread_meta(item: &PaletteItem, now_secs: i64) -> Option<(bool, &str,
     })
 }
 
+/// Non-thread meta size (v1 `Palette.tsx`): the task
+/// key and theme meta (Toggle theme's Switch to …,
+/// the active preset's Active) paint at 10, the
+/// project path at 12; all of them `muted(t, 0.79)`
+/// at paint. Other groups carry no meta text (keys
+/// or nothing), so they keep the project size.
+fn palette_meta_size(group: &str) -> f32 {
+    match group {
+        "Tasks" | "Themes" => 10.0,
+        _ => 12.0,
+    }
+}
+
 fn palette(s: &State, t: Tokens) -> El {
     let items = palette_items(s);
     let tab = match s.rest.palette_tab {
@@ -11649,7 +11662,17 @@ fn palette(s: &State, t: Tokens) -> El {
                         t.muted(0.79),
                     )))
                 } else {
-                    label(&item.meta, 12.0, 400.0, t.dim(0.55)).truncate()
+                    // v1 non-thread meta: task key and
+                    // theme meta at 10, project path at
+                    // 12, all muted(0.79) — see
+                    // `palette_meta_size`.
+                    label(
+                        &item.meta,
+                        palette_meta_size(item.group),
+                        400.0,
+                        t.muted(0.79),
+                    )
+                    .truncate()
                 }),
         );
     }
@@ -26980,6 +27003,18 @@ mod tests {
                 .filter(|i| i.current)
                 .all(|i| i.group == "Themes")
         );
+    }
+
+    #[test]
+    fn palette_meta_sizes_are_v1s() {
+        // v1 `Palette.tsx`: task key and theme meta at
+        // 10, project path at 12 (all muted(0.79) at
+        // paint); groups with no meta text keep 12.
+        assert_eq!(palette_meta_size("Tasks"), 10.0);
+        assert_eq!(palette_meta_size("Themes"), 10.0);
+        assert_eq!(palette_meta_size("Projects"), 12.0);
+        assert_eq!(palette_meta_size("Suggested"), 12.0);
+        assert_eq!(palette_meta_size("Notes"), 12.0);
     }
 
     #[test]
