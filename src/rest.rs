@@ -6519,6 +6519,34 @@ fn renamable_project(s: &State) -> Option<usize> {
     None
 }
 
+/// Suggested-row shortcut caps: none, fixed caps v1
+/// hardcodes (Settings ⌘,; Toggle dock / Rename
+/// thread, whose commands are not in the keybindings
+/// table yet), or the chord in force for a bindable
+/// command (v1 `kbd(chordCaps(commandChord(..)))`:
+/// shipped default per platform, rebound as rebound,
+/// no caps when unbound).
+enum PaletteCaps {
+    Empty,
+    Fixed(&'static [&'static str]),
+    Bound(&'static str),
+}
+
+impl PaletteCaps {
+    fn resolve(&self, bindings: &crate::keybindings::Bindings) -> Vec<String> {
+        match self {
+            PaletteCaps::Empty => Vec::new(),
+            PaletteCaps::Fixed(keys) => keys.iter().map(|key| (*key).to_owned()).collect(),
+            PaletteCaps::Bound(id) => crate::keybindings::COMMANDS
+                .iter()
+                .find(|command| command.id == *id)
+                .and_then(|command| bindings.chord(command))
+                .map(|chord| chord.cap_parts())
+                .unwrap_or_default(),
+        }
+    }
+}
+
 /// Palette rows plus the per-status thread counts the
 /// tabs promise with a query (v1 `paletteStatusCounts`:
 /// exactly the rows each tab lists, message hits
@@ -6532,40 +6560,35 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         .filter(|id| !id.is_empty());
     let mut items = Vec::new();
     // v1 Suggested order (b482d8f ref): the first ten rows
-    // paint above the fold, the rest scroll. Caps spell
-    // Ctrl (Windows/Linux, the ref); palette_kbd swaps in
+    // paint above the fold, the rest scroll. Bound caps
+    // read the chord in force (see `PaletteCaps`); they
+    // spell Ctrl for the primary and palette_kbd swaps in
     // ⌘ on macOS, as v1 `platform/keys.ts`.
-    let suggested: [(
-        &str,
-        &'static [&'static str],
-        &'static Icon,
-        u32,
-        PaletteAction,
-    ); 29] = [
+    let suggested: [(&str, PaletteCaps, &'static Icon, u32, PaletteAction); 29] = [
         (
             "Resume session",
-            &[],
+            PaletteCaps::Empty,
             &HISTORY,
             0x0070_B8F3,
             PaletteAction::ResumeSession,
         ),
         (
             "New thread",
-            &["Ctrl", "N"],
+            PaletteCaps::Bound("new-chat"),
             &CHAT_PLUS,
             0x00FC_A3C2,
             PaletteAction::NewChat,
         ),
         (
             "Toggle right sidebar",
-            &["Ctrl", "J"],
+            PaletteCaps::Fixed(&["Ctrl", "J"]),
             &PANEL_R,
             0x0070_B8F3,
             PaletteAction::ToggleDock,
         ),
         (
             "Split right",
-            &["Ctrl", "\\"],
+            PaletteCaps::Bound("split-right"),
             &SPLIT,
             0x0070_B8F3,
             PaletteAction::SplitRight,
@@ -6575,7 +6598,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             // home outside Settings (skipped below), so
             // the seeded scene is unchanged.
             "Close pane",
-            &["Ctrl", "Shift", "W"],
+            PaletteCaps::Bound("close-pane"),
             // v1 `closePane` is identity `cancel-01`,
             // the FIND_X artwork, not the plain X.
             &FIND_X,
@@ -6588,7 +6611,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             // palette scene carries a back entry, as the
             // ref paints the row.
             "Go back",
-            &["Alt", "\u{2190}"],
+            PaletteCaps::Bound("go-back"),
             &UNDO,
             0x0070_B8F3,
             PaletteAction::GoBack,
@@ -6598,14 +6621,14 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             // history outside Settings (skipped below),
             // so the seeded scene is unchanged.
             "Go forward",
-            &["Alt", "\u{2192}"],
+            PaletteCaps::Bound("go-forward"),
             &REDO,
             0x0070_B8F3,
             PaletteAction::GoForward,
         ),
         (
             "Settle thread",
-            &[],
+            PaletteCaps::Empty,
             &CHECK_CIRCLE,
             0x007B_D39C,
             PaletteAction::SettleThread,
@@ -6614,35 +6637,35 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             // Beside Settle (#1490); label/glyph/caps flip
             // to Wake in palette_items when snoozed.
             "Snooze thread",
-            &["Ctrl", "Shift", "Z"],
+            PaletteCaps::Bound("snooze-thread"),
             &MOON,
             0x0070_B8F3,
             PaletteAction::SnoozeThread,
         ),
         (
             "Mark thread unread",
-            &["Ctrl", "Shift", "U"],
+            PaletteCaps::Bound("mark-thread-unread"),
             &MAIL,
             0x00FC_7E92,
             PaletteAction::MarkUnread,
         ),
         (
             "Next thread needing attention",
-            &["Ctrl", "Shift", "A"],
+            PaletteCaps::Bound("next-attention"),
             &FLAG,
             0x00FC_A3C1,
             PaletteAction::NextAttention,
         ),
         (
             "Copy link or path of this surface",
-            &["Ctrl", "Shift", "C"],
+            PaletteCaps::Bound("copy-surface"),
             &COPY,
             0x0070_B8F3,
             PaletteAction::CopySurface,
         ),
         (
             "New space\u{2026}",
-            &[],
+            PaletteCaps::Empty,
             &PLUS,
             0x0070_B8F3,
             PaletteAction::NewSpace,
@@ -6652,7 +6675,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         // project in the loop (skipped when none).
         (
             "Rename project\u{2026}",
-            &[],
+            PaletteCaps::Empty,
             &PENCIL,
             0x0070_B8F3,
             PaletteAction::RenameProject(0),
@@ -6662,7 +6685,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         // is selected (v1 selectedId/secretProjectId).
         (
             "Add a secret to this workspace",
-            &[],
+            PaletteCaps::Empty,
             &KEY,
             0x00E8_C468,
             PaletteAction::AddSecret,
@@ -6674,14 +6697,14 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         // the menu here).
         (
             "Add project\u{2026}",
-            &[],
+            PaletteCaps::Empty,
             &FOLDER,
             0x00FE_C844,
             PaletteAction::AddProject,
         ),
         (
             "Add group of repositories\u{2026}",
-            &[],
+            PaletteCaps::Empty,
             &crate::projects::FOLDERS,
             0x00FE_C844,
             PaletteAction::AddGroup,
@@ -6690,57 +6713,63 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         // the daemon answers `projects.clone.*`.
         (
             "Clone a repository from its address",
-            &[],
+            PaletteCaps::Empty,
             &FOLDER,
             0x0070_B8F3,
             PaletteAction::CloneProject,
         ),
         (
             "Find in thread",
-            &["Ctrl", "F"],
+            PaletteCaps::Bound("find-in-thread"),
             &SEARCH,
             0x00FA_CE63,
             PaletteAction::FindInThread,
         ),
         (
             "Open terminal",
-            &[],
+            PaletteCaps::Empty,
             &TERM,
             0x0079_D29C,
             PaletteAction::OpenTerminal,
         ),
         (
             "Rename thread",
-            &["F2"],
+            PaletteCaps::Fixed(&["F2"]),
             &PENCIL,
             0x0070_B8F3,
             PaletteAction::RenameThread,
         ),
         (
             "Tags\u{2026}",
-            &[],
+            PaletteCaps::Empty,
             &crate::projects::TAG,
             0x0070_B8F3,
             PaletteAction::TagThread,
         ),
         (
             "Archive thread\u{2026}",
-            &[],
+            PaletteCaps::Empty,
             &ARCHIVE,
             0x0083_BEEE,
             PaletteAction::ArchiveThread,
         ),
         (
             "Open Tasks",
-            &[],
+            PaletteCaps::Empty,
             &TASKS,
             0x0069_AFEC,
             PaletteAction::OpenTasks,
         ),
-        ("New task", &[], &PLUS, 0x007B_D39C, PaletteAction::NewTask),
+        (
+            "New task",
+            PaletteCaps::Empty,
+            &PLUS,
+            0x007B_D39C,
+            PaletteAction::NewTask,
+        ),
         (
             "Machines",
-            &[],
+            PaletteCaps::Empty,
             &SERVER,
             0x0070_B8F3,
             PaletteAction::OpenMachines,
@@ -6750,21 +6779,21 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             // not the rebound/platform chord, so they
             // spell ⌘ on every platform.
             "Settings",
-            &["\u{2318}", ","],
+            PaletteCaps::Fixed(&["\u{2318}", ","]),
             &GEAR,
             0x0070_B8F3,
             PaletteAction::OpenSettings,
         ),
         (
             "Replay welcome",
-            &[],
+            PaletteCaps::Empty,
             &FEATHER,
             0x00F8_CC60,
             PaletteAction::ReplayWelcome,
         ),
         (
             "Migrate thread to project\u{2026}",
-            &[],
+            PaletteCaps::Empty,
             &FOLDER,
             0x00FE_C844,
             PaletteAction::MigrateThread,
@@ -6783,7 +6812,12 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 continue;
             }
             if s.thread_at(s.selected).is_some_and(|th| th.snoozed) {
-                ("Wake thread", &[][..], &ALARM, PaletteAction::WakeThread)
+                (
+                    "Wake thread",
+                    PaletteCaps::Empty,
+                    &ALARM,
+                    PaletteAction::WakeThread,
+                )
             } else {
                 (name, keys, glyph, action)
             }
@@ -6986,7 +7020,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             highlights: query.label_ranges(name),
             meta: String::new(),
             updated_at: String::new(),
-            keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+            keys: keys.resolve(&s.settings.keybindings),
             glyph,
             color,
             thread_id: String::new(),
@@ -25854,6 +25888,29 @@ mod tests {
         assert_eq!(items[1].keys, ["Ctrl", "N"]);
         assert_eq!(items[6].keys, ["Ctrl", "Shift", "Z"]);
         assert_eq!(items[7].keys, ["Ctrl", "Shift", "U"]);
+        // Caps read the chord in force (v1
+        // `chordCaps(commandChord(..))`): a rebound
+        // new-chat paints as rebound, an unbound
+        // snooze-thread paints no caps, and the
+        // hardcoded Settings caps never move.
+        state
+            .settings
+            .keybindings
+            .set("new-chat", crate::keybindings::parse_chord("alt+shift+n"));
+        state.settings.keybindings.set("snooze-thread", None);
+        let items = palette_items(&state);
+        assert_eq!(items[1].keys, ["Alt", "Shift", "N"]);
+        assert!(items[6].keys.is_empty(), "unbound paints no caps");
+        assert_eq!(
+            items
+                .iter()
+                .find(|i| i.label == "Settings")
+                .expect("Settings paints")
+                .keys,
+            ["\u{2318}", ","]
+        );
+        state.settings.keybindings.reset("new-chat");
+        state.settings.keybindings.reset("snooze-thread");
         // Snoozed open thread flips the row to Wake, no caps.
         state.thread_at_mut(state.selected).unwrap().snoozed = true;
         let items = palette_items(&state);
