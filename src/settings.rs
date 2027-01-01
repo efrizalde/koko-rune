@@ -3444,7 +3444,8 @@ fn elicitation_content(fields: &[FormField], values: &[String]) -> serde_json::V
                 .trim()
                 .parse::<i64>()
                 .map(serde_json::Value::from)
-                .or_else(|_| {
+                .map_err(|_| ())
+                .or_else(|()| {
                     value
                         .trim()
                         .parse::<f64>()
