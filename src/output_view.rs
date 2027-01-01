@@ -345,7 +345,12 @@ fn reveal(viewer: &mut Viewer, line: usize, tx: &mut rune::Tx) {
 }
 
 /// One header icon button (v1 `IconButton size=sm`):
-/// 28px, radius 7, active wash while its toggle is on.
+/// 28px, radius 7; a lit toggle takes the accent
+/// tint (`iconButton.activeBg`) and accent glyph
+/// (`activeFg`), hover/press keeping the tint, as
+/// the editor find option toggles paint. An unlit
+/// button hovers/presses on the ghost washes
+/// (ink 0.06 / 0.09).
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "v1 model port; bool fields mirror v1"
@@ -370,9 +375,23 @@ fn icon_btn(
     if toggle && active {
         btn = btn.checked(true);
     }
+    // v1 `active` is the toggle state: accent tint
+    // behind an accent glyph, and hover/press keep
+    // that tint (`activeBg` in every state). The
+    // copy button's copied fill is not `active` in
+    // v1, so it keeps its plain wash.
+    let lit_toggle = toggle && active;
+    let tint = t.accent().alpha(if t.dark { 0.16 } else { 0.11 });
     let mut btn = btn.size(28.0, 28.0).radius(7.0).center();
     if !disabled {
-        btn = btn.hover(t.wash(0.06));
+        // v1 ghost hover/press ink 0.06 / 0.09; a lit
+        // toggle holds its tint under both.
+        let (hover, press) = if lit_toggle {
+            (tint, tint)
+        } else {
+            (t.wash(0.06), t.wash(0.09))
+        };
+        btn = btn.hover(hover).press_fill(press);
     }
     // v1 IconButton lit glyph: hover or keyboard
     // focus lifts it to `text`, unless active or
@@ -381,13 +400,17 @@ fn icon_btn(
     if lights {
         btn = btn.hover_group();
     }
-    if active {
+    if lit_toggle {
+        btn = btn.fill(tint);
+    } else if active {
         btn = btn.fill(t.wash(0.08));
     }
     // v1 IconButton disabled fg is textTertiary, the
     // same dim the thread find bar's dead chevrons use.
     let ink = if disabled {
         t.dim(0.34)
+    } else if lit_toggle {
+        t.accent_fg()
     } else if active {
         t.text
     } else {
