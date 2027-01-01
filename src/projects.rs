@@ -29,8 +29,8 @@ pub(crate) use overlay::{FOLDER_PLUS, FOLDERS, Kind as AddKind, TAG, pick_folder
 use rune::{Color, El, TextEdit, col, el, icon, row};
 
 use crate::{
-    ALERT, ANTENNA, ARCHIVE, CHECK, CHEV_D, CHEV_R, HOURGLASS, MAIL, MARK, PIN, State, Status,
-    Tokens, WORKING_RING, glyph, hue, label,
+    ALERT, ANTENNA, ARCHIVE, CHECK, CHEV_D, CHEV_R, FOLDER, HOURGLASS, LAYERS, MAIL, MARK, PIN,
+    State, Status, Tokens, WORKING_RING, glyph, hue, label,
 };
 
 /// v1 `pinFilled`: the pinned state's filled pin
@@ -2753,6 +2753,38 @@ pub fn activity_row_title(th: &crate::Thread) -> &str {
     }
 }
 
+/// Activity second-line project mark (v1
+/// `ProjectMark` with `open={false}` at 4dcaca7):
+/// a group project wears the layers mark, any
+/// other project (free chat included) the closed
+/// folder, 16px at ink 0.95 in a 16px slot before
+/// the subtitle, dimmed to 0.55 opacity with the
+/// row. The favicon plate v1 fetches per project
+/// has no local read yet; the folder stands in.
+pub fn activity_project_mark(group: bool) -> &'static rune::Icon {
+    if group { &LAYERS } else { &FOLDER }
+}
+
+/// Ink of the Activity project name (v1 `ThreadRow`
+/// second line at 4dcaca7): at rest (no cue) it is
+/// the secondary ink, settled ink while dimmed;
+/// only the hover reveal that swaps a cue line for
+/// the project line paints it at ink 0.88, brighter
+/// than the cue it replaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityProjectInk {
+    Secondary,
+    Revealed,
+}
+
+pub fn activity_project_ink(has_cue: bool) -> ActivityProjectInk {
+    if has_cue {
+        ActivityProjectInk::Revealed
+    } else {
+        ActivityProjectInk::Secondary
+    }
+}
+
 /// Activity row spoken label (v1 `ThreadRow`
 /// aria-label at 4dcaca7): title (project + remote
 /// machine only when a machine names itself), then
@@ -3539,6 +3571,7 @@ fn activity_row(
     idx: usize,
     th: &crate::Thread,
     project: &str,
+    project_group: bool,
     busy: bool,
     nested: &NestedRow,
     s: &State,
@@ -3634,12 +3667,18 @@ fn activity_row(
         line
     } else {
         let mut line = row().items_center().gap(4.0).child(
-            // v1 project line paints ink(0.88), not the
-            // secondary ink the time/machine wear.
-            label(project, 12.0, 400.0, t.dim(0.88))
-                .grow(1.0)
-                .shrink()
-                .truncate(),
+            label(
+                project,
+                12.0,
+                400.0,
+                match activity_project_ink(cue.is_some()) {
+                    ActivityProjectInk::Revealed => t.dim(0.88),
+                    ActivityProjectInk::Secondary => secondary,
+                },
+            )
+            .grow(1.0)
+            .shrink()
+            .truncate(),
         );
         if let Some(chips) = tag_chips(idx, th, s, t) {
             line = line.child(chips);
@@ -3649,6 +3688,26 @@ fn activity_row(
         }
         line
     };
+    // v1 second line opens with the project mark
+    // (16px slot, opacity 0.55 while dimmed), then
+    // the subtitle at the usual 4px gap; the name
+    // sits one mark right of the title, not under it.
+    let mut bottom = row()
+        .items_center()
+        .gap(4.0)
+        .child(
+            el().size(16.0, 16.0)
+                .opacity(if dim { 0.55 } else { 1.0 })
+                .center()
+                .child(
+                    icon(activity_project_mark(project_group), 16.0).color(if t.dark {
+                        t.dim(0.95)
+                    } else {
+                        t.text
+                    }),
+                ),
+        )
+        .child(bottom.grow(1.0).shrink());
     if mode != crate::thread_cue::SubtitleMode::Cue
         && let Some(name) = &machine_name
     {
@@ -4021,11 +4080,11 @@ pub fn settled_by_stamp(stamps: &[i64]) -> Vec<usize> {
 pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
     let mut list = col().key("activity-list").w_full().px(6.0);
     let mut idx = 0;
-    let mut pinned: Vec<(usize, &crate::Thread, &str)> = Vec::new();
-    let mut active: Vec<(usize, &crate::Thread, &str)> = Vec::new();
-    let mut working: Vec<(usize, &crate::Thread, &str)> = Vec::new();
-    let mut snoozed: Vec<(usize, &crate::Thread, &str)> = Vec::new();
-    let mut settled: Vec<(usize, &crate::Thread, &str)> = Vec::new();
+    let mut pinned: Vec<(usize, &crate::Thread, &str, bool)> = Vec::new();
+    let mut active: Vec<(usize, &crate::Thread, &str, bool)> = Vec::new();
+    let mut working: Vec<(usize, &crate::Thread, &str, bool)> = Vec::new();
+    let mut snoozed: Vec<(usize, &crate::Thread, &str, bool)> = Vec::new();
+    let mut settled: Vec<(usize, &crate::Thread, &str, bool)> = Vec::new();
     // Nested children attach to their root's section
     // and paint under it (v1 `activityRows` descendants):
     // they never count in a section header and are
@@ -4065,7 +4124,7 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
         .filter(|(_, th)| child_working(th))
         .filter_map(|(_, th)| child_root_id(th, &children))
         .collect();
-    let mut push = |idx: usize, th: &'a crate::Thread, project: &'a str| {
+    let mut push = |idx: usize, th: &'a crate::Thread, project: &'a str, group: bool| {
         let mentioned = newest_mention(&s.projects_ui, &th.id).is_some();
         let busy = !th.id.is_empty() && busy_roots.iter().any(|root| root == &th.id);
         match activity_section(
@@ -4076,11 +4135,11 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
             s.projects_ui.settled_mark(th, mentioned),
             s.projects_ui.signals(&th.id),
         ) {
-            ActivitySection::Pinned => pinned.push((idx, th, project)),
-            ActivitySection::Active => active.push((idx, th, project)),
-            ActivitySection::Working => working.push((idx, th, project)),
-            ActivitySection::Snoozed => snoozed.push((idx, th, project)),
-            ActivitySection::Settled => settled.push((idx, th, project)),
+            ActivitySection::Pinned => pinned.push((idx, th, project, group)),
+            ActivitySection::Active => active.push((idx, th, project, group)),
+            ActivitySection::Working => working.push((idx, th, project, group)),
+            ActivitySection::Snoozed => snoozed.push((idx, th, project, group)),
+            ActivitySection::Settled => settled.push((idx, th, project, group)),
         }
     };
     idx = 0;
@@ -4094,14 +4153,27 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
                 // v1 `activityProjectName`: the thread's
                 // own project name when it differs from
                 // the listed project's.
-                push(idx, th, th.own_project_name.as_deref().unwrap_or(&p.name));
+                // The mark follows the named project:
+                // a merged row's own project when it is
+                // listed, else the listed project's.
+                let group = th
+                    .own_project_id
+                    .as_deref()
+                    .and_then(|id| s.projects.iter().find(|own| own.id == id))
+                    .map_or(p.group, |own| own.group);
+                push(
+                    idx,
+                    th,
+                    th.own_project_name.as_deref().unwrap_or(&p.name),
+                    group,
+                );
             }
             idx += 1;
         }
     }
     for th in &s.recents {
         if s.thread_on_machine(th) && !is_nested_child(th) && shown(th, &s.projects_ui) {
-            push(idx, th, "Free chat");
+            push(idx, th, "Free chat", false);
         }
         idx += 1;
     }
@@ -4136,7 +4208,7 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
     if s.projects_ui.activity_settled_open {
         let stamps: Vec<i64> = settled
             .iter()
-            .map(|(_, th, _)| {
+            .map(|(_, th, _, _)| {
                 let mentioned = newest_mention(&s.projects_ui, &th.id).is_some();
                 s.projects_ui
                     .settled_mark(th, mentioned)
@@ -4279,7 +4351,7 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
         if !open {
             continue;
         }
-        for (at, th, project) in rows {
+        for (at, th, project, group) in rows {
             let busy = !th.id.is_empty() && busy_roots.iter().any(|root| root == &th.id);
             // Tree order + folds (v1 `nestedThreadRows`):
             // descendants paint depth-first under their
@@ -4301,7 +4373,7 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
                 activity_children(at, &th.id, &children, &s.projects_ui.children_expanded)
             };
             list = list
-                .child(activity_row(at, th, project, busy, &nested, s, t))
+                .child(activity_row(at, th, project, group, busy, &nested, s, t))
                 .child(el().h(2.0).key(format!("activity-gap-{at}")));
             for row in &descendants {
                 let child = children
@@ -5746,6 +5818,18 @@ mod tests {
         th.title = "Plan the release".to_owned();
         th.coordinator_project_id = Some("p1".to_owned());
         assert_eq!(activity_row_title(&th), "Coordinator");
+    }
+
+    #[test]
+    fn activity_project_line_mark_and_ink_match_v1() {
+        // v1 `ProjectMark open={false}`: group wears
+        // layers, plain/free-chat the closed folder.
+        assert!(std::ptr::eq(activity_project_mark(true), &LAYERS));
+        assert!(std::ptr::eq(activity_project_mark(false), &FOLDER));
+        // Project name: secondary at rest, ink 0.88
+        // only on the cue hover reveal.
+        assert_eq!(activity_project_ink(false), ActivityProjectInk::Secondary);
+        assert_eq!(activity_project_ink(true), ActivityProjectInk::Revealed);
     }
 
     #[test]
