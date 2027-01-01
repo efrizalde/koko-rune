@@ -5638,7 +5638,14 @@ pub enum Call {
     Migrate {
         /// Original thread id.
         thread_id: String,
-        /// Target project id.
+        /// Machine owning the thread; `None` = local
+        /// daemon. The sequenced get/create/archive
+        /// routes there (v1 `rpc({thread})`), and
+        /// `project_id` is that machine's own id for
+        /// the target (v1 `migrationTargets` only
+        /// offers same-machine projects).
+        machine: Option<String>,
+        /// Target project id on that machine.
         project_id: String,
         /// Source project name for the seed framing;
         /// `None` for free chat (v1 `migrationSeed`).
@@ -5893,6 +5900,7 @@ impl Call {
             | Self::LegacySignIn { machine, .. }
             | Self::WtMergePreview { machine, .. }
             | Self::ExportThread { machine, .. }
+            | Self::Migrate { machine, .. }
             | Self::HandOff { machine, .. }
             | Self::WtMerge { machine, .. } => machine.as_deref(),
             Self::MachineInfo { machine }
@@ -10664,6 +10672,19 @@ mod tests {
         assert_eq!(params["permission_mode"], json!("auto"));
         assert_eq!(params["model"], json!("opus"));
         assert!(params.get("title").is_none() && params.get("effort").is_none());
+        // A remote migrate names its machine too, so
+        // get/create/archive sequence there and the
+        // target id is that machine's own.
+        let migrate = Call::Migrate {
+            thread_id: "t1".into(),
+            machine: Some("m-studio".into()),
+            project_id: "p-there".into(),
+            from_name: None,
+            to_name: "Beta".into(),
+            to_path: "/there/beta".into(),
+            archive: true,
+        };
+        assert_eq!(migrate.machine(), Some("m-studio"));
         assert_eq!(migration_path_label("/short"), "/short");
         let long = migration_path_label(&format!("/{}", "x".repeat(80)));
         assert_eq!(long.chars().count(), 48);
