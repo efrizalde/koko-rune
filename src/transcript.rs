@@ -10150,9 +10150,13 @@ mod tests {
         ));
         // Unclosed mid-line (streaming): tags drop, a
         // summary close reads as its label colon, and
-        // later tag lines strip too.
-        let blocks =
-            parse_blocks("intro <details><summary>More</summary>still\ntyping </details> on");
+        // later tag lines strip too. The nested open
+        // keeps it unclosed past the later close tag,
+        // as v1 `detailsLine` depth counting has it;
+        // without it the block is closed and lifts.
+        let blocks = parse_blocks(
+            "intro <details><summary>More</summary>still\n<details>typing </details> on",
+        );
         assert!(matches!(
             blocks[..],
             [Block::Para(ref text)]
