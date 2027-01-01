@@ -51,9 +51,12 @@ card.
 ## Verification
 
 `cargo fmt` applied (only touched files changed);
-ohmyrust / targeted test / CI results recorded in the
-lane return. Parity vs `4dcaca7` refs not measured in
-this lane.
+`ohmyrust audit`: 0 errors, 195 pre-existing warnings.
+No local compile claimed (no target cache in this
+worktree; prior lanes timed out compiling dependencies
+on the shared box) — branch CI run 53079495506 queued
+at push gates clippy/test. Parity vs `4dcaca7` refs
+not measured in this lane.
 
 ## Owed still
 
