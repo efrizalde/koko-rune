@@ -24486,8 +24486,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     None => dock::view(
                         &s.dock,
                         &s.features.follow,
-                        &s.details_open,
-                        &s.copied_at,
+                        &transcript::ReaderState {
+                            details: &s.details_open,
+                            wrap: &s.code_wrap,
+                            expanded: &s.code_expanded,
+                            diff_collapsed: &s.diff_collapsed,
+                            copied: &s.copied_at,
+                        },
                         t,
                     ),
                 },

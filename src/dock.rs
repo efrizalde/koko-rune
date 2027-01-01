@@ -11700,12 +11700,7 @@ const DIFF_ROW_CAP: usize = 600;
 /// holds only its file and paints no strip/filter/find
 /// (v1 `!path` guards). Rich-Markdown and binary-meta
 /// previews paint in the cards; image compare is owed.
-fn diff_pane(
-    dock: &Dock,
-    details: &crate::transcript::DetailsOpen,
-    copied: &crate::transcript::CopiedAt,
-    t: Tokens,
-) -> El {
+fn diff_pane(dock: &Dock, reader: &crate::transcript::ReaderState<'_>, t: Tokens) -> El {
     if dock.thread_id.is_empty() {
         return dock_empty(
             "dock-diff-empty",
@@ -11903,7 +11898,7 @@ fn diff_pane(
     };
     let mut list = col().key("diff-tab-list").w_full().pt(2.0);
     for file in &files {
-        list = list.child(diff_file_card(dock, file, details, copied, t));
+        list = list.child(diff_file_card(dock, file, reader, t));
     }
     pane.child(
         col()
@@ -11957,8 +11952,7 @@ fn diff_pane(
 fn diff_file_card(
     dock: &Dock,
     file: &ChangeRow,
-    details: &crate::transcript::DetailsOpen,
-    copied: &crate::transcript::CopiedAt,
+    reader: &crate::transcript::ReaderState<'_>,
     t: Tokens,
 ) -> El {
     let open = dock.diff_card_open(file);
@@ -12068,7 +12062,7 @@ fn diff_file_card(
         return card.child(binary_diff_body(dock, file, t));
     }
     if show_preview {
-        card = card.child(markdown_diff_body(dock, file, details, copied, t));
+        card = card.child(markdown_diff_body(dock, file, reader, t));
         // Queued comments still show in Preview; the
         // Comment start row is Source-only (v1).
         let ready = dock.diff_view.patches.iter().any(|(kept, state)| {
@@ -12176,8 +12170,7 @@ fn diff_file_card(
 fn markdown_diff_body(
     dock: &Dock,
     file: &ChangeRow,
-    details: &crate::transcript::DetailsOpen,
-    copied: &crate::transcript::CopiedAt,
+    reader: &crate::transcript::ReaderState<'_>,
     t: Tokens,
 ) -> El {
     let load = dock
@@ -12222,8 +12215,7 @@ fn markdown_diff_body(
                     &format!("dock-markdown-doc-{}", file.path),
                     source,
                     t,
-                    details,
-                    copied,
+                    reader,
                 ))
             }
         }
@@ -15086,12 +15078,7 @@ fn archive_listing_view(dock: &Dock, listing: &ArchiveListing, size: u64, t: Tok
         .child(rows.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
-fn editor_pane(
-    dock: &Dock,
-    details: &crate::transcript::DetailsOpen,
-    copied: &crate::transcript::CopiedAt,
-    t: Tokens,
-) -> El {
+fn editor_pane(dock: &Dock, reader: &crate::transcript::ReaderState<'_>, t: Tokens) -> El {
     let breadcrumb = editor_breadcrumb(&dock.file_path);
     let buffer = dock.buffer.as_ref().filter(|_| !dock.seeded);
     let name = dock
@@ -15465,8 +15452,7 @@ fn editor_pane(
             &source,
             access,
             conflicted.into(),
-            details,
-            copied,
+            reader,
             t,
         ));
     }
@@ -16202,8 +16188,7 @@ fn markdown_preview(
     source: &str,
     access: FmAccess,
     conflicted: On,
-    details: &crate::transcript::DetailsOpen,
-    copied: &crate::transcript::CopiedAt,
+    reader: &crate::transcript::ReaderState<'_>,
     t: Tokens,
 ) -> El {
     let doc = front_matter::split(source);
@@ -16254,13 +16239,11 @@ fn markdown_preview(
                             &format!("md-prose-{ordinal}"),
                             text,
                             t,
-                            details,
-                            copied,
+                            reader,
                         ));
                     }
                     Segment::Task(item) => {
-                        section_el =
-                            section_el.child(md_task_row(ordinal, item, details, copied, t));
+                        section_el = section_el.child(md_task_row(ordinal, item, reader, t));
                         ordinal += 1;
                     }
                 }
@@ -16270,8 +16253,7 @@ fn markdown_preview(
                 &format!("md-prose-{}", section.heading.map_or(0, |i| i + 1)),
                 &section.text,
                 t,
-                details,
-                copied,
+                reader,
             ));
         }
         doc_el = doc_el.child(section_el);
@@ -16339,8 +16321,7 @@ fn inline_label_source(label: &str) -> String {
 fn md_task_row(
     ordinal: usize,
     item: &markdown_preview::TaskItem,
-    details: &crate::transcript::DetailsOpen,
-    copied: &crate::transcript::CopiedAt,
+    reader: &crate::transcript::ReaderState<'_>,
     t: Tokens,
 ) -> El {
     let checked = item.checked;
@@ -16390,8 +16371,7 @@ fn md_task_row(
                 &format!("md-task-label-{ordinal}"),
                 &inline_label_source(&item.label),
                 label_tokens,
-                details,
-                copied,
+                reader,
             )
             .grow(1.0)
             .shrink()
@@ -17523,13 +17503,7 @@ fn issue_row(
 /// Rune has no daemon image fetch yet, so a card names
 /// the image and opens an http(s) source in the browser
 /// instead of painting pixels — owed, docs/refs-44e1640.md).
-fn pr_markdown(
-    key: &str,
-    src: &str,
-    details: &crate::transcript::DetailsOpen,
-    copied: &crate::transcript::CopiedAt,
-    t: Tokens,
-) -> El {
+fn pr_markdown(key: &str, src: &str, reader: &crate::transcript::ReaderState<'_>, t: Tokens) -> El {
     let mut body =
         col()
             .key(key.to_owned())
@@ -17539,8 +17513,7 @@ fn pr_markdown(
                 &format!("{key}-md"),
                 src,
                 t,
-                details,
-                copied,
+                reader,
             ));
     for (index, image) in markdown_preview::table_images(src).into_iter().enumerate() {
         let name = if image.alt.trim().is_empty() {
@@ -17583,8 +17556,7 @@ fn pr_markdown(
 /// marked disabled instead of taking a dead click.
 fn pr_reports_section(
     dock: &Dock,
-    details: &crate::transcript::DetailsOpen,
-    copied: &crate::transcript::CopiedAt,
+    reader: &crate::transcript::ReaderState<'_>,
     t: Tokens,
 ) -> Option<El> {
     let reports = dock.pr_reports.as_ref()?;
@@ -17676,7 +17648,7 @@ fn pr_reports_section(
             }
             Some(files) => {
                 for file in files {
-                    detail = detail.child(pr_report_file(reports, file, details, copied, t));
+                    detail = detail.child(pr_report_file(reports, file, reader, t));
                 }
             }
             None => {}
@@ -17692,8 +17664,7 @@ fn pr_reports_section(
 fn pr_report_file(
     reports: &PrReports,
     file: &ReportFile,
-    details: &crate::transcript::DetailsOpen,
-    copied: &crate::transcript::CopiedAt,
+    reader: &crate::transcript::ReaderState<'_>,
     t: Tokens,
 ) -> El {
     let open = reports.open_path.as_deref() == Some(file.path.as_str());
@@ -17773,8 +17744,7 @@ fn pr_report_file(
         body = body.child(col().pl(20.0).pb(10.0).child(pr_markdown(
             &format!("dock-pr-report-markdown-{}", file.path),
             &cap_report_headings(&file.content),
-            details,
-            copied,
+            reader,
             t,
         )));
     }
@@ -18582,8 +18552,7 @@ fn link_detail_pane(
     dock: &Dock,
     detail: &LinkDetail,
     follow: &crate::pull_follow::Follow,
-    details: &crate::transcript::DetailsOpen,
-    copied: &crate::transcript::CopiedAt,
+    reader: &crate::transcript::ReaderState<'_>,
     t: Tokens,
 ) -> El {
     let fetched = dock.pr_detail.data();
@@ -18856,13 +18825,12 @@ fn link_detail_pane(
                 } else {
                     description
                 },
-                details,
-                copied,
+                reader,
                 t,
             ));
             // Published reports under the description
             // (v1 Summary + Reports); no reports, no section.
-            if let Some(section) = pr_reports_section(dock, details, copied, t) {
+            if let Some(section) = pr_reports_section(dock, reader, t) {
                 body = body.child(section);
             }
             // Inspector rows (v1 Sidebar `Details`):
@@ -19211,8 +19179,7 @@ fn link_detail_pane(
                                 body = body.child(pr_markdown(
                                     &format!("dock-link-timeline-body-{}", event.id),
                                     shown,
-                                    details,
-                                    copied,
+                                    reader,
                                     t,
                                 ));
                                 if preview.is_some() {
@@ -19251,8 +19218,7 @@ fn link_detail_pane(
                                         body = body.child(pr_markdown(
                                             &format!("dock-link-timeline-inline-{}-{at}", event.id),
                                             inline.body.trim(),
-                                            details,
-                                            copied,
+                                            reader,
                                             t,
                                         ));
                                     }
@@ -19374,12 +19340,11 @@ fn link_detail_pane(
 fn links_pane(
     dock: &Dock,
     follow: &crate::pull_follow::Follow,
-    details: &crate::transcript::DetailsOpen,
-    copied: &crate::transcript::CopiedAt,
+    reader: &crate::transcript::ReaderState<'_>,
     t: Tokens,
 ) -> El {
     if let Some(detail) = &dock.links_detail {
-        return link_detail_pane(dock, detail, follow, details, copied, t);
+        return link_detail_pane(dock, detail, follow, reader, t);
     }
     let project = &dock.project_name;
     let noun = if dock.links_kind == 0 {
@@ -20811,17 +20776,16 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
 pub fn view(
     dock: &Dock,
     follow: &crate::pull_follow::Follow,
-    details: &crate::transcript::DetailsOpen,
-    copied: &crate::transcript::CopiedAt,
+    reader: &crate::transcript::ReaderState<'_>,
     t: Tokens,
 ) -> El {
     let pane = match dock.active {
         None => empty_pane(dock, t),
         Some(Tab::Changes) => changes_pane(dock, t),
-        Some(Tab::Diff) => diff_pane(dock, details, copied, t),
+        Some(Tab::Diff) => diff_pane(dock, reader, t),
         Some(Tab::Explorer) => explorer_pane(dock, t),
-        Some(Tab::File) => editor_pane(dock, details, copied, t),
-        Some(Tab::Links) => links_pane(dock, follow, details, copied, t),
+        Some(Tab::File) => editor_pane(dock, reader, t),
+        Some(Tab::Links) => links_pane(dock, follow, reader, t),
         Some(Tab::Artifacts) => artifacts_pane(dock, t),
         Some(Tab::Notes) => notes_pane(dock, t),
         Some(Tab::AgentBrowser) => {
