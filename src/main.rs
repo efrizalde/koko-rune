@@ -894,7 +894,7 @@ fn thread_status_label(th: &Thread, signals: projects::Signals) -> Option<&'stat
     // words win, then pending, working (status or
     // background activity), damage, failed,
     // monitoring, unread, pinned.
-    if let Some(badge) = signals.badge(th) {
+    if let Some(badge) = signals.badge(th).filter(|badge| *badge != "Pending") {
         return Some(badge);
     }
     match th.status {
@@ -11970,7 +11970,8 @@ fn reveal_plan(s: &State) -> Option<RevealPlan> {
                 &th.id
             };
             let place = roots.iter().position(|row| {
-                row.id == root_id || (!nested_child(th) && std::ptr::eq(*row, th))
+                (!root_id.is_empty() && row.id == root_id)
+                    || (!nested_child(th) && std::ptr::eq(*row, th))
             })?;
             if place >= projects::MAX_PROJECT_THREADS {
                 return None;
@@ -35202,7 +35203,7 @@ mod tests {
         };
         let mut state = State::default();
         seed_queued_tray(&mut state, Mode::Light);
-        state.projects[1].id = "p1".to_owned();
+        state.projects[0].id = "p1".to_owned();
         if let Some(thread) = state.thread_at_mut(state.selected) {
             thread.branch = Some("feat/a".to_owned());
             thread.worktree_path = None;

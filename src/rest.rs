@@ -9455,6 +9455,9 @@ fn close_settings_for_palette_run(s: &mut State, action: &PaletteAction) {
 /// it); every other command completes here.
 fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
     s.rest.close_palette();
+    // Copy surface names the surface as it stands, so
+    // its payload is read before Settings closes below.
+    let copy = matches!(action, PaletteAction::CopySurface).then(|| surface_copy_text(s));
     close_settings_for_palette_run(s, &action);
     match action {
         PaletteAction::ResumeSession => {
@@ -9610,7 +9613,7 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
                 s.select_thread(next);
             }
         }
-        PaletteAction::CopySurface => return Some(surface_copy_text(s)),
+        PaletteAction::CopySurface => return copy,
         PaletteAction::NewSpace => open_new_space(s),
         PaletteAction::AddSecret => open_add_secret(s),
         PaletteAction::RenameProject(pi) => start_rename_project(s, pi),
