@@ -12892,6 +12892,21 @@ fn value_row(title: &str, desc: &str, value: &str, t: Tokens) -> El {
     setting_row(title, desc, label(value, 14.0, 400.0, t.dim(0.62)), t)
 }
 
+/// Tabular digits (v1 `fontVariantNumeric:
+/// 'tabular-nums'`, the `TABULAR` style in
+/// Storage/StorageWorktrees and kit NumberField/
+/// Slider): Rune's OpenType feature seam carries it
+/// as `'tnum' 1`, so digit columns stop shifting as
+/// values change. Only the sites v1 marks take it.
+fn tabular_font(size: f32, weight: f32) -> rune::TextStyle {
+    font(size, weight).features("'tnum' 1")
+}
+
+/// A label in tabular digits (see `tabular_font`).
+fn label_tabular(text: &str, size: f32, weight: f32, color: Color) -> El {
+    label(text, size, weight, color).font(tabular_font(size, weight))
+}
+
 /// Nav glyph ink: 8e4c057 refs paint the settings nav
 /// glyphs muted, not in icon-pack colour.
 fn tab_hue(_id: &str, t: Tokens) -> Color {
@@ -18035,7 +18050,7 @@ fn delegation_number_row(
             tx.focus(input_key, false);
         })
         .child(
-            text_input(&s.settings.delegation_edits[at], font(13.0, 400.0))
+            text_input(&s.settings.delegation_edits[at], tabular_font(13.0, 400.0))
                 .key(input_key)
                 .label(title)
                 .color(t.text)
@@ -21529,7 +21544,7 @@ fn storage_meter(fraction: f32, line: Option<String>, t: Tokens) -> El {
     if let Some(line) = line {
         meter = meter.child(
             label(&line, 12.0, 400.0, t.dim(0.5))
-                .font(font(12.0, 400.0).lh(16.0))
+                .font(tabular_font(12.0, 400.0).lh(16.0))
                 .wrap()
                 .w(451.0)
                 .shrink(),
@@ -21580,10 +21595,15 @@ fn storage_rows(s: &State, t: Tokens) -> Vec<El> {
     let st = &s.settings;
     let stats = st.storage.as_ref();
     let value = |bytes: Option<u64>| bytes.map_or_else(|| "…".to_owned(), format_bytes);
-    let mut rows = vec![value_row(
+    let mut rows = vec![setting_row(
         "Database",
         "Threads, their history and settings.",
-        &value(stats.map(|stats| stats.database_bytes)),
+        label_tabular(
+            &value(stats.map(|stats| stats.database_bytes)),
+            14.0,
+            400.0,
+            t.dim(0.62),
+        ),
         t,
     )];
     let moving = stats.filter(|stats| !stats.media_done);
@@ -21608,22 +21628,32 @@ fn storage_rows(s: &State, t: Tokens) -> Vec<El> {
                     t,
                 ))
                 .child(storage_meter(fraction, Some(line), t)),
-            label(&format_bytes(stats.files_bytes), 14.0, 400.0, t.dim(0.62)),
+            label_tabular(&format_bytes(stats.files_bytes), 14.0, 400.0, t.dim(0.62)),
             t,
         ));
     } else {
-        rows.push(value_row(
+        rows.push(setting_row(
             "Images and files",
             "Screenshots, pasted images and documents agents read.",
-            &value(stats.map(|stats| stats.files_bytes)),
+            label_tabular(
+                &value(stats.map(|stats| stats.files_bytes)),
+                14.0,
+                400.0,
+                t.dim(0.62),
+            ),
             t,
         ));
     }
     if let Some(stats) = stats.filter(|stats| stats.terminal_scrollback_bytes > 0) {
-        rows.push(value_row(
+        rows.push(setting_row(
             "Terminal history",
             "Kept in memory so terminals can reconnect mid-scroll.",
-            &format_bytes(stats.terminal_scrollback_bytes),
+            label_tabular(
+                &format_bytes(stats.terminal_scrollback_bytes),
+                14.0,
+                400.0,
+                t.dim(0.62),
+            ),
             t,
         ));
     }
@@ -21694,7 +21724,7 @@ fn storage_rows(s: &State, t: Tokens) -> Vec<El> {
                 400.0,
                 t.text,
             )
-            .font(font(14.0, 400.0).lh(22.4))
+            .font(tabular_font(14.0, 400.0).lh(22.4))
             .wrap()
             .w(451.0)
             .shrink(),
@@ -22258,7 +22288,7 @@ fn worktrees_section(s: &State, t: Tokens) -> Option<El> {
             painted.push(setting_row(
                 &group.1,
                 if group.4 > 0 { "Measuring…" } else { "" },
-                label(
+                label_tabular(
                     &if group.3 > 0 {
                         format!("about {}", format_bytes(group.3))
                     } else {
@@ -22293,7 +22323,7 @@ fn worktrees_section(s: &State, t: Tokens) -> Option<El> {
                 .child(
                     row()
                         .justify_end()
-                        .child(label(&size, 13.0, 400.0, t.dim(0.62))),
+                        .child(label_tabular(&size, 13.0, 400.0, t.dim(0.62))),
                 );
             painted.push(storage_row(
                 &wt.branch,
@@ -23665,7 +23695,7 @@ fn theme_slider(
                         .border(1.0, t.wash(0.2)),
                 ),
         )
-        .child(label(&value_label, 12.0, 400.0, t.dim(0.62)).w(36.0))
+        .child(label_tabular(&value_label, 12.0, 400.0, t.dim(0.62)).w(36.0))
 }
 
 /// One studio color field (v1 `ColorField`): label, swatch
@@ -34691,6 +34721,13 @@ mod tests {
         assert_eq!(delegation_input_key(0), "settings-max-agents-input");
         assert_eq!(delegation_input_key(1), "settings-lead-max-agents-input");
         assert_eq!(delegation_input_key(2), "settings-max-depth-input");
+        // Tabular digits (v1 NumberField
+        // `tabular-nums`): the feature rides the
+        // style, size/weight untouched.
+        let style = tabular_font(13.0, 400.0);
+        assert_eq!(style.features, "'tnum' 1");
+        assert_eq!((style.size, style.weight), (13.0, 400.0));
+        assert_eq!(font(13.0, 400.0).features, "");
         let mut st = Settings::default();
         // Drafts seed from the built-ins (v1 shown(value)).
         assert_eq!(st.delegation_edits[0].text, "4");
