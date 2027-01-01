@@ -14041,6 +14041,14 @@ fn can_preview(kind: Option<PreviewKind>, file: Option<&FileData>) -> bool {
     kind.is_some() && file.is_some_and(|file| !file.binary && !file.truncated)
 }
 
+/// Leading icon of a file-actions row (v1 FileViewer
+/// menu at 4dcaca7): Reveal alone carries one
+/// (`icon={N.folder}`); every other ported row is
+/// label-only. Send-to's icon arrives with that row.
+fn file_action_icon(key: &str) -> Option<&'static Icon> {
+    (key == "file-action-reveal").then_some(&FOLDER)
+}
+
 /// Editor file-actions menu (v1 FileViewer menu subset:
 /// Save, Wrap lines, Reopen as, separator, Open in
 /// editors, separator, Open, Reveal, Copy file, Copy
@@ -14073,17 +14081,29 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
             .label(text.to_owned())
             .h(28.0)
             .items_center()
+            .gap(8.0)
             .px(8.0)
-            .radius(6.0)
-            .child(
-                label(
-                    text,
-                    13.0,
-                    400.0,
-                    if enabled { t.text } else { t.dim(0.45) },
-                )
-                .grow(1.0),
-            );
+            .radius(6.0);
+        // v1 MenuItem: optional 16px leading icon, gap
+        // 8, ink 0.8 enabled / iconTertiary disabled
+        // (port menu-icon ink is dim(0.62), as the +
+        // menu paints it).
+        if let Some(glyph) = file_action_icon(key) {
+            row_ = row_.child(icon(glyph, 16.0).color(if enabled {
+                t.dim(0.62)
+            } else {
+                t.dim(0.34)
+            }));
+        }
+        row_ = row_.child(
+            label(
+                text,
+                13.0,
+                400.0,
+                if enabled { t.text } else { t.dim(0.45) },
+            )
+            .grow(1.0),
+        );
         if let Some(shortcut) = shortcut {
             row_ = row_.child(label(shortcut, 12.0, 400.0, t.dim(0.45)));
         }
@@ -23645,6 +23665,28 @@ mod tests {
         dock.file_path = "docs/report.pdf".into();
         dock.reload_pdf();
         assert!(dock.take_pending().is_empty(), "seeded reload is a no-op");
+    }
+
+    #[test]
+    fn file_menu_reveal_alone_carries_the_folder_icon() {
+        // v1 FileViewer menu at 4dcaca7: Reveal is
+        // `icon={N.folder}`; Save/Open/Copy rows and
+        // the PDF Reload row paint no leading icon.
+        assert!(std::ptr::eq(
+            file_action_icon("file-action-reveal").expect("reveal icon"),
+            &FOLDER
+        ));
+        for key in [
+            "file-action-save",
+            "file-action-reload-pdf",
+            "file-action-open",
+            "file-action-copy-file",
+            "file-action-copy-relative",
+            "file-action-copy-absolute",
+            "file-action-copy-contents",
+        ] {
+            assert!(file_action_icon(key).is_none(), "{key} is label-only");
+        }
     }
 
     #[test]
