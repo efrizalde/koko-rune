@@ -5366,10 +5366,7 @@ mod tests {
                 child: Some(PendingKind::Question),
             }),
         };
-        assert_eq!(
-            status_glyph_words(th, child_question),
-            Some("Needs input")
-        );
+        assert_eq!(status_glyph_words(th, child_question), Some("Needs input"));
         th.status = Status::Pending;
         assert_eq!(
             status_glyph_words(th, Signals::default()),
@@ -5378,15 +5375,9 @@ mod tests {
         );
         th.status = Status::Failed;
         th.problem = Some(crate::daemon::ThreadProblem::StoredEventUnreadable);
-        assert_eq!(
-            status_glyph_words(th, Signals::default()),
-            Some("Damaged")
-        );
+        assert_eq!(status_glyph_words(th, Signals::default()), Some("Damaged"));
         th.problem = None;
-        assert_eq!(
-            status_glyph_words(th, Signals::default()),
-            Some("Failed")
-        );
+        assert_eq!(status_glyph_words(th, Signals::default()), Some("Failed"));
     }
 
     #[test]
