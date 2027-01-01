@@ -27206,8 +27206,15 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
                 .any(|(_, kind)| kind == "submit_elicitation_url"),
         )
     };
-    // Expand shortcut (v1 ExpandLink "or press cmd-E").
-    if ev.is_command('e') && !ev.mods.alt && !ev.mods.shift {
+    // Expand shortcut (v1 ExpandLink "or press cmd-E";
+    // v1 `useExpandShortcut`: key 'e' + primary chord).
+    // Rune encodes that chord as `Key::Command('e')`,
+    // but a cmd/ctrl-held 'e' can also arrive as text
+    // (extra modifiers held); both spellings toggle.
+    let expand_chord = ev.is_command('e')
+        || (matches!(&ev.key, Key::Text(text) if text.eq_ignore_ascii_case("e"))
+            && (ev.mods.cmd || ev.mods.ctrl));
+    if expand_chord && !ev.mods.alt && !ev.mods.shift {
         if !expandable {
             return false;
         }
@@ -27255,11 +27262,16 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
     // Typing on an engaged question hands the keys back
     // to its answer field (v1: typing on the free row
     // starts the answer there; digits still choose).
+    // The highlight returns to the first row with the
+    // field, so a later arrow re-engages from the top
+    // instead of answering from a stale Decline cursor.
     if question
         && engaged
         && matches!(&ev.key, Key::Text(text) if !text.bytes().all(|b| b.is_ascii_digit()))
     {
         s.settings.request_keys_for = String::new();
+        s.settings.request_highlight = 0;
+        s.settings.request_highlight_for = String::new();
         return false;
     }
     match &ev.key {
