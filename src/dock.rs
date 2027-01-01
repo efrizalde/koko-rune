@@ -27,14 +27,15 @@ use rune::{
 use crate::diff_comments::{self, DiffComment, LineKind, Side};
 use crate::dock_rpc::{
     ArchiveListing, ArtifactRow, ArtifactStatus, BASE_PAGE_SIZE, BlobOutcome, BlobSide, BlobWant,
-    BranchRow, ChangeRow, ChangesData, CommitRow, DiffSettings, DiffSource, DockData, DockFetch,
-    EntryRow, FIND_FILE_CAP, FileData, FileVerb, FindLineKind, FindMatch, GitAction, GitFileStatus,
-    GitRow, LINKED_SORTS, LinkedSort, LinksData, LinksKind, NoteDetail, NoteRow, PatchRow,
-    PrDetail, PrTimeline, ReasonTone, ReportArtifact, ReportFile, SelectionClick, TIMELINE_LIMIT,
-    TimelineCounts, TimelineEvent, Truncated, TurnRow, append_issues_page, append_timeline_page,
-    base_matches, batch_verb_label, binary_status_label, cap_report_headings, commit_date,
-    diff_file_open, diff_range_for, discard_batch_warning, discard_warning, find_count_text,
-    find_in_visible_patches, format_byte_delta, format_bytes, format_hex_rows, git_write_blocker,
+    BranchRow, ChangeRow, ChangesData, CheckBucket, CheckGroup, CheckRows, ChecksSummary,
+    CommitRow, DiffSettings, DiffSource, DockData, DockFetch, EntryRow, FIND_FILE_CAP, FileData,
+    FileVerb, FindLineKind, FindMatch, GitAction, GitFileStatus, GitRow, LINKED_SORTS, LinkedSort,
+    LinksData, LinksKind, NoteDetail, NoteRow, PatchRow, PrDetail, PrTimeline, ReasonTone,
+    ReportArtifact, ReportFile, SelectionClick, TIMELINE_LIMIT, TimelineCounts, TimelineEvent,
+    Truncated, TurnRow, append_issues_page, append_timeline_page, base_matches, batch_verb_label,
+    binary_status_label, cap_report_headings, commit_date, diff_file_open, diff_range_for,
+    discard_batch_warning, discard_warning, find_count_text, find_in_visible_patches,
+    format_byte_delta, format_bytes, format_hex_rows, git_write_blocker, group_checks,
     hide_whitespace_only, hunk_patch, hunk_stageable, issue_matches, line_range_patch,
     next_file_selection, parse_hex, parse_patch_rows, patch_copy_verdict, picked_rows,
     prune_file_selection, pull_matches, relative_time, repo_label, report_artifact_label,
@@ -178,6 +179,10 @@ glyphs! {
     CLOCK = r##"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 7v5l3.5 2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##;
     CHECK_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m8.5 12.5 2.5 2.5 4.5-5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     X_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m9.5 9.5 5 5m0-5-5 5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
+    // Lucide circle-slash (v1 check `skip` glyph) and
+    // copy (v1 `copy-01` head-copy button).
+    SKIP = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m6 6 12 12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
+    COPY = r#"<rect x="9" y="9" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     WARN = r#"<path d="M12 4 21 20H3Z" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M12 10v4.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="17.2" r="0.9" fill="currentColor"/>"#;
     // Lucide list-tree (49fe014 tab icon: tree branches
     // left of three bars, no list dots).
@@ -1440,6 +1445,12 @@ pub struct Dock {
     /// Timeline `inline`, default on; per-PR
     /// persistence is the owed viewState leg).
     pr_timeline_inline: bool,
+    /// Folded passed/skipped checks expanded (v1
+    /// `ChecksSection` local state, starts folded).
+    pr_checks_expanded: bool,
+    /// Head commit copied this detail (v1 `useFlash`;
+    /// no timer substrate here, resets per detail).
+    pr_head_copied: bool,
     /// Published check reports for the open pull
     /// request's head (v1 `Reports`); boxed, Dock rides
     /// inside State on the stack.
@@ -1655,6 +1666,8 @@ impl Default for Dock {
             pr_timeline: Load::Idle,
             pr_timeline_filter: TimelineFilter::All,
             pr_timeline_inline: true,
+            pr_checks_expanded: false,
+            pr_head_copied: false,
             pr_reports: None,
             artifacts: Load::Idle,
             artifacts_next: None,
@@ -3425,6 +3438,8 @@ impl Dock {
         self.pr_timeline = Load::Idle;
         self.pr_timeline_filter = TimelineFilter::All;
         self.pr_timeline_inline = true;
+        self.pr_checks_expanded = false;
+        self.pr_head_copied = false;
         self.pr_reports = None;
         self.artifacts = Load::Idle;
         self.artifacts_next = None;
@@ -3963,6 +3978,8 @@ impl Dock {
         self.pr_timeline = Load::Idle;
         self.pr_timeline_filter = TimelineFilter::All;
         self.pr_timeline_inline = true;
+        self.pr_checks_expanded = false;
+        self.pr_head_copied = false;
         self.pr_reports = None;
         if fetch {
             self.queue_pr_detail();
@@ -4126,6 +4143,8 @@ impl Dock {
         self.pr_timeline = Load::Idle;
         self.pr_timeline_filter = TimelineFilter::All;
         self.pr_timeline_inline = true;
+        self.pr_checks_expanded = false;
+        self.pr_head_copied = false;
         self.pr_reports = None;
     }
 
@@ -15898,6 +15917,153 @@ fn inline_more_text(count: Option<u64>, shown: usize) -> Option<String> {
     ))
 }
 
+/// Bucket ink (v1 `BUCKET_TONE`): danger, warning
+/// amber, success, neutral wash for skipped.
+fn check_bucket_color(bucket: CheckBucket, t: Tokens) -> Color {
+    match bucket {
+        CheckBucket::Failed => t.red,
+        CheckBucket::Pending => {
+            if t.dark {
+                hue(0x00FF_D230).alpha(0.9)
+            } else {
+                hue(0x00E1_7100)
+            }
+        }
+        CheckBucket::Passed => t.green,
+        CheckBucket::Skipped => t.wash(if t.dark { 0.20 } else { 0.18 }),
+    }
+}
+
+/// One grouped check row (v1 `CheckRow`): bucket glyph,
+/// label, subtitle, elapsed; a URL makes it a link
+/// (opened in the browser; placing a run inside Koko
+/// and Fix-with-agent stay owed).
+fn check_group_row(group: &CheckGroup, t: Tokens) -> El {
+    let glyph = match group.bucket {
+        CheckBucket::Failed => &X_CIRCLE,
+        CheckBucket::Passed => &CHECK_CIRCLE,
+        CheckBucket::Skipped => &SKIP,
+        CheckBucket::Pending => &CLOCK,
+    };
+    let ink = match group.bucket {
+        CheckBucket::Skipped => t.dim(0.62),
+        bucket => check_bucket_color(bucket, t),
+    };
+    let mut text = col()
+        .grow(1.0)
+        .gap(0.0)
+        .child(label(&group.label, 13.0, 400.0, t.text).truncate());
+    let subtitle = group.subtitle();
+    if !subtitle.is_empty() {
+        text = text.child(label(&subtitle, 12.0, 400.0, t.dim(0.62)).truncate());
+    }
+    let mut row_el = row()
+        .key(format!("dock-link-check-{}", group.key))
+        .items_center()
+        .gap(8.0)
+        .px(6.0)
+        .py(4.0)
+        .radius(7.0)
+        .child(icon(glyph, 14.0).color(ink))
+        .child(text);
+    if !group.elapsed.is_empty() {
+        row_el = row_el.child(label(&group.elapsed, 12.0, 400.0, t.dim(0.62)));
+    }
+    if !group.url.is_empty() {
+        let url = group.url.clone();
+        row_el = row_el
+            .role("link")
+            .label(group.label.clone())
+            .hover(t.wash(0.08))
+            .on_press(move |s: &mut State| {
+                if !s.dock.seeded {
+                    s.dock.open_url_pending = Some(url.clone());
+                }
+            });
+    }
+    row_el
+}
+
+/// Checks section (v1 `ChecksSection`): summary header,
+/// bucket bar, failed/running rows open, passed/skipped
+/// folded behind one disclosure counting checks.
+fn pr_checks_section(dock: &Dock, fetched: &PrDetail, t: Tokens) -> El {
+    let summary = fetched
+        .checks_summary
+        .unwrap_or_else(|| ChecksSummary::of(&fetched.checks));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(0));
+    let rows = CheckRows::of(group_checks(&fetched.checks, now));
+    let mut section = col().key("dock-link-checks").gap(2.0).child(
+        row()
+            .items_center()
+            .gap(8.0)
+            .child(label("Checks", 13.0, 500.0, t.text).grow(1.0))
+            .child(label(&summary.line(), 12.0, 400.0, t.dim(0.62))),
+    );
+    let mut bar = row().key("dock-link-checks-bar").gap(2.0).h(4.0);
+    for (bucket, count) in summary.bar_segments() {
+        bar = bar.child(
+            el().h(4.0)
+                .radius(2.0)
+                .fill(check_bucket_color(bucket, t))
+                .grow(count as f32),
+        );
+    }
+    section = section.child(bar);
+    for group in &rows.open {
+        section = section.child(check_group_row(group, t));
+    }
+    if !rows.folded.is_empty() {
+        let expanded = dock.pr_checks_expanded;
+        let mut fold = row()
+            .key("dock-link-checks-fold")
+            .role("button")
+            .label(rows.folded_words().join(", "))
+            .items_center()
+            .gap(6.0)
+            .px(6.0)
+            .h(30.0)
+            .radius(7.0)
+            .hover(t.wash(0.08))
+            .on_press(|s: &mut State| {
+                s.dock.pr_checks_expanded = !s.dock.pr_checks_expanded;
+            })
+            .child(icon(if expanded { &CHEV_D } else { &CHEV_R }, 12.0).color(t.dim(0.62)));
+        if rows.passed > 0 {
+            fold = fold
+                .child(icon(&CHECK_CIRCLE, 13.0).color(t.green))
+                .child(label(
+                    &format!("{} passed", rows.passed),
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                ));
+        }
+        if rows.passed > 0 && rows.skipped > 0 {
+            fold = fold.child(label("\u{b7}", 12.0, 400.0, t.dim(0.62)));
+        }
+        if rows.skipped > 0 {
+            fold = fold
+                .child(icon(&SKIP, 13.0).color(t.dim(0.62)))
+                .child(label(
+                    &format!("{} skipped", rows.skipped),
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                ));
+        }
+        section = section.child(fold);
+        if expanded {
+            for group in &rows.folded {
+                section = section.child(check_group_row(group, t));
+            }
+        }
+    }
+    section
+}
+
 /// PR/issue detail (row press): back to the list, the
 /// row snapshot at once, then `github.pr.detail` state /
 /// body / checks and the `github.pr.page` timeline for
@@ -16175,7 +16341,44 @@ fn link_detail_pane(
             ));
             if !fetched.head_sha.is_empty() {
                 let short: String = fetched.head_sha.chars().take(7).collect();
-                body = body.child(label(&format!("Head {short}"), 12.0, 400.0, t.dim(0.62)));
+                let copied = dock.pr_head_copied;
+                let head_sha = fetched.head_sha.clone();
+                body = body.child(
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            label(&format!("Head {short}"), 12.0, 400.0, t.dim(0.62))
+                                .font(font(12.0, 400.0).mono().lh(16.0)),
+                        )
+                        .child(
+                            row()
+                                .key("dock-link-detail-head-copy")
+                                .role("button")
+                                .label(if copied { "Copied" } else { "Copy head commit" })
+                                .items_center()
+                                .gap(4.0)
+                                .px(4.0)
+                                .h(20.0)
+                                .radius(6.0)
+                                .hover(t.wash(0.08))
+                                .on_press(move |s: &mut State| {
+                                    if crate::copy_file::write_clipboard_text(&head_sha).is_ok() {
+                                        s.dock.pr_head_copied = true;
+                                    }
+                                })
+                                .child(
+                                    icon(if copied { &CHECK } else { &COPY }, 12.0)
+                                        .color(if copied { t.green } else { t.dim(0.62) }),
+                                )
+                                .child(label(
+                                    if copied { "Copied" } else { "Copy" },
+                                    12.0,
+                                    400.0,
+                                    t.dim(0.62),
+                                )),
+                        ),
+                );
             }
             if let Some(comments) = fetched.comment_count {
                 body = body.child(label(
@@ -16202,31 +16405,7 @@ fn link_detail_pane(
                 ));
             }
             if !fetched.checks.is_empty() {
-                let failing = fetched.failing_checks();
-                body = body.child(label(
-                    &if failing == 0 {
-                        "Checks".to_owned()
-                    } else {
-                        format!("Checks \u{b7} {failing} failing")
-                    },
-                    13.0,
-                    500.0,
-                    t.text,
-                ));
-                for check in &fetched.checks {
-                    let word = if check.conclusion.is_empty() {
-                        check.status.to_lowercase()
-                    } else {
-                        check.conclusion.to_lowercase()
-                    };
-                    body = body.child(
-                        row()
-                            .items_center()
-                            .gap(6.0)
-                            .child(label(&check.name, 12.0, 400.0, t.text).grow(1.0).truncate())
-                            .child(label(&word, 12.0, 400.0, t.dim(0.62))),
-                    );
-                }
+                body = body.child(pr_checks_section(dock, fetched, t));
             }
         }
         // Timeline (v1 Timeline tab, dock-sized): events
