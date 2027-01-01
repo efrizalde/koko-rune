@@ -367,6 +367,13 @@ pub struct ThreadRow {
     /// rides the row, else `delegation.status`;
     /// empty for plain rows and older daemons.
     pub child_status: String,
+    /// Child settle stamp (v1 `childClock`):
+    /// `subagent.completed_at` when a subagent
+    /// record rides the row, else
+    /// `delegation.completed_at`; empty while the
+    /// child works and for plain rows. The sidebar
+    /// visibility window reads it.
+    pub child_completed_at: String,
     /// Inbound thread (wire `inbound`): never a
     /// comparison run for labelling (v1 `comparisonLabels`).
     pub inbound: bool,
@@ -2646,6 +2653,20 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         };
                         word("subagent")
                             .or_else(|| word("delegation"))
+                            .unwrap_or_default()
+                    },
+                    // v1 `childClock`: a subagent record
+                    // owns the settle stamp outright (no
+                    // delegation fallback), else the
+                    // delegation's.
+                    child_completed_at: {
+                        let stamp = |key: &str| {
+                            row.get(key)
+                                .filter(|info| !info.is_null())
+                                .map(|info| str_field(info, "completed_at").trim().to_owned())
+                        };
+                        stamp("subagent")
+                            .or_else(|| stamp("delegation"))
                             .unwrap_or_default()
                     },
                     // Wire `inbound` is an info object, not
@@ -9038,14 +9059,16 @@ mod tests {
                     {"id": "t3", "project_id": FREE_CHAT_PROJECT_ID, "title": "Free"},
                     {"id": "t4", "project_id": "p1", "title": "Kid",
                      "subagent": {"started_at": "2026-11-02T09:02:00Z",
-                                  "status": "stopped"},
+                                  "status": "stopped",
+                                  "completed_at": "2026-11-02T09:05:00Z"},
                      "created_at": "2026-11-02T09:03:00Z",
                      "parent_thread_id": "pal-thread",
                      "delegation": {"started_at": "2026-11-02T09:01:00Z",
                                     "status": "completed"}},
                     {"id": "t5", "project_id": "p1", "title": "Old", "status": "archived"},
                     {"id": "t6", "project_id": "p1", "title": "Remote kid",
-                     "delegation": {"status": "cancelled"},
+                     "delegation": {"status": "cancelled",
+                                    "completed_at": "2026-11-02T09:07:00Z"},
                      "created_at": "2026-11-02T09:04:00Z",
                      "origin": {"machine_id": "m-mac", "thread_id": "parent-1"},
                      "inbound": {"machine_id": "m-mac"}},
@@ -9117,6 +9140,13 @@ mod tests {
         assert_eq!(lists.threads[3].child_status, "stopped");
         assert_eq!(lists.threads[5].child_status, "cancelled");
         assert_eq!(lists.threads[0].child_status, "");
+        // Child settle stamp (v1 `childClock`): the
+        // subagent record owns it over the
+        // delegation's, a delegation-only child keeps
+        // its own, and a plain row carries none.
+        assert_eq!(lists.threads[3].child_completed_at, "2026-11-02T09:05:00Z");
+        assert_eq!(lists.threads[5].child_completed_at, "2026-11-02T09:07:00Z");
+        assert_eq!(lists.threads[0].child_completed_at, "");
         assert_eq!(lists.threads[0].parent_thread_id, None);
         assert!(lists.threads[4].archived);
         assert_eq!(lists.archived_projects, ["p1"]);

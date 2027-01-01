@@ -756,6 +756,7 @@ mod tests {
             created_at: String::new(),
             child_started_at: String::new(),
             child_status: String::new(),
+            child_completed_at: String::new(),
             inbound: false,
             last_seq: 0,
             group_members: false,
