@@ -338,6 +338,11 @@ pub struct ThreadRow {
     /// Harness kind (wire `provider.kind`); names the agent
     /// in waiting toasts (v1 `agentName(thread.provider.kind)`).
     pub provider_kind: String,
+    /// Account instance the thread runs (wire
+    /// `provider.instance`); the signed-out problem row
+    /// signs this account in again (v1 `TurnProblem`
+    /// `provider.instance`). Empty when absent.
+    pub provider_instance: String,
     /// Interaction mode wire word (#111, `interaction_mode`);
     /// empty when absent, which v1 reads as `default`.
     pub interaction_mode: String,
@@ -2557,6 +2562,13 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         .and_then(|p| p.get("kind"))
                         .and_then(Value::as_str)
                         .unwrap_or_default()
+                        .to_owned(),
+                    provider_instance: row
+                        .get("provider")
+                        .and_then(|p| p.get("instance"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
                         .to_owned(),
                     interaction_mode: str_field(row, "interaction_mode").to_owned(),
                     problem: ThreadProblem::from_wire(str_field(row, "problem")),
@@ -8405,6 +8417,7 @@ mod tests {
             &json!({
                 "threads": [
                     {"id": "t1", "project_id": "p1", "title": "Pin me", "pinned": true,
+                     "provider": {"kind": "claude-code", "instance": "work"},
                      "keep_out_of_older": true,
                      "worktree": {"path": "/wt/t1", "branch": "koko/t1"},
                      "updated_at": "2026-11-02T09:00:00Z"},
@@ -8450,6 +8463,11 @@ mod tests {
         assert_eq!(lists.threads[0].worktree_path.as_deref(), Some("/wt/t1"));
         assert_eq!(lists.threads[1].worktree_path, None);
         assert_eq!(lists.threads[0].updated_at, "2026-11-02T09:00:00Z");
+        // Provider kind + instance ride the row (v1
+        // `thread.provider`); absent stays empty.
+        assert_eq!(lists.threads[0].provider_kind, "claude-code");
+        assert_eq!(lists.threads[0].provider_instance, "work");
+        assert_eq!(lists.threads[1].provider_instance, "");
         assert_eq!(lists.threads[1].worktree_branch, None);
         assert!(lists.threads[1].failed);
         // Coordinator identity rides the row; plain rows

@@ -159,9 +159,13 @@ pub struct TurnFailure {
 }
 
 /// A problem-row fix this app can run (v1 action ids
-/// `use_another_account` / `choose_model`).
+/// `sign_in` / `use_another_account` / `choose_model`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProblemFix {
+    /// Account sheet signing the thread's own account
+    /// in again (Settings > Accounts where v1 lands
+    /// there instead).
+    SignIn,
     /// Add-account sheet for the thread's agent.
     AnotherAccount,
     /// The composer's model picker.
@@ -173,6 +177,7 @@ impl ProblemFix {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::SignIn => "Sign in",
             Self::AnotherAccount => "Use another account",
             Self::ChooseModel => "Choose another model",
         }
@@ -189,13 +194,30 @@ fn tool_of(provider_kind: &str) -> &str {
     }
 }
 
-/// Use-another-account only where the account sheet
-/// knows the agent (v1 `useAnotherAccount.available`:
-/// no known provider, no button).
+/// Whether v1 `providerOf` knows this agent (the nine
+/// native kinds; `acp` and unknown kinds map to no
+/// provider). Gates Use another account
+/// (`useAnotherAccount.available`) and decides whether
+/// Sign in opens the account sheet or lands in
+/// Settings > Accounts.
+fn known_agent(provider_kind: &str) -> bool {
+    matches!(
+        provider_kind,
+        "claude-code"
+            | "codex"
+            | "opencode"
+            | "pi"
+            | "omp"
+            | "cursor"
+            | "antigravity"
+            | "grok-build"
+            | "muse"
+    )
+}
+
+/// Use-another-account only where v1 knows the agent.
 fn account_fix(provider_kind: &str) -> Option<ProblemFix> {
-    crate::features::SIGN_IN_KINDS
-        .contains(&provider_kind)
-        .then_some(ProblemFix::AnotherAccount)
+    known_agent(provider_kind).then_some(ProblemFix::AnotherAccount)
 }
 
 impl TurnFailure {
@@ -246,33 +268,38 @@ impl TurnFailure {
         (!detail.is_empty()).then_some(detail)
     }
 
-    /// The fix button this failure can run here (v1
-    /// `describeTurnFailure` action/secondary through
-    /// `problems/props.ts`: an action that cannot run
-    /// is left out and the second one then leads).
-    /// Sign in stays out until the thread's provider
-    /// instance is decoded (it would add an account,
-    /// not re-sign the running one), Try again until
-    /// the exact resend parts are stored, and Update
-    /// agent until an update sheet exists; those arms
-    /// paint no button rather than a wrong one.
-    /// `read_only` is a subagent thread (v1 drops
+    /// The fix buttons this failure can run here, as
+    /// (primary, secondary) (v1 `describeTurnFailure`
+    /// action/secondary through `problems/props.ts`:
+    /// an action that cannot run is left out and the
+    /// second one then leads). Try again stays out
+    /// until the exact resend parts are stored, and
+    /// Update agent until an update sheet exists;
+    /// those arms paint no button rather than a wrong
+    /// one. `read_only` is a subagent thread (v1 drops
     /// choose-model there).
     #[must_use]
-    pub fn fix(&self, provider_kind: &str, read_only: bool) -> Option<ProblemFix> {
-        let problem = self.problem.as_ref()?;
+    pub fn fixes(
+        &self,
+        provider_kind: &str,
+        read_only: bool,
+    ) -> (Option<ProblemFix>, Option<ProblemFix>) {
+        let Some(problem) = self.problem.as_ref() else {
+            return (None, None);
+        };
         let tool = tool_of(provider_kind);
         let subject = problem.subject.as_deref();
-        // Signed-out's v1 secondary; it leads while
-        // sign-in cannot run.
-        let account_arm = (problem.kind == "signed_out" && subject == Some(tool))
-            || (problem.kind == "permission" && subject == Some("rate_limit"));
-        if account_arm {
-            account_fix(provider_kind)
+        if problem.kind == "signed_out" && subject == Some(tool) {
+            // Sign in always paints (v1 `signIn.available`);
+            // its press falls back to Settings > Accounts
+            // for Antigravity's own login and unknown kinds.
+            (Some(ProblemFix::SignIn), account_fix(provider_kind))
+        } else if problem.kind == "permission" && subject == Some("rate_limit") {
+            (account_fix(provider_kind), None)
         } else if problem.kind == "not_found" && subject == Some(tool) && !read_only {
-            Some(ProblemFix::ChooseModel)
+            (Some(ProblemFix::ChooseModel), None)
         } else {
-            None
+            (None, None)
         }
     }
 
@@ -4410,6 +4437,95 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice, head: Edit
     card
 }
 
+/// Which kit Button variant a fix paints (v1
+/// `variant={primary ? 'secondary' : 'primary'}`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FixVariant {
+    Primary,
+    Secondary,
+}
+
+/// One problem-row fix button (v1 `ProblemRow` flush:
+/// kit Button sm, primary variant for the lead fix,
+/// secondary beside it). `provider`/`instance` are the
+/// thread's own (v1 `thread.provider`).
+fn problem_fix_button(
+    idx: usize,
+    fix: ProblemFix,
+    variant: FixVariant,
+    provider: String,
+    instance: String,
+    t: Tokens,
+) -> El {
+    let button = row()
+        .key(format!(
+            "turn-problem-{}-{idx}",
+            if variant == FixVariant::Primary {
+                "fix"
+            } else {
+                "fix-secondary"
+            }
+        ))
+        .role("button")
+        .label(fix.label().to_owned())
+        .h(24.0)
+        .items_center()
+        .px(8.0)
+        .radius(8.0);
+    let button = if variant == FixVariant::Primary {
+        // Kit Button sm primary (Direction C): accent
+        // tint, hover step, 12/600 accent ink.
+        button
+            .fill(t.accent().alpha(if t.dark { 0.16 } else { 0.11 }))
+            .hover(t.accent().alpha(if t.dark { 0.21 } else { 0.16 }))
+    } else {
+        // Kit Button sm secondary: wash fill, 12/500.
+        button
+            .fill(t.wash(if t.dark { 0.075 } else { 0.05 }))
+            .hover(t.wash(0.09))
+    };
+    button
+        .on_press(move |s: &mut State| match fix {
+            ProblemFix::SignIn => {
+                // v1 `signIn.run`: the account sheet signs
+                // this instance in again (no instance adds
+                // an account); Antigravity's own login and
+                // unknown kinds land in Settings > Accounts.
+                let instance = (!instance.is_empty()).then(|| instance.clone());
+                if known_agent(&provider)
+                    && !(provider == "antigravity" && instance.as_deref() == Some("default"))
+                {
+                    let target = instance.as_deref().map(|instance| {
+                        crate::features::account_display_name(Some(instance), None)
+                    });
+                    s.features
+                        .open_account_sheet(Some(provider.clone()), instance, false, target);
+                } else {
+                    s.settings.open = true;
+                    s.settings.tab = crate::settings::ACCOUNTS_TAB;
+                    if provider == "antigravity" {
+                        s.settings.account_sel = 3;
+                    }
+                }
+            }
+            ProblemFix::AnotherAccount => {
+                s.features
+                    .open_account_sheet(Some(provider.clone()), None, false, None);
+            }
+            ProblemFix::ChooseModel => {
+                s.picker_agent = s.agent;
+                s.picker_open = true;
+                s.perm_open = false;
+                s.interaction_open = false;
+            }
+        })
+        .child(if variant == FixVariant::Primary {
+            label(fix.label(), 12.0, 600.0, t.accent_fg())
+        } else {
+            label(fix.label(), 12.0, 500.0, t.text)
+        })
+}
+
 fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<FindPaint>) -> El {
     let mut col_el = col().key(format!("turn-{idx}")).w_full();
     // Reading position for find's first jump (v1
@@ -4640,10 +4756,12 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
         // the reset time the daemon named (4dcaca7).
         let thread = s.thread_at(s.selected);
         let provider = thread.map_or("", |th| th.provider_kind.as_str());
+        let instance = thread.map_or("", |th| th.provider_instance.as_str());
         let read_only = thread.is_some_and(|th| th.subagent);
         let (title, body) = failure.view(provider);
-        let fix = failure.fix(provider, read_only);
+        let fixes = failure.fixes(provider, read_only);
         let provider = provider.to_owned();
+        let instance = instance.to_owned();
         let mut card = col()
             .key(format!("turn-problem-{idx}"))
             .gap(6.0)
@@ -4656,51 +4774,42 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
             .border(1.0, t.border_light())
             .child(label(&title, 13.0, 600.0, t.text))
             .child(label(&body, 13.0, 400.0, t.dim(0.75)).wrap());
-        // Fix + Show details on one row (v1 ProblemRow:
-        // primary fix, then the ghost toggle; r80/r82).
-        // No detail, no toggle. Open state rides
-        // `details_open` keyed by content, like markdown
-        // details blocks.
+        // Fixes + Show details on one row (v1 ProblemRow
+        // flush: primary fix, secondary fix, then the
+        // ghost toggle; r80/r82/r83). No detail, no
+        // toggle. Open state rides `details_open` keyed
+        // by content, like markdown details blocks.
         let detail = failure.detail();
         let detail_key = detail.map(|detail| content_key("turn-problem", &failure.error, detail));
         let open = detail_key
             .as_ref()
             .and_then(|key| s.details_open.get(key).copied())
             .unwrap_or(false);
-        if fix.is_some() || detail.is_some() {
+        if fixes.0.is_some() || fixes.1.is_some() || detail.is_some() {
             let mut actions = row().items_center().gap(6.0);
-            if let Some(fix) = fix {
-                // Kit Button sm primary (Direction C):
-                // h24, px8, radius 8, accent tint, 12/600.
-                actions = actions.child(
-                    row()
-                        .key(format!("turn-problem-fix-{idx}"))
-                        .role("button")
-                        .label(fix.label().to_owned())
-                        .h(24.0)
-                        .items_center()
-                        .px(8.0)
-                        .radius(8.0)
-                        .fill(t.accent().alpha(if t.dark { 0.16 } else { 0.11 }))
-                        .hover(t.accent().alpha(if t.dark { 0.21 } else { 0.16 }))
-                        .on_press(move |s: &mut State| match fix {
-                            ProblemFix::AnotherAccount => {
-                                s.features.open_account_sheet(
-                                    Some(provider.clone()),
-                                    None,
-                                    false,
-                                    None,
-                                );
-                            }
-                            ProblemFix::ChooseModel => {
-                                s.picker_agent = s.agent;
-                                s.picker_open = true;
-                                s.perm_open = false;
-                                s.interaction_open = false;
-                            }
-                        })
-                        .child(label(fix.label(), 12.0, 600.0, t.accent_fg())),
-                );
+            // A lone secondary leads as primary (v1
+            // `variant={primary ? 'secondary' : 'primary'}`).
+            let lead = fixes.0.or(fixes.1);
+            let second = fixes.0.and(fixes.1);
+            if let Some(fix) = lead {
+                actions = actions.child(problem_fix_button(
+                    idx,
+                    fix,
+                    FixVariant::Primary,
+                    provider.clone(),
+                    instance.clone(),
+                    t,
+                ));
+            }
+            if let Some(fix) = second {
+                actions = actions.child(problem_fix_button(
+                    idx,
+                    fix,
+                    FixVariant::Secondary,
+                    provider,
+                    instance,
+                    t,
+                ));
             }
             if let Some(key) = detail_key {
                 actions = actions.child(
@@ -12458,33 +12567,60 @@ mod tests {
                 ..TurnProblem::default()
             }),
         };
-        // Rate limit and signed-out lead with the
-        // account sheet where the agent has sign-in;
-        // an agent without one paints no button.
+        // Signed out leads with Sign in and offers
+        // another account beside it (v1 primary +
+        // secondary); rate limit offers the account
+        // sheet alone. A known agent without sign-in
+        // (pi) still gets both (v1 `providerOf`); an
+        // unknown kind keeps Sign in only, landing in
+        // Settings > Accounts on press.
         assert_eq!(
-            failure("permission", "rate_limit").fix("claude-code", false),
-            Some(ProblemFix::AnotherAccount)
+            failure("signed_out", "claude").fixes("claude-code", false),
+            (Some(ProblemFix::SignIn), Some(ProblemFix::AnotherAccount))
         );
         assert_eq!(
-            failure("signed_out", "claude").fix("claude-code", false),
-            Some(ProblemFix::AnotherAccount)
+            failure("signed_out", "pi").fixes("pi", false),
+            (Some(ProblemFix::SignIn), Some(ProblemFix::AnotherAccount))
         );
-        assert_eq!(failure("permission", "rate_limit").fix("pi", false), None);
         assert_eq!(
-            failure("signed_out", "codex").fix("claude-code", false),
-            None
+            failure("signed_out", "acp").fixes("acp", false),
+            (Some(ProblemFix::SignIn), None)
+        );
+        assert_eq!(
+            failure("permission", "rate_limit").fixes("claude-code", false),
+            (Some(ProblemFix::AnotherAccount), None)
+        );
+        assert_eq!(
+            failure("permission", "rate_limit").fixes("acp", false),
+            (None, None)
+        );
+        // A signed-out subject naming another tool is
+        // not this thread's fix.
+        assert_eq!(
+            failure("signed_out", "codex").fixes("claude-code", false),
+            (None, None)
         );
         // Model fix opens the picker, never on a
         // subagent (read-only) thread.
         assert_eq!(
-            failure("not_found", "codex").fix("codex", false),
-            Some(ProblemFix::ChooseModel)
+            failure("not_found", "codex").fixes("codex", false),
+            (Some(ProblemFix::ChooseModel), None)
         );
-        assert_eq!(failure("not_found", "codex").fix("codex", true), None);
+        assert_eq!(
+            failure("not_found", "codex").fixes("codex", true),
+            (None, None)
+        );
         // Arms whose fix cannot run here yet paint none.
-        assert_eq!(failure("offline", "network").fix("codex", false), None);
-        assert_eq!(failure("update_needed", "codex").fix("codex", false), None);
-        assert_eq!(TurnFailure::default().fix("codex", false), None);
+        assert_eq!(
+            failure("offline", "network").fixes("codex", false),
+            (None, None)
+        );
+        assert_eq!(
+            failure("update_needed", "codex").fixes("codex", false),
+            (None, None)
+        );
+        assert_eq!(TurnFailure::default().fixes("codex", false), (None, None));
+        assert_eq!(ProblemFix::SignIn.label(), "Sign in");
         assert_eq!(ProblemFix::AnotherAccount.label(), "Use another account");
         assert_eq!(ProblemFix::ChooseModel.label(), "Choose another model");
     }
