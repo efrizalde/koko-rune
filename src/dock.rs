@@ -12472,8 +12472,11 @@ fn editor_bar(key: &str, text: &str, t: Tokens, actions: Vec<El>) -> El {
     bar
 }
 
-/// Copy file / path outcome into the notice pill (v1
-/// toast.success / toastProblem, one line here).
+/// Copy file outcome into the notice pill (v1
+/// toast.success / toastProblem, one line here). The
+/// Copy relative/absolute path rows are silent instead:
+/// v1 `copyText` shows no toast and swallows a
+/// clipboard failure, like Copy contents.
 fn copy_notice(s: &mut State, result: Result<String, String>) {
     s.rest.notice = Some(match result {
         Ok(line) => line,
@@ -12543,22 +12546,44 @@ fn copy_contents_text(file: Option<&FileData>, buffer: Option<&str>) -> Option<S
     Some(buffer.unwrap_or(&file.content).to_owned())
 }
 
+/// Whether the menu's Save row is enabled (v1
+/// `disabled={!buffer?.dirty || buffer.saving}`).
+fn save_menu_enabled(dirty: bool, saving: bool) -> bool {
+    dirty && !saving
+}
+
+/// Whether the menu's Copy file row is enabled (v1
+/// `disabled={!threadId || !!buffer?.gone}`; the port's
+/// gone state is `file_gone`).
+fn copy_file_menu_enabled(thread_open: bool, gone: bool) -> bool {
+    thread_open && !gone
+}
+
 /// Editor file-actions menu (v1 FileViewer menu subset:
-/// Open, Reveal, Copy file, Copy relative path, Copy
-/// absolute path, Copy contents, in v1's order; Send-to
-/// and the editor/encoding/save rows are not ported yet,
-/// docs/delta-141-b.md). Open/Reveal disable with no
-/// thread open (v1 `disabled={!threadId}`); the reveal
-/// label is the host file manager's (v1 `osLabels`).
-/// Copy contents hides for PDFs and disables with no
-/// text read; it is silent like v1 `copyText` (no toast,
-/// a clipboard failure is swallowed). Paints in flow
-/// under the header while open; seeded scenes keep it
-/// closed.
+/// Save, separator, Open, Reveal, Copy file, Copy
+/// relative path, Copy absolute path, Copy contents, in
+/// v1's order; Send-to and the Wrap/Reopen-as rows are
+/// not ported yet, docs/delta-141-b.md). Save hides for
+/// PDFs (their row is Reload, not ported) and disables
+/// unless the buffer is dirty and not saving, with the
+/// \u{2318}S shortcut shown as v1. Open/Reveal disable
+/// with no thread open (v1 `disabled={!threadId}`); the
+/// reveal label is the host file manager's (v1
+/// `osLabels`). Copy file disables with no thread or a
+/// gone file. Copy relative/absolute path and Copy
+/// contents are silent like v1 `copyText` (no toast, a
+/// clipboard failure is swallowed); Copy contents hides
+/// for PDFs and disables with no text read. Paints in
+/// flow under the header while open; seeded scenes keep
+/// it closed.
 fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
     let relative = dock.file_path.clone();
     let absolute = crate::copy_file::absolute_file(&dock.project_path, &relative);
-    let item = |key: &str, text: &str, enabled: bool, on_press: Box<dyn Fn(&mut State)>| {
+    let item = |key: &str,
+                text: &str,
+                shortcut: Option<&str>,
+                enabled: bool,
+                on_press: Box<dyn Fn(&mut State)>| {
         let mut row_ = row()
             .key(key.to_owned())
             .role("button")
@@ -12567,12 +12592,18 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
             .items_center()
             .px(8.0)
             .radius(6.0)
-            .child(label(
-                text,
-                13.0,
-                400.0,
-                if enabled { t.text } else { t.dim(0.45) },
-            ));
+            .child(
+                label(
+                    text,
+                    13.0,
+                    400.0,
+                    if enabled { t.text } else { t.dim(0.45) },
+                )
+                .grow(1.0),
+            );
+        if let Some(shortcut) = shortcut {
+            row_ = row_.child(label(shortcut, 12.0, 400.0, t.dim(0.45)));
+        }
         if enabled {
             row_ = row_.hover(t.wash(0.05)).on_press(move |s: &mut State| {
                 s.dock.file_menu = false;
@@ -12586,6 +12617,12 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
     let reveal_relative = relative.clone();
     let thread_open = !dock.thread_id.is_empty();
     let contents_enabled = dock.file.data().is_some_and(|file| !file.binary);
+    let buffer = if dock.seeded {
+        None
+    } else {
+        dock.buffer.as_ref()
+    };
+    let save_enabled = buffer.is_some_and(|b| save_menu_enabled(b.dirty(), b.saving));
     let mut menu = col()
         .key("dock-file-menu")
         .w(220.0)
@@ -12594,44 +12631,57 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
         .radius(12.0)
         .fill(t.popover)
         .border(1.0, t.wash(0.10))
-        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    if !is_pdf_path(&dock.file_path) {
+        menu = menu
+            .child(item(
+                "file-action-save",
+                "Save",
+                Some("\u{2318}S"),
+                save_enabled,
+                Box::new(move |s: &mut State| s.dock.save_file(On::No)),
+            ))
+            .child(tab_menu_separator(t));
+    }
+    menu = menu
         .child(item(
             "file-action-open",
             "Open",
+            None,
             thread_open,
             Box::new(move |s: &mut State| open_dock_file(s, &open_relative)),
         ))
         .child(item(
             "file-action-reveal",
             crate::copy_file::reveal_label(crate::copy_file::Platform::current()),
+            None,
             thread_open,
             Box::new(move |s: &mut State| reveal_dock_file(s, &reveal_relative)),
         ))
         .child(item(
             "file-action-copy-file",
             "Copy file",
-            !relative.is_empty(),
+            None,
+            copy_file_menu_enabled(thread_open, dock.file_gone),
             Box::new(move |s: &mut State| copy_dock_file(s, &relative)),
         ))
         .child(item(
             "file-action-copy-relative",
             "Copy relative path",
-            !copy_relative.is_empty(),
-            Box::new(move |s: &mut State| {
-                let result = crate::copy_file::write_clipboard_text(&copy_relative)
-                    .map(|()| "Relative path copied.".to_owned());
-                copy_notice(s, result);
+            None,
+            true,
+            Box::new(move |_s: &mut State| {
+                let _ = crate::copy_file::write_clipboard_text(&copy_relative);
             }),
         ))
         .child(item(
             "file-action-copy-absolute",
             "Copy absolute path",
+            None,
             absolute.is_some(),
-            Box::new(move |s: &mut State| {
+            Box::new(move |_s: &mut State| {
                 if let Some(absolute) = &absolute {
-                    let result = crate::copy_file::write_clipboard_text(absolute)
-                        .map(|()| "Absolute path copied.".to_owned());
-                    copy_notice(s, result);
+                    let _ = crate::copy_file::write_clipboard_text(absolute);
                 }
             }),
         ));
@@ -12639,6 +12689,7 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
         menu = menu.child(item(
             "file-action-copy-contents",
             "Copy contents",
+            None,
             contents_enabled,
             Box::new(move |s: &mut State| {
                 // Read at press time like v1 `getBuffer`:
@@ -20367,6 +20418,19 @@ mod tests {
         for path in [".pdf", "report.pdf.", "report.pdf.txt", "pdf", "a.b/report"] {
             assert!(!is_pdf_path(path), "{path}");
         }
+    }
+
+    #[test]
+    fn file_menu_save_and_copy_file_enablement() {
+        // v1 FileViewer menu at 4dcaca7: Save disables
+        // unless dirty and not saving; Copy file disables
+        // with no thread or a gone file.
+        assert!(save_menu_enabled(true, false));
+        assert!(!save_menu_enabled(false, false));
+        assert!(!save_menu_enabled(true, true));
+        assert!(copy_file_menu_enabled(true, false));
+        assert!(!copy_file_menu_enabled(false, false));
+        assert!(!copy_file_menu_enabled(true, true));
     }
 
     #[test]
