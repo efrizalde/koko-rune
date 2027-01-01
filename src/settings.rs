@@ -1480,8 +1480,95 @@ pub fn agent_page_for(section: &str) -> usize {
     }
 }
 
+/// Whether `ch` starts a grapheme whose marks v1
+/// strips (`isStrippedScript`, searchText.ts at
+/// 4dcaca7): Latin, Greek, and Cyrillic letters fold
+/// accent-free; other scripts keep their marks.
+fn is_stripped_script(ch: char) -> bool {
+    matches!(ch as u32,
+        // v1 also names 0x00aa/0x00ba; the Latin
+        // range above already covers them.
+        0x0041..=0x024f
+        | 0x0370..=0x03ff
+        | 0x0400..=0x04ff
+        | 0x1e00..=0x1fff
+        | 0x2c60..=0x2c7f
+        | 0xa720..=0xa7ff
+        | 0xab30..=0xab6f
+        | 0xff21..=0xff3a
+        | 0xff41..=0xff5a)
+}
+
+/// Fold `text` for search matching (v1
+/// `foldSearchText`): lowercase, decompose, strip
+/// nonspacing/enclosing marks off Latin/Greek/
+/// Cyrillic letters, and expand the letters that do
+/// not decompose (`ß` to `ss`, `æ` to `ae`, final
+/// sigma to sigma, fullwidth letters to ASCII).
+/// Other scripts keep their marks, so only
+/// normalization differences fold there. The port
+/// decomposes canonically (`rune_unicode::to_nfd`);
+/// v1's NFKD compatibility forms beyond the named
+/// expansions (digraphs like `ĳ`, `ſ`) stay unfolded.
+fn fold_search_text(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_lowercase();
+    }
+    let mut folded = String::with_capacity(text.len());
+    // A decomposed accent (`e` + combining acute) is
+    // one grapheme in v1, so a mark after a stripped
+    // letter strips with it.
+    let mut prev_stripped = false;
+    for ch in text.chars() {
+        let category = rune_unicode::lookup(ch).general_category();
+        if prev_stripped
+            && matches!(
+                category,
+                rune_unicode::GeneralCategory::NonspacingMark
+                    | rune_unicode::GeneralCategory::EnclosingMark
+            )
+        {
+            continue;
+        }
+        let stripped = is_stripped_script(ch);
+        prev_stripped = stripped;
+        let lower: String = ch.to_lowercase().collect();
+        for part in rune_unicode::to_nfd(&lower).chars() {
+            if stripped
+                && matches!(
+                    rune_unicode::lookup(part).general_category(),
+                    rune_unicode::GeneralCategory::NonspacingMark
+                        | rune_unicode::GeneralCategory::EnclosingMark
+                )
+            {
+                continue;
+            }
+            match part {
+                'ß' => folded.push_str("ss"),
+                'æ' => folded.push_str("ae"),
+                'œ' => folded.push_str("oe"),
+                'ø' | 'º' => folded.push('o'),
+                'đ' | 'ð' => folded.push('d'),
+                'þ' => folded.push_str("th"),
+                'ł' => folded.push('l'),
+                'ħ' => folded.push('h'),
+                'ŋ' => folded.push('n'),
+                'ı' => folded.push('i'),
+                'ª' => folded.push('a'),
+                'ς' => folded.push('σ'),
+                '\u{ff41}'..='\u{ff5a}' => {
+                    let at = u8::try_from(part as u32 - 0xff41).unwrap_or(0);
+                    folded.push(char::from(b'a' + at));
+                }
+                _ => folded.push(part),
+            }
+        }
+    }
+    folded
+}
+
 /// Search entries matching `query` (already trimmed and
-/// lowercased), best first: exact title, title prefix,
+/// folded), best first: exact title, title prefix,
 /// title/id substring, then keyword substring (v1
 /// `searchSettings` tiers, simplified to this index).
 fn search_entries(query: &str) -> Vec<&'static SearchEntry> {
@@ -1492,17 +1579,18 @@ fn search_entries(query: &str) -> Vec<&'static SearchEntry> {
         .iter()
         .enumerate()
         .filter_map(|(order, entry)| {
-            let title = entry.title.to_lowercase();
+            let title = fold_search_text(entry.title);
+            let keywords = fold_search_text(entry.keywords);
             let tier = if title == query {
                 0
             } else if title.starts_with(query) {
                 1
             } else if title.contains(query) || entry.id.contains(query) {
                 2
-            } else if entry.keywords.contains(query)
+            } else if keywords.contains(query)
                 || query
                     .split_whitespace()
-                    .all(|word| title.contains(word) || entry.keywords.contains(word))
+                    .all(|word| title.contains(word) || keywords.contains(word))
             {
                 3
             } else {
@@ -1551,9 +1639,9 @@ const SETTINGS_RESULT_LIMIT: usize = 16;
 /// phrase-or-all-words rule (`matchSearchText`):
 /// surrounding quotes are syntax, terms are deduped
 /// and capped at eight, a lone `snake_case` term also
-/// matches its spaced parts. Accent folding is not
-/// ported (index copy is ASCII; a typed accent simply
-/// misses, as it did before).
+/// matches its spaced parts. Both sides fold accents
+/// (`fold_search_text`), so a typed accent still finds
+/// the ASCII index copy, as in v1.
 fn search_results(query: &str) -> Vec<SearchResult> {
     let raw = query.trim();
     let unquoted = if raw.len() > 2
@@ -1565,11 +1653,8 @@ fn search_results(query: &str) -> Vec<SearchResult> {
     } else {
         raw
     };
-    let phrase = unquoted
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let folded = fold_search_text(unquoted);
+    let phrase = folded.split_whitespace().collect::<Vec<_>>().join(" ");
     if phrase.is_empty() {
         return Vec::new();
     }
@@ -1600,7 +1685,7 @@ fn search_results(query: &str) -> Vec<SearchResult> {
         Vec::new()
     };
     let matches = |text: &str| {
-        let text = text.to_lowercase();
+        let text = fold_search_text(text);
         if text.contains(&phrase) {
             return true;
         }
@@ -1608,7 +1693,7 @@ fn search_results(query: &str) -> Vec<SearchResult> {
         !words.is_empty() && words.iter().all(|word| text.contains(word))
     };
     let tier = |heading: &str, keywords: &str, description: &str| -> Option<u8> {
-        let folded = heading.to_lowercase();
+        let folded = fold_search_text(heading);
         if folded == phrase {
             Some(1)
         } else if folded.starts_with(&phrase) {
@@ -1669,7 +1754,7 @@ fn search_results(query: &str) -> Vec<SearchResult> {
         let Some(mut score) = tier(tab.label, tab.keywords, tab.desc) else {
             continue;
         };
-        if tab.label.to_lowercase() == phrase {
+        if fold_search_text(tab.label) == phrase {
             score = 0;
         }
         scored.push((
@@ -10488,15 +10573,15 @@ impl Settings {
     /// control search entries). Browsing only: a live
     /// query paints the ranked `search_results` rows.
     pub fn visible_tabs(&self) -> Vec<usize> {
-        let q = self.query.text.trim().to_lowercase();
+        let q = fold_search_text(self.query.text.trim());
         let hits = search_entries(&q);
         TABS.iter()
             .enumerate()
             .filter(|(i, tab)| {
                 q.is_empty()
-                    || tab.label.to_lowercase().contains(&q)
-                    || tab.keywords.contains(&q)
-                    || tab.desc.to_lowercase().contains(&q)
+                    || fold_search_text(tab.label).contains(&q)
+                    || fold_search_text(tab.keywords).contains(&q)
+                    || fold_search_text(tab.desc).contains(&q)
                     || hits.iter().any(|entry| entry.tab == *i)
             })
             .map(|(i, _)| i)
@@ -12859,7 +12944,7 @@ fn nav(s: &State, t: Tokens) -> El {
         // sub-page holding the best-matching entry (v1
         // search result -> appearancePageFor).
         let deep_id = {
-            let q = st.query.text.trim().to_lowercase();
+            let q = fold_search_text(st.query.text.trim());
             search_entries(&q)
                 .into_iter()
                 .find(|entry| entry.tab == i)
@@ -34563,6 +34648,33 @@ mod tests {
         assert_eq!(search_results("a").len(), SETTINGS_RESULT_LIMIT);
         assert!(search_results("  ").is_empty());
         assert!(search_results("zzzqqq").is_empty());
+    }
+
+    #[test]
+    fn search_folds_accents_like_v1() {
+        // Precomposed and decomposed spellings fold to
+        // the same ASCII; expansions and final sigma
+        // follow v1 `EXPANSIONS`.
+        assert_eq!(fold_search_text("Thème"), "theme");
+        assert_eq!(fold_search_text("The\u{300}me"), "theme");
+        assert_eq!(
+            fold_search_text("straße Æsop Œuvre"),
+            "strasse aesop oeuvre"
+        );
+        assert_eq!(fold_search_text("ΣΊΣΥΦΟΣ"), "σισυφοσ");
+        assert_eq!(fold_search_text("Ёлка"), "елка");
+        assert_eq!(fold_search_text("Ｔｈｅｍｅ"), "theme");
+        // Scripts outside Latin/Greek/Cyrillic keep
+        // their marks: only normalization folds there.
+        assert_eq!(fold_search_text("क़"), "क\u{93c}");
+        // A typed accent finds the ASCII index copy in
+        // both the ranked rows and the tab filter.
+        let hits = search_results("quiét hours");
+        assert_eq!(hits[0].entry_id, Some("pull-quiet-hours"));
+        assert_eq!(
+            search_entries(&fold_search_text("délégation"))[0].tab,
+            search_entries("delegation")[0].tab
+        );
     }
 
     #[test]
