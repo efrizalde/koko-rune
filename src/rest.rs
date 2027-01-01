@@ -6037,13 +6037,15 @@ pub(crate) fn segmented(
 /// typed query searches the full active list.
 const PALETTE_THREAD_BROWSE_LIMIT: usize = 40;
 
-/// Leading icon of a local thread row (v1 `Palette.tsx`
+/// Leading icon of a thread row (v1 `Palette.tsx`
 /// threadItems): a running thread paints the
 /// `WorkingGlyph`, any other its provider's
 /// `ProviderMark` (a Pal avatar still wins over the
-/// mark at paint, never over Working). Archived rows
-/// keep the archive glyph and daemon history rows carry
-/// no provider here, so both stay `None`.
+/// mark at paint, never over Working). Local rows and
+/// unlisted daemon message hits (v1
+/// `activePaletteThreads` lists the hit's thread)
+/// carry one; archived rows keep the archive glyph
+/// and stay `None`.
 #[derive(Debug, PartialEq, Eq)]
 enum PaletteThreadIcon {
     Working,
@@ -6087,7 +6089,7 @@ struct PaletteItem {
     /// space model carries no logo yet, so the tile is
     /// the initials arm, as on the rail.
     space_tile: Option<(String, u32, u32)>,
-    /// Local thread rows only; see `PaletteThreadIcon`.
+    /// Thread rows only; see `PaletteThreadIcon`.
     thread_icon: Option<PaletteThreadIcon>,
     action: PaletteAction,
 }
@@ -7128,7 +7130,14 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                         thread_id: row.id.clone(),
                         snippet: row.snippet.clone().unwrap_or_default(),
                         space_tile: None,
-                        thread_icon: None,
+                        // v1 lists the hit's thread, so it
+                        // wears Working / its provider
+                        // mark like a local row.
+                        thread_icon: Some(if row.running {
+                            PaletteThreadIcon::Working
+                        } else {
+                            PaletteThreadIcon::Provider(row.provider_kind.clone())
+                        }),
                         action: PaletteAction::HistoryThread(row.id.clone(), jump),
                     };
                     // v1 `activePaletteThreads` puts the hit
@@ -22437,6 +22446,8 @@ mod tests {
             project_id: "p1".to_owned(),
             title: id.to_owned(),
             updated_at: "2026-12-09T00:00:00Z".to_owned(),
+            provider_kind: "codex".to_owned(),
+            running: false,
             matched_seq: None,
             matched_item_id: None,
             snippet: None,
@@ -26545,6 +26556,8 @@ mod tests {
             project_id: String::new(),
             title: "archived one".to_owned(),
             updated_at: "2026-12-02T12:00:00Z".to_owned(),
+            provider_kind: "codex".to_owned(),
+            running: false,
             matched_seq: None,
             matched_item_id: None,
             snippet: None,
@@ -26615,6 +26628,8 @@ mod tests {
             project_id: String::new(),
             title: "archived between".to_owned(),
             updated_at: "2026-12-02T12:00:00Z".to_owned(),
+            provider_kind: "codex".to_owned(),
+            running: false,
             matched_seq: None,
             matched_item_id: None,
             snippet: None,
@@ -26656,17 +26671,21 @@ mod tests {
             project_id: String::new(),
             title: title.to_owned(),
             updated_at: "2026-12-08T00:00:00Z".to_owned(),
+            provider_kind: "codex".to_owned(),
+            running: false,
             matched_seq: seq,
             matched_item_id: seq.map(|_| "m1".to_owned()),
             snippet: seq.map(|_| "retry backoff here".to_owned()),
         };
         state.rest.archived_key = Some("backoff".to_owned());
-        state.rest.history_active = Load::Ready(vec![
+        let mut hits = vec![
             hit("listed", "Deploy notes", Some(3)),
             hit("outside", "Old thread", Some(9)),
             hit("title-only", "backoff title", None),
             hit("ranked", "backoff plan", Some(11)),
-        ]);
+        ];
+        hits[1].running = true;
+        state.rest.history_active = Load::Ready(hits);
         state.rest.archived = Load::Ready(vec![hit("gone", "Archived hit", Some(5))]);
         let (items, counts) = palette_items_counted(&state);
         let threads: Vec<&PaletteItem> = items.iter().filter(|i| i.group == "Threads").collect();
@@ -26674,6 +26693,13 @@ mod tests {
         // The unlisted title-matching hit ranks in place,
         // ahead of the appended message-only rows (v1).
         assert_eq!(labels, ["backoff plan", "Deploy notes", "Old thread"]);
+        // Unlisted hits wear v1's thread icon: provider
+        // mark when idle, Working when running.
+        assert_eq!(
+            threads[0].thread_icon,
+            Some(PaletteThreadIcon::Provider("codex".to_owned()))
+        );
+        assert_eq!(threads[2].thread_icon, Some(PaletteThreadIcon::Working));
         assert_eq!(threads[1].snippet, "retry backoff here");
         assert!(matches!(
             &threads[1].action,
