@@ -40,30 +40,36 @@ pub fn editable_attachment_text(bytes: &[u8], expected_size: u64) -> Result<Stri
     String::from_utf8(bytes.to_vec()).map_err(|_| "Only UTF-8 text can be edited.".to_owned())
 }
 
-/// Byte size as v1 `formatBytes` (`textPreview.ts`).
+/// Byte size as v1 `formatBytes` (`textPreview.ts`
+/// at `4dcaca7`): promote at 1023.5 of a unit, whole
+/// numbers from 100 up, one decimal below. Integer
+/// math, half-up like v1 `Math.round`/`toFixed(1)` —
+/// Rust `{:.1}` rounds half-even, so 1.25 KB read
+/// "1.2 KB" where v1 reads "1.3 KB".
 pub fn format_bytes(size: u64) -> String {
     if size < 1024 {
         return format!("{size} B");
     }
     let units = ["KB", "MB", "GB", "TB"];
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "display size; f64 mantissa dwarfs file sizes shown"
-    )]
-    let mut value = size as f64 / 1024.0;
+    let size = u128::from(size);
+    let mut unit_bytes: u128 = 1024;
     let mut unit = units[0];
     for next in &units[1..] {
-        if value < 1023.5 {
+        if size * 2 < 2047 * unit_bytes {
             break;
         }
-        value /= 1024.0;
+        unit_bytes *= 1024;
         unit = next;
     }
-    if value >= 100.0 {
-        format!("{:.0} {unit}", value.round())
+    if size >= 100 * unit_bytes {
+        format!("{} {unit}", (size + unit_bytes / 2) / unit_bytes)
     } else {
-        let one = format!("{value:.1}");
-        format!("{} {unit}", one.strip_suffix(".0").unwrap_or(&one))
+        let tenths = (size * 10 + unit_bytes / 2) / unit_bytes;
+        if tenths % 10 == 0 {
+            format!("{} {unit}", tenths / 10)
+        } else {
+            format!("{}.{} {unit}", tenths / 10, tenths % 10)
+        }
     }
 }
 
@@ -688,6 +694,12 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2 KB");
         assert_eq!(format_bytes(1536), "1.5 KB");
+        // v1 `toFixed(1)` rounds half-up: exact
+        // quarter-KB sizes read up, not half-even.
+        assert_eq!(format_bytes(1280), "1.3 KB");
+        assert_eq!(format_bytes(4352), "4.3 KB");
+        assert_eq!(format_bytes(256 * 1024), "256 KB");
+        assert_eq!(format_bytes(3 * 1024 * 1024), "3 MB");
         assert_eq!(paste_meta("one"), "1 line · 3 B");
         assert_eq!(paste_meta("a\nb\nc"), "3 lines · 5 B");
         assert_eq!(
