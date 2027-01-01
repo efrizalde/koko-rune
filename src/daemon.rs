@@ -9186,6 +9186,11 @@ mod tests {
                 enabled: false,
             })
             .unwrap();
+        // The respond settles for the card's send claim.
+        assert!(matches!(
+            next(&handle),
+            Event::RespondSettled { ref id, result: Ok(()) } if id == "a1"
+        ));
         // set_enabled marks r4 dirty: settings + schedules re-read.
         assert!(matches!(next(&handle), Event::SettingsDoc(_)));
         assert!(matches!(next(&handle), Event::Schedules { .. }));
