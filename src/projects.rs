@@ -3036,6 +3036,10 @@ pub fn recents_child_row(
     clippy::fn_params_excessive_bools,
     reason = "v1-shaped flag parameters; an enum would only rename them"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "v1 row parts; a struct would only rename them"
+)]
 fn activity_row(
     idx: usize,
     th: &crate::Thread,
