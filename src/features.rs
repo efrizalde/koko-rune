@@ -159,15 +159,28 @@ fn is_invisible(c: char) -> bool {
         | '\u{e0020}'..='\u{e007f}')
 }
 
+/// Caps by UTF-16 code units without splitting a
+/// character (v1 `cap`): an astral character straddling
+/// the cap is dropped whole, never kept as a lone half.
+fn cap_code_units(text: &str, max: usize) -> &str {
+    let mut units = 0;
+    for (index, c) in text.char_indices() {
+        units += c.len_utf16();
+        if units > max {
+            return &text[..index];
+        }
+    }
+    text
+}
+
 /// Strips invisible characters, caps length, counts removals.
 pub fn clean_link_prompt(raw: &str) -> (String, usize) {
     let removed = raw.chars().filter(|c| is_invisible(*c)).count();
-    let text: String = raw
-        .chars()
-        .filter(|c| !is_invisible(*c))
-        .take(PROMPT_LINK_MAX)
-        .collect();
-    (text, removed)
+    let stripped: String = raw.chars().filter(|c| !is_invisible(*c)).collect();
+    (
+        cap_code_units(&stripped, PROMPT_LINK_MAX).to_owned(),
+        removed,
+    )
 }
 
 fn percent_decode(raw: &str) -> String {
@@ -243,14 +256,8 @@ pub fn parse_prompt_link(href: &str) -> Option<PromptLink> {
     };
     let clean = |name: &str, max: usize| -> Option<String> {
         let raw = param(name)?;
-        let text: String = raw
-            .chars()
-            .filter(|c| !is_invisible(*c))
-            .collect::<String>()
-            .trim()
-            .chars()
-            .take(max)
-            .collect();
+        let stripped: String = raw.chars().filter(|c| !is_invisible(*c)).collect();
+        let text = cap_code_units(stripped.trim(), max).to_owned();
         (!text.is_empty()).then_some(text)
     };
     let (text, removed_invisible) = clean_link_prompt(&param("text").unwrap_or_default());
@@ -10683,6 +10690,26 @@ mod tests {
         assert_eq!(parse_prompt_link("koko://thread?text=x"), None);
         assert_eq!(parse_prompt_link("koko://prompt?text=%20"), None);
         assert_eq!(parse_prompt_link("https://example.com/?text=x"), None);
+    }
+
+    #[test]
+    fn prompt_link_cap_never_splits_a_character() {
+        // v1 prompt-links.test.mjs at 4dcaca7: the cap is
+        // 8000 UTF-16 code units, so an emoji straddling
+        // it drops whole; one ending exactly at it stays.
+        let straddling = format!("{}\u{1f600}tail", "a".repeat(7999));
+        let link = parse_prompt_link(&prompt_link_href(&straddling, None)).expect("parses");
+        assert_eq!(link.text, "a".repeat(7999));
+        let exact = format!("{}\u{1f600}", "a".repeat(7998));
+        let link = parse_prompt_link(&prompt_link_href(&exact, None)).expect("parses");
+        assert_eq!(link.text, exact);
+        // Named fields cap the same way (model: 128 units).
+        let href = format!(
+            "koko://prompt?text=hi&model={}%F0%9F%98%80",
+            "m".repeat(127)
+        );
+        let link = parse_prompt_link(&href).expect("parses");
+        assert_eq!(link.model.as_deref(), Some("m".repeat(127).as_str()));
     }
 
     #[test]
