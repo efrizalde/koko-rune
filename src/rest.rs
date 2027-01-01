@@ -3298,6 +3298,29 @@ impl Rest {
         }
     }
 
+    /// The find page whose rows paint (v1 `FindBar.tsx`:
+    /// `hits = searchedCurrent ? session.hits : []`, and
+    /// `find/store.ts` only moves `searchedKey`/`hits`
+    /// together on settle — a fresh search keeps the old
+    /// hits for the count alone, a failed one clears
+    /// them). Our `find_key` moves at queue time, so the
+    /// settled gate is what keeps a held stale page from
+    /// repainting its rows (and re-arming prev/next and
+    /// Show more) while the new criteria search or after
+    /// they fail. A further page loading (`find_paging`)
+    /// keeps the settled page `Ready`, so its rows stay,
+    /// as v1's do.
+    fn painted_find_page(&self) -> Option<&FindPage> {
+        let (query, from, to) = self.find_criteria()?;
+        if self.find_key.as_ref() != Some(&(self.find_thread.clone(), query, from, to))
+            || self.find.loading()
+            || self.find.error().is_some()
+        {
+            return None;
+        }
+        self.find.data()
+    }
+
     /// Debounced live inputs (v1 timers): palette archived
     /// search 180ms with a query (immediate browsing
     /// without), find 120ms. `live` is a daemon client
@@ -3981,7 +4004,7 @@ impl Rest {
     /// Step the find index (v1 `stepFind`): no criteria
     /// steps nothing; criteria not searched yet (or a
     /// failed search) search now instead of stepping the
-    /// stale page a refresh/failure kept painted; past
+    /// stale page a refresh/failure kept held; past
     /// the loaded page the next hit loads with its page
     /// instead of wrapping. Seeded (no thread) steps the
     /// local fold by `local_hits`. Returns whether a new
@@ -4025,7 +4048,7 @@ impl Rest {
         if self.find.loading() {
             // These criteria are already searching; the
             // settle publishes the first jump. Stepping
-            // would walk the previous page kept painted.
+            // would walk the previous page kept held.
             return false;
         }
         let Some(page) = self.find.data() else {
@@ -11893,12 +11916,11 @@ fn find_bar(s: &State, t: Tokens) -> El {
     });
     // A settled page for the current criteria paints live
     // or seeded (the find scene seeds the r5 page); stale
-    // criteria never paint it.
-    let page = if searched_current {
-        s.rest.find.data()
-    } else {
-        None
-    };
+    // criteria, a search still in flight, and a failed
+    // search paint no rows (v1 `searchedCurrent` over
+    // hits only a settle publishes) — the held page
+    // still feeds the count below.
+    let page = s.rest.painted_find_page();
     let rows: Vec<FindRow> = match page {
         Some(page) => page
             .hits
@@ -23101,7 +23123,7 @@ mod tests {
     fn find_step_searches_unsearched_criteria_instead_of_stale_page() {
         // v1 stepFind: criteria not searched yet (or a
         // failed search) search now; the stale page a
-        // refresh/failure kept painted never steps, and
+        // refresh/failure kept held never steps, and
         // no criteria steps nothing.
         let mut rest = Rest::default();
         rest.open_find("t1");
@@ -23149,7 +23171,8 @@ mod tests {
         assert!(!rest.step_find(Step::Next, 0));
         assert!(rest.take_pending().is_empty(), "no duplicate search");
         assert_eq!(rest.find_index, 1);
-        // A failed search keeps its page painted, but a
+        // A failed search keeps its page held for the
+        // count (its rows no longer paint), but a
         // step retries the search (v1 status failed).
         rest.apply(&pending[0], Err("boom".to_owned()));
         assert!(rest.find.error().is_some());
@@ -23161,6 +23184,96 @@ mod tests {
         rest.find_query = TextEdit::default();
         assert!(!rest.step_find(Step::Next, 0));
         assert!(rest.take_pending().is_empty());
+    }
+
+    #[test]
+    fn find_rows_hide_while_searching_or_failed_like_v1() {
+        // v1 FindBar paints `searchedCurrent ? hits : []`
+        // and store.ts moves searchedKey/hits only on
+        // settle (failure clears hits): editing hides the
+        // old rows, they stay hidden while the new search
+        // flies and after it fails — the held page feeds
+        // the count alone — and only the settle repaints
+        // rows. A further page loading keeps its rows.
+        let mut rest = Rest::default();
+        rest.open_find("t1");
+        rest.find_query = TextEdit::new("swap");
+        rest.tick(0.0, Link::Online, "t1");
+        assert!(rest.tick(0.13, Link::Online, "t1"));
+        let pending = rest.take_pending();
+        let hit = |seq: i64| FindHit {
+            seq,
+            item_id: None,
+            part: "message".to_owned(),
+            snippet: "swap".to_owned(),
+            role: Some("user".to_owned()),
+            at: None,
+        };
+        rest.apply(
+            &pending[0],
+            Ok(SearchData::Find(FindPage {
+                hits: vec![hit(1), hit(2)],
+                truncated: true,
+                total: Some(3),
+            })),
+        );
+        assert_eq!(
+            rest.painted_find_page().map(|page| page.hits.len()),
+            Some(2),
+            "settled rows paint"
+        );
+        // Stepping past the loaded page pages more in;
+        // the settled rows stay painted meanwhile.
+        assert!(!rest.step_find(Step::Next, 0));
+        assert!(rest.find_paging);
+        assert_eq!(
+            rest.painted_find_page().map(|page| page.hits.len()),
+            Some(2),
+            "paging keeps rows"
+        );
+        let pending = rest.take_pending();
+        rest.apply(
+            &pending[0],
+            Ok(SearchData::Find(FindPage {
+                hits: vec![hit(3)],
+                truncated: false,
+                total: Some(3),
+            })),
+        );
+        assert_eq!(
+            rest.painted_find_page().map(|page| page.hits.len()),
+            Some(3),
+            "appended page paints"
+        );
+        // Edit + debounce: the search is in flight, the
+        // old page is held for the count, no rows paint.
+        rest.find_query = TextEdit::new("other");
+        rest.tick(1.0, Link::Online, "t1");
+        assert!(rest.tick(1.13, Link::Online, "t1"));
+        let pending = rest.take_pending();
+        assert!(rest.find.loading());
+        assert!(rest.find.data().is_some(), "held for the count");
+        assert!(rest.painted_find_page().is_none(), "searching hides rows");
+        // Failure: still no rows, headline in the count.
+        rest.apply(&pending[0], Err("boom".to_owned()));
+        assert!(rest.find.error().is_some());
+        assert!(rest.painted_find_page().is_none(), "failed hides rows");
+        // Retry settles: rows paint again.
+        assert!(!rest.step_find(Step::Next, 0));
+        let pending = rest.take_pending();
+        rest.apply(
+            &pending[0],
+            Ok(SearchData::Find(FindPage {
+                hits: vec![hit(9)],
+                truncated: false,
+                total: Some(1),
+            })),
+        );
+        assert_eq!(
+            rest.painted_find_page().map(|page| page.hits.len()),
+            Some(1),
+            "retry settle repaints rows"
+        );
     }
 
     #[test]
