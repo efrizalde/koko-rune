@@ -34,6 +34,13 @@ Tests: new `question_option_descriptions_ride_their_rows`
 harness bare-string + described options, parallel
 Decline slot, non-question card carrying none).
 
+Verification: `cargo fmt --all -- --check` clean.
+Local clippy/test could not run: the shared disk quota
+is exhausted (`Disk quota exceeded (os error 122)`
+compiling `libc`, twice, `CARGO_BUILD_JOBS=1`), so
+compile/clippy/test verdict is left to CI on the
+branch — not claimed green here.
+
 Still owed, named plainly (carried from r82): StatusRow
 surfaces, AccountCards / Activity / PlanStrip /
 ScheduleCard / TypingHint (typing guard) / VisualAnswer
