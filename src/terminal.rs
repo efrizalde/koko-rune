@@ -2864,6 +2864,35 @@ impl Grid {
         tabs[x] = stop == TabStop::Set;
     }
 
+    /// Seed tab stops after a resize (v1 `resize`
+    /// tail): each buffer keeps its stops as they
+    /// stand — custom stops, cleared stops and stops
+    /// past the new edge all survive — and new stops
+    /// continue every 8 from the last stop below the
+    /// new `cols`. A stop exactly at the new `cols`
+    /// seeds nothing; no stop below it seeds from 0,
+    /// so a cleared-all buffer regains defaults.
+    fn seed_tabs(&mut self) {
+        let cols = self.cols;
+        for buf in [&mut self.normal, &mut self.alt] {
+            let tabs = &mut buf.tabs;
+            let mut at = cols;
+            if !tabs.get(at).copied().unwrap_or(false) {
+                at = (1..cols)
+                    .rev()
+                    .find(|&i| tabs.get(i).copied().unwrap_or(false))
+                    .unwrap_or(0);
+            }
+            while at < cols {
+                if tabs.len() <= at {
+                    tabs.resize(at + 1, false);
+                }
+                tabs[at] = true;
+                at += 8;
+            }
+        }
+    }
+
     fn restrict_cursor(&mut self) {
         self.x = self.x.min(self.cols - 1);
         self.y = if self.origin {
@@ -3122,11 +3151,16 @@ impl Grid {
         };
         let text: &str = mapped.unwrap_or("");
         let ch = text.chars().next().unwrap_or(raw);
-        let width = char_width(ch);
-        if width == 0 {
-            // Combining mark joins the previous cell;
-            // v1 `print` keeps `joinWidth` at the base
-            // glyph's width across the join.
+        let glyph_width = char_width(ch);
+        if glyph_width == 0 && self.join_width != 0 && self.x > 0 {
+            // Combining mark joins the previous cell
+            // only while the join state stands (v1
+            // `join = width === 0 && previous !== 0`);
+            // `joinWidth` keeps the base glyph's width
+            // across the join. A lone mark (no join:
+            // start of line, or any control sequence
+            // since the base) falls through and prints
+            // as its own cell below.
             let (x, y) = (self.x, self.y);
             let row = &mut self.buf_mut().screen[y];
             let at = if x > 0 && row.cells.get(x - 1).is_some_and(|c| c.width == 0) {
@@ -3147,8 +3181,15 @@ impl Grid {
             }
             return;
         }
-        self.join_width = width;
-        if self.x + width > self.cols {
+        // A lone zero-width mark occupies one cell and
+        // advances one column (v1 `setCell` + `x++`),
+        // but its glyph width stays 0 for the wrap
+        // check, insert count and join state: at
+        // `x == cols` it lands past the edge instead
+        // of wrapping, and insert mode overwrites.
+        let width = glyph_width.max(1);
+        self.join_width = glyph_width;
+        if self.x + glyph_width > self.cols {
             if self.wrap {
                 self.x = 0;
                 self.y += 1;
@@ -3170,12 +3211,12 @@ impl Grid {
             }
         }
         let (x, y) = (self.x, self.y);
-        if self.insert {
+        if self.insert && glyph_width > 0 {
             // v1 `print` inserts in the full pen style
             // (`insertCells(..., this.style)`); only
             // CSI `@` inserts in the erase style.
             let pen = self.pen.clone();
-            self.insert_cells(y, x, width, pen);
+            self.insert_cells(y, x, glyph_width, pen);
         }
         let pen = self.pen.clone();
         let row = &mut self.buf_mut().screen[y];
@@ -3648,8 +3689,8 @@ impl Grid {
                 }
                 buf.top = 0;
                 buf.bottom = rows - 1;
-                buf.tabs = (0..cols).map(|i| i % 8 == 0).collect();
             }
+            self.seed_tabs();
             self.base = self.history.len();
             self.restrict_cursor();
             return;
@@ -3778,8 +3819,11 @@ impl Grid {
         self.normal.screen = total;
         self.normal.top = 0;
         self.normal.bottom = rows - 1;
-        self.normal.tabs = (0..cols).map(|i| i % 8 == 0).collect();
+        // v1: the hidden alternate buffer is recreated
+        // fresh at the new size, then both buffers
+        // seed tab stops from where they stand.
         self.alt = self.new_buffer();
+        self.seed_tabs();
     }
 
     #[expect(
@@ -4061,7 +4105,15 @@ impl Grid {
                     }
                 }
                 let mut at = cursor_at.min(total.saturating_sub(1));
-                if !row_at(at, self).is_some_and(GridRow::has_content) && at > 0 {
+                if !row_at(at, self).is_some_and(GridRow::has_content) {
+                    // Blank row: the command row is the
+                    // one above; on a blank first row
+                    // there is none and v1 pends nothing
+                    // (`start = -1`).
+                    if at == 0 {
+                        self.pending_command = None;
+                        return;
+                    }
                     at -= 1;
                 }
                 while at > 0 && row_at(at, self).is_some_and(|row| row.wrapped) {
@@ -4073,8 +4125,13 @@ impl Grid {
                 let Some(id) = self.pending_command.take() else {
                     return;
                 };
+                // No `;` at all marks nothing (v1
+                // `split < 0` returns, pending already
+                // cleared by the take); `D;` is
+                // `Number("")`, exit code 0.
                 let code = match parts.next() {
-                    None | Some("") => Some(0),
+                    None => return,
+                    Some("") => Some(0),
                     Some(raw) => raw.parse::<i32>().ok(),
                 };
                 let Some(code) = code else { return };
@@ -4732,7 +4789,10 @@ impl Session {
             "g" => match params.first().copied().unwrap_or(0) {
                 0 => self.grid.set_tab(TabStop::Clear),
                 3 => {
-                    self.grid.buf_mut().tabs.fill(false);
+                    // v1 `buf.tabs = []`, not a fill: the
+                    // array itself goes, so a later
+                    // resize seeds defaults from 0.
+                    self.grid.buf_mut().tabs.clear();
                 }
                 _ => {}
             },
@@ -9532,5 +9592,136 @@ mod tests {
         let mut palette = Session::new(info("term-1"));
         palette.push_bytes(b"\x1b]4;1;#0f0\x07");
         assert_eq!(palette.grid.palette_overrides, vec![(1, (0, 255, 0))]);
+    }
+
+    #[test]
+    fn resize_tab_seeding_lone_marks_osc133_match_v1() {
+        // The r81 left list, against v1 `vt.ts` at
+        // 4dcaca7 (`resize`, `print`, `shellMark`).
+        fn sized(cols: u16) -> Session {
+            Session::new(Info {
+                cols,
+                rows: 5,
+                ..info("term-1")
+            })
+        }
+        fn row_text(session: &Session, row: usize) -> String {
+            session.grid.buf().screen[row]
+                .cells
+                .iter()
+                .map(|cell| cell.text.as_str())
+                .collect()
+        }
+        fn stops(tabs: &[bool]) -> Vec<usize> {
+            tabs.iter()
+                .enumerate()
+                .filter_map(|(at, &set)| set.then_some(at))
+                .collect()
+        }
+
+        // Lone combining marks print as their own
+        // cell and advance; only a standing join
+        // state joins them to the base glyph.
+        let mut session = sized(20);
+        session.push_bytes("\u{301}ab".as_bytes());
+        assert_eq!(row_text(&session, 0), "\u{301}ab");
+        assert_eq!(session.grid.x, 3);
+        assert_eq!(session.grid.buf().screen[0].cells[0].width, 1);
+        let mut session = sized(20);
+        session.push_bytes("a\x1b[31m\u{301}b".as_bytes());
+        assert_eq!(row_text(&session, 0), "a\u{301}b", "SGR broke the join");
+        assert_eq!(session.grid.x, 3);
+        let mut session = sized(20);
+        session.push_bytes("\u{301}\u{302}".as_bytes());
+        assert_eq!(session.grid.x, 2, "second lone mark is its own cell");
+        let mut session = sized(20);
+        session.push_bytes("a\u{301}\u{302}b".as_bytes());
+        assert_eq!(row_text(&session, 0), "a\u{301}\u{302}b");
+        assert_eq!(session.grid.x, 2, "joined marks share the base cell");
+        // Insert mode: a lone mark inserts nothing,
+        // it overwrites (v1 `insertCells(…, 0)`).
+        let mut session = sized(20);
+        session.push_bytes("ab\r\x1b[4h\u{301}".as_bytes());
+        assert_eq!(row_text(&session, 0), "\u{301}b");
+        assert_eq!(session.grid.x, 1);
+        // Pending wrap with the join broken by OSC:
+        // the mark lands past the edge, the next
+        // glyph wraps (v1 width-0 wrap check).
+        let mut session = sized(4);
+        session.push_bytes("abcd\x1b]2;t\x07\u{301}e".as_bytes());
+        assert_eq!(row_text(&session, 0), "abcd\u{301}");
+        assert_eq!(row_text(&session, 1), "e");
+        assert_eq!((session.grid.x, session.grid.y), (1, 1));
+
+        // OSC 133: C on a blank first row pends
+        // nothing; D with no `;` marks nothing and
+        // still consumes the pending command; `D;`
+        // is exit code 0.
+        let marked = |session: &Session| {
+            session
+                .lines
+                .iter()
+                .filter_map(|line| line.exit_code.map(|code| (line.text.clone(), code)))
+                .collect::<Vec<_>>()
+        };
+        let mut session = sized(20);
+        session.push_bytes(b"\x1b]133;C\x07\x1b]133;D;0\x07");
+        assert!(marked(&session).is_empty(), "blank first row");
+        let mut session = sized(20);
+        session.push_bytes(b"$ false\r\n\x1b]133;C\x07\x1b]133;D\x07\x1b]133;D;1\x07");
+        assert!(marked(&session).is_empty(), "bare D consumes, marks none");
+        let mut session = sized(20);
+        session.push_bytes(b"$ true\r\n\x1b]133;C\x07\x1b]133;D;\x07");
+        assert_eq!(marked(&session), [("$ true".to_owned(), 0)]);
+
+        // Tab stops across resize: kept as they
+        // stand, new stops seeded every 8 from the
+        // last stop below the new width.
+        let mut session = sized(20);
+        session.resize(40, 5);
+        assert_eq!(stops(&session.grid.normal.tabs), [0, 8, 16, 24, 32]);
+        let mut session = sized(20);
+        session.push_bytes(b"\x1b[3g\x1b[4G\x1bH");
+        session.resize(40, 5);
+        assert_eq!(
+            stops(&session.grid.normal.tabs),
+            [3, 11, 19, 27, 35],
+            "custom phase continues"
+        );
+        session.push_bytes(b"\x1b[H\t");
+        assert_eq!(session.grid.x, 3);
+        session.push_bytes(b"\t");
+        assert_eq!(session.grid.x, 11);
+        let mut session = sized(20);
+        session.push_bytes(b"\x1b[3g");
+        session.resize(40, 5);
+        assert_eq!(
+            stops(&session.grid.normal.tabs),
+            [0, 8, 16, 24, 32],
+            "cleared-all regains defaults from 0"
+        );
+        // Shrink keeps stops past the edge; a stop
+        // exactly at the new width seeds nothing.
+        let mut session = sized(40);
+        session.resize(24, 5);
+        assert_eq!(stops(&session.grid.normal.tabs), [0, 8, 16, 24, 32]);
+        session.resize(40, 5);
+        assert_eq!(stops(&session.grid.normal.tabs), [0, 8, 16, 24, 32]);
+        // A stop at the old `cols` (pending-wrap HTS)
+        // is the seed phase on widening.
+        let mut session = sized(20);
+        session.push_bytes(b"\x1b[3g01234567890123456789\x1bH");
+        assert_eq!(stops(&session.grid.normal.tabs), [20]);
+        session.resize(28, 5);
+        assert_eq!(stops(&session.grid.normal.tabs), [20]);
+        session.resize(36, 5);
+        assert_eq!(stops(&session.grid.normal.tabs), [20, 28]);
+        // Alternate screen: both buffers keep and
+        // seed their own stops.
+        let mut session = sized(20);
+        session.push_bytes(b"\x1b[?1049h\x1b[3g\x1b[4G\x1bH");
+        session.resize(40, 5);
+        assert_eq!(stops(&session.grid.alt.tabs), [3, 11, 19, 27, 35]);
+        assert_eq!(stops(&session.grid.normal.tabs), [0, 8, 16, 24, 32]);
     }
 }

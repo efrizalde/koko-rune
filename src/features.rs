@@ -6491,12 +6491,15 @@ pub struct Features {
     /// true = By day calendar (v1 `usage.activity-view`;
     /// persistence owed).
     pub usage_activity_days: bool,
-    /// One-shot: reveal the Most active section on the
-    /// next poll. Only the seeded usage-profile scene
-    /// sets it — the v1 v052 ref frame is scrolled to
-    /// Most active, while a real Usage open stays at
-    /// the page top like v1.
-    pub usage_profile_reveal: bool,
+    /// Reveal retries left for the Most active section.
+    /// Only the seeded usage-profile scene sets it — the
+    /// v1 v052 ref frame is scrolled to Most active,
+    /// while a real Usage open stays at the page top
+    /// like v1. Retried like v1 `revealHeader`: a
+    /// just-mounted list drops the first reveal, so a
+    /// one-shot left the seeded snap at the page top
+    /// (r81 usage-profile 72.55 framing drag).
+    pub usage_profile_reveal: u8,
     /// Profile project breakdown; `None` = not loaded.
     pub usage_profile_projects: Option<Vec<UsageRow>>,
     /// Profile model breakdown (also feeds Top agent).
@@ -6773,7 +6776,7 @@ impl Default for Features {
             usage_hours_requested: None,
             usage_hours_hover: None,
             usage_activity_days: false,
-            usage_profile_reveal: false,
+            usage_profile_reveal: 0,
             usage_profile_projects: None,
             usage_profile_models: None,
             usage_profile_days: None,

@@ -199,6 +199,9 @@ pub(crate) struct Tokens {
     /// Settings section card fill: measured #EBEAE4 /
     /// #202020 on the default theme, seed-derived otherwise.
     pub(crate) settings_card: Color,
+    /// Settings section title whose landing tint is
+    /// up (v1 anchor.ts `lit`); set by settings::view.
+    pub(crate) landing_lit: Option<&'static str>,
     /// Theme syntax slots + ANSI palette (v1 theme/syntax.ts);
     /// `None` on the default Koko theme.
     pub(crate) syntax: Option<syntax_palette::Syntax>,
@@ -233,6 +236,7 @@ impl Tokens {
                 border_light_c: Color::srgb(0x00E4_E3DD),
                 page_edge_c: Color::srgb(0x00C7_C6C1),
                 settings_card: Color::srgb(0x00EB_EAE4),
+                landing_lit: None,
                 syntax: None,
                 term: None,
             },
@@ -261,6 +265,7 @@ impl Tokens {
                 border_light_c: Color::srgb(0x001F_1F1F),
                 page_edge_c: Color::srgb(0x003B_3B3B),
                 settings_card: Color::srgb(0x0020_2020),
+                landing_lit: None,
                 syntax: None,
                 term: None,
             },
@@ -327,6 +332,7 @@ impl Tokens {
             )),
             page_edge_c: hue(mix(surface, def.ink, 0.16)),
             settings_card: hue(mix(surface, step, if dark { 0.048 } else { 0.025 })),
+            landing_lit: None,
             syntax: syntax_palette::syntax_slots(def),
             term: syntax_palette::terminal_palette(def),
         }
@@ -6102,6 +6108,9 @@ struct State {
     /// Reader collapse toggles for diff fences
     /// (v1 row state); absent = expanded.
     diff_collapsed: transcript::CodeWrap,
+    /// Copy-flash stamps for transcript copy buttons
+    /// (v1 `CopyAction` green check, 1.4s).
+    copied_at: transcript::CopiedAt,
     /// Silence-notice Stop sent, awaiting its settle
     /// (v1 "Stopping…"); cleared on settle/error.
     stopping: bool,
@@ -6476,6 +6485,7 @@ impl Default for State {
             details_open: transcript::DetailsOpen::new(),
             code_wrap: transcript::CodeWrap::new(),
             code_expanded: transcript::CodeWrap::new(),
+            copied_at: transcript::CopiedAt::new(),
             diff_collapsed: transcript::CodeWrap::new(),
             stopping: false,
             image_viewer: None,
@@ -24453,8 +24463,12 @@ fn apply_clipboard_paste(s: &mut State) -> bool {
 /// like the scrolled v1 ref frame, once. Real Usage
 /// opens never set the flag, so the page top paints.
 fn take_usage_profile_reveal(s: &mut State, tx: &mut Tx) -> bool {
-    if std::mem::take(&mut s.features.usage_profile_reveal) {
+    if s.features.usage_profile_reveal > 0 {
+        s.features.usage_profile_reveal -= 1;
         tx.scroll_center_in_instant("usage-viewport", "usage-profile");
+        if s.features.usage_profile_reveal > 0 {
+            tx.request_poll();
+        }
         true
     } else {
         false
@@ -24556,6 +24570,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // elapses, keep polling while it is pending.
     let peek_changed = thread_cue::tick_peek(s, thread_cue::now_ms());
     if thread_cue::peek_pending(s) {
+        tx.request_poll();
+    }
+    // Copy flash (v1 `CopyAction` 1.4s check): expire
+    // stamps on the poll, keep polling while one stands.
+    let copied_changed = transcript::copied_tick(s);
+    if transcript::copied_pending(s) {
         tx.request_poll();
     }
     // Paste announcer queue (v1 claim/deliver/
@@ -24749,7 +24769,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     } else {
         dock::Link::Offline
     };
-    let mut changed = clicks_changed || peek_changed || scroll_changed || paste_spoken_changed;
+    let mut changed =
+        clicks_changed || peek_changed || scroll_changed || paste_spoken_changed || copied_changed;
     changed |= s.dock.set_context(
         &thread_id,
         &project_id,
@@ -25059,6 +25080,13 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if take_usage_profile_reveal(s, tx) {
         changed = true;
+    }
+    // Landed-row anchor (v1 anchor.ts): retry the
+    // section reveal while the pane mounts, then let
+    // the tint expire on the poll clock.
+    if s.settings.tick_landing(now, s.reduced_motion, tx) {
+        changed = true;
+        tx.request_poll();
     }
     // A pin/mention jump reveals once its message is
     // loaded (v1 `usePinJumpLanding`); a mention jump
@@ -27023,6 +27051,12 @@ fn seed_clone_project(s: &mut State, mode: Mode) {
 /// measured so no "Measuring…" state paints.
 fn seed_settings_storage(s: &mut State, mode: Mode) {
     seed_settings_tab(s, mode, settings::STORAGE_TAB);
+    // The v1 v052 ref lands here via settings search
+    // ("worktrees" result), scrolled to the Worktrees
+    // section, shot 2s later with the tint gone; seed
+    // the same landing, tint off, instead of tab top
+    // (r81 settings-storage 91.35/77.81 framing drag).
+    s.settings.aim_landing("storage-worktrees", false);
     s.settings.storage = Some(crate::storage_rpc::StorageStats {
         database_bytes: 48_200_000,
         files_bytes: 1_240_000_000,
@@ -27189,7 +27223,7 @@ fn seed_usage_profile(s: &mut State, mode: Mode) {
     // active (capture wheels past chart + breakdown);
     // reveal it once so the snap paints the same
     // section instead of the page top (72.42 frame).
-    s.features.usage_profile_reveal = true;
+    s.features.usage_profile_reveal = 30;
     // Hand-set plan costs so Subscription value paints
     // its combined multiple in the seeded scene.
     s.features.plan_costs = vec![
@@ -35225,8 +35259,12 @@ mod tests {
         let (_, top_y) = rt.find("usage-profile").expect("profile");
         assert!(top_y > 820.0, "profile below fold pre-reveal: {top_y}");
         rt.update(|s: &mut State, tx: &mut Tx| {
-            assert!(take_usage_profile_reveal(s, tx), "reveal pending");
-            assert!(!take_usage_profile_reveal(s, tx), "reveal one-shot");
+            // Retried, not one-shot: a just-mounted list
+            // drops the first reveal (v1 revealHeader).
+            for _ in 0..30 {
+                assert!(take_usage_profile_reveal(s, tx), "reveal pending");
+            }
+            assert!(!take_usage_profile_reveal(s, tx), "reveal exhausted");
         });
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);

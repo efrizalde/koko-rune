@@ -5890,6 +5890,31 @@ impl Client<'_> {
                 self.call_rpc("github.actions.artifacts", params)?
                     .map(|result| DockData::PullReports(crate::dock_rpc::parse_reports(&result)))
             }
+            DockFetch::PullComment {
+                project_id,
+                number,
+                repo,
+                head_sha,
+                body,
+                ..
+            } => {
+                // v1 CommentBox: repo omitted when absent,
+                // never null; inline list empty for a plain
+                // conversation comment.
+                let mut params = json!({
+                    "project_id": project_id,
+                    "number": number,
+                    "body": body,
+                    "action": "comment",
+                    "head_sha": head_sha,
+                    "inline_comments": [],
+                });
+                if let Some(repo) = repo {
+                    params["repo"] = json!(repo);
+                }
+                self.call_rpc("github.pr.action", params)?
+                    .map(|_| DockData::PullComment)
+            }
             DockFetch::Artifacts {
                 thread_id,
                 before_seq,
