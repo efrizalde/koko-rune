@@ -6102,6 +6102,9 @@ struct State {
     /// Reader collapse toggles for diff fences
     /// (v1 row state); absent = expanded.
     diff_collapsed: transcript::CodeWrap,
+    /// Copy-flash stamps for transcript copy buttons
+    /// (v1 `CopyAction` green check, 1.4s).
+    copied_at: transcript::CopiedAt,
     /// Silence-notice Stop sent, awaiting its settle
     /// (v1 "Stopping…"); cleared on settle/error.
     stopping: bool,
@@ -6476,6 +6479,7 @@ impl Default for State {
             details_open: transcript::DetailsOpen::new(),
             code_wrap: transcript::CodeWrap::new(),
             code_expanded: transcript::CodeWrap::new(),
+            copied_at: transcript::CopiedAt::new(),
             diff_collapsed: transcript::CodeWrap::new(),
             stopping: false,
             image_viewer: None,
@@ -24558,6 +24562,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if thread_cue::peek_pending(s) {
         tx.request_poll();
     }
+    // Copy flash (v1 `CopyAction` 1.4s check): expire
+    // stamps on the poll, keep polling while one stands.
+    let copied_changed = transcript::copied_tick(s);
+    if transcript::copied_pending(s) {
+        tx.request_poll();
+    }
     // Paste announcer queue (v1 claim/deliver/
     // finish timers): clear, land, finish, next.
     // Unmounted with the composer under a
@@ -24749,7 +24759,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     } else {
         dock::Link::Offline
     };
-    let mut changed = clicks_changed || peek_changed || scroll_changed || paste_spoken_changed;
+    let mut changed =
+        clicks_changed || peek_changed || scroll_changed || paste_spoken_changed || copied_changed;
     changed |= s.dock.set_context(
         &thread_id,
         &project_id,

@@ -28,6 +28,12 @@ static COPY: Icon = glyph(
     "copy",
     r#"<rect x="8.5" y="8.5" width="11" height="11" rx="2" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1"/><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
 );
+// Copied flash (v1 `T.check`, tick-02): green check
+// swapping in for the copy glyph for 1.4s.
+static CHECK: Icon = glyph(
+    "check",
+    r#"<path d="M5.252 12.7 10.2 18.63 18.748 5.37" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
 // Notice row alert triangle (v1 rows.tsx `T.alert`
 // in a 20px box, glyph 16).
 static ALERT: Icon = glyph(
@@ -1960,6 +1966,71 @@ fn code_icon_button(t: Tokens, state: CodeIconState) -> El {
     }
 }
 
+/// Copy-flash stamps (v1 `CopyAction` copied state),
+/// keyed per copy button: epoch ms of the press.
+/// Absent or older than the flash = copy glyph.
+pub(crate) type CopiedAt = std::collections::HashMap<String, i64>;
+
+/// v1 `CopyAction`: the green check holds 1.4s.
+const COPIED_FLASH_MS: i64 = 1400;
+
+fn copied_fresh(at: i64, now: i64) -> bool {
+    (0..COPIED_FLASH_MS).contains(&(now - at))
+}
+
+fn is_copied(copied: Option<&CopiedAt>, key: &str) -> bool {
+    copied
+        .and_then(|state| state.get(key))
+        .is_some_and(|at| copied_fresh(*at, epoch_now_ms()))
+}
+
+/// Poll tick for the copy flash (v1's reset timer):
+/// drop expired stamps, report whether paint changed.
+pub(crate) fn copied_tick(s: &mut State) -> bool {
+    let now = epoch_now_ms();
+    let before = s.copied_at.len();
+    s.copied_at.retain(|_, at| copied_fresh(*at, now));
+    s.copied_at.len() != before
+}
+
+/// Whether a copy flash is still standing, so the
+/// poll keeps running until it expires.
+pub(crate) fn copied_pending(s: &State) -> bool {
+    !s.copied_at.is_empty()
+}
+
+/// A code-header copy button (v1 `CopyAction code`):
+/// pressing copies and swaps the glyph to a green
+/// check labelled Copied for 1.4s.
+fn code_copy_button(
+    key: String,
+    label: &str,
+    body: &str,
+    t: Tokens,
+    copied: Option<&CopiedAt>,
+) -> El {
+    let flashed = is_copied(copied, &key);
+    let body = body.to_owned();
+    crate::kit_keyboard_stop(
+        code_icon_button(t, CodeIconState::Rest)
+            .label(if flashed { "Copied" } else { label })
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                s.copied_at.insert(key.clone(), epoch_now_ms());
+                tx.copy(body.clone());
+            })
+            .child(
+                icon(if flashed { &CHECK } else { &COPY }, 13.5).color(if flashed {
+                    t.green
+                } else {
+                    t.dim(0.58)
+                }),
+            ),
+        t,
+        true,
+        false,
+    )
+}
+
 fn code_block(
     lang: &str,
     body: &str,
@@ -1967,6 +2038,7 @@ fn code_block(
     find: &mut Option<FindPaint>,
     wrap_state: Option<&CodeWrap>,
     expanded_state: Option<&CodeWrap>,
+    copied: Option<&CopiedAt>,
 ) -> El {
     // v1 Transcript.tsx at 4dcaca7: desktop code
     // starts unwrapped; the header toggle flips the
@@ -2070,17 +2142,12 @@ fn code_block(
             },
         ));
     }
-    let header = header.child(wrap_button).child(crate::kit_keyboard_stop(
-        code_icon_button(t, CodeIconState::Rest)
-            .label("Copy code")
-            .on_press({
-                let body = body.to_owned();
-                move |_: &mut State, tx: &mut rune::Tx| tx.copy(body.clone())
-            })
-            .child(icon(&COPY, 13.5).color(t.dim(0.58))),
+    let header = header.child(wrap_button).child(code_copy_button(
+        format!("copy:{key}"),
+        "Copy code",
+        body,
         t,
-        true,
-        false,
+        copied,
     ));
     let mut lines: Vec<El> = Vec::new();
     for line in shown.lines() {
@@ -2192,6 +2259,7 @@ fn suggestion_block(
     body: &str,
     t: Tokens,
     find: &mut Option<FindPaint>,
+    copied: Option<&CopiedAt>,
 ) -> El {
     let header = row()
         .key("code-header")
@@ -2206,17 +2274,12 @@ fn suggestion_block(
                 .truncate(),
         )
         .child(el().grow(1.0))
-        .child(crate::kit_keyboard_stop(
-            code_icon_button(t, CodeIconState::Rest)
-                .label("Copy code")
-                .on_press({
-                    let body = body.to_owned();
-                    move |_: &mut State, tx: &mut rune::Tx| tx.copy(body.clone())
-                })
-                .child(icon(&COPY, 13.5).color(t.dim(0.58))),
+        .child(code_copy_button(
+            content_key("copy-suggestion", range.unwrap_or(""), body),
+            "Copy code",
+            body,
             t,
-            true,
-            false,
+            copied,
         ));
     let mut body_el = col()
         .key("suggestion-body")
@@ -2739,6 +2802,7 @@ fn diff_block(
     expanded_state: Option<&CodeWrap>,
     collapsed_state: Option<&CodeWrap>,
     numbered_tool: bool,
+    copied: Option<&CopiedAt>,
 ) -> El {
     let key = code_key(lang, diff);
     // v1 DiffFence: wrap starts on, expanded and
@@ -2878,17 +2942,12 @@ fn diff_block(
             false,
         ));
     }
-    let header = header.child(crate::kit_keyboard_stop(
-        code_icon_button(t, CodeIconState::Rest)
-            .label("Copy diff")
-            .on_press({
-                let body = diff.to_owned();
-                move |_: &mut State, tx: &mut rune::Tx| tx.copy(body.clone())
-            })
-            .child(icon(&COPY, 13.5).color(t.dim(0.58))),
+    let header = header.child(code_copy_button(
+        format!("copy-diff:{key}"),
+        "Copy diff",
+        diff,
         t,
-        true,
-        false,
+        copied,
     ));
     // Unified shell (feac857): radius 12, 1px
     // borderLight rim, codeSurface well (was r8, no rim).
@@ -3113,7 +3172,7 @@ pub(crate) fn markdown_el(key: &str, src: &str, t: Tokens) -> El {
         // No row state in the preview surfaces: a
         // details block paints its `open` default and
         // its toggle carries no press there.
-        body = body.child(block_el(&block, t, &mut find, None, None, None, None));
+        body = body.child(block_el(&block, t, &mut find, None, None, None, None, None));
     }
     body
 }
@@ -3136,6 +3195,7 @@ fn block_el(
     code_wrap: Option<&CodeWrap>,
     code_expanded: Option<&CodeWrap>,
     diff_collapsed: Option<&CodeWrap>,
+    copied: Option<&CopiedAt>,
 ) -> El {
     match block {
         Block::Para(src) => prose(src, t, 14.0, t.text, find),
@@ -3187,7 +3247,7 @@ fn block_el(
             .child(prose(src, t, 14.0, t.dim(0.78), find).grow(1.0).shrink()),
         Block::Code { lang, body } => {
             if let Some(range) = suggestion_range(lang) {
-                suggestion_block(range.as_deref(), body, t, find)
+                suggestion_block(range.as_deref(), body, t, find, copied)
             } else if is_diff_language(lang) {
                 diff_block(
                     lang,
@@ -3198,9 +3258,10 @@ fn block_el(
                     code_expanded,
                     diff_collapsed,
                     false,
+                    copied,
                 )
             } else {
-                code_block(lang, body, t, find, code_wrap, code_expanded)
+                code_block(lang, body, t, find, code_wrap, code_expanded, copied)
             }
         }
         Block::Table { rows, aligns } => table(rows, aligns, t, find),
@@ -3218,6 +3279,7 @@ fn block_el(
             code_wrap,
             code_expanded,
             diff_collapsed,
+            copied,
         ),
         Block::Rule => el().h(1.0).w_full().fill(t.border_light()),
     }
@@ -3263,6 +3325,7 @@ fn details_block(
     code_wrap: Option<&CodeWrap>,
     code_expanded: Option<&CodeWrap>,
     diff_collapsed: Option<&CodeWrap>,
+    copied: Option<&CopiedAt>,
 ) -> El {
     let key = details_key(summary, body);
     let expanded = details
@@ -3326,6 +3389,7 @@ fn details_block(
                 code_wrap,
                 code_expanded,
                 diff_collapsed,
+                copied,
             ));
         }
         shell = shell.child(inner);
@@ -3346,16 +3410,40 @@ enum FooterKind {
 /// Footer copy action (v1 `CopyAction`): the glyph
 /// keeps its seeded 13px box; pressing copies the
 /// turn's words through the clipboard.
-fn copy_button(copy_text: &str, label: &str, t: Tokens) -> El {
+fn copy_button(
+    key: &str,
+    copy_text: &str,
+    label: &str,
+    t: Tokens,
+    copied: Option<&CopiedAt>,
+) -> El {
+    let flashed = is_copied(copied, key);
+    let key = key.to_owned();
     let copy_text = copy_text.to_owned();
     el().size(13.0, 13.0)
         .role("button")
-        .label(label.to_owned())
-        .on_press(move |_: &mut State, tx: &mut rune::Tx| tx.copy(copy_text.clone()))
-        .child(icon(&COPY, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
+        .label(if flashed { "Copied" } else { label }.to_owned())
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            s.copied_at.insert(key.clone(), epoch_now_ms());
+            tx.copy(copy_text.clone());
+        })
+        .child(
+            icon(if flashed { &CHECK } else { &COPY }, 13.0).color(if flashed {
+                t.green
+            } else {
+                t.dim(if t.dark { 0.66 } else { 0.58 })
+            }),
+        )
 }
 
-fn footer(at: &str, t: Tokens, key: &str, kind: FooterKind, copy_text: &str) -> El {
+fn footer(
+    at: &str,
+    t: Tokens,
+    key: &str,
+    kind: FooterKind,
+    copy_text: &str,
+    copied: Option<&CopiedAt>,
+) -> El {
     // 8e4c057 refs: footer glyphs are muted ink, 32px pitch.
     // v1 Turn.tsx 4dcaca7: marginTop 6 (was 2).
     let mut row = row()
@@ -3368,7 +3456,7 @@ fn footer(at: &str, t: Tokens, key: &str, kind: FooterKind, copy_text: &str) -> 
     if kind == FooterKind::Last {
         row = row.child(icon(&REGEN, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })));
     }
-    row.child(copy_button(copy_text, "Copy message", t))
+    row.child(copy_button(key, copy_text, "Copy message", t, copied))
         .child(icon(&FORK, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
         .child(icon(&EDIT_SQ, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
         .child(icon(&PIN_DIAG, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
@@ -3394,7 +3482,7 @@ fn interaction_marker(mode: &str) -> Option<&'static str> {
 /// absolute overlay so it never shifts the turn pitch
 /// (v1 behaviour; v1's footer is in-flow at opacity 0
 /// until hover, same visibility).
-fn user_footer(at: &str, mode: &str, t: Tokens, copy_text: &str) -> El {
+fn user_footer(at: &str, mode: &str, t: Tokens, copy_text: &str, copied: Option<&CopiedAt>) -> El {
     let mut footer = row().key("user-footer").h(20.0).items_center().gap(10.0);
     if let Some(marker) = interaction_marker(mode) {
         // v1: Label color t.link (= --color-text-accent),
@@ -3405,7 +3493,13 @@ fn user_footer(at: &str, mode: &str, t: Tokens, copy_text: &str) -> El {
         // v1 bubble.tsx 4dcaca7: clock reads
         // textSecondary, not muted at 0.45.
         .child(label(at, 12.5, 400.0, t.dim(0.58)))
-        .child(copy_button(copy_text, "Copy your message", t))
+        .child(copy_button(
+            &content_key("copy-user", at, copy_text),
+            copy_text,
+            "Copy your message",
+            t,
+            copied,
+        ))
         .child(icon(&FORK, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
 }
 
@@ -3462,7 +3556,7 @@ const RESULT_PREVIEW_CHARS: usize = 8192;
 
 /// The tool result card body (see member_rows): header
 /// bar, bounded mono preview, hidden-more footer.
-fn tool_result_card(tool: &ToolCall, output: String, t: Tokens) -> El {
+fn tool_result_card(tool: &ToolCall, output: String, t: Tokens, copied: Option<&CopiedAt>) -> El {
     let trimmed = output.trim_end_matches('\n');
     let total_lines = trimmed.lines().count();
     let mut preview: String = trimmed
@@ -3476,6 +3570,8 @@ fn tool_result_card(tool: &ToolCall, output: String, t: Tokens) -> El {
     let hidden = total_lines.saturating_sub(RESULT_PREVIEW_LINES);
     let expand_output = output.clone();
     let copy_output = output.clone();
+    let copy_key = format!("tool-result-copy-{}", tool.id);
+    let flashed = is_copied(copied, &copy_key);
     let mut card = col()
         .key(format!("tool-result-{}", tool.id))
         .w_full()
@@ -3493,17 +3589,32 @@ fn tool_result_card(tool: &ToolCall, output: String, t: Tokens) -> El {
                         .truncate(),
                 )
                 .child(
-                    el().key(format!("tool-result-copy-{}", tool.id))
+                    el().key(copy_key.clone())
                         .role("button")
-                        .label("Copy output")
+                        .label(if flashed { "Copied" } else { "Copy output" })
                         .size(28.0, 28.0)
                         .radius(7.0)
                         .center()
                         .hover(t.wash(0.06))
-                        .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                            s.copied_at.insert(copy_key.clone(), epoch_now_ms());
                             tx.copy(copy_output.clone());
                         })
-                        .child(icon(&crate::output_view::COPY_GLYPH, 14.0).color(t.dim(0.68))),
+                        .child(
+                            icon(
+                                if flashed {
+                                    &CHECK
+                                } else {
+                                    &crate::output_view::COPY_GLYPH
+                                },
+                                14.0,
+                            )
+                            .color(if flashed {
+                                t.green
+                            } else {
+                                t.dim(0.68)
+                            }),
+                        ),
                 )
                 .child(
                     el().key(format!("tool-result-expand-{}", tool.id))
@@ -3579,12 +3690,19 @@ fn tool_icon_glyph(tool: &ToolCall) -> &'static Icon {
 /// cyclic parents stay at the root so work never hides.
 /// Settled members keep their daemon label (seeded snap);
 /// live members read as tense-aware activity lines.
-fn member_rows(tools: &[ToolCall], t: Tokens, find: &mut Option<FindPaint>, tense: Tense) -> El {
+fn member_rows(
+    tools: &[ToolCall],
+    t: Tokens,
+    find: &mut Option<FindPaint>,
+    tense: Tense,
+    copied: Option<&CopiedAt>,
+) -> El {
     struct Ctx<'a> {
         tools: &'a [ToolCall],
         children: &'a std::collections::HashMap<String, Vec<usize>>,
         t: Tokens,
         tense: Tense,
+        copied: Option<&'a CopiedAt>,
     }
     fn walk(at: usize, depth: usize, ctx: &Ctx<'_>, find: &mut Option<FindPaint>, out: El) -> El {
         let tool = &ctx.tools[at];
@@ -3682,6 +3800,7 @@ fn member_rows(tools: &[ToolCall], t: Tokens, find: &mut Option<FindPaint>, tens
                 None,
                 None,
                 numbered_tool,
+                ctx.copied,
             )));
         }
         // Tool result card (v1 rows.tsx ToolResult on
@@ -3702,7 +3821,7 @@ fn member_rows(tools: &[ToolCall], t: Tokens, find: &mut Option<FindPaint>, tens
                 col()
                     .pl(indent)
                     .pb(4.0)
-                    .child(tool_result_card(tool, output, ctx.t)),
+                    .child(tool_result_card(tool, output, ctx.t, ctx.copied)),
             );
         }
         if let Some(kids) = ctx.children.get(&tool.id) {
@@ -3718,6 +3837,7 @@ fn member_rows(tools: &[ToolCall], t: Tokens, find: &mut Option<FindPaint>, tens
         children: &children,
         t,
         tense,
+        copied,
     };
     let mut out = col().gap(2.0);
     for at in roots {
@@ -3953,6 +4073,7 @@ fn live_work(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Fi
             t,
             find,
             Tense::Live,
+            Some(&s.copied_at),
         )));
     }
     col_el
@@ -4005,7 +4126,13 @@ fn work_fold(turn: &Turn, idx: usize, t: Tokens, find: &mut Option<FindPaint>) -
                 .child(icon(&crate::CHEV_R, 11.0).color(t.dim(if t.dark { 0.38 } else { 0.32 })))
                 .child(label(&turn.work_summary, 13.5, 400.0, t.dim(0.68))),
         );
-        members = members.child(member_rows(&turn.tools, t, find, Tense::Settled));
+        members = members.child(member_rows(
+            &turn.tools,
+            t,
+            find,
+            Tense::Settled,
+            Some(&s.copied_at),
+        ));
         fold = fold.child(members);
     }
     fold.child(el().h(1.0).w_full().fill(t.border_light()).mt(6.0))
@@ -4310,8 +4437,14 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
             // Overlay below-right of the bubble, over the next
             // turn's first line, like the rich-bottom ref.
             bubble_row = bubble_row.child(
-                user_footer(&turn.user_at, &turn.interaction_mode, t, &turn.user)
-                    .absolute(548.0, 42.0),
+                user_footer(
+                    &turn.user_at,
+                    &turn.interaction_mode,
+                    t,
+                    &turn.user,
+                    Some(&s.copied_at),
+                )
+                .absolute(548.0, 42.0),
             );
         }
         col_el = col_el.child(bubble_row);
@@ -4405,6 +4538,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
             Some(&s.code_wrap),
             Some(&s.code_expanded),
             Some(&s.diff_collapsed),
+            Some(&s.copied_at),
         ));
     }
     col_el = col_el.child(body);
@@ -4598,6 +4732,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
                     FooterKind::Earlier
                 },
                 &turn.assistant,
+                Some(&s.copied_at),
             ));
     }
     col_el
@@ -5065,6 +5200,7 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
                     s.transcript
                         .get(s.transcript.len().saturating_sub(2))
                         .map_or("", |turn| turn.assistant.as_str()),
+                    Some(&s.copied_at),
                 ))
                 .child(el().h(16.0));
             if let Some(turn) = s.transcript.last() {
@@ -5091,6 +5227,7 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
                     s.transcript
                         .get(s.transcript.len().saturating_sub(2))
                         .map_or("", |turn| turn.assistant.as_str()),
+                    Some(&s.copied_at),
                 ))
                 .child(el().h(14.0));
             if let Some(turn) = s.transcript.last() {
@@ -5112,6 +5249,7 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
                     s.transcript
                         .get(s.transcript.len().saturating_sub(2))
                         .map_or("", |turn| turn.assistant.as_str()),
+                    Some(&s.copied_at),
                 ))
                 .child(el().h(16.0));
             if let Some(turn) = s.transcript.last() {
@@ -10303,6 +10441,16 @@ mod tests {
         assert!(matches!(blocks[..], [Block::Para(_)]));
         assert!(mid_line_html_open("<details>at start").is_none());
         assert!(mid_line_html_open("  <details>indented").is_none());
+    }
+
+    #[test]
+    fn copied_flash_holds_1400ms() {
+        // v1 `CopyAction`: check from the press until
+        // 1.4s, copy glyph before and after.
+        assert!(copied_fresh(1_000, 1_000));
+        assert!(copied_fresh(1_000, 2_399));
+        assert!(!copied_fresh(1_000, 2_400));
+        assert!(!copied_fresh(1_000, 999));
     }
 
     #[test]
