@@ -6185,7 +6185,7 @@ mod tests {
         // dismissed parent still leaves whole.
         let mut parent = th.clone();
         parent.id = "parent-1".to_owned();
-        let mut grand = working.clone();
+        let mut grand = working;
         grand.id = "grand-1".to_owned();
         grand.parent_thread_id = Some("parent-1".to_owned());
         let rows = [(0, &parent), (1, &grand)];
