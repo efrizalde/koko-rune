@@ -12843,6 +12843,38 @@ fn submit_settings_search(s: &mut State) {
     }
 }
 
+/// Arrow-key focus target in the nav list (v1
+/// `moveTabFocus` / `moveResultFocus`): one row in
+/// `step`'s direction, clamped at both ends, never
+/// wrapping; the caller focuses and scrolls it into
+/// view. `None` only for an empty list.
+fn nav_focus_target(keys: &[String], at: usize, step: isize) -> Option<String> {
+    let last = keys.len().checked_sub(1)?;
+    keys.get(at.saturating_add_signed(step).min(last)).cloned()
+}
+
+/// Nav row key handler (v1 row `onKeyDown` down/up
+/// legs): arrows move focus row to row; Enter/Space
+/// ride `press_on_return` + the press itself, as v1's
+/// enter/space leg picks the same row a click does.
+fn nav_row_keys(
+    keys: Vec<String>,
+    at: usize,
+) -> impl Fn(&mut State, &rune::KeyEvent, &mut rune::Tx) -> bool {
+    move |_s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+        let step = match ev.key {
+            rune::Key::Down => 1,
+            rune::Key::Up => -1,
+            _ => return false,
+        };
+        if let Some(target) = nav_focus_target(&keys, at, step) {
+            tx.focus(target.clone(), true);
+            tx.scroll_into_view_in("settings-tabs", target);
+        }
+        true
+    }
+}
+
 fn nav(s: &State, t: Tokens) -> El {
     let st = &s.settings;
     // 257 wide (62b5248 ref): no divider column, the
@@ -12864,6 +12896,11 @@ fn nav(s: &State, t: Tokens) -> El {
                 .key("settings-back")
                 .role("button")
                 .label("Back to workspace")
+                // v1 `tabIndex={0}` + Enter/Space close;
+                // no arrow leg on the back row.
+                .focusable(true)
+                .tab_always(true)
+                .press_on_return()
                 .h(28.0)
                 .items_center()
                 .gap(8.0)
@@ -12929,6 +12966,19 @@ fn nav(s: &State, t: Tokens) -> El {
         empty_text: &format!("No settings match \u{201c}{}\u{201d}.", st.query.text),
     });
     let mut list = col().key("settings-tabs").shrink().min_h(0.0);
+    // Row keys in paint order, for arrow-key focus
+    // (v1 `tabRefs` + `moveResultFocus`/`moveTabFocus`).
+    let result_keys: Vec<String> = results
+        .iter()
+        .map(|result| match result.entry_id {
+            Some(id) => format!("settings-result-{id}"),
+            None => format!("settings-tab-{}", TABS[result.tab].id),
+        })
+        .collect();
+    let tab_keys: Vec<String> = visible
+        .iter()
+        .map(|&i| format!("settings-tab-{}", TABS[i].id))
+        .collect();
     for (index, result) in results.iter().enumerate() {
         let tab = &TABS[result.tab];
         let secondary = match result.kind {
@@ -12946,15 +12996,18 @@ fn nav(s: &State, t: Tokens) -> El {
             (_, SearchKind::Section) => format!("{}, {}", result.title, tab.label),
             _ => result.title.to_owned(),
         };
-        let key = match result.entry_id {
-            Some(id) => format!("settings-result-{id}"),
-            None => format!("settings-tab-{}", tab.id),
-        };
+        let key = result_keys[index].clone();
         let (tab_index, entry_id) = (result.tab, result.entry_id);
         let mut result_row = row()
             .key(key)
             .role("button")
             .label(aria)
+            // v1 `tabIndex={0}`: Tab reaches the row,
+            // Enter/Space pick it, arrows move focus.
+            .focusable(true)
+            .tab_always(true)
+            .press_on_return()
+            .on_key(nav_row_keys(result_keys.clone(), index))
             .h(28.0)
             .mb(2.0)
             .items_center()
@@ -12989,7 +13042,7 @@ fn nav(s: &State, t: Tokens) -> El {
         list = list.child(result_row);
     }
     let mut last_group = "";
-    for i in visible {
+    for (index, i) in visible.into_iter().enumerate() {
         let tab = &TABS[i];
         if st.query.text.trim().is_empty() && tab.group != last_group {
             last_group = tab.group;
@@ -13013,10 +13066,16 @@ fn nav(s: &State, t: Tokens) -> El {
         };
         list = list.child(
             row()
-                .key(format!("settings-tab-{}", tab.id))
+                .key(tab_keys[index].clone())
                 .role("button")
                 .label(tab.label.to_owned())
                 .a11y_selected(selected)
+                // v1 `tabIndex={0}`: Tab reaches the row,
+                // Enter/Space pick it, arrows move focus.
+                .focusable(true)
+                .tab_always(true)
+                .press_on_return()
+                .on_key(nav_row_keys(tab_keys.clone(), index))
                 .h(28.0)
                 .mb(2.0)
                 .items_center()
@@ -34884,6 +34943,18 @@ mod tests {
         submit_settings_search(&mut s);
         assert_eq!(s.settings.tab, tab);
         assert_eq!(s.settings.query.text, "  ");
+    }
+
+    #[test]
+    fn nav_arrow_focus_clamps_like_v1() {
+        // v1 moveTabFocus/moveResultFocus: one row per
+        // arrow, clamped at both ends, never wrapping.
+        let keys: Vec<String> = ["a", "b", "c"].iter().map(|k| (*k).to_owned()).collect();
+        assert_eq!(nav_focus_target(&keys, 0, 1).as_deref(), Some("b"));
+        assert_eq!(nav_focus_target(&keys, 2, -1).as_deref(), Some("b"));
+        assert_eq!(nav_focus_target(&keys, 0, -1).as_deref(), Some("a"));
+        assert_eq!(nav_focus_target(&keys, 2, 1).as_deref(), Some("c"));
+        assert_eq!(nav_focus_target(&[], 0, 1), None);
     }
 
     #[test]
