@@ -27606,13 +27606,13 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                                             .map(|front| front.tool.clone())
                                             .unwrap_or_default();
                                         match tool.as_str() {
-                                            Some("koko_askpass") => {
+                                            "koko_askpass" => {
                                                 crate::answer_request(s, 1);
                                             }
-                                            Some("ui_input") => {
+                                            "ui_input" => {
                                                 crate::answer_request(s, 0);
                                             }
-                                            Some("AskUserQuestion") => {
+                                            "AskUserQuestion" => {
                                                 s.settings.answer_typed();
                                             }
                                             _ => {}

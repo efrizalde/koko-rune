@@ -32079,7 +32079,6 @@ mod tests {
             problem: None,
             comparison_group_id: None,
             created_at: String::new(),
-            child_started_at: String::new(),
             inbound: false,
             last_seq: 0,
             group_members: false,
