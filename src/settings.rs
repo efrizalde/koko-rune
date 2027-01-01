@@ -3876,6 +3876,14 @@ fn request_cancel_locked(st: &Settings, front: &Request) -> bool {
         && (st.request_cancelling_for == front.id || st.request_cancelled_for == front.id)
 }
 
+/// How a claimed turn cancel settled (v1
+/// `settleCardCancel(id, landed)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelSettled {
+    Landed,
+    Failed,
+}
+
 /// Whether a deny's `reason` reaches the agent (v1
 /// model.ts `forwardsDeclineReason`): the daemon's own
 /// consent cards read it, Claude's driver forwards it;
@@ -8033,11 +8041,11 @@ impl Settings {
     /// releases it so the card re-offers its rows and
     /// Esc can retry. Another thread's settle (the
     /// silence Stop) never releases this claim.
-    pub fn settle_request_cancel(&mut self, thread_id: &str, landed: bool) {
+    pub fn settle_request_cancel(&mut self, thread_id: &str, settled: CancelSettled) {
         if self.request_cancelling_for.is_empty() || self.request_cancelling_thread != thread_id {
             return;
         }
-        if landed {
+        if settled == CancelSettled::Landed {
             self.request_cancelled_for = std::mem::take(&mut self.request_cancelling_for);
         } else {
             self.request_cancelling_for = String::new();
@@ -30450,13 +30458,13 @@ mod tests {
         assert_eq!(st.requests.len(), 3);
         // Another thread's settle releases nothing; a
         // failed cancel releases the lock for the retry.
-        st.settle_request_cancel("thread-9", false);
+        st.settle_request_cancel("thread-9", CancelSettled::Failed);
         assert!(!st.cancel_turn(), "still claimed");
-        st.settle_request_cancel("thread-7", false);
+        st.settle_request_cancel("thread-7", CancelSettled::Failed);
         assert!(st.cancel_turn(), "retry after failure");
         // A landed cancel keeps the lock while the
         // card leaves.
-        st.settle_request_cancel("thread-7", true);
+        st.settle_request_cancel("thread-7", CancelSettled::Landed);
         assert!(!st.cancel_turn(), "cancelled stays locked");
         assert!(st.answer(0).is_none());
         assert_eq!(st.outbox.len(), 2);

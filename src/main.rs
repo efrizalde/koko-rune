@@ -7076,8 +7076,14 @@ impl State {
                 // with the interrupt (v1
                 // `settleCardCancel`): landed keeps its
                 // lock, failed releases it for Esc retry.
-                self.settings
-                    .settle_request_cancel(&thread_id, result.is_ok());
+                self.settings.settle_request_cancel(
+                    &thread_id,
+                    if result.is_ok() {
+                        settings::CancelSettled::Landed
+                    } else {
+                        settings::CancelSettled::Failed
+                    },
+                );
                 // Answered: the header unmounts when the turn
                 // settles; failed: Stop is offered again and
                 // the failure is named, never faked stopped.
@@ -24727,14 +24733,16 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if s.client.is_none()
                 && let Some(thread_id) = &interrupt_thread
             {
-                s.settings.settle_request_cancel(thread_id, false);
+                s.settings
+                    .settle_request_cancel(thread_id, settings::CancelSettled::Failed);
             }
             if let Some(command) = command
                 && let Some(client) = &s.client
                 && client.commands.send(command).is_err()
             {
                 if let Some(thread_id) = &interrupt_thread {
-                    s.settings.settle_request_cancel(thread_id, false);
+                    s.settings
+                        .settle_request_cancel(thread_id, settings::CancelSettled::Failed);
                 }
                 s.client = None;
                 s.conn = daemon::Conn::Unavailable {
