@@ -9922,7 +9922,9 @@ fn retry_positive_int(value: Option<&serde_json::Value>) -> Option<i64> {
     reason = "delay clamped to 9e15 ms, well inside i64"
 )]
 fn retry_fields(data: Option<&serde_json::Value>) -> (Option<i64>, Option<i64>, Option<i64>) {
-    let record = |value: Option<&serde_json::Value>| value.filter(|v| v.is_object());
+    fn record<'a>(value: Option<&'a serde_json::Value>) -> Option<&'a serde_json::Value> {
+        value.filter(|v| v.is_object())
+    }
     let inner = record(data.and_then(|d| d.get("api_retry")))
         .or_else(|| record(data.and_then(|d| d.get("retry"))))
         .or_else(|| record(data));
