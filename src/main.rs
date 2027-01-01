@@ -6890,6 +6890,18 @@ impl State {
                     }
                 }
             }
+            daemon::Event::SnoozeWake {
+                thread_id,
+                title,
+                machine_id,
+                woke_at,
+            } => {
+                // The live event notes the wake at once
+                // (v1 `upsertThread`); the list refresh
+                // it also triggers sees the same marker
+                // and does not remind twice.
+                self.note_snooze_wakes(vec![(thread_id, title, machine_id, woke_at)]);
+            }
             daemon::Event::InteractionModeChanged {
                 thread_id,
                 mode,
@@ -8083,6 +8095,64 @@ impl State {
         }
     }
 
+    /// Snooze deadline wakes (v1 `noteSnoozeWake`):
+    /// each `(id, title, machine, woke_at)` reminds
+    /// once per snooze — unread + 8s toast, OS post
+    /// while unfocused — however many list reads,
+    /// live events, or restarts see the marker
+    /// (`snoozeWokeSeen` persists). The exact selected
+    /// thread (id + machine) records silently; a
+    /// remote wake keeps toast + unread only, no OS
+    /// post (v1 `snoozeWakeOsNotice`). The user's own
+    /// reminder, so agent-notification switches do
+    /// not gate it. Unread is keyed by id in v1, so a
+    /// wake for a thread no list names yet still
+    /// marks its record; its row paints unread when
+    /// the refresh lands it.
+    fn note_snooze_wakes(&mut self, wakes: Vec<(String, String, Option<String>, String)>) {
+        let selected = (!self.new_chat)
+            .then(|| self.thread_at(self.selected))
+            .flatten()
+            .map(|th| (th.id.clone(), th.machine_id.clone()));
+        for (id, title, machine_id, woke) in wakes {
+            if !attention::note_snooze_wake(&mut self.projects_ui.snooze_woke_seen, &id, &woke) {
+                continue;
+            }
+            if selected
+                .as_ref()
+                .is_some_and(|(sel_id, sel_machine)| *sel_id == id && *sel_machine == machine_id)
+            {
+                continue;
+            }
+            for th in self
+                .projects
+                .iter_mut()
+                .flat_map(|p| &mut p.threads)
+                .chain(&mut self.recents)
+                .filter(|th| th.id == id && th.machine_id == machine_id)
+            {
+                th.unread = true;
+            }
+            if machine_id.is_none() {
+                self.projects_ui.automatic_unread.insert(id.clone());
+                if !self.window_focused {
+                    notify::post(&notify::Announce {
+                        notice: String::new(),
+                        id: format!("snooze-woke:{id}:{woke}"),
+                        title: if title.trim().is_empty() {
+                            "Untitled".to_owned()
+                        } else {
+                            title.clone()
+                        },
+                        body: "Snooze ended".to_owned(),
+                        group: id.clone(),
+                    });
+                }
+            }
+            self.toasts.show_snooze_wake(&id, &title, &woke);
+        }
+    }
+
     /// Replace semantics: cards land in the
     /// reader's order (v1 `orderProjects` over
     /// nav `projectOrder`; unmentioned projects
@@ -8501,73 +8571,18 @@ impl State {
                 None => {}
             }
         }
-        // Snooze deadline wakes (v1 `followSnoozeWakes`
-        // + `noteSnoozeWake`): every listed thread
-        // carrying a `snooze_woke_at` marker reminds
-        // once per snooze — unread + 8s toast, OS post
-        // while unfocused — however many list reads or
-        // restarts see it (`snoozeWokeSeen` persists).
-        // The exact selected thread (id + machine)
-        // records the marker silently; a remote wake
-        // keeps toast + unread only, no OS post (v1
-        // `snoozeWakeOsNotice`). The user's own
-        // reminder, so agent-notification switches do
-        // not gate it.
-        {
-            let selected = (!self.new_chat)
-                .then(|| self.thread_at(self.selected))
-                .flatten()
-                .map(|th| (th.id.clone(), th.machine_id.clone()));
-            let wakes: Vec<(String, String, Option<String>, String)> = all_threads
+        // Snooze deadline wakes on this list read
+        // (v1 `followSnoozeWakes`).
+        self.note_snooze_wakes(
+            all_threads
                 .iter()
                 .filter_map(|t| {
                     t.snooze_woke_at
                         .clone()
                         .map(|woke| (t.id.clone(), t.title.clone(), t.machine_id.clone(), woke))
                 })
-                .collect();
-            for (id, title, machine_id, woke) in wakes {
-                if !attention::note_snooze_wake(&mut self.projects_ui.snooze_woke_seen, &id, &woke)
-                {
-                    continue;
-                }
-                if selected.as_ref().is_some_and(|(sel_id, sel_machine)| {
-                    *sel_id == id && *sel_machine == machine_id
-                }) {
-                    continue;
-                }
-                for th in self
-                    .projects
-                    .iter_mut()
-                    .flat_map(|p| &mut p.threads)
-                    .chain(&mut self.recents)
-                    .filter(|th| {
-                        th.id == id
-                            && th.machine_id == machine_id
-                            && th.snooze_woke_at.as_deref() == Some(woke.as_str())
-                    })
-                {
-                    th.unread = true;
-                }
-                if machine_id.is_none() {
-                    self.projects_ui.automatic_unread.insert(id.clone());
-                    if !self.window_focused {
-                        notify::post(&notify::Announce {
-                            notice: String::new(),
-                            id: format!("snooze-woke:{id}:{woke}"),
-                            title: if title.trim().is_empty() {
-                                "Untitled".to_owned()
-                            } else {
-                                title.clone()
-                            },
-                            body: "Snooze ended".to_owned(),
-                            group: id.clone(),
-                        });
-                    }
-                }
-                self.toasts.show_snooze_wake(&id, &title, &woke);
-            }
-        }
+                .collect(),
+        );
         // First-run gate (v1 `useOnboardingGate`): lists
         // have landed, so brand-new installs open the flow
         // and returning users get the completion mark.
@@ -31268,6 +31283,34 @@ mod tests {
             row("t2", "2027-01-02T09:00:00Z"),
         ]));
         assert_eq!(s.toasts.visible.len(), 2, "new marker reminds again");
+    }
+
+    #[test]
+    fn snooze_wake_event_reminds_before_any_list_read() {
+        // v1 `handleLiveEvent` → `upsertThread`: a
+        // `thread_updated` wake for a thread no list
+        // names yet still marks unread + toasts once;
+        // the refresh after it must not repeat, and a
+        // remote wake toasts without the local
+        // persisted unread record.
+        let wake = |id: &str, machine_id: Option<String>| daemon::Event::SnoozeWake {
+            thread_id: id.to_owned(),
+            title: id.to_owned(),
+            machine_id,
+            woke_at: "2027-01-01T09:00:00Z".to_owned(),
+        };
+        let mut s = State::default();
+        s.apply(wake("t9", None));
+        assert!(s.projects_ui.automatic_unread.contains("t9"));
+        assert_eq!(s.toasts.visible.len(), 1);
+        assert_eq!(s.toasts.visible[0].title, "Snooze ended: t9");
+        s.apply(wake("t9", None));
+        assert_eq!(s.toasts.visible.len(), 1, "once per snooze");
+        s.apply(wake("t9", Some("m2".to_owned())));
+        assert_eq!(s.toasts.visible.len(), 1, "seen is keyed by thread id");
+        s.apply(wake("r1", Some("m2".to_owned())));
+        assert_eq!(s.toasts.visible.len(), 2, "remote wake toasts");
+        assert!(!s.projects_ui.automatic_unread.contains("r1"));
     }
 
     #[test]
