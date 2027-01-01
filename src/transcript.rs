@@ -2182,9 +2182,9 @@ fn retry_notice_text(turn: &Turn, now_ms: i64, live: bool) -> String {
     let wait = if remaining <= 0 {
         "now".to_owned()
     } else if remaining <= 59_000 {
-        format!("in {} s", remaining.div_ceil(1000))
+        format!("in {} s", (remaining + 999) / 1000)
     } else {
-        format!("in {} min", remaining.div_ceil(60_000))
+        format!("in {} min", (remaining + 59_999) / 60_000)
     };
     if let Some(stated) = retry_stated_wait(&text) {
         let verb = &text[stated.start..stated.start + 1];
