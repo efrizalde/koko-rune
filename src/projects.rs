@@ -526,6 +526,12 @@ pub struct Ui {
     /// Waiting requests per thread id (v1 nav
     /// `pending`, same read and merge as `activity`).
     pub pending: std::collections::HashMap<String, Pending>,
+    /// Settled threads per project still on the
+    /// daemon (v1 state `omitted`): the Show-more
+    /// counts in both views, replaced whole on each
+    /// list read. Session-only; a relaunch re-reads
+    /// the bounded first list.
+    pub omitted: Vec<(String, u64)>,
     /// Finished-unseen marks by thread id (v1 nav
     /// `automaticUnread`, persisted as prefs `unread`):
     /// the relaunch record rows seed from in
@@ -1108,6 +1114,15 @@ impl Ui {
     )]
     /// One thread's live signals (v1 nav `activity` /
     /// `pending` reads); an unlisted id reads none.
+    /// Settled threads of one project still on the
+    /// daemon (v1 `omitted[projectId] ?? 0`).
+    pub fn omitted_count(&self, project_id: &str) -> u64 {
+        self.omitted
+            .iter()
+            .find(|(id, _)| id == project_id)
+            .map_or(0, |(_, count)| *count)
+    }
+
     pub fn signals(&self, id: &str) -> Signals {
         if id.is_empty() {
             return Signals::default();
@@ -1282,7 +1297,10 @@ pub fn project_visible(p: &crate::Project, ui: &Ui) -> bool {
     if any {
         return true;
     }
-    !ui.filtering() && !ui.hide_empty && p.threads.is_empty()
+    // Threads the bounded list left on the daemon
+    // count as something to show (v1
+    // `hasVisibleContent`), even under hide-empty.
+    !ui.filtering() && (ui.omitted_count(&p.id) > 0 || (!ui.hide_empty && p.threads.is_empty()))
 }
 
 /// One worktree's cluster inside its project (v1
@@ -1435,6 +1453,71 @@ pub fn capped_rows(top_level: &[bool], show_all: bool) -> (Vec<usize>, usize) {
         }
     }
     (kept, top - MAX_PROJECT_THREADS)
+}
+
+/// One project's Show-more arithmetic (v1
+/// `buildRows`): the threads the bounded list left
+/// out are the oldest settled ones, so with a
+/// Settled group they load from there
+/// (`left_in_settled`, the group's own Show-more
+/// row) and the plain list's row counts only the
+/// rest (`left_here`). Returns both plus the plain
+/// row to paint: its count and whether it reads
+/// Show less (opened, with nothing left on the
+/// daemon). Opened with rows still on the daemon,
+/// the row offers those next instead of Show less.
+/// Plain-list only; a filter/bell paints no row.
+pub fn more_counts(
+    top_rows: usize,
+    show_all: bool,
+    omitted: u64,
+    settled_len: usize,
+) -> (u64, u64, Option<(u64, bool)>) {
+    let left_in_settled = if settled_len > 0 { omitted } else { 0 };
+    let left_here = omitted - left_in_settled;
+    let row = if top_rows > MAX_PROJECT_THREADS || left_here > 0 {
+        let count = if show_all && left_here > 0 {
+            left_here
+        } else {
+            (top_rows.saturating_sub(MAX_PROJECT_THREADS) as u64) + left_here
+        };
+        Some((count, show_all && left_here == 0))
+    } else {
+        None
+    };
+    (left_here, left_in_settled, row)
+}
+
+/// The Show-more/less row (v1 `MoreRow`): ghost
+/// small button at the row inset. One paint for
+/// the plain list, the Settled group, and the
+/// Activity Settled section; the press differs.
+pub fn more_row(
+    key: String,
+    text: String,
+    selected: bool,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(text.clone())
+        .a11y_selected(selected)
+        .h(28.0)
+        .mx(6.0)
+        .items_center()
+        .pl(4.0)
+        .on_press(on_press)
+        .child(
+            row()
+                .h(24.0)
+                .items_center()
+                .px(10.0)
+                .radius(7.0)
+                .hover(t.wash(0.05))
+                .child(label(&text, 13.0, 500.0, t.text)),
+        )
 }
 
 /// Whether a thread leaves the plain list for its
@@ -4014,6 +4097,32 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
             .map(|at| settled[at])
             .collect();
     }
+    // Settled rows still on the daemon (v1
+    // `activityRows` omitted rows): one Show-more
+    // per project naming it, counted into Settled,
+    // plain list only — a filter/bell lists matches
+    // and pages nothing.
+    let omitted_rows: Vec<(String, String, u64)> = if s.projects_ui.filtering() {
+        Vec::new()
+    } else {
+        s.projects_ui
+            .omitted
+            .iter()
+            .filter(|(_, count)| *count > 0)
+            .filter_map(|(id, count)| {
+                let name = if id == crate::daemon::FREE_CHAT_PROJECT_ID {
+                    Some("Free chat".to_owned())
+                } else {
+                    s.projects
+                        .iter()
+                        .find(|p| &p.id == id && s.project_in_space(p))
+                        .map(|p| p.name.clone())
+                }?;
+                Some((id.clone(), name, *count))
+            })
+            .collect()
+    };
+    let omitted_total: u64 = omitted_rows.iter().map(|(_, _, count)| count).sum();
     let mut first = true;
     for (key, name, rows) in [
         ("activity-pinned", "Pinned", pinned),
@@ -4022,7 +4131,13 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
         ("activity-snoozed", "Snoozed", snoozed),
         ("activity-settled", "Settled", settled),
     ] {
-        if rows.is_empty() {
+        let count = rows.len() as u64
+            + if key == "activity-settled" {
+                omitted_total
+            } else {
+                0
+            };
+        if count == 0 {
             continue;
         }
         // v1 ActivityHeader: a card header (28px, tint
@@ -4055,7 +4170,7 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
                 .label(format!(
                     "{} {name}, {}",
                     if open { "Collapse" } else { "Expand" },
-                    rows.len()
+                    count
                 ))
                 .a11y_selected(open)
                 .h(28.0)
@@ -4099,7 +4214,7 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
                 ))
                 .child(label(name, 14.0, 600.0, ink).grow(1.0).shrink().truncate())
                 .child(label(
-                    &rows.len().to_string(),
+                    &count.to_string(),
                     12.0,
                     400.0,
                     if dim { ink } else { t.dim(0.52) },
@@ -4151,6 +4266,18 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
                         ))
                         .child(el().h(2.0).key(format!("activity-gap-{}", row.idx)));
                 }
+            }
+        }
+        if section == "settled" {
+            for (project_id, project_name, left) in &omitted_rows {
+                let project_id = project_id.clone();
+                list = list.child(more_row(
+                    format!("activity-older-more-{project_id}"),
+                    format!("Show {left} more \u{00b7} {project_name}"),
+                    false,
+                    t,
+                    move |s: &mut State| crate::load_more_threads(s, &project_id),
+                ));
             }
         }
     }
@@ -5940,6 +6067,33 @@ mod tests {
         assert!(project_visible(empty, &s.projects_ui));
         s.projects_ui.hide_empty = true;
         assert!(!project_visible(empty, &s.projects_ui));
+        // Rows still on the daemon count as content
+        // under hide-empty (v1 `hasVisibleContent`);
+        // a filter still hides the card.
+        s.projects_ui.omitted = vec![(String::new(), 7)];
+        assert!(project_visible(empty, &s.projects_ui));
+        s.projects_ui.filter = Filter::Pinned;
+        assert!(!project_visible(empty, &s.projects_ui));
+    }
+
+    #[test]
+    fn more_counts_match_v1_build_rows() {
+        // No Settled group: omitted rows count into
+        // the plain row, past the 8-row cap.
+        assert_eq!(more_counts(3, false, 40, 0), (40, 0, Some((40, false))));
+        assert_eq!(more_counts(10, false, 40, 0), (40, 0, Some((42, false))));
+        assert_eq!(more_counts(10, false, 0, 0), (0, 0, Some((2, false))));
+        assert_eq!(more_counts(8, false, 0, 0), (0, 0, None));
+        // Opened with rows still on the daemon: the
+        // row offers those next, not Show less.
+        assert_eq!(more_counts(10, true, 40, 0), (40, 0, Some((40, false))));
+        // Opened, nothing left: Show less.
+        assert_eq!(more_counts(10, true, 0, 0), (0, 0, Some((2, true))));
+        // A Settled group holds the omitted rows:
+        // the plain row counts only its own cap.
+        assert_eq!(more_counts(3, false, 40, 5), (0, 40, None));
+        assert_eq!(more_counts(10, false, 40, 5), (0, 40, Some((2, false))));
+        assert_eq!(more_counts(10, true, 40, 5), (0, 40, Some((2, true))));
     }
 
     #[test]

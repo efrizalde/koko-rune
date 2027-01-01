@@ -579,6 +579,18 @@ pub struct Lists {
     /// requests the thread rows' status words do not
     /// carry. Absent on an older daemon = empty.
     pub signals: Vec<(String, crate::projects::Signals)>,
+    /// Settled threads per project the bounded first
+    /// list left on the daemon (v1 `threads.list`
+    /// `omitted`, `threadListCursor.ts`): the sidebar's
+    /// Show-more counts, paged in by
+    /// [`Command::LoadMoreThreads`]. Empty on a daemon
+    /// without list cursors (its answer is the full
+    /// list) and once every page has loaded.
+    pub omitted: Vec<(String, u64)>,
+    /// The answer carried a list cursor (`head_seq`):
+    /// refreshes may ask `since_seq` and Show more may
+    /// page. Absent on daemons without cursors.
+    pub cursor: bool,
 }
 
 /// One model row from `providers.list` (`ProviderModel` subset).
@@ -1247,6 +1259,10 @@ pub enum Command {
     /// Re-read `providers.list` bypassing the daemon cache
     /// (picker refresh).
     RefreshProviders,
+    /// Page one project's next older settled threads
+    /// in (v1 `loadMoreThreads` behind the sidebar's
+    /// Show-more rows), then re-read the lists.
+    LoadMoreThreads(String),
     /// Deliver a composer send (`threads.create`/`threads.send`).
     Send(Box<SendRequest>),
     /// Upload one attachment (`POST /assets`).
@@ -2605,6 +2621,214 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
             .and_then(Value::as_bool)
             .unwrap_or(true),
         remote: Vec::new(),
+        omitted: parse_omitted(threads),
+        cursor: threads
+            .get("head_seq")
+            .is_some_and(|value| !value.is_null()),
+    }
+}
+
+/// Settled threads per project a bounded `threads.list`
+/// left out (v1 `omittedMap`): blank ids and zero
+/// counts carry nothing and drop.
+fn parse_omitted(threads: &Value) -> Vec<(String, u64)> {
+    threads
+        .get("omitted")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let id = str_field(row, "project_id").trim();
+                    let count = row.get("count").and_then(Value::as_u64).unwrap_or(0);
+                    (!id.is_empty() && count > 0).then(|| (id.to_owned(), count))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Settled threads per project on the first load (v1
+/// `FIRST_LIST_SETTLED_LIMIT`).
+const FIRST_LIST_SETTLED_LIMIT: u64 = 25;
+/// Older settled threads one Show more fetches (v1
+/// `MORE_THREADS_PAGE`).
+const MORE_THREADS_PAGE: u64 = 50;
+
+/// What one `threads.list` read asked, so its answer
+/// folds the v1 way (`applyThreadList`): a full list
+/// replaces, `since_seq` holds changed rows only, a
+/// page adds one project's older settled rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ListRequest {
+    Full,
+    Since,
+    Page { project_id: String, offset: u64 },
+}
+
+/// The local thread list as the daemon's cursor sees
+/// it (v1 `ThreadListState`, `threadListCursor.ts`):
+/// the first load is bounded, refreshes merge changed
+/// rows, Show more pages older settled rows in. Held
+/// per connection; a reconnect starts over, as v1's
+/// `listOwner` reset does.
+#[derive(Debug, Clone, Default)]
+struct ThreadListState {
+    threads: Vec<ThreadRow>,
+    signals: Vec<(String, crate::projects::Signals)>,
+    /// Cursor for the next `since_seq` read; `None`
+    /// when the daemon has no list cursors.
+    head_seq: Option<i64>,
+    omitted: Vec<(String, u64)>,
+    /// Settled rows per project already paged in, the
+    /// next page's `settled_offset`.
+    loaded_settled: HashMap<String, u64>,
+}
+
+/// Settled for the daemon's `settled_limit` count
+/// (v1 `isSettled`): not pinned, not running or
+/// waiting, no activity summary.
+fn list_settled(row: &ThreadRow, signals: &[(String, crate::projects::Signals)]) -> bool {
+    !row.pinned && !row.running && !row.pending && !signals.iter().any(|(id, _)| id == &row.id)
+}
+
+/// Replace or add changed rows in place (v1
+/// `mergeRows`): archived rows leave a list that
+/// hides them, new rows go first.
+fn merge_list_rows(previous: Vec<ThreadRow>, changed: Vec<ThreadRow>) -> Vec<ThreadRow> {
+    if changed.is_empty() {
+        return previous;
+    }
+    let order: Vec<String> = changed.iter().map(|row| row.id.clone()).collect();
+    let mut incoming: HashMap<String, ThreadRow> = changed
+        .into_iter()
+        .map(|row| (row.id.clone(), row))
+        .collect();
+    let mut kept = Vec::with_capacity(previous.len());
+    for row in previous {
+        match incoming.remove(&row.id) {
+            Some(next) => {
+                if !next.archived {
+                    kept.push(next);
+                }
+            }
+            None => kept.push(row),
+        }
+    }
+    // New rows first, in the order the daemon named
+    // them (the map above only replaced in place).
+    let mut added: Vec<ThreadRow> = order
+        .iter()
+        .filter_map(|id| incoming.remove(id))
+        .filter(|row| !row.archived)
+        .collect();
+    added.extend(kept);
+    added
+}
+
+/// Every thread in `ids` gets the returned summary
+/// or none; the others keep theirs (v1
+/// `mergeActivity`). A page clears nothing it did
+/// not name a summary for (`clear_missing` false).
+fn merge_list_signals(
+    previous: Vec<(String, crate::projects::Signals)>,
+    ids: &[String],
+    summaries: Vec<(String, crate::projects::Signals)>,
+    clear_missing: bool,
+) -> Vec<(String, crate::projects::Signals)> {
+    let replaced: HashSet<&str> = if clear_missing {
+        ids.iter().map(String::as_str).collect()
+    } else {
+        summaries.iter().map(|(id, _)| id.as_str()).collect()
+    };
+    let mut next: Vec<(String, crate::projects::Signals)> = previous
+        .into_iter()
+        .filter(|(id, _)| !replaced.contains(id.as_str()))
+        .collect();
+    next.extend(summaries);
+    next
+}
+
+impl ThreadListState {
+    /// Fold one `threads.list` answer in (v1
+    /// `applyThreadList`). `answer` is the parsed
+    /// result; only its thread/signal/omitted/head
+    /// fields fold here.
+    fn apply(&mut self, request: &ListRequest, answer: &Lists) {
+        // A full list: the first load, a daemon
+        // without cursors, or a reconnect.
+        if !answer.cursor || *request == ListRequest::Full {
+            self.threads = answer.threads.clone();
+            self.signals = answer.signals.clone();
+            if answer.cursor {
+                self.head_seq = Some(answer.head_seq);
+                self.omitted = answer.omitted.clone();
+                self.loaded_settled.clear();
+                for row in &self.threads {
+                    if list_settled(row, &self.signals) {
+                        *self
+                            .loaded_settled
+                            .entry(row.project_id.clone())
+                            .or_default() += 1;
+                    }
+                }
+            } else {
+                self.head_seq = None;
+                self.omitted.clear();
+                self.loaded_settled.clear();
+            }
+            return;
+        }
+        match request {
+            ListRequest::Full => unreachable!("full list handled above"),
+            // An older page of one project: add its
+            // rows; the cursor stays (rows outside
+            // the page may have changed).
+            ListRequest::Page { project_id, offset } => {
+                self.threads =
+                    merge_list_rows(std::mem::take(&mut self.threads), answer.threads.clone());
+                let left = answer
+                    .omitted
+                    .iter()
+                    .find(|(id, _)| id == project_id)
+                    .map_or(0, |(_, count)| *count);
+                self.omitted.retain(|(id, _)| id != project_id);
+                if left > 0 {
+                    self.omitted.push((project_id.clone(), left));
+                }
+                self.signals = merge_list_signals(
+                    std::mem::take(&mut self.signals),
+                    &[],
+                    answer.signals.clone(),
+                    false,
+                );
+                let paged = answer
+                    .threads
+                    .iter()
+                    .filter(|row| list_settled(row, &self.signals))
+                    .count() as u64;
+                self.loaded_settled
+                    .insert(project_id.clone(), offset + paged);
+            }
+            // Changed rows since the cursor.
+            ListRequest::Since => {
+                let mut changed_ids: Vec<String> =
+                    answer.threads.iter().map(|row| row.id.clone()).collect();
+                for (id, _) in &answer.signals {
+                    if !changed_ids.contains(id) {
+                        changed_ids.push(id.clone());
+                    }
+                }
+                self.threads =
+                    merge_list_rows(std::mem::take(&mut self.threads), answer.threads.clone());
+                self.signals = merge_list_signals(
+                    std::mem::take(&mut self.signals),
+                    &changed_ids,
+                    answer.signals.clone(),
+                    true,
+                );
+                self.head_seq = Some(self.head_seq.unwrap_or(0).max(answer.head_seq));
+            }
+        }
     }
 }
 
@@ -3231,6 +3455,10 @@ struct Client<'a> {
     /// client.ts named-subscription resync).
     subscription_id: Option<String>,
     lists_dirty: bool,
+    /// The bounded/cursor thread list this connection
+    /// holds (v1 `listState`); reset with the socket,
+    /// so a reconnect re-reads the bounded first list.
+    list_state: ThreadListState,
     last_refresh: Instant,
     open_thread: Option<String>,
     transcript_dirty: bool,
@@ -4204,10 +4432,86 @@ impl Client<'_> {
 
     fn fetch_lists(&mut self) -> Result<Lists, End> {
         let projects = self.call_or_end("projects.list", json!({}))?;
-        let threads = self.call_or_end("threads.list", json!({}))?;
-        let mut lists = parse_lists(&projects, &threads);
-        lists.remote = self.remote_lists.clone();
-        Ok(lists)
+        // The first read of a connection is bounded
+        // (active and pinned plus the newest settled
+        // per project); later reads ask only for rows
+        // changed since the cursor. Daemons without
+        // cursors answer the full list either way
+        // (v1 `loadLists` + `refreshParams`).
+        let (params, request) = match self.list_state.head_seq {
+            Some(head) => (json!({ "since_seq": head }), ListRequest::Since),
+            None => (
+                json!({ "settled_limit": FIRST_LIST_SETTLED_LIMIT }),
+                ListRequest::Full,
+            ),
+        };
+        let threads = self.call_or_end("threads.list", params)?;
+        let answer = parse_lists(&projects, &threads);
+        self.list_state.apply(&request, &answer);
+        Ok(self.lists_from(&answer))
+    }
+
+    /// The lists the UI folds: projects and archived
+    /// counts from the latest answer, threads/signals/
+    /// omitted from the cursor state they merged
+    /// into. The merged set is authoritative for the
+    /// rows it holds (archived changed rows already
+    /// left it), so it posts complete; a cursorless
+    /// daemon's own completeness word stands.
+    fn lists_from(&self, answer: &Lists) -> Lists {
+        Lists {
+            projects: answer.projects.clone(),
+            threads: self.list_state.threads.clone(),
+            archived_projects: answer.archived_projects.clone(),
+            head_seq: self.list_state.head_seq.unwrap_or(answer.head_seq),
+            complete: answer.cursor || answer.complete,
+            remote: self.remote_lists.clone(),
+            signals: self.list_state.signals.clone(),
+            omitted: self.list_state.omitted.clone(),
+            cursor: answer.cursor,
+        }
+    }
+
+    /// Show more on a project the bounded list cut:
+    /// its next older settled page, then a list
+    /// re-read (v1 `loadMoreThreads`). Nothing
+    /// omitted, nothing asked; a refused page leaves
+    /// the row standing for the next press, as v1's
+    /// logged catch does.
+    fn load_more_threads(&mut self, project_id: &str) -> Result<(), End> {
+        let omitted = self
+            .list_state
+            .omitted
+            .iter()
+            .any(|(id, count)| id == project_id && *count > 0);
+        if !omitted {
+            return Ok(());
+        }
+        let offset = self
+            .list_state
+            .loaded_settled
+            .get(project_id)
+            .copied()
+            .unwrap_or(0);
+        let request = ListRequest::Page {
+            project_id: project_id.to_owned(),
+            offset,
+        };
+        let answer = self.call_rpc(
+            "threads.list",
+            json!({
+                "project_id": project_id,
+                "settled_limit": MORE_THREADS_PAGE,
+                "settled_offset": offset,
+            }),
+        )?;
+        if let Ok(value) = answer {
+            let page = parse_lists(&json!({}), &value);
+            self.list_state.apply(&request, &page);
+        }
+        let lists = self.fetch_lists()?;
+        self.last_seq = self.last_seq.max(lists.head_seq);
+        self.post(Event::Lists(Box::new(lists)))
     }
 
     /// Sync other machines' lists with the last known
@@ -4570,6 +4874,7 @@ impl Client<'_> {
                 self.providers_rereads = 0;
                 self.fetch_providers(Refresh::Force)
             }
+            Command::LoadMoreThreads(project_id) => self.load_more_threads(&project_id),
             Command::Send(req) => {
                 let (method, params) = send_call(&req);
                 self.in_flight = Some(InFlight::Send);
@@ -7142,6 +7447,7 @@ fn session(
         last_seq: 0,
         subscription_id: None,
         lists_dirty: false,
+        list_state: ThreadListState::default(),
         spaces_dirty: false,
         last_refresh: Instant::now(),
         open_thread: open_thread.clone(),
@@ -7717,6 +8023,89 @@ mod tests {
         for junk in ["", "nope", "[]", r#"{"id":"3","result":1}"#, "{}"] {
             assert_eq!(parse_frame(junk), Frame::Ignore, "{junk}");
         }
+    }
+
+    #[test]
+    fn thread_list_cursor_matches_v1() {
+        // Bounded first list (v1 `applyThreadList`
+        // full): omitted counts ride, settled rows
+        // already loaded seed the page offset, the
+        // running row and the summary row do not.
+        let mut state = ThreadListState::default();
+        let answer = |threads: Value| parse_lists(&json!({}), &threads);
+        state.apply(
+            &ListRequest::Full,
+            &answer(json!({
+                "threads": [
+                    {"id": "run", "project_id": "p1", "status": "running"},
+                    {"id": "s1", "project_id": "p1", "older_at": "2026-11-01T00:00:00Z"},
+                    {"id": "s2", "project_id": "p1", "older_at": "2026-10-31T00:00:00Z"},
+                    {"id": "pin", "project_id": "p1", "pinned": true},
+                ],
+                "activity": [{"thread_id": "run", "state": "working"}],
+                "omitted": [{"project_id": "p1", "count": 40},
+                            {"project_id": "p2", "count": 0},
+                            {"project_id": "", "count": 3}],
+                "head_seq": 10,
+            })),
+        );
+        assert_eq!(state.head_seq, Some(10));
+        assert_eq!(state.omitted, [("p1".to_owned(), 40)]);
+        assert_eq!(state.loaded_settled.get("p1"), Some(&2));
+        // A page adds its rows first, updates the
+        // left count and offset, and keeps the cursor.
+        state.apply(
+            &ListRequest::Page {
+                project_id: "p1".to_owned(),
+                offset: 2,
+            },
+            &answer(json!({
+                "threads": [
+                    {"id": "s3", "project_id": "p1", "older_at": "2026-10-30T00:00:00Z"},
+                    {"id": "s4", "project_id": "p1", "older_at": "2026-10-29T00:00:00Z"},
+                ],
+                "omitted": [{"project_id": "p1", "count": 38}],
+                "head_seq": 99,
+            })),
+        );
+        let ids: Vec<&str> = state.threads.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["s3", "s4", "run", "s1", "s2", "pin"]);
+        assert_eq!(state.omitted, [("p1".to_owned(), 38)]);
+        assert_eq!(state.loaded_settled.get("p1"), Some(&4));
+        assert_eq!(state.head_seq, Some(10), "a page keeps the cursor");
+        // Changed rows since the cursor: archived
+        // leaves, new rows go first, a changed row
+        // with no summary clears its signals, and
+        // the cursor only moves forward.
+        state.apply(
+            &ListRequest::Since,
+            &answer(json!({
+                "threads": [
+                    {"id": "s1", "project_id": "p1", "status": "archived"},
+                    {"id": "run", "project_id": "p1", "status": "idle"},
+                    {"id": "new", "project_id": "p1"},
+                ],
+                "head_seq": 12,
+            })),
+        );
+        let ids: Vec<&str> = state.threads.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["new", "s3", "s4", "run", "s2", "pin"]);
+        assert!(state.signals.is_empty(), "changed row cleared");
+        assert_eq!(state.head_seq, Some(12));
+        assert_eq!(state.omitted, [("p1".to_owned(), 38)]);
+        // A daemon without cursors answers the full
+        // list: no cursor, no omitted, no offset.
+        state.apply(
+            &ListRequest::Full,
+            &answer(json!({
+                "threads": [{"id": "only", "project_id": "p1"}],
+                "omitted": [{"project_id": "p1", "count": 5}],
+            })),
+        );
+        assert_eq!(state.head_seq, None);
+        assert!(state.omitted.is_empty());
+        assert!(state.loaded_settled.is_empty());
+        assert_eq!(state.threads.len(), 1);
     }
 
     #[test]
