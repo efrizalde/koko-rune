@@ -4521,35 +4521,33 @@ pub struct MessageJump {
 }
 
 /// The transcript row key a jump lands on (v1
-/// `pinRowIndex`): the turn holding the message, by
-/// message id first (prompt or answer, v1
-/// `turnHoldsPin`), then its turn id, then seq for a
-/// target naming neither. An answer lands on its body
-/// row, not the turn's main row (the prompt and work
-/// above it); anything else lands on the main row.
-/// `None` when no loaded turn holds it.
+/// `pinRowIndex`, exact): a target naming a message
+/// lands only on the turn holding that message (prompt
+/// or answer id, v1 `turnHoldsPin`; a mid-turn user
+/// entry folds to its own turn here, so its id is a
+/// prompt id) — a surviving turn or a matching seq
+/// never stands in for a deleted message, which is
+/// what lets the caller call the source gone. Seq is
+/// the lookup only for a target naming no message (a
+/// saved excerpt). An answer lands on its body row,
+/// not the turn's main row (the prompt and work above
+/// it); anything else lands on the main row. `None`
+/// when no loaded turn holds it.
 pub fn message_jump_key(turns: &[Turn], target: &MessageJump) -> Option<String> {
-    let by_message = (!target.message_id.is_empty()).then(|| {
-        turns
-            .iter()
-            .position(|turn| turn.id == target.message_id || turn.assistant_id == target.message_id)
-    });
-    let by_turn = (!target.turn_id.is_empty())
-        .then(|| turns.iter().position(|turn| turn.turn_id == target.turn_id));
-    let by_seq = (target.seq != 0).then(|| {
-        turns
-            .iter()
-            .position(|turn| turn.user_seq == target.seq || turn.assistant_seq == target.seq)
-    });
-    let idx = by_message
-        .flatten()
-        .or_else(|| by_turn.flatten())
-        .or_else(|| by_seq.flatten())?;
+    let idx = if target.message_id.is_empty() {
+        (target.seq != 0).then(|| {
+            turns
+                .iter()
+                .position(|turn| turn.user_seq == target.seq || turn.assistant_seq == target.seq)
+        })??
+    } else {
+        turns.iter().position(|turn| {
+            turn.id == target.message_id || turn.assistant_id == target.message_id
+        })?
+    };
     let turn = &turns[idx];
     let answer = target.role == "assistant"
-        || (target.message_id.is_empty()
-            && target.turn_id.is_empty()
-            && turn.assistant_seq == target.seq);
+        || (target.message_id.is_empty() && turn.assistant_seq == target.seq);
     Some(if answer && !turn.assistant.is_empty() {
         format!("assistant-{idx}")
     } else {
@@ -4559,9 +4557,11 @@ pub fn message_jump_key(turns: &[Turn], target: &MessageJump) -> Option<String> 
 
 /// Jump to a pinned/mentioning message (v1
 /// `requestPinJump` landing): reveals its row in the
-/// transcript scroll. False when the turn is not
-/// loaded (older-history paging is owed, as with find
-/// jumps).
+/// transcript scroll. False when no loaded turn holds
+/// it; the caller proves absence against a fresh full
+/// snapshot before calling the source gone (this app
+/// loads whole history, so there is no older page to
+/// walk as v1 `pageInTarget` does).
 pub fn jump_to_message(tx: &mut rune::Tx, turns: &[Turn], target: &MessageJump) -> bool {
     let Some(key) = message_jump_key(turns, target) else {
         return false;
@@ -10520,7 +10520,10 @@ mod tests {
         // an unloaded pin has no row; seq alone still
         // lands (saved-excerpt shape), answer seq on the
         // answer row. Seq here deliberately disagrees
-        // with identity: message/turn id win.
+        // with identity: the message id wins, and a
+        // gone message never lands on its surviving
+        // turn or seq (v1 `pin('gone')` is -1 even with
+        // the turn present).
         let turns = fold_entries(&[
             json!({"role":"user","id":"u1","seq":3,
                 "at":"2026-12-09T09:15:00Z",
@@ -10550,11 +10553,11 @@ mod tests {
             message_jump_key(&turns, &jump("u2", "t2", 99, "user")).as_deref(),
             Some("turn-1")
         );
-        // Turn id alone (answer identity not captured)
-        // still lands on the answer row.
+        // A gone message has no row: its surviving turn
+        // and its seq do not stand in for it.
         assert_eq!(
-            message_jump_key(&turns, &jump("gone", "t1", 99, "assistant")).as_deref(),
-            Some("assistant-0")
+            message_jump_key(&turns, &jump("gone", "t1", 5, "assistant")),
+            None
         );
         assert_eq!(
             message_jump_key(&turns, &jump("gone", "tx", 99, "user")),
