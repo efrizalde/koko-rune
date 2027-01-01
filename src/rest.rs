@@ -13439,12 +13439,13 @@ fn term_row_drag(s: &mut State, row: usize, drag: &mut rune::Drag, tx: &mut rune
         _ => return,
     };
     let mods = tx.mods();
-    let (cols, rows_len, tracking, offset) = match s.rest.term.active_session() {
+    let (cols, rows_len, tracking, offset, grid_rows) = match s.rest.term.active_session() {
         Some(session) => (
             session.cols(),
             session.paint_row_count(),
             session.mouse_tracking(),
             session.paint_screen_offset(),
+            session.rows(),
         ),
         None => return,
     };
@@ -13475,14 +13476,12 @@ fn term_row_drag(s: &mut State, row: usize, drag: &mut rune::Drag, tx: &mut rune
     // screen; v1 reports the screen row. History rows
     // above the screen clamp to its top (the pane paints
     // scrollback the program cannot address).
-    let screen_row = target_row
-        .saturating_sub(offset)
-        .min(usize::from(crate::terminal::ROWS) - 1);
+    let screen_row = crate::terminal::mouse_screen_row(target_row, offset, grid_rows);
     let report = tracking != 0 && !mods.shift && !mods.logo;
     // Text-area pixel point for SGR-pixels (1016):
     // row-local x, screen-row y plus the within-row
     // offset the drag travelled.
-    #[expect(clippy::cast_precision_loss, reason = "screen row <= 24")]
+    #[expect(clippy::cast_precision_loss, reason = "screen row within fitted grid")]
     let (px, py) = (
         drag.x.max(0.0),
         screen_row as f32 * 21.0 + drag.y.rem_euclid(21.0),
@@ -13967,11 +13966,12 @@ pub fn terminal_view(s: &State, t: Tokens, reduced_motion: bool) -> El {
             if e.mods.logo {
                 return false;
             }
-            let (cols, rows_len, offset) = match s.rest.term.active_session() {
+            let (cols, rows_len, offset, grid_rows) = match s.rest.term.active_session() {
                 Some(session) => (
                     session.cols(),
                     session.paint_row_count(),
                     session.paint_screen_offset(),
+                    session.rows(),
                 ),
                 None => return false,
             };
@@ -13993,9 +13993,7 @@ pub fn terminal_view(s: &State, t: Tokens, reduced_motion: bool) -> El {
                 (((e.y - 14.0) / 21.0).floor() as i32).clamp(0, rows_len as i32 - 1),
             )
             .unwrap_or(0);
-            let screen_row = paint_row
-                .saturating_sub(offset)
-                .min(usize::from(crate::terminal::ROWS) - 1);
+            let screen_row = crate::terminal::mouse_screen_row(paint_row, offset, grid_rows);
             s.rest.term.send_wheel(crate::terminal::Wheel {
                 col,
                 row: screen_row,
@@ -14043,10 +14041,11 @@ pub fn terminal_view(s: &State, t: Tokens, reduced_motion: bool) -> El {
             if session.mouse_tracking() != 1003 {
                 return;
             }
-            let (cols, rows_len, offset) = (
+            let (cols, rows_len, offset, grid_rows) = (
                 session.cols(),
                 session.paint_row_count(),
                 session.paint_screen_offset(),
+                session.rows(),
             );
             if cols == 0 || rows_len == 0 {
                 return;
@@ -14066,9 +14065,7 @@ pub fn terminal_view(s: &State, t: Tokens, reduced_motion: bool) -> El {
                 (((e.y - 14.0) / 21.0).floor() as i32).clamp(0, rows_len as i32 - 1),
             )
             .unwrap_or(0);
-            let screen_row = paint_row
-                .saturating_sub(offset)
-                .min(usize::from(crate::terminal::ROWS) - 1);
+            let screen_row = crate::terminal::mouse_screen_row(paint_row, offset, grid_rows);
             s.rest.term.send_mouse(
                 3,
                 col,
