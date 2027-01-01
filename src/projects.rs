@@ -1194,13 +1194,15 @@ pub fn snoozed_grouped(
 /// ISO stamps, so text order is time order.
 pub fn snoozed_order(rows: &[(bool, Option<&str>, &str)]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..rows.len()).collect();
+    fn wake<'a>(indef: bool, until: Option<&'a str>) -> (i32, &'a str) {
+        match until {
+            Some(until) if !indef => (0, until),
+            _ => (1, ""),
+        }
+    }
     order.sort_by(|&a, &b| {
         let (a_indef, a_until, a_updated) = rows[a];
         let (b_indef, b_until, b_updated) = rows[b];
-        let wake = |indef: bool, until: Option<&str>| match until {
-            Some(until) if !indef => (0, until),
-            _ => (1, ""),
-        };
         wake(a_indef, a_until)
             .cmp(&wake(b_indef, b_until))
             .then_with(|| b_updated.cmp(a_updated))

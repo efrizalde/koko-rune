@@ -11547,7 +11547,6 @@ fn sidebar(s: &State, t: Tokens) -> El {
             &ui.dismissed_children,
             (!s.new_chat).then_some(s.selected),
         );
-        idx += s.recents.len();
         if !recents_painted.is_empty() || free_draft {
             let open = ui.filtering() || !ui.recents_collapsed;
             list =

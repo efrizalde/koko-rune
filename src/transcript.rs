@@ -1774,8 +1774,9 @@ fn code_block(
     })
     .child(icon(&WRAP_ICON, 13.0).color(if wrap { t.accent_fg() } else { t.dim(0.58) }));
     if wrap_state.is_some() {
+        let wrap_key = key.clone();
         wrap_button = wrap_button.on_press(move |s: &mut State| {
-            s.code_wrap.insert(key, !wrap);
+            s.code_wrap.insert(wrap_key.clone(), !wrap);
         });
     }
     // v1 kit.tsx `codeBar` (4dcaca7): min-height
@@ -2340,7 +2341,7 @@ fn details_block(
         );
     if details.is_some() {
         toggle = toggle.on_press(move |s: &mut State| {
-            s.details_open.insert(key, !expanded);
+            s.details_open.insert(key.clone(), !expanded);
         });
     }
     let mut shell = col()

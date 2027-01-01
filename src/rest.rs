@@ -7470,6 +7470,13 @@ impl Rest {
                     if *pinned { "Pin" } else { "Unpin" }
                 ));
             }
+            // Silent on success like rename/tags; a
+            // refusal restores `previous` in main's fold
+            // and names itself here.
+            (PaletteCall::KeepOutOfOlder { .. }, Ok(_)) => {}
+            (PaletteCall::KeepOutOfOlder { .. }, Err(reason)) => {
+                self.notice = Some(format!("Never auto-settle failed: {reason}"));
+            }
             (PaletteCall::Reopen { .. }, Ok(_)) => {
                 self.notice = Some("Thread reopened.".to_owned());
             }

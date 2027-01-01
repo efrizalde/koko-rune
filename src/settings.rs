@@ -12450,7 +12450,7 @@ fn nav(s: &State, t: Tokens) -> El {
         list = list.child(
             col()
                 .gap(4.0)
-                .p(8.0)
+                .padding(8.0)
                 .child(
                     label(
                         &format!("No settings match “{}”.", st.query.text),
@@ -17259,6 +17259,7 @@ fn role_row(s: &State, at: usize, below: f32, t: Tokens) -> (El, f32) {
                    i: usize|
      -> El {
         let key = format!("settings-role-{role}-{suffix}");
+        let menu_key = key.clone();
         let role = role.to_owned();
         let center = center(i);
         select(&key, value, t, move |s: &mut State| {
@@ -17270,7 +17271,7 @@ fn role_row(s: &State, at: usize, below: f32, t: Tokens) -> (El, f32) {
                 center,
                 190.0,
                 0.0,
-                &key,
+                &menu_key,
             );
         })
         .w(190.0)

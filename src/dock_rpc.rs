@@ -5457,10 +5457,10 @@ mod tests {
         assert_eq!(detail.base, "main");
         assert_eq!(detail.assignees, ["ed"]);
         assert_eq!(detail.labels, ["bug"]);
-        let auto = detail.auto_merge.expect("auto-merge armed");
+        let auto = detail.auto_merge.as_ref().expect("auto-merge armed");
         assert_eq!(auto.method_word(), "Merge commit");
         assert_eq!(auto.enabled_by.as_deref(), Some("bo"));
-        let queue = detail.merge_queue.expect("queued");
+        let queue = detail.merge_queue.as_ref().expect("queued");
         assert_eq!(
             (queue.position, queue.enqueued_by.as_deref()),
             (2, Some("cy"))
