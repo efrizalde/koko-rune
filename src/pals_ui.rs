@@ -7467,6 +7467,18 @@ static ARROW_R: Icon = glyph(
 /// categories the chat status can resolve to).
 fn phrases(category: &str) -> &'static [&'static str] {
     match category {
+        "browsing" => &[
+            "Browsing the web\u{2026}",
+            "Opening a page\u{2026}",
+            "Reading the site\u{2026}",
+            "Clicking around\u{2026}",
+            "Following a link\u{2026}",
+            "Filling in a form\u{2026}",
+            "Scrolling for the good part\u{2026}",
+            "Looking at the page\u{2026}",
+            "Waiting for a page to load\u{2026}",
+            "Comparing tabs\u{2026}",
+        ],
         "searching" => &[
             "Searching the codebase\u{2026}",
             "Rummaging through files\u{2026}",
@@ -7573,7 +7585,12 @@ pub fn activity_phrase(mark: Mark, tool_name: &str, seed: &str, tick: u64) -> Op
     let has = |words: &[&str]| words.iter().any(|w| tool.contains(w));
     let category = if mark == Mark::Waiting {
         "waiting"
-    } else if has(&["compact"]) {
+    } else if tool.starts_with("koko_browser_") || tool.contains("_koko_browser_") {
+        // v1 /(^|_)koko_browser_/ ahead of every other
+        // tool arm, so a browser read never reads as
+        // searching.
+        "browsing"
+    } else if has(&["compact", "summariz"]) {
         "compacting"
     } else if !tool.is_empty() && has(&["subagent", "invoke_subagent", "spawn"]) {
         "subagents"
@@ -9737,6 +9754,17 @@ mod tests {
             phrases("waiting")
                 .contains(&activity_phrase(Mark::Waiting, "Grep", "riri", 0).unwrap())
         );
+        // v1 browsing arm wins over the searching "read"
+        // substring, but only on a `_`-bounded segment.
+        assert!(phrases("browsing").contains(
+            &activity_phrase(Mark::Working, "mcp__koko__koko_browser_read", "riri", 0).unwrap()
+        ));
+        assert!(phrases("searching").contains(
+            &activity_phrase(Mark::Working, "xkoko_browser_read", "riri", 0).unwrap()
+        ));
+        assert!(phrases("compacting").contains(
+            &activity_phrase(Mark::Working, "summarize_thread", "riri", 0).unwrap()
+        ));
         let mut ui = PalsUi::seeded_chat();
         let pal = &mut ui.pals[0];
         pal.attention_message = "Needs a key".into();
