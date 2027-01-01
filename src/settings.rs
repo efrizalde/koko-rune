@@ -5699,6 +5699,9 @@ pub struct Settings {
     pub auto_update_harnesses: bool,
     pub check_harness_versions: bool,
     pub ask_deadlines: bool,
+    /// `ask_deadlines.max_seconds` (v1 longest wait
+    /// an agent can set); 900 when unset.
+    pub ask_deadline_max: u64,
     pub max_active_children: usize,
     /// Coordinator defaults (v1 `orchestration`
     /// `lead_autonomy` / `lead_workspace` /
@@ -6190,6 +6193,7 @@ impl Default for Settings {
             auto_update_harnesses: false,
             check_harness_versions: true,
             ask_deadlines: true,
+            ask_deadline_max: 900,
             max_active_children: 4,
             coordinator_autonomy: "propose_large".to_owned(),
             coordinator_workspace: "shared".to_owned(),
@@ -6428,6 +6432,9 @@ pub enum SelectMenu {
     /// three NumberField rows beside it are typed
     /// fields now, not popovers.
     RotationBudget,
+    /// Behavior > Questions > Longest wait an agent
+    /// can set (dynamic, v1 `askDeadlineOptions`).
+    AskDeadlineMax,
     /// Coordinator > Before starting work (dynamic).
     CoordinatorAutonomy,
     /// Coordinator > Agents work in (dynamic).
@@ -6477,7 +6484,8 @@ impl SelectMenu {
             | Self::RoleAgent
             | Self::RoleModel
             | Self::RoleEffort
-            | Self::RotationBudget => 0,
+            | Self::RotationBudget
+            | Self::AskDeadlineMax => 0,
         }
     }
 
@@ -6505,6 +6513,7 @@ impl SelectMenu {
                 | Self::RoleModel
                 | Self::RoleEffort
                 | Self::RotationBudget
+                | Self::AskDeadlineMax
         )
     }
 
@@ -6884,6 +6893,17 @@ impl Settings {
                 {
                     self.rotation_budget_tokens = next;
                     self.patch("rotation_budget_tokens", &next.to_string());
+                }
+            }
+            SelectMenu::AskDeadlineMax => {
+                // Value-compare: picking the listed
+                // current (incl. a custom wait) writes
+                // nothing.
+                if let Ok(next) = self.select_options[index].0.parse::<u64>()
+                    && next != self.ask_deadline_max
+                {
+                    self.ask_deadline_max = next;
+                    self.patch("ask_deadline_max", &next.to_string());
                 }
             }
             SelectMenu::CoordinatorAutonomy if index != self.select_selected => {
@@ -7924,6 +7944,10 @@ impl Settings {
             .pointer("/ask_deadlines/enabled")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(true);
+        self.ask_deadline_max = doc
+            .pointer("/ask_deadlines/max_seconds")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(900);
         if let Some(background) = doc.get("background").filter(|b| b.is_object()) {
             if let Some(v) = background
                 .get("save_power_on_battery")
@@ -11057,6 +11081,52 @@ fn rotation_budget_choices(current: u64) -> (Vec<(String, String)>, usize) {
     (options, selected)
 }
 
+/// v1 `askDeadlineOptions` (requestCards.ts): the
+/// longest-wait choices; a wait set elsewhere is
+/// listed too, sorted in, labelled by `waitText`.
+fn ask_deadline_choices(current: u64) -> (Vec<(String, String)>, usize) {
+    const CHOICES: [u64; 6] = [300, 600, 900, 1800, 3600, 14400];
+    let mut waits: Vec<u64> = CHOICES.to_vec();
+    if current != 0 && !CHOICES.contains(&current) {
+        waits.push(current);
+        waits.sort_unstable();
+    }
+    let options: Vec<(String, String)> = waits
+        .iter()
+        .map(|&seconds| {
+            let label = if !CHOICES.contains(&seconds) {
+                wait_text(seconds)
+            } else if seconds < 3600 {
+                format!("{} minutes", seconds / 60)
+            } else if seconds == 3600 {
+                "1 hour".to_owned()
+            } else {
+                format!("{} hours", seconds / 3600)
+            };
+            (seconds.to_string(), label)
+        })
+        .collect();
+    let selected = waits.iter().position(|&w| w == current).unwrap_or(2);
+    (options, selected)
+}
+
+/// v1 `waitText`: "45 s", "10 min", "1 h 30 min".
+fn wait_text(seconds: u64) -> String {
+    if seconds < 60 {
+        return format!("{} s", seconds.max(1));
+    }
+    let minutes = (seconds + 30) / 60;
+    if minutes < 60 {
+        return format!("{minutes} min");
+    }
+    let (hours, rest) = (minutes / 60, minutes % 60);
+    if rest == 0 {
+        format!("{hours} h")
+    } else {
+        format!("{hours} h {rest} min")
+    }
+}
+
 /// v1 `SETTLE_CHOICES` (settings/Projects.tsx): when a
 /// project's thread settles on idle, wire + label.
 const SETTLE_AFTER_CHOICES: [(&str, &str); 4] = [
@@ -11496,6 +11566,19 @@ fn apply_patch_to_doc(doc: &mut serde_json::Value, key: &str, value: &str) {
                 d.insert("enabled".to_owned(), boolean(value));
             }
         }
+        "ask_deadline_max" => {
+            // v1 updateSettings({ask_deadlines:
+            // {...(ask_deadlines ?? ASK_DEADLINE_DEFAULTS),
+            // max_seconds}}): enabled sibling kept.
+            if let Ok(seconds) = value.parse::<u64>() {
+                let deadlines = obj
+                    .entry("ask_deadlines".to_owned())
+                    .or_insert_with(|| serde_json::json!({"enabled": true, "max_seconds": 900}));
+                if let Some(d) = deadlines.as_object_mut() {
+                    d.insert("max_seconds".to_owned(), serde_json::json!(seconds));
+                }
+            }
+        }
         "save_power_on_battery" | "keep_awake_while_working" => {
             // v1 secondary.tsx update({background:
             // {...background, ...patch}}): nested, siblings
@@ -11784,6 +11867,25 @@ pub(crate) fn select(
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
     select_mark(key, value, None, t, on_press)
+}
+
+/// Disabled select trigger (v1 SelectTrigger
+/// `disabled`: disabled fill, tertiary label and
+/// chevron, no hover/press/focus).
+fn select_disabled(key: &str, value: &str, t: Tokens) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(value.to_owned())
+        .h(28.0)
+        .items_center()
+        .gap(6.0)
+        .pl(12.0)
+        .pr(10.0)
+        .radius(8.0)
+        .fill(t.wash(0.035))
+        .child(label(value, 13.0, 400.0, t.dim(0.45)).truncate().grow(1.0))
+        .child(icon(&CHEV_D, 12.0).color(t.dim(0.45)))
 }
 
 /// Select with a leading provider mark (v1 default-agent
@@ -13119,6 +13221,10 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
                 | SelectMenu::CompactionThreshold
                 | SelectMenu::CompactionStart => 2,
                 SelectMenu::QuietFrom | SelectMenu::QuietUntil => 3,
+                // Behavior anchors Questions after its
+                // own section (Delegation, Compaction,
+                // Questions).
+                SelectMenu::AskDeadlineMax => 3,
                 // Accounts anchors after the master-detail
                 // card; Storage after the Worktrees
                 // section (Storage sizes, Worktrees).
@@ -17650,13 +17756,57 @@ fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
                 compaction_section(s, t),
                 section(
                     "Questions",
-                    vec![switch_row(
-                        "Let agents answer for you after a deadline",
-                        "An agent may set a default and a wait. Koko shows the countdown and picks the default when it ends. Off, questions wait for you.",
-                        "ask_deadlines",
-                        st,
-                        t,
-                    )],
+                    vec![
+                        switch_row(
+                            "Let agents answer for you after a deadline",
+                            "An agent may set a default and a wait. Koko shows the countdown and picks the default when it ends. Off, questions wait for you.",
+                            "ask_deadlines",
+                            st,
+                            t,
+                        ),
+                        {
+                            // v1 AskDeadlineSection second
+                            // row: non-compact select
+                            // (144 trigger), disabled while
+                            // deadlines are off.
+                            let (options, selected) = ask_deadline_choices(st.ask_deadline_max);
+                            let value = options
+                                .get(selected)
+                                .filter(|(v, _)| v.parse::<u64>() == Ok(st.ask_deadline_max))
+                                .map(|(_, label)| label.clone())
+                                .unwrap_or_else(|| st.ask_deadline_max.to_string());
+                            let trigger = if st.ask_deadlines {
+                                select(
+                                    "settings-ask-deadline-max",
+                                    &value,
+                                    t,
+                                    move |s: &mut State| {
+                                        s.settings.toggle_dynamic_select_menu_sized(
+                                            SelectMenu::AskDeadlineMax,
+                                            options.clone(),
+                                            selected,
+                                            String::new(),
+                                            // Anchor after Questions:
+                                            // 30 pad + half the
+                                            // one-line-desc row.
+                                            -(30.0 + 39.7),
+                                            190.0,
+                                            0.0,
+                                            "settings-ask-deadline-max",
+                                        );
+                                    },
+                                )
+                            } else {
+                                select_disabled("settings-ask-deadline-max", &value, t)
+                            };
+                            setting_row(
+                                "Longest wait an agent can set",
+                                "Shorter requests keep their own time.",
+                                trigger.w(144.0),
+                                t,
+                            )
+                        },
+                    ],
                     t,
                 ),
             ];
@@ -30489,6 +30639,74 @@ mod tests {
             serde_json::json!({"enabled": false, "max_seconds": 900})
         );
         assert!(doc.get("background").is_none());
+    }
+
+    #[test]
+    fn ask_deadline_max_choices_pick_and_patch() {
+        // v1 askDeadlineOptions labels + custom wait
+        // sorted in with a waitText label.
+        let (options, selected) = ask_deadline_choices(900);
+        assert_eq!(
+            options[selected],
+            ("900".to_owned(), "15 minutes".to_owned())
+        );
+        assert_eq!(options[4].1, "1 hour");
+        assert_eq!(options[5].1, "4 hours");
+        let (options, selected) = ask_deadline_choices(5400);
+        assert_eq!(
+            options[selected],
+            ("5400".to_owned(), "1 h 30 min".to_owned())
+        );
+        assert_eq!(wait_text(45), "45 s");
+        assert_eq!(wait_text(90), "2 min");
+        // Doc read + pick patches max_seconds, enabled
+        // sibling kept; same-value pick writes nothing.
+        let mut st = Settings::default();
+        st.apply_doc(serde_json::json!({
+            "ask_deadlines": {"enabled": false, "max_seconds": 600},
+        }));
+        assert_eq!(st.ask_deadline_max, 600);
+        let (options, selected) = ask_deadline_choices(st.ask_deadline_max);
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::AskDeadlineMax,
+            options,
+            selected,
+            String::new(),
+            -69.7,
+            190.0,
+            0.0,
+            "settings-ask-deadline-max",
+        );
+        st.pick_select(selected);
+        assert!(st.patches.is_empty());
+        let (options, selected) = ask_deadline_choices(st.ask_deadline_max);
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::AskDeadlineMax,
+            options,
+            selected,
+            String::new(),
+            -69.7,
+            190.0,
+            0.0,
+            "settings-ask-deadline-max",
+        );
+        st.pick_select(3);
+        assert_eq!(st.ask_deadline_max, 1800);
+        assert_eq!(st.patches, ["ask_deadline_max=1800"]);
+        assert_eq!(
+            st.doc.as_ref().unwrap()["ask_deadlines"],
+            serde_json::json!({"enabled": false, "max_seconds": 1800})
+        );
+        // Absent object: defaults read, pick starts
+        // from ASK_DEADLINE_DEFAULTS.
+        let mut bare = Settings::default();
+        bare.apply_doc(serde_json::json!({}));
+        assert_eq!(bare.ask_deadline_max, 900);
+        bare.patch("ask_deadline_max", "300");
+        assert_eq!(
+            bare.doc.as_ref().unwrap()["ask_deadlines"],
+            serde_json::json!({"enabled": true, "max_seconds": 300})
+        );
     }
 
     #[test]
