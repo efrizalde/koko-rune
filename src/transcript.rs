@@ -2162,6 +2162,136 @@ fn header_path(line: &str) -> &str {
     rest.split('\t').next().unwrap_or(rest)
 }
 
+/// One diff line by what it is (v1 `DiffKind`,
+/// diffFence.ts at 4dcaca7).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DiffKind {
+    Add,
+    Del,
+    Hunk,
+    Plain,
+}
+
+/// v1 `HEADER_LINES`: the git metadata lines above
+/// a hunk read as hunk (muted), not as removals.
+fn diff_header_line(line: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "diff ",
+        "new file mode",
+        "deleted file mode",
+        "old mode",
+        "new mode",
+        "similarity index",
+        "dissimilarity index",
+        "rename from ",
+        "rename to ",
+        "copy from ",
+        "copy to ",
+        "Binary files ",
+        "\\ ",
+    ];
+    PREFIXES.iter().any(|prefix| line.starts_with(prefix))
+        || line.strip_prefix("index ").is_some_and(|rest| {
+            rest.starts_with(|c: char| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        })
+}
+
+/// v1 `diffKinds`: `@@` headers and git metadata
+/// are hunk; `--- `/`+++ ` are headers only as a
+/// pair (an unpaired `--- comment` stays a
+/// removal); context stays plain.
+fn diff_kind(line: &str, previous: Option<&str>, next: Option<&str>) -> DiffKind {
+    if line.starts_with("@@") || diff_header_line(line) {
+        DiffKind::Hunk
+    } else if line.starts_with("--- ") && next.is_some_and(|next| next.starts_with("+++ ")) {
+        DiffKind::Hunk
+    } else if line.starts_with("+++ ")
+        && previous.is_some_and(|previous| previous.starts_with("--- "))
+    {
+        DiffKind::Hunk
+    } else if line.starts_with('+') {
+        DiffKind::Add
+    } else if line.starts_with('-') {
+        DiffKind::Del
+    } else {
+        DiffKind::Plain
+    }
+}
+
+/// A diff row with its old/new line numbers (v1
+/// `patchLines` row, patchInfo.ts at 4dcaca7).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct DiffRow {
+    kind: DiffKind,
+    before: Option<usize>,
+    after: Option<usize>,
+}
+
+/// The `@@ -a[,n] +b[,n] @@` cursor a hunk header
+/// opens, when the line is one.
+fn hunk_cursor(line: &str) -> Option<(usize, usize)> {
+    fn number(rest: &str) -> Option<(usize, &str)> {
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if digits == 0 {
+            return None;
+        }
+        let (value, tail) = rest.split_at(digits);
+        let tail = match tail.strip_prefix(',') {
+            Some(count) => number(count).map(|(_, tail)| tail)?,
+            None => tail,
+        };
+        Some((value.parse().ok()?, tail))
+    }
+    let (before, rest) = number(line.strip_prefix("@@ -")?)?;
+    let (after, rest) = number(rest.strip_prefix(" +")?)?;
+    rest.starts_with(" @@").then_some((before, after))
+}
+
+/// v1 `patchLines` (no start cursor: the shown
+/// text is painted whole or as the first chunk, so
+/// one pass numbers it): a hunk header opens the
+/// old/new cursors, other metadata closes them
+/// (the `\ No newline` marker keeps them), and
+/// each numbered row takes the old number unless
+/// added, the new unless removed.
+fn patch_rows(lines: &[&str]) -> Vec<DiffRow> {
+    let mut cursor: Option<(usize, usize)> = None;
+    lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let kind = diff_kind(
+                line,
+                index.checked_sub(1).map(|at| lines[at]),
+                lines.get(index + 1).copied(),
+            );
+            if let Some(opened) = hunk_cursor(line) {
+                cursor = Some(opened);
+            } else if kind == DiffKind::Hunk && !line.starts_with("\\ ") {
+                cursor = None;
+            }
+            let (mut before, mut after) = (None, None);
+            if let Some((old, new)) = &mut cursor {
+                if kind != DiffKind::Hunk {
+                    if kind != DiffKind::Add {
+                        before = Some(*old);
+                        *old += 1;
+                    }
+                    if kind != DiffKind::Del {
+                        after = Some(*new);
+                        *new += 1;
+                    }
+                }
+            }
+            DiffRow {
+                kind,
+                before,
+                after,
+            }
+        })
+        .collect()
+}
+
 /// A `diff`/`patch` fence (v1 `DiffFence` +
 /// `InlineDiffHeader`, markdown.tsx / InlineDiff.tsx
 /// at 4dcaca7): the code shell under a header naming
@@ -2175,12 +2305,18 @@ fn header_path(line: &str) -> &str {
 /// by content in the shared wrap/expanded maps plus
 /// the collapse map; preview surfaces carry none,
 /// so there the fence paints whole, wrapped, and
-/// open, its toggles inert. Not ported here, named
-/// not faked: the full-patch dialog behind v1's
-/// expand button, and `DiffChunk`'s own body
-/// metrics/ink/gutters (rows keep the seeded
-/// 12.5/19 paint, now soft-wrapping when wrap is
-/// on instead of truncating).
+/// open, its toggles inert. The body is v1
+/// `DiffChunk` (DiffChunk.tsx): 13/21.125 mono rows
+/// at pl9.6/pr9.6, added/removed rows on the
+/// green/red tint (0.16 dark / 0.12 light) with
+/// matching ink and a 2px left edge (pl7.6), hunk
+/// rows muted, context plain, and the old/new
+/// number gutters (two 35px right-aligned 11px
+/// mono columns, gap5, pr10) while the fence is
+/// at most 96 rows and some row is numbered; past
+/// that v1 batches unnumbered runs, so the gutter
+/// drops. Not ported here, named not faked: the
+/// full-patch dialog behind v1's expand button.
 fn diff_block(
     lang: &str,
     diff: &str,
@@ -2331,35 +2467,78 @@ fn diff_block(
     } else {
         diff
     };
-    let mut body_el = col().key("diff-body").py(6.0);
-    for line in shown.lines() {
-        let (fill, color) = if line.starts_with('+') {
-            (hue(0x0000_BC7D).alpha(0.13), t.text)
-        } else if line.starts_with('-') {
-            (t.red.alpha(0.11), t.text)
-        } else {
-            (Color::TRANSPARENT, t.dim(0.78))
+    // v1 DiffChunk: pt8, pb8 on the last piece (a
+    // chunked preview is not last, so its body ends
+    // flush over the CodeMore rule).
+    let lines: Vec<&str> = if shown.is_empty() {
+        vec![""]
+    } else {
+        shown.lines().collect()
+    };
+    let rows = patch_rows(&lines);
+    let numbered = rows.len() <= 96
+        && rows
+            .iter()
+            .any(|row| row.before.is_some() || row.after.is_some());
+    let mut body_el =
+        col()
+            .key("diff-body")
+            .pt(8.0)
+            .pb(if chunked && !expanded { 0.0 } else { 8.0 });
+    for (line, diff_row) in lines.iter().zip(&rows) {
+        // v1 diffTint/diffInk: tinted rows carry the
+        // ink-coloured 2px left edge inside pl7.6.
+        let (fill, color) = match diff_row.kind {
+            DiffKind::Add => (t.green.alpha(if t.dark { 0.16 } else { 0.12 }), t.green),
+            DiffKind::Del => (t.red.alpha(if t.dark { 0.16 } else { 0.12 }), t.red),
+            DiffKind::Hunk => (Color::TRANSPARENT, t.muted(1.0)),
+            DiffKind::Plain => (Color::TRANSPARENT, t.text),
         };
+        let tinted = matches!(diff_row.kind, DiffKind::Add | DiffKind::Del);
         let line_el = paint_find(
-            text(line.to_owned())
-                .font(font(12.5, 400.0).mono().lh(19.0))
-                .color(color),
+            text(if line.is_empty() {
+                " ".to_owned()
+            } else {
+                (*line).to_owned()
+            })
+            .font(font(13.0, 400.0).mono().lh(21.125))
+            .color(color),
             line,
             find,
         );
         // Wrapped lines soft-wrap and the row grows;
-        // unwrapped lines keep the seeded fixed row
-        // and truncate (v1 scrolls them horizontally
-        // in the native code node, still owed here).
-        let (row_el, line_el) = if wrap {
-            (
-                row().items_start().px(10.0),
-                line_el.wrap().grow(1.0).shrink(),
-            )
+        // unwrapped lines truncate (v1 scrolls them
+        // horizontally in the native code node,
+        // still owed here).
+        let line_el = if wrap {
+            line_el.wrap().grow(1.0).shrink()
         } else {
-            (row().h(19.0).items_center().px(10.0), line_el.truncate())
+            line_el.truncate().grow(1.0).shrink()
         };
-        body_el = body_el.child(row_el.fill(fill).child(line_el));
+        let mut row_el = row()
+            .items_start()
+            .pl(if tinted { 7.6 } else { 9.6 })
+            .pr(9.6)
+            .fill(fill)
+            .border_sides([0.0, 0.0, 0.0, if tinted { 2.0 } else { 0.0 }], color);
+        if numbered {
+            let mut gutter = row().gap(5.0).pr(10.0).shrink();
+            for number in [diff_row.before, diff_row.after] {
+                gutter = gutter.child(
+                    col().w(35.0).items_end().child(
+                        label(
+                            &number.map(|value| value.to_string()).unwrap_or_default(),
+                            11.0,
+                            400.0,
+                            t.dim(0.58),
+                        )
+                        .font(font(11.0, 400.0).mono().lh(22.0)),
+                    ),
+                );
+            }
+            row_el = row_el.child(gutter);
+        }
+        body_el = body_el.child(row_el.child(line_el));
     }
     block = block.child(body_el);
     if chunked && !expanded {
@@ -9427,6 +9606,71 @@ mod tests {
         let bare = patch_summary("+a\n-b\n-c\n");
         assert_eq!((bare.added, bare.removed), (1, 2));
         assert_eq!(bare.name, "Patch");
+    }
+
+    #[test]
+    fn diff_rows_kinds_and_gutters_follow_v1() {
+        // Git metadata and the paired headers are
+        // hunk; the hunk header opens both cursors,
+        // context takes both numbers, a removal only
+        // the old, an addition only the new.
+        let patch = [
+            "diff --git a/x.rs b/x.rs",
+            "index 1234abc..5678def 100644",
+            "--- a/x.rs",
+            "+++ b/x.rs",
+            "@@ -10,3 +20,3 @@ fn main()",
+            " same",
+            "-old",
+            "+new",
+            "\\ No newline at end of file",
+            " tail",
+        ];
+        let rows = patch_rows(&patch);
+        let kinds: Vec<DiffKind> = rows.iter().map(|row| row.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                DiffKind::Hunk,
+                DiffKind::Hunk,
+                DiffKind::Hunk,
+                DiffKind::Hunk,
+                DiffKind::Hunk,
+                DiffKind::Plain,
+                DiffKind::Del,
+                DiffKind::Add,
+                DiffKind::Hunk,
+                DiffKind::Plain,
+            ]
+        );
+        let numbers: Vec<(Option<usize>, Option<usize>)> =
+            rows.iter().map(|row| (row.before, row.after)).collect();
+        assert_eq!(
+            numbers[5..],
+            [
+                (Some(10), Some(20)),
+                (Some(11), None),
+                (None, Some(21)),
+                (None, None),
+                (Some(12), Some(22)),
+            ]
+        );
+        // An unpaired --- stays a removal, metadata
+        // after a hunk closes the cursors, and a
+        // bare +/- fence is unnumbered.
+        let rows = patch_rows(&["@@ -1 +1 @@", "-a", "diff --git a/y b/y", " b", "--- note"]);
+        assert_eq!(rows[1].before, Some(1));
+        assert_eq!(
+            rows[3],
+            DiffRow {
+                kind: DiffKind::Plain,
+                before: None,
+                after: None,
+            }
+        );
+        assert_eq!(rows[4].kind, DiffKind::Del);
+        assert_eq!(hunk_cursor("@@ -3,0 +4 @@"), Some((3, 4)));
+        assert_eq!(hunk_cursor("@@ nope @@"), None);
     }
 
     #[test]
