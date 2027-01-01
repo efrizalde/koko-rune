@@ -3877,6 +3877,66 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
             false,
             vec![("Send".to_owned(), "submit_value".to_owned()), decline],
         )
+    } else if tool == "ui_confirm" {
+        // Pi confirm form (v1 UserInputPanel): Confirm /
+        // Do not confirm submit `{confirmed}`, Decline is
+        // a plain deny at once — no note field, and the
+        // row says just "Decline".
+        let title = if get("summary").is_empty() {
+            "Input needed".to_owned()
+        } else {
+            get("summary").to_owned()
+        };
+        (
+            title,
+            String::new(),
+            false,
+            vec![
+                ("Confirm".to_owned(), "submit_confirm".to_owned()),
+                ("Do not confirm".to_owned(), "submit_not_confirm".to_owned()),
+                ("Decline".to_owned(), "decline".to_owned()),
+            ],
+        )
+    } else if tool == "ui_select" {
+        // Pi select form (v1 UserInputPanel): picking an
+        // option only sets the value, Submit sends
+        // `{value}` and stays dead until a value stands
+        // (the prefill counts); Decline denies at once.
+        // Options coerce as v1 `array(input.options)
+        // .map(String)`.
+        let title = if get("summary").is_empty() {
+            "Input needed".to_owned()
+        } else {
+            get("summary").to_owned()
+        };
+        let coerce = |value: &serde_json::Value| match value {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Null => "null".to_owned(),
+            serde_json::Value::Bool(_) | serde_json::Value::Number(_) => value.to_string(),
+            serde_json::Value::Array(items) => items
+                .iter()
+                .map(|item| match item {
+                    serde_json::Value::String(text) => text.clone(),
+                    serde_json::Value::Null => String::new(),
+                    other => other.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+            serde_json::Value::Object(_) => "[object Object]".to_owned(),
+        };
+        let mut options: Vec<(String, String)> = input
+            .get("options")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| (coerce(item), "select_value".to_owned()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        options.push(("Submit".to_owned(), "submit_value".to_owned()));
+        options.push(("Decline".to_owned(), "decline".to_owned()));
+        (title, String::new(), false, options)
     } else {
         (
             if get("summary").is_empty() {
@@ -4097,7 +4157,7 @@ fn decline_opens_note(front: &Request) -> bool {
         && !is_question_tool(&front.tool)
         && !matches!(
             front.tool.as_str(),
-            "ui_input" | "ui_editor" | "koko_askpass"
+            "ui_input" | "ui_editor" | "ui_select" | "ui_confirm" | "koko_askpass"
         )
         && front
             .card
@@ -10461,6 +10521,31 @@ impl Settings {
             // v1 Send disabled with no value.
             return None;
         }
+        // A select pick only sets the value (v1
+        // `setValue(option)`); Submit is the answer, and
+        // it stays dead with no value standing (v1
+        // Submit `disabled={!value}`).
+        if kind_probe == "select_value" {
+            if let Some((label, _)) = self
+                .requests
+                .first()
+                .and_then(|front| i.and_then(|i| front.options.get(i)))
+            {
+                self.request_custom = TextEdit::new(label);
+                self.request_highlight = i.unwrap_or_default();
+                self.request_highlight_for = self.requests[0].id.clone();
+            }
+            return None;
+        }
+        if kind_probe == "submit_value"
+            && self
+                .requests
+                .first()
+                .is_some_and(|front| front.tool == "ui_select")
+            && self.request_custom.text.is_empty()
+        {
+            return None;
+        }
         // Picking Decline on a row card opens its note
         // field in place (v1 `chooseRow`); only Return
         // in the field sends the deny (`send_decline`).
@@ -10532,6 +10617,10 @@ impl Settings {
             "submit_confirm" => (
                 "submit".to_owned(),
                 Some(serde_json::json!({ "confirmed": true })),
+            ),
+            "submit_not_confirm" => (
+                "submit".to_owned(),
+                Some(serde_json::json!({ "confirmed": false })),
             ),
             "submit_secret" => (
                 "submit".to_owned(),
@@ -27001,6 +27090,7 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
         note_open,
         cancel_locked,
         send_locked,
+        select,
     ) = {
         let st = &s.settings;
         if !st.requests_open
@@ -27036,6 +27126,7 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
             request_note_open(st, front),
             request_cancel_locked(st, front),
             request_send_locked(st, front),
+            front.tool == "ui_select",
         )
     };
     // Expand shortcut (v1 ExpandLink "or press cmd-E").
@@ -27115,6 +27206,18 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
             true
         }
         Key::Enter => {
+            // A select form's Return sends the standing
+            // value at once (v1 form `onKey` Enter ->
+            // `send` when a value stands), engaged or
+            // not; no value, no send.
+            if select {
+                s.settings.sync_request_custom();
+                if s.settings.request_custom.text.is_empty() || count < 2 {
+                    return false;
+                }
+                crate::answer_request(s, count - 2);
+                return true;
+            }
             if !engaged {
                 return false;
             }
@@ -27618,6 +27721,9 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
     };
     if (front.card.is_none() || !front.well.is_empty())
         && !(front.tool == "koko_notes_tasks" && front.well.is_empty())
+        // Select/confirm forms paint no well (v1
+        // UserInputPanel: header + options only).
+        && !matches!(front.tool.as_str(), "ui_select" | "ui_confirm")
     {
         let mut well_col = col()
             .key("request-well")
@@ -27917,7 +28023,15 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
         request_agent_name(&front.provider).to_owned()
     };
     for (i, (name, kind)) in front.options.iter().enumerate() {
-        let highlighted = i == highlight;
+        // A select form's standing value paints its row
+        // highlighted beside the keyboard cursor (v1
+        // OptionRow `highlighted={value === option}`).
+        let selected = front.tool == "ui_select"
+            && kind == "select_value"
+            && !name.is_empty()
+            && st.request_custom_for == front.id
+            && st.request_custom.text == *name;
+        let highlighted = i == highlight || selected;
         let fg = if highlighted { accent_fg(t) } else { t.text };
         let open = note_open && kind == "decline";
         let mut option = col()
@@ -28007,7 +28121,7 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                         // v1 OptionRow sending spinner
                         // (14) in place of the ↵ glyph.
                         crate::spinner(s, t, 14.0)
-                    } else if highlighted && !open && !cancelling && !sending {
+                    } else if i == highlight && !open && !cancelling && !sending {
                         label("↵", 13.0, 400.0, fg)
                     } else {
                         el().size(13.0, 13.0)
@@ -31911,6 +32025,122 @@ mod tests {
             serde_json::json!({"koko_answers": [{
                 "id": "scope", "answers": ["Workspace"],
             }]})
+        );
+    }
+
+    #[test]
+    fn pi_select_and_confirm_forms_answer_like_v1() {
+        // Pi dialogs keep their own form (v1
+        // UserInputPanel): confirm submits `{confirmed}`,
+        // select picks then submits `{value}`; neither
+        // declines through a note field, and neither is
+        // a generic "Allow ui_*?" approval.
+        let card = |tool: &str, summary: &str, input: serde_json::Value| {
+            request_from_approval(
+                &serde_json::json!({
+                    "id": "p1", "tool_name": tool,
+                    "summary": summary, "input": input,
+                }),
+                "/seed",
+            )
+        };
+        let confirm = card("ui_confirm", "Proceed?", serde_json::json!({}));
+        assert_eq!(confirm.title, "Proceed?");
+        assert_eq!(
+            confirm.options,
+            vec![
+                ("Confirm".to_owned(), "submit_confirm".to_owned()),
+                ("Do not confirm".to_owned(), "submit_not_confirm".to_owned()),
+                ("Decline".to_owned(), "decline".to_owned()),
+            ]
+        );
+        assert!(!decline_opens_note(&confirm));
+        let mut st = Settings {
+            requests: vec![confirm],
+            requests_open: true,
+            ..Settings::default()
+        };
+        assert!(st.answer(1).is_none());
+        assert_eq!(
+            st.outbox,
+            vec![Out::Respond {
+                id: "p1".to_owned(),
+                decision: "submit".to_owned(),
+                response: Some(serde_json::json!({"confirmed": false})),
+                reason: None,
+            }]
+        );
+        // No summary: v1 header falls back to "Input
+        // needed"; options coerce with String().
+        let select = card(
+            "ui_select",
+            "",
+            serde_json::json!({"options": ["alpha", 2, true]}),
+        );
+        assert_eq!(select.title, "Input needed");
+        assert_eq!(select.options[1].0, "2");
+        assert_eq!(select.options[2].0, "true");
+        assert!(!decline_opens_note(&select));
+        let mut st = Settings {
+            requests: vec![select],
+            requests_open: true,
+            ..Settings::default()
+        };
+        // Submit with no value standing is dead; picking
+        // only sets the value, Submit sends it.
+        assert!(st.answer(3).is_none());
+        assert!(st.outbox.is_empty() && st.requests.len() == 1);
+        assert!(st.answer(0).is_none());
+        assert!(st.outbox.is_empty() && st.requests.len() == 1);
+        assert_eq!(st.request_custom.text, "alpha");
+        assert!(st.answer(3).is_none());
+        assert_eq!(
+            st.outbox,
+            vec![Out::Respond {
+                id: "p1".to_owned(),
+                decision: "submit".to_owned(),
+                response: Some(serde_json::json!({"value": "alpha"})),
+                reason: None,
+            }]
+        );
+        // A prefilled value stands at once: Return sends
+        // it without engagement (v1 form Enter).
+        let mut s = State::default();
+        s.settings.requests = vec![card(
+            "ui_select",
+            "Pick",
+            serde_json::json!({"options": ["a", "b"], "value": "b"}),
+        )];
+        s.settings.requests_open = true;
+        let enter = rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::NONE,
+        };
+        assert!(request_key(&mut s, &enter));
+        assert_eq!(
+            s.settings.outbox,
+            vec![Out::Respond {
+                id: "p1".to_owned(),
+                decision: "submit".to_owned(),
+                response: Some(serde_json::json!({"value": "b"})),
+                reason: None,
+            }]
+        );
+        // Decline denies at once, plainly.
+        let mut st = Settings {
+            requests: vec![card("ui_confirm", "Proceed?", serde_json::json!({}))],
+            requests_open: true,
+            ..Settings::default()
+        };
+        assert!(st.answer(2).is_none());
+        assert_eq!(
+            st.outbox,
+            vec![Out::Respond {
+                id: "p1".to_owned(),
+                decision: "deny".to_owned(),
+                response: None,
+                reason: None,
+            }]
         );
     }
 
