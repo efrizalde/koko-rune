@@ -46,9 +46,16 @@ painted the daemon's title/hint verbatim and no button.
 
 ## Verification
 
-- Recorded after the push lands; no parity number
-  claimed, no seeded scene covers these subjects.
-  Not release-ready: unsigned, no device test.
+- `cargo fmt --check` on touched files passed;
+  `ohmyrust audit`: 0 errors (234 pre-existing
+  warnings). Targeted `cargo test` was starved by
+  the 12-lane swarm and timed out still compiling
+  dependencies — not run to a verdict. CI run
+  53195617830 on `252fa16` was queued at final
+  push — no green claim yet.
+- No parity number claimed; no seeded scene covers
+  these subjects. Not release-ready: unsigned, no
+  device test.
 
 ## Owed
 
