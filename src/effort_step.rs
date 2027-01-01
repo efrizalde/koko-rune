@@ -72,10 +72,7 @@ mod tests {
             step_effort(&steps, &[], Some("ultra"), 1).as_deref(),
             Some("low")
         );
-        assert_eq!(
-            step_effort(&steps, &[], None, -1).as_deref(),
-            Some("max")
-        );
+        assert_eq!(step_effort(&steps, &[], None, -1).as_deref(), Some("max"));
         assert_eq!(step_effort(&[], &[], None, 1), None);
         assert_eq!(
             step_effort(&["only".to_owned()], &[], Some("only"), 1),
