@@ -5697,6 +5697,11 @@ pub struct Settings {
     /// of our own commit does not clobber typing.
     pub delegation_edits: [TextEdit; 3],
     pub delegation_adopted: [usize; 3],
+    /// FieldShell paint state per Delegation field
+    /// (v1 `Field.tsx`: hover 1px ink edge, focus
+    /// 1.5px accent edge over an accent wash).
+    pub delegation_focused: [bool; 3],
+    pub delegation_hovered: [bool; 3],
     // Background
     pub save_power_on_battery: bool,
     pub keep_awake_while_working: bool,
@@ -6150,6 +6155,8 @@ impl Default for Settings {
             rotation_budget_tokens: 200_000,
             delegation_edits: [TextEdit::new("4"), TextEdit::new("6"), TextEdit::new("2")],
             delegation_adopted: [4, 6, 2],
+            delegation_focused: [false; 3],
+            delegation_hovered: [false; 3],
             save_power_on_battery: false,
             keep_awake_while_working: true,
             extra: (0..24).map(|i| i != 9).collect(), // 9: daemon auto-update off
@@ -6919,6 +6926,33 @@ impl Settings {
         self.commit_delegation_text(at, &text);
     }
 
+    /// JS `Number(text)` for a draft: decimal forms
+    /// as Rust parses them, plus the unsigned
+    /// `0x`/`0b`/`0o` integer forms Rust rejects
+    /// (a sign on those is `NaN` in JS too).
+    /// `None` is JS `NaN`.
+    fn js_number(text: &str) -> Option<f64> {
+        let text = text.trim();
+        let radix = match text.get(..2) {
+            Some("0x" | "0X") => Some(16),
+            Some("0b" | "0B") => Some(2),
+            Some("0o" | "0O") => Some(8),
+            _ => None,
+        };
+        if let Some(radix) = radix {
+            let digits = &text[2..];
+            if digits.is_empty() {
+                return None;
+            }
+            let mut value = 0.0f64;
+            for ch in digits.chars() {
+                value = value * f64::from(radix) + f64::from(ch.to_digit(radix)?);
+            }
+            return Some(value);
+        }
+        text.parse::<f64>().ok()
+    }
+
     fn commit_delegation_text(&mut self, at: usize, text: &str) {
         let value = self.delegation_value(at);
         #[expect(
@@ -6928,8 +6962,8 @@ impl Settings {
         let next = if text.trim().is_empty() {
             value as f64
         } else {
-            match text.trim().parse::<f64>() {
-                Ok(n) if n.is_finite() => n,
+            match Self::js_number(text) {
+                Some(n) if n.is_finite() => n,
                 _ => {
                     self.revert_delegation(at);
                     return;
@@ -6974,8 +7008,8 @@ impl Settings {
         let base = if draft.is_empty() {
             0.0
         } else {
-            match draft.parse::<f64>() {
-                Ok(n) if n != 0.0 => n,
+            match Self::js_number(&draft) {
+                Some(n) if n != 0.0 => n,
                 _ => 0.0,
             }
         };
@@ -17176,6 +17210,11 @@ fn delegation_number_row(
     unit: &'static str,
     t: Tokens,
 ) -> El {
+    // v1 FieldShell: ink fill, hover 1px ink(0.1)
+    // edge, focus 1.5px accent edge over the
+    // accent(0.07) wash (kit/controls.ts `field`).
+    let focused = s.settings.delegation_focused[at];
+    let hovered = s.settings.delegation_hovered[at];
     let field = row()
         .key(key)
         .w(88.0)
@@ -17184,7 +17223,24 @@ fn delegation_number_row(
         .gap(6.0)
         .px(10.0)
         .radius(9.0)
-        .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+        .fill(if focused {
+            accent(t).alpha(0.07)
+        } else {
+            t.wash(if t.dark { 0.06 } else { 0.04 })
+        })
+        .border(
+            if focused {
+                1.5
+            } else if hovered {
+                1.0
+            } else {
+                0.0
+            },
+            if focused { accent(t) } else { t.wash(0.10) },
+        )
+        .on_hover_change(move |s: &mut State, hovered: bool, _: &mut rune::Tx| {
+            s.settings.delegation_hovered[at] = hovered;
+        })
         .child(
             text_input(&s.settings.delegation_edits[at], font(13.0, 400.0))
                 .key(match at {
@@ -17200,6 +17256,7 @@ fn delegation_number_row(
                     s.settings.commit_delegation(at);
                 })
                 .on_focus_change(move |s: &mut State, focused, _: &mut rune::Tx| {
+                    s.settings.delegation_focused[at] = focused;
                     if !focused {
                         s.settings.commit_delegation(at);
                     }
@@ -33005,6 +33062,21 @@ mod tests {
         st.revert_delegation(2);
         assert_eq!(st.delegation_edits[2].text, "4");
         assert_eq!(st.max_depth, 4);
+        // JS Number() spellings commit as v1: unsigned
+        // hex/binary/octal; a signed hex is NaN and
+        // reverts. Arrow steps read them too.
+        st.delegation_edits[0] = TextEdit::new("0x10");
+        st.commit_delegation(0);
+        assert_eq!(st.max_active_children, 16);
+        st.delegation_edits[0] = TextEdit::new("0b101");
+        st.commit_delegation(0);
+        assert_eq!(st.max_active_children, 5);
+        st.delegation_edits[0] = TextEdit::new("-0x10");
+        st.commit_delegation(0);
+        assert_eq!(st.delegation_edits[0].text, "5");
+        st.delegation_edits[0] = TextEdit::new("0o10");
+        st.step_delegation(0, 1);
+        assert_eq!(st.max_active_children, 9);
         // A document value reseeds the draft (v1
         // adopted); an echo of the same value does not
         // clobber typing.
