@@ -4905,12 +4905,13 @@ impl Client<'_> {
     /// via `feature_in_flight`.
     fn run_feature(&mut self, call: crate::features::Call) -> Result<(), End> {
         use crate::features::Call;
-        // HandOff is sequenced (get then create), so it
-        // never takes this single-call remote path; its
-        // arm below routes both legs to its machine.
+        // Migrate/HandOff are sequenced (get then
+        // create), so they never take this single-call
+        // remote path; their arms below route every
+        // leg to the thread's machine.
         if let Some(machine) = call
             .machine()
-            .filter(|_| !matches!(call, Call::HandOff { .. }))
+            .filter(|_| !matches!(call, Call::Migrate { .. } | Call::HandOff { .. }))
             .map(str::to_owned)
         {
             let (method, params) = call.rpc();
@@ -4950,6 +4951,7 @@ impl Client<'_> {
             }
             Call::Migrate {
                 thread_id,
+                machine,
                 from_name,
                 to_name,
                 to_path,
@@ -4960,8 +4962,15 @@ impl Client<'_> {
                 // (provider/permission/model/effort/title/
                 // cwd + transcript), so a menu pick on an
                 // unselected row seeds its own conversation,
-                // never the open thread's.
-                let fetched = self.call_rpc("threads.get", json!({ "thread_id": thread_id }));
+                // never the open thread's. Every leg routes
+                // to the thread's machine (v1
+                // `rpc({thread})`); the target project id
+                // is that machine's own.
+                let fetched = self.call_on(
+                    machine.as_deref(),
+                    "threads.get",
+                    json!({ "thread_id": thread_id }),
+                );
                 let created = match fetched {
                     Ok(Ok(value)) => {
                         let thread = value.get("thread").cloned().unwrap_or(Value::Null);
@@ -4979,7 +4988,11 @@ impl Client<'_> {
                                 &entries,
                             )),
                         );
-                        self.call_rpc("threads.create", call.migrate_create_params(&thread, &seed))
+                        self.call_on(
+                            machine.as_deref(),
+                            "threads.create",
+                            call.migrate_create_params(&thread, &seed),
+                        )
                     }
                     other => other,
                 };
@@ -4992,8 +5005,11 @@ impl Client<'_> {
                             self.lists_dirty = true;
                             let mut result = json!({ "thread_id": new_id });
                             if *archive {
-                                let archived = self
-                                    .call_rpc("threads.archive", json!({ "thread_id": thread_id }));
+                                let archived = self.call_on(
+                                    machine.as_deref(),
+                                    "threads.archive",
+                                    json!({ "thread_id": thread_id }),
+                                );
                                 match archived {
                                     Ok(Ok(_)) => {}
                                     Ok(Err(reason)) => {
@@ -5092,7 +5108,11 @@ impl Client<'_> {
         self.feature_in_flight = None;
         let result = answered?;
         if result.is_ok()
-            && let Call::HandOff {
+            && let Call::Migrate {
+                machine: Some(machine),
+                ..
+            }
+            | Call::HandOff {
                 machine: Some(machine),
                 ..
             } = &call
@@ -11414,6 +11434,7 @@ mod tests {
             &handle,
             crate::features::Call::Migrate {
                 thread_id: "t1".into(),
+                machine: None,
                 project_id: "p2".into(),
                 from_name: Some("Alpha".into()),
                 to_name: "Beta".into(),

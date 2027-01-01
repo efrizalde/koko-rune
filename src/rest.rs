@@ -20650,14 +20650,14 @@ fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
                     &HANDOFF,
                 ));
                 // v1 Migrate to project…, after Hand off:
-                // never
-                // the coordinator or a child thread
+                // never the coordinator or a child thread
                 // (`!coordinator_project_id &&
-                // !parent_thread_id`). A remote row stays
-                // owed until migrate routes to its machine
-                // (v1 `rpc({thread})`), rather than seeding
-                // from the local daemon.
-                if !th.coordinator() && th.parent_thread_id.is_none() && th.machine_id.is_none() {
+                // !parent_thread_id`). Remote rows paint
+                // it too: the dialog offers only that
+                // machine's projects and the sequenced
+                // get/create/archive routes there (v1
+                // `migrationTargets` + `rpc({thread})`).
+                if !th.coordinator() && th.parent_thread_id.is_none() {
                     rows.push(menu_row(
                         "thread-menu-migrate",
                         "Migrate to project…",
@@ -26069,10 +26069,9 @@ mod tests {
         );
         if let Some(th) = s.thread_at_mut(1) {
             th.parent_thread_id = None;
-            // A remote row still offers Hand off (its
-            // get/create routes to that machine) but
-            // never Migrate (no target project id on
-            // that machine yet).
+            // A remote row offers Hand off and Migrate
+            // (both sequence on that machine; the
+            // dialog bounds targets to it).
             th.machine_id = Some("m-studio".to_owned());
         }
         open_thread_menu(&mut s, 1, 40.0, 40.0);
@@ -26083,10 +26082,10 @@ mod tests {
             "remote row hands off"
         );
         assert!(
-            !sidebar_menu_rows(&s)
+            sidebar_menu_rows(&s)
                 .iter()
                 .any(|row| row.label == "Migrate to project…"),
-            "remote row never migrates"
+            "remote row migrates"
         );
         if let Some(th) = s.thread_at_mut(1) {
             th.machine_id = None;

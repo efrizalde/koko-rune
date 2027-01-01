@@ -16716,6 +16716,22 @@ fn text_editor_overlay(s: &State, t: Tokens) -> Option<El> {
     )
 }
 
+/// Machine owning a listed project card (v1
+/// `machineOfProjectId`): the local machine when it has
+/// a checkout there (or none is recorded), else the
+/// first checkout machine — the merge lists that
+/// machine's own row, so its id/path are that
+/// machine's. `None` = this computer.
+fn project_owner<'a>(p: &'a Project, local: Option<&str>) -> Option<&'a str> {
+    let checkouts = p.checkout_machines.as_deref()?;
+    match checkouts.first() {
+        Some(first) if !checkouts.iter().any(|id| Some(id.as_str()) == local) => {
+            Some(first.as_str())
+        }
+        _ => None,
+    }
+}
+
 /// Migrate-to-project dialog (v1 nav/Migrate): searchable
 /// same-machine project picker, archive ticked by default,
 /// picking a row starts it (no confirm button).
@@ -16731,20 +16747,37 @@ fn migrate_overlay(s: &State, t: Tokens) -> Option<El> {
         .migrate_thread
         .clone()
         .unwrap_or_else(|| current_thread_id(s));
-    // Source project = the one holding that thread.
+    // Source project = the one holding that thread; its
+    // row may also sit in Recents (free chat), and its
+    // machine bounds the targets (v1
+    // `migrationTargets`: same machine only, so a
+    // remote thread is offered that machine's own
+    // projects and a local one never a remote-only
+    // card whose id the local daemon cannot name).
     let source = s.projects.iter().find(|p| {
         p.threads
             .iter()
             .any(|th| th.id == thread_id && !th.id.is_empty())
     });
+    let row = s
+        .projects
+        .iter()
+        .flat_map(|p| p.threads.iter())
+        .chain(s.recents.iter())
+        .find(|th| th.id == thread_id && !th.id.is_empty());
+    let listed = row.is_some();
+    let machine = row.and_then(|th| th.machine_id.clone());
+    let local = s.local_machine().map(str::to_owned);
     let query = f.migrate_query.text.trim().to_lowercase();
     let choices: Vec<&Project> = s
         .projects
         .iter()
         .filter(|p| {
-            !p.id.is_empty()
+            listed
+                && !p.id.is_empty()
                 && p.id != daemon::FREE_CHAT_PROJECT_ID
                 && Some(p.id.as_str()) != source.map(|src| src.id.as_str())
+                && project_owner(p, local.as_deref()) == machine.as_deref()
                 && (query.is_empty()
                     || p.name.to_lowercase().contains(&query)
                     || p.path.to_lowercase().contains(&query))
@@ -16829,7 +16862,7 @@ fn migrate_overlay(s: &State, t: Tokens) -> Option<El> {
                 .fill(t.wash(if t.dark { 0.05 } else { 0.03 }))
                 .border(1.0, t.wash(0.10)),
         );
-    if source.is_none() {
+    if !listed {
         body = body.child(label(
             "This thread is no longer listed.",
             13.0,
@@ -16853,6 +16886,7 @@ fn migrate_overlay(s: &State, t: Tokens) -> Option<El> {
     }
     for project in choices {
         let project_id = project.id.clone();
+        let machine = machine.clone();
         let busy = f.migrate_busy.as_deref() == Some(project.id.as_str());
         body = body.child(
             row()
@@ -16893,6 +16927,7 @@ fn migrate_overlay(s: &State, t: Tokens) -> Option<El> {
                     s.features.migrate_error = None;
                     s.features.outbox.push(features::Call::Migrate {
                         thread_id,
+                        machine: machine.clone(),
                         project_id: project_id.clone(),
                         from_name,
                         to_name: target.name.clone(),
@@ -31242,6 +31277,7 @@ mod tests {
         s.apply(daemon::Event::Feature {
             call: Box::new(features::Call::Migrate {
                 thread_id: "t3".to_owned(),
+                machine: None,
                 project_id: "p1".to_owned(),
                 from_name: None,
                 to_name: "Live".to_owned(),
@@ -31476,6 +31512,151 @@ mod tests {
             s.rest.notice
         );
         assert!(s.pending_open.is_none());
+    }
+
+    #[test]
+    fn migrate_dialog_offers_only_same_machine_projects() {
+        // v1 `migrationTargets`: targets live on the
+        // thread's own machine. A merged card (local
+        // checkout too) is local-owned, a remote-only
+        // card belongs to its first checkout machine,
+        // and the pick carries that machine so the
+        // daemon sequences there.
+        let mut s = State::default();
+        let machine = |id: &str, local: bool| rest::Machine {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            detail: String::new(),
+            status: "Online".to_owned(),
+            online: true,
+            local,
+            paused: false,
+            version: None,
+            update: None,
+            update_progress: false,
+            online_ratio_7d: None,
+        };
+        s.rest.machines = vec![
+            machine("m-self", true),
+            machine("m-studio", false),
+            machine("m-other", false),
+        ];
+        let project = |id: &str, root: &str| daemon::ProjectRow {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            path: format!("/{id}"),
+            checkout_machines: None,
+            repo: Some(daemon::RepoIdentity {
+                root_commit: Some(root.to_owned()),
+                root_commits: Vec::new(),
+                remote: None,
+            }),
+            repos: Vec::new(),
+            space_id: None,
+            group: false,
+            is_git: false,
+        };
+        let thread = |id: &str, project_id: &str| daemon::ThreadRow {
+            id: id.to_owned(),
+            project_id: project_id.to_owned(),
+            title: id.to_owned(),
+            pinned: false,
+            failed: false,
+            pending: false,
+            running: false,
+            settled: false,
+            snoozed: false,
+            snoozed_until: None,
+            snoozed_indefinitely: false,
+            snooze_woke_at: None,
+            cwd: String::new(),
+            model: String::new(),
+            archived: false,
+            child: false,
+            parent_thread_id: None,
+            delegation: false,
+            subagent: false,
+            machine_id: None,
+            own_project_id: None,
+            own_project_name: None,
+            machine_offline: false,
+            last_seen_at: None,
+            origin: None,
+            worktree_branch: None,
+            worktree_path: None,
+            updated_at: "2026-12-27T00:00:00Z".to_owned(),
+            provider_kind: String::new(),
+            interaction_mode: String::new(),
+            problem: None,
+            comparison_group_id: None,
+            created_at: String::new(),
+            inbound: false,
+            last_seq: 0,
+            group_members: false,
+            tags: Vec::new(),
+            recap: None,
+            next_turn_label: None,
+            coordinator_project_id: None,
+            keep_out_of_older: false,
+        };
+        let remote = |machine_id: &str, projects, threads| merged::MachineLists {
+            machine_id: machine_id.to_owned(),
+            projects,
+            threads,
+            offline: false,
+            last_seen_at: None,
+        };
+        s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
+            projects: vec![project("p-local", "root-1"), project("p-home", "root-3")],
+            threads: vec![thread("t-local", "p-local")],
+            archived_projects: Vec::new(),
+            head_seq: 3,
+            complete: true,
+            remote: vec![
+                remote(
+                    "m-studio",
+                    vec![
+                        project("p-there", "root-1"),
+                        project("p-only", "root-2"),
+                        project("p-only2", "root-4"),
+                    ],
+                    vec![thread("t-remote", "p-there")],
+                ),
+                remote("m-other", vec![project("p-far", "root-5")], Vec::new()),
+            ],
+        })));
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        // Remote row: only m-studio's own projects.
+        s.features.open_migrate(Some("t-remote".to_owned()));
+        let mut rt = Runtime::new(s, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("migrate-p-only").is_some(), "same-machine target");
+        assert!(rt.find("migrate-p-only2").is_some(), "same-machine target");
+        for key in ["migrate-p-local", "migrate-p-home", "migrate-p-far"] {
+            assert!(rt.find(key).is_none(), "{key} is another machine's");
+        }
+        let (x, y) = rt.find("migrate-p-only").expect("target paints");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(
+            rt.state.features.outbox.last(),
+            Some(features::Call::Migrate { thread_id, machine, project_id, .. })
+                if thread_id == "t-remote"
+                    && machine.as_deref() == Some("m-studio")
+                    && project_id == "p-only"
+        ));
+        // Local row: the remote-only cards drop out.
+        rt.state.features.migrate_busy = None;
+        rt.state.features.open_migrate(Some("t-local".to_owned()));
+        rt.frame(2.0 / 60.0);
+        assert!(rt.find("migrate-p-home").is_some(), "local target");
+        for key in ["migrate-p-only", "migrate-p-only2", "migrate-p-far"] {
+            assert!(rt.find(key).is_none(), "{key} is remote-only");
+        }
     }
 
     #[test]
