@@ -15629,12 +15629,42 @@ fn visible_tasks(s: &State) -> Vec<usize> {
 }
 
 /// Tasks page (v1 `tasks/TasksPage.tsx` + sidebar/header).
+/// What the tasks search announcer says (v1
+/// `tasksSpoken.ts`): browsing stays silent; a query
+/// names its count, or the empty line word for word.
+fn tasks_spoken(query: &str, count: usize, loaded: bool, empty_text: &str) -> String {
+    let q = query.trim();
+    if q.is_empty() || !loaded {
+        String::new()
+    } else if count == 0 {
+        empty_text.to_owned()
+    } else if count == 1 {
+        format!("1 task matches \u{201c}{q}\u{201d}.")
+    } else {
+        format!("{count} tasks match \u{201c}{q}\u{201d}.")
+    }
+}
+
 pub fn tasks_view(s: &State, t: Tokens) -> El {
+    // v1 TasksPage: the announcer rides the page root,
+    // above the detail/list split, so it speaks either way.
+    let empty_text = if s.rest.task_query.text.is_empty() {
+        "No tasks yet. Create a task to keep track of work."
+    } else {
+        "No matching tasks. Try another search."
+    };
+    let spoken = tasks_spoken(
+        &s.rest.task_query.text,
+        visible_tasks(s).len(),
+        s.rest.task_loaded || s.rest.tasks_seeded,
+        empty_text,
+    );
     row()
         .key("page-tasks")
         .grow(1.0)
         .h_full()
         .min_h(0.0)
+        .child(crate::spoken::announcer("tasks-announcer", spoken))
         .child(tasks_sidebar(s, t))
         .child(tasks_content(s, t))
 }
@@ -24363,6 +24393,24 @@ mod tests {
         );
         assert_eq!(palette_spoken("", 40, settled, empty), "");
         assert_eq!(palette_spoken("  ", 40, settled, empty), "");
+    }
+
+    #[test]
+    fn tasks_spoken_mirrors_v1_cases() {
+        // v1 tasksSpoken.test.ts, case for case.
+        let empty = "No matching tasks. Try another search.";
+        assert_eq!(tasks_spoken("", 3, true, empty), "");
+        assert_eq!(tasks_spoken("  ", 3, true, empty), "");
+        assert_eq!(tasks_spoken("fix", 0, false, empty), "");
+        assert_eq!(
+            tasks_spoken(" fix ", 1, true, empty),
+            "1 task matches \u{201c}fix\u{201d}."
+        );
+        assert_eq!(
+            tasks_spoken("fix", 3, true, empty),
+            "3 tasks match \u{201c}fix\u{201d}."
+        );
+        assert_eq!(tasks_spoken("fix", 0, true, empty), empty);
     }
     #[test]
     fn tasks_keyboard_moves_opens_and_menus() {
