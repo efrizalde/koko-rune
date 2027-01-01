@@ -353,7 +353,7 @@ impl TurnFailure {
     /// label (v1 passes `problem.action.label`
     /// through); every other fix wears its v1 label.
     #[must_use]
-    pub fn fix_label<'a>(&'a self, fix: ProblemFix) -> &'a str {
+    pub fn fix_label(&self, fix: ProblemFix) -> &str {
         if fix == ProblemFix::TryAgain
             && let Some(problem) = &self.problem
             && let Some((id, label)) = &problem.action
