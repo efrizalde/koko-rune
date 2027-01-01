@@ -2917,25 +2917,7 @@ impl ThreadListState {
     /// absence removes nothing. Returns whether the
     /// sidebar state changed (v1 posts only then).
     fn fold_children(&mut self, rows: Vec<ThreadRow>) -> bool {
-        let mut changed = false;
-        for row in rows {
-            if !row.child || row.archived || row.inbound {
-                continue;
-            }
-            match self.children.iter_mut().find(|held| held.id == row.id) {
-                Some(held) => {
-                    if held.last_seq <= row.last_seq && *held != row {
-                        *held = row;
-                        changed = true;
-                    }
-                }
-                None => {
-                    self.children.push(row);
-                    changed = true;
-                }
-            }
-        }
-        changed
+        fold_child_rows(&mut self.children, rows)
     }
 
     /// Fold one live child event in (v1 `upsertThread`
@@ -2954,6 +2936,70 @@ impl ThreadListState {
         }
         self.fold_children(vec![row])
     }
+}
+
+/// Fold loaded child rows into a held set (v1
+/// `loadChildren` local, `RemoteChildStore.put`
+/// remote): only child rows (subagent or delegated,
+/// v1 `isChildThread`) that are not archived land, a
+/// row the events already moved past (`last_seq`) is
+/// never wound back, and absence removes nothing.
+/// Returns whether the sidebar state changed (v1
+/// posts only then).
+fn fold_child_rows(held: &mut Vec<ThreadRow>, rows: Vec<ThreadRow>) -> bool {
+    let mut changed = false;
+    for row in rows {
+        if !row.child || row.archived || row.inbound {
+            continue;
+        }
+        match held.iter_mut().find(|held| held.id == row.id) {
+            Some(held) => {
+                if held.last_seq <= row.last_seq && *held != row {
+                    *held = row;
+                    changed = true;
+                }
+            }
+            None => {
+                held.push(row);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Fold one machine's loaded/event child rows in (v1
+/// `RemoteChildStore.put`): a child names its parent
+/// or it names no branch, an archived row removes
+/// and tombstones, a tombstoned id stays out however
+/// late its copy arrives.
+fn remote_children_put(cached: &mut crate::merged::MachineLists, rows: Vec<ThreadRow>) -> bool {
+    let mut changed = false;
+    let mut live = Vec::new();
+    for row in rows {
+        if !row.child || row.inbound || row.parent_thread_id.is_none() {
+            continue;
+        }
+        if row.archived {
+            changed |= remote_child_remove(cached, &row.id);
+        } else if !cached.archived_children.contains(&row.id) {
+            live.push(row);
+        }
+    }
+    changed | fold_child_rows(&mut cached.children, live)
+}
+
+/// A child archived on its machine (v1 store
+/// `remove`): tombstoned even when no copy was held,
+/// so a late update cannot bring it back. Returns
+/// whether a held row left (v1 notifies only then).
+fn remote_child_remove(cached: &mut crate::merged::MachineLists, id: &str) -> bool {
+    if !cached.archived_children.iter().any(|held| held == id) {
+        cached.archived_children.push(id.to_owned());
+    }
+    let held = cached.children.len();
+    cached.children.retain(|child| child.id != id);
+    cached.children.len() != held
 }
 
 /// Parents whose children a list answer says to load
@@ -3000,6 +3046,16 @@ fn agent_task_parent(event: &Value) -> Option<String> {
     }
     let parent = str_field(event, "thread_id").trim();
     (!parent.is_empty()).then(|| parent.to_owned())
+}
+
+/// The same trigger on another machine (v1
+/// `remoteLive.ts` `onEvent`): only a task starting
+/// loads children there; finishing only re-reads
+/// that machine's lists, unlike the local daemon.
+fn remote_agent_task_parent(event: &Value) -> Option<String> {
+    (str_field(event, "kind") == "runtime_task_started")
+        .then(|| agent_task_parent(event))
+        .flatten()
 }
 
 /// Other machines whose lists the merged view wants,
@@ -3736,6 +3792,13 @@ struct Client<'a> {
     /// `remote_dirty`, so the sync refetches just
     /// that machine's lists, signals included.
     remote_activity_at: HashMap<String, Instant>,
+    /// (machine, parent) child loads waiting (v1
+    /// `RemoteLive.loadChildren` through its
+    /// `ChildLoads`): queued from that machine's agent
+    /// task starts, activity summaries and opening
+    /// its thread, drained in the session loop so a
+    /// burst coalesces into one relay read per pair.
+    remote_child_loads: Vec<(String, String)>,
     /// Idle-compaction turns running on other
     /// machines, oldest first (v1 `remoteLive.ts`
     /// `IdleCompactionTurns`): their end marks no
@@ -3811,8 +3874,27 @@ impl Client<'_> {
                     if self.open_thread.as_deref() != Some(id.as_str()) {
                         self.target_dirty = true;
                         // An opened thread reads its children
-                        // (v1 `loadSelectedChildren`).
-                        self.queue_child_load(&id);
+                        // (v1 `loadSelectedChildren`); one
+                        // another machine lists reads them
+                        // there instead (v1 open-thread
+                        // subscription in `live.ts`), the
+                        // owning machine read off its cache.
+                        if self.local_thread(&id) {
+                            self.queue_child_load(&id);
+                        } else {
+                            let machines: Vec<String> = self
+                                .remote_lists
+                                .iter()
+                                .filter(|cached| cached.threads.iter().any(|row| row.id == id))
+                                .map(|cached| cached.machine_id.clone())
+                                .collect();
+                            if machines.is_empty() {
+                                self.queue_child_load(&id);
+                            }
+                            for machine in machines {
+                                self.queue_remote_child_load(&machine, &id);
+                            }
+                        }
                     }
                     self.open_thread = Some(id);
                     self.transcript_dirty = true;
@@ -4318,6 +4400,33 @@ impl Client<'_> {
                     self.remote_activity_at
                         .insert(machine.to_owned(), Instant::now() + ACTIVITY_DEBOUNCE);
                 }
+                // An agent task starting there loads its
+                // parent's children from that machine
+                // (v1 `remoteLive.ts` `loadChildren`).
+                if let Some(parent) = event.and_then(remote_agent_task_parent) {
+                    self.queue_remote_child_load(machine, &parent);
+                }
+                // A live child event folds into that
+                // machine's held children at once (v1
+                // store `put`); the lists re-read excludes
+                // children either way.
+                if matches!(kind, "thread_created" | "thread_updated")
+                    && let Some(thread) = event.and_then(|event| event.get("thread"))
+                    && (thread.get("subagent").is_some_and(|v| !v.is_null())
+                        || thread.get("delegation").is_some_and(|v| !v.is_null()))
+                    && let Some(row) = parse_lists(&json!({}), &json!({ "threads": [thread] }))
+                        .threads
+                        .into_iter()
+                        .next()
+                    && let Some(cached) = self
+                        .remote_lists
+                        .iter_mut()
+                        .find(|cached| cached.machine_id == machine)
+                    && remote_children_put(cached, vec![row])
+                {
+                    let lists = self.lists_from_cache();
+                    self.post(Event::Lists(Box::new(lists)))?;
+                }
                 if kind == "thread_archived"
                     && let Some(thread_id) = event
                         .and_then(|event| event.get("thread_id"))
@@ -4326,10 +4435,17 @@ impl Client<'_> {
                         .remote_lists
                         .iter_mut()
                         .find(|cached| cached.machine_id == machine)
-                    && fold_archived(&mut cached.threads, &mut cached.signals, thread_id)
                 {
-                    let lists = self.lists_from_cache();
-                    return self.post(Event::Lists(Box::new(lists)));
+                    // The row, its signals and any held
+                    // child copy leave at once, the child
+                    // tombstoned (v1 store `remove`).
+                    let mut changed =
+                        fold_archived(&mut cached.threads, &mut cached.signals, thread_id);
+                    changed |= remote_child_remove(cached, thread_id);
+                    if changed {
+                        let lists = self.lists_from_cache();
+                        return self.post(Event::Lists(Box::new(lists)));
+                    }
                 }
                 // v1 `remoteLive.ts` patches the merged
                 // lists from this event, so its wake
@@ -4784,6 +4900,74 @@ impl Client<'_> {
         Ok(())
     }
 
+    /// Whether this daemon lists the thread (top-level
+    /// or held child): a local row wins the
+    /// open-thread child load over any machine cache
+    /// naming the same id (v1 `selectedMachineId`).
+    fn local_thread(&self, id: &str) -> bool {
+        self.list_state
+            .threads
+            .iter()
+            .chain(&self.list_state.children)
+            .any(|row| row.id == id)
+    }
+
+    /// Queue one machine's parent child load, once
+    /// (v1 `ChildLoads` keyed by machine+parent).
+    fn queue_remote_child_load(&mut self, machine: &str, parent: &str) {
+        if !parent.is_empty()
+            && !self
+                .remote_child_loads
+                .iter()
+                .any(|(held_machine, held)| held_machine == machine && held == parent)
+        {
+            self.remote_child_loads
+                .push((machine.to_owned(), parent.to_owned()));
+        }
+    }
+
+    /// Load queued remote parents' children (v1
+    /// `RemoteLive.loadChildren`): `threads.list` per
+    /// parent over that machine's relay, folded into
+    /// its cached children, posting the lists only
+    /// when a row changed. A refused or unreachable
+    /// read is swallowed (v1's catch, and a machine
+    /// that left the wanted set drops its load with
+    /// its cache); the local session stands.
+    fn load_remote_children(&mut self) -> Result<(), End> {
+        let loads = std::mem::take(&mut self.remote_child_loads);
+        let mut changed = false;
+        for (machine, parent) in loads {
+            if !self
+                .remote_lists
+                .iter()
+                .any(|cached| cached.machine_id == machine)
+            {
+                continue;
+            }
+            let answer = self.remote_call(
+                &machine,
+                "threads.list",
+                json!({ "parent_thread_id": parent }),
+            )?;
+            if let Ok(value) = answer {
+                let rows = parse_lists(&json!({}), &value).threads;
+                if let Some(cached) = self
+                    .remote_lists
+                    .iter_mut()
+                    .find(|cached| cached.machine_id == machine)
+                {
+                    changed |= remote_children_put(cached, rows);
+                }
+            }
+        }
+        if changed {
+            let lists = self.lists_from_cache();
+            self.post(Event::Lists(Box::new(lists)))?;
+        }
+        Ok(())
+    }
+
     fn fetch_lists(&mut self) -> Result<Lists, End> {
         self.fetch_lists_fallible()?.map_err(End::Retry)
     }
@@ -4955,20 +5139,44 @@ impl Client<'_> {
             let fetched = self.fetch_remote_lists(machine)?;
             match fetched {
                 Some(lists) => {
-                    let entry = crate::merged::MachineLists {
+                    // Held children and their tombstones
+                    // ride over a list refetch (v1 store
+                    // beside the set); a machine cached
+                    // for the first time with the open
+                    // thread listed reads its children
+                    // there (v1 open-thread subscription,
+                    // selection before its cache landed).
+                    let open = self.open_thread.clone();
+                    let first_cache = !self
+                        .remote_lists
+                        .iter()
+                        .any(|cached| &cached.machine_id == machine);
+                    if first_cache
+                        && let Some(open) = &open
+                        && !self.local_thread(open)
+                        && lists.threads.iter().any(|row| &row.id == open)
+                    {
+                        self.queue_remote_child_load(machine, open);
+                    }
+                    let mut entry = crate::merged::MachineLists {
                         machine_id: machine.clone(),
                         projects: lists.projects,
                         threads: lists.threads,
                         signals: lists.signals,
                         offline: false,
                         last_seen_at: Some(now_ms()),
+                        ..Default::default()
                     };
                     match self
                         .remote_lists
                         .iter_mut()
                         .find(|cached| &cached.machine_id == machine)
                     {
-                        Some(cached) => *cached = entry,
+                        Some(cached) => {
+                            entry.children = std::mem::take(&mut cached.children);
+                            entry.archived_children = std::mem::take(&mut cached.archived_children);
+                            *cached = entry;
+                        }
                         None => self.remote_lists.push(entry),
                     }
                 }
@@ -5011,6 +5219,12 @@ impl Client<'_> {
             Ok(value) => value,
             Err(_) => return Ok(None),
         };
+        // Summaries with agents/children at work load
+        // those parents' children from that machine
+        // (v1 `readActivity`).
+        for parent in child_parents_of(&threads) {
+            self.queue_remote_child_load(machine, &parent);
+        }
         let lists = parse_lists(&projects, &threads);
         let subscribed = self
             .remotes
@@ -8106,6 +8320,7 @@ fn session(
         network_reread: false,
         remote_dirty: HashSet::new(),
         remote_activity_at: HashMap::new(),
+        remote_child_loads: Vec::new(),
         remote_idle_turns: Vec::new(),
         task_owners: Vec::new(),
     };
@@ -8420,6 +8635,10 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
         }
         if !client.child_loads.is_empty() {
             client.load_children()?;
+            continue;
+        }
+        if !client.remote_child_loads.is_empty() {
+            client.load_remote_children()?;
             continue;
         }
         if client.lists_dirty && client.last_refresh.elapsed() >= REFRESH_MIN_GAP {
@@ -9190,6 +9409,70 @@ mod tests {
         .remove(0);
         assert!(state.upsert_child(archived));
         assert!(state.children.is_empty());
+    }
+
+    #[test]
+    fn remote_child_loads_match_v1() {
+        // Trigger: an agent task starting there loads
+        // children; finishing (unlike local), an update
+        // and a process task load nothing.
+        let task = |kind: &str, task_kind: &str| json!({"kind": kind, "thread_id": "t1", "task": {"kind": task_kind}});
+        assert_eq!(
+            remote_agent_task_parent(&task("runtime_task_started", "agent")).as_deref(),
+            Some("t1")
+        );
+        assert!(remote_agent_task_parent(&task("runtime_task_completed", "agent")).is_none());
+        assert!(remote_agent_task_parent(&task("runtime_task_updated", "agent")).is_none());
+        assert!(remote_agent_task_parent(&task("runtime_task_started", "process")).is_none());
+        // The store fold: parented child rows land,
+        // top-level/parentless rows do not, a stale
+        // copy never winds a held row back, absence
+        // removes nothing, and an archived row removes
+        // + tombstones against late copies.
+        let rows = |threads: Value| parse_lists(&json!({}), &json!({ "threads": threads })).threads;
+        let mut cached = crate::merged::MachineLists {
+            machine_id: "vps".to_owned(),
+            ..Default::default()
+        };
+        assert!(remote_children_put(
+            &mut cached,
+            rows(json!([
+                {"id": "kid", "project_id": "p1", "title": "Kid", "status": "running",
+                 "parent_thread_id": "t1", "subagent": {}, "last_seq": 5},
+                {"id": "top", "project_id": "p1", "title": "Top"},
+                {"id": "orphan", "project_id": "p1", "title": "Orphan",
+                 "delegation": {}, "last_seq": 5},
+            ]))
+        ));
+        assert_eq!(cached.children.len(), 1);
+        assert!(!remote_children_put(
+            &mut cached,
+            rows(json!([
+                {"id": "kid", "project_id": "p1", "title": "Stale", "status": "idle",
+                 "parent_thread_id": "t1", "subagent": {}, "last_seq": 3},
+            ]))
+        ));
+        assert_eq!(cached.children[0].title, "Kid");
+        assert!(remote_children_put(
+            &mut cached,
+            rows(json!([
+                {"id": "kid", "project_id": "p1", "title": "Kid", "status": "archived",
+                 "parent_thread_id": "t1", "subagent": {}, "last_seq": 9},
+            ]))
+        ));
+        assert!(cached.children.is_empty());
+        // Tombstoned: a late live copy stays out, and
+        // removing an unheld id still tombstones it.
+        assert!(!remote_children_put(
+            &mut cached,
+            rows(json!([
+                {"id": "kid", "project_id": "p1", "title": "Back", "status": "running",
+                 "parent_thread_id": "t1", "subagent": {}, "last_seq": 10},
+            ]))
+        ));
+        assert!(cached.children.is_empty());
+        assert!(!remote_child_remove(&mut cached, "never-held"));
+        assert_eq!(cached.archived_children, ["kid", "never-held"]);
     }
 
     #[test]

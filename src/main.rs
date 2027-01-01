@@ -9075,7 +9075,13 @@ impl State {
                 .threads
                 .iter()
                 .cloned()
-                .chain(remote_threads)
+                // A local row wins over a remote held
+                // child with the same id (v1
+                // `withRemoteChildren`), so no id
+                // paints twice.
+                .chain(remote_threads.into_iter().filter(|row| {
+                    !row.child || !lists.threads.iter().any(|local| local.id == row.id)
+                }))
                 .collect(),
             remote_children,
             selected_id.as_deref(),
@@ -34094,9 +34100,7 @@ mod tests {
                 // checkouts) + a remote-only project.
                 projects: vec![project("p-there", "root-1"), project("p-only", "root-2")],
                 threads: vec![thread("t-remote", "p-there"), thread("t-only", "p-only")],
-                signals: Vec::new(),
-                offline: false,
-                last_seen_at: None,
+                ..Default::default()
             }],
             signals: Vec::new(),
             omitted: Vec::new(),
@@ -34228,9 +34232,7 @@ mod tests {
             machine_id: machine_id.to_owned(),
             projects,
             threads,
-            signals: Vec::new(),
-            offline: false,
-            last_seen_at: None,
+            ..Default::default()
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: vec![project("p-local", "root-1"), project("p-home", "root-3")],
@@ -34398,9 +34400,7 @@ mod tests {
                 machine_id: "m-studio".to_owned(),
                 projects: vec![project("p-there", "root-1")],
                 threads: vec![child("c-run", true), child("c-idle", false)],
-                signals: Vec::new(),
-                offline: false,
-                last_seen_at: None,
+                ..Default::default()
             }],
             signals: Vec::new(),
             omitted: Vec::new(),
