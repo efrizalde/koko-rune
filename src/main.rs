@@ -999,6 +999,12 @@ struct Thread {
     /// the thread menu's checked row (v1 rows.tsx).
     /// False for seed rows.
     keep_out_of_older: bool,
+    /// When the thread settled (wire `older_at`, ISO;
+    /// the optimistic settle stamps it locally, as v1's
+    /// manual settled mark carries its own `at`).
+    /// Empty for seed/unsettled rows. Activity's
+    /// Settled section orders by it, newest first.
+    older_at: String,
 }
 
 impl Thread {
@@ -1113,6 +1119,7 @@ impl From<&SeedThread> for Thread {
             next_turn_label: None,
             coordinator_project_id: None,
             keep_out_of_older: false,
+            older_at: String::new(),
         }
     }
 }
@@ -8187,13 +8194,21 @@ impl State {
         // Local read/settle signals survive a list refresh
         // by thread id (unread is a client signal in v1;
         // settled also folds the daemon's `older_at`).
-        let prior: Vec<(String, bool, bool, String)> = self
+        let prior: Vec<(String, bool, bool, String, String)> = self
             .projects
             .iter()
             .flat_map(|p| p.threads.iter())
             .chain(self.recents.iter())
             .filter(|th| !th.id.is_empty())
-            .map(|th| (th.id.clone(), th.unread, th.settled, th.draft.clone()))
+            .map(|th| {
+                (
+                    th.id.clone(),
+                    th.unread,
+                    th.settled,
+                    th.draft.clone(),
+                    th.older_at.clone(),
+                )
+            })
             .collect();
         // Rows kept whole for an incomplete list (below):
         // (owning project id, None = recents).
@@ -8226,7 +8241,7 @@ impl State {
         };
         let persisted_unread = self.projects_ui.automatic_unread.clone();
         let row = |t: &daemon::ThreadRow| {
-            let kept = prior.iter().find(|(id, _, _, _)| id == &t.id);
+            let kept = prior.iter().find(|(id, ..)| id == &t.id);
             Thread {
                 id: t.id.clone(),
                 title: t.title.clone(),
@@ -8248,14 +8263,14 @@ impl State {
                 // finished-unseen marks (v1 prefs
                 // `unread`), local top-level only.
                 unread: match kept {
-                    Some((_, unread, _, _)) => *unread,
+                    Some((_, unread, ..)) => *unread,
                     None => {
                         t.machine_id.is_none()
                             && t.parent_thread_id.is_none()
                             && persisted_unread.contains(&t.id)
                     }
                 },
-                settled: t.settled || kept.is_some_and(|(_, _, settled, _)| *settled),
+                settled: t.settled || kept.is_some_and(|(_, _, settled, ..)| *settled),
                 snoozed: t.snoozed,
                 snoozed_until: t.snoozed_until.clone(),
                 snoozed_indefinitely: t.snoozed_indefinitely,
@@ -8267,7 +8282,7 @@ impl State {
                 own_project_name: t.own_project_name.clone(),
                 machine_offline: t.machine_offline,
                 draft: {
-                    let held = kept.map_or_else(String::new, |(_, _, _, draft)| draft.clone());
+                    let held = kept.map_or_else(String::new, |(_, _, _, draft, _)| draft.clone());
                     if held.is_empty() && t.id != live_id && t.machine_id.is_none() {
                         drafts::text_for(&stored_drafts, &drafts::thread_key(&t.id))
                             .unwrap_or_default()
@@ -8295,6 +8310,16 @@ impl State {
                 next_turn_label: t.next_turn_label.clone(),
                 coordinator_project_id: t.coordinator_project_id.clone(),
                 keep_out_of_older: t.keep_out_of_older,
+                // The daemon stamp wins; a locally settled
+                // row the daemon has not named yet keeps
+                // its optimistic stamp (v1 manual mark).
+                older_at: if !t.older_at.is_empty() {
+                    t.older_at.clone()
+                } else if kept.is_some_and(|(_, _, settled, ..)| *settled) {
+                    kept.map_or_else(String::new, |(_, _, _, _, at)| at.clone())
+                } else {
+                    String::new()
+                },
             }
         };
         // Child rows feed the toast children map (v1
@@ -25930,6 +25955,7 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             next_turn_label: None,
             coordinator_project_id: None,
             keep_out_of_older: false,
+            older_at: String::new(),
         })
         .collect();
 }
@@ -30970,6 +30996,7 @@ mod tests {
                     next_turn_label: None,
                     coordinator_project_id: None,
                     keep_out_of_older: false,
+                    older_at: String::new(),
                 },
                 daemon::ThreadRow {
                     id: "t2".to_owned(),
@@ -31014,6 +31041,7 @@ mod tests {
                     next_turn_label: None,
                     coordinator_project_id: None,
                     keep_out_of_older: false,
+                    older_at: String::new(),
                 },
                 daemon::ThreadRow {
                     id: "t3".to_owned(),
@@ -31058,6 +31086,7 @@ mod tests {
                     next_turn_label: None,
                     coordinator_project_id: None,
                     keep_out_of_older: false,
+                    older_at: String::new(),
                 },
             ],
             archived_projects: vec!["p1".to_owned()],
@@ -31225,6 +31254,7 @@ mod tests {
             next_turn_label: None,
             coordinator_project_id: None,
             keep_out_of_older: false,
+            older_at: String::new(),
         };
         // A persisted finished-unseen mark (v1 prefs
         // `unread`) seeds the newly listed row.
@@ -31316,6 +31346,7 @@ mod tests {
             next_turn_label: None,
             coordinator_project_id: None,
             keep_out_of_older: false,
+            older_at: String::new(),
         };
         let mut s = State::default();
         // t1 lands selected: its wake is silent. t2's
@@ -31442,6 +31473,7 @@ mod tests {
             next_turn_label: None,
             coordinator_project_id: None,
             keep_out_of_older: false,
+            older_at: String::new(),
         };
         let mut s = State::default();
         s.apply(lists(vec![row("t1"), row("t2")]));
@@ -31556,6 +31588,7 @@ mod tests {
             next_turn_label: None,
             coordinator_project_id: coordinator.then(|| "p1".to_owned()),
             keep_out_of_older: false,
+            older_at: String::new(),
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: vec![daemon::ProjectRow {
@@ -31659,6 +31692,7 @@ mod tests {
             next_turn_label: None,
             coordinator_project_id: None,
             keep_out_of_older: false,
+            older_at: String::new(),
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: vec![project("p-local", "root-1")],
@@ -31793,6 +31827,7 @@ mod tests {
             next_turn_label: None,
             coordinator_project_id: None,
             keep_out_of_older: false,
+            older_at: String::new(),
         };
         let remote = |machine_id: &str, projects, threads| merged::MachineLists {
             machine_id: machine_id.to_owned(),
@@ -31935,6 +31970,7 @@ mod tests {
             next_turn_label: None,
             coordinator_project_id: None,
             keep_out_of_older: false,
+            older_at: String::new(),
         };
         let child = |id: &str, running: bool| {
             let mut row = thread(id, "p-there");
@@ -32104,6 +32140,7 @@ mod tests {
             next_turn_label: None,
             coordinator_project_id: None,
             keep_out_of_older: false,
+            older_at: String::new(),
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: Vec::new(),

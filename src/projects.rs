@@ -3290,6 +3290,20 @@ pub fn activity_section(th: &crate::Thread, mentioned: bool, busy: bool) -> Acti
     }
 }
 
+/// Activity Settled order while the section is open
+/// (v1 `activityRows`: `settledAt` descending — the
+/// manual mark's `at`, else `older_at` — so the most
+/// recently settled thread leads; shut, the section
+/// keeps list order and only counts). Stable: equal
+/// or missing stamps keep their list order, a missing
+/// stamp reading as the oldest. Returns row indices
+/// into `stamps`.
+pub fn settled_by_stamp(stamps: &[&str]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..stamps.len()).collect();
+    order.sort_by(|&a, &b| stamps[b].cmp(stamps[a]));
+    order
+}
+
 /// Activity grouping: Pinned / Active / Working /
 /// Snoozed / Settled, section headers with counts.
 pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
@@ -3397,6 +3411,19 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
             .unwrap_or("")
             .cmp(newest_mention(&s.projects_ui, &a.1.id).unwrap_or(""))
     });
+    // v1 `activityRows`: an open Settled section lists
+    // most-recently-settled first (`settledAt` desc);
+    // shut it keeps list order behind its count.
+    if s.projects_ui.activity_settled_open {
+        let stamps: Vec<&str> = settled
+            .iter()
+            .map(|(_, th, _)| th.older_at.as_str())
+            .collect();
+        settled = settled_by_stamp(&stamps)
+            .into_iter()
+            .map(|at| settled[at])
+            .collect();
+    }
     let mut first = true;
     for (key, name, rows) in [
         ("activity-pinned", "Pinned", pinned),
@@ -3758,6 +3785,23 @@ fn message_row(text: &str, action: EmptyAction, t: Tokens) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_settled_orders_by_settled_stamp() {
+        // v1 `activityRows` open Settled: settledAt
+        // descending, equal/missing stamps stable last.
+        assert_eq!(
+            settled_by_stamp(&[
+                "2026-11-01T08:00:00Z",
+                "2026-11-03T08:00:00Z",
+                "",
+                "2026-11-03T08:00:00Z",
+                "2026-11-02T08:00:00Z",
+            ]),
+            [1, 3, 4, 0, 2]
+        );
+        assert_eq!(settled_by_stamp(&[]), Vec::<usize>::new());
+    }
 
     #[test]
     fn activity_trailing_reserve_matches_v1_fcd3d08() {

@@ -9802,6 +9802,7 @@ mod tests {
             next_turn_label: None,
             coordinator_project_id: None,
             keep_out_of_older: false,
+            older_at: String::new(),
         }
     }
 

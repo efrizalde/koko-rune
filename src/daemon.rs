@@ -388,6 +388,11 @@ pub struct ThreadRow {
     /// rows.tsx `ThreadRowContextMenu`). Absent on
     /// older daemons.
     pub keep_out_of_older: bool,
+    /// When the thread settled (wire `older_at`, ISO);
+    /// empty when unset. The Activity Settled section
+    /// orders by it, newest first (v1 `activityRows`
+    /// settledAt), so the stamp rides beside `settled`.
+    pub older_at: String,
 }
 
 /// Manually chosen next-turn target (wire
@@ -2507,6 +2512,7 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         .get("keep_out_of_older")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
+                    older_at: str_field(row, "older_at").trim().to_owned(),
                     tags: normalize_tags(
                         row.get("tags")
                             .and_then(Value::as_array)
@@ -7592,6 +7598,7 @@ mod tests {
                      "worktree": {"path": "/wt/t1", "branch": "koko/t1"},
                      "updated_at": "2026-11-02T09:00:00Z"},
                     {"id": "t2", "project_id": "p1", "title": "Broke", "status": "failed",
+                     "older_at": "2026-11-01T08:00:00Z",
                      "coordinator_project_id": "p1"},
                     {"id": "t3", "project_id": FREE_CHAT_PROJECT_ID, "title": "Free"},
                     {"id": "t4", "project_id": "p1", "title": "Kid",
@@ -7631,6 +7638,11 @@ mod tests {
         // Never auto-settle rides the row; absent = false.
         assert!(lists.threads[0].keep_out_of_older);
         assert!(!lists.threads[1].keep_out_of_older);
+        // The settled stamp rides beside the flag (v1
+        // Activity `settledAt`); absent stays empty.
+        assert!(lists.threads[1].settled);
+        assert_eq!(lists.threads[1].older_at, "2026-11-01T08:00:00Z");
+        assert_eq!(lists.threads[0].older_at, "");
         assert!(lists.threads[3].child);
         assert_eq!(
             lists.threads[3].parent_thread_id.as_deref(),

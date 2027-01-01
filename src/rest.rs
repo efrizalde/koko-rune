@@ -20843,6 +20843,14 @@ pub(crate) fn settle_at(s: &mut State, idx: usize) {
     }
     if let Some(th) = s.thread_at_mut(idx) {
         th.settled = !settled;
+        // v1's manual settled mark carries its own `at`,
+        // so a just-settled row leads Activity's open
+        // Settled section before the daemon stamp lands.
+        th.older_at = if settled {
+            String::new()
+        } else {
+            crate::daemon::rfc3339_utc(crate::daemon::now_unix())
+        };
         if !settled {
             th.unread = false;
             th.pinned = false;
