@@ -136,10 +136,10 @@ use crate::machines_rpc::{
     TailscaleState,
 };
 use crate::search_rpc::{
-    FIND_DEBOUNCE, FIND_LIMIT, FIND_RENDER_PAGE, FindCount, FindHit, FindPage, FindStep,
-    FindTarget, HistoryRow, HistoryStatus, MAX_JUMP_PROBES, PALETTE_DEBOUNCE, SearchData,
-    SearchFetch, SearchHitPage, SearchJumpTarget, find_count, find_day, first_index_from,
-    resolve_search_hit, search_hit_page_direction, step_index, target_of,
+    FIND_DEBOUNCE, FIND_LIMIT, FIND_RENDER_PAGE, FindCount, FindHit, FindPage, FindShowing,
+    FindStep, FindTarget, HistoryRow, HistoryStatus, MAX_JUMP_PROBES, PALETTE_DEBOUNCE, SearchData,
+    SearchFetch, SearchHitPage, SearchJumpTarget, find_count, find_day, find_showing,
+    first_index_from, resolve_search_hit, search_hit_page_direction, step_index, target_of,
 };
 use crate::update_run::{UpdateMachine, UpdatePhase, UpdateRunRow};
 use crate::{
@@ -11741,19 +11741,28 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         }),
                 )
                 .child(
-                    label(
-                        &count,
-                        12.0,
-                        400.0,
-                        if failed { t.red } else { t.dim(0.58) },
-                    )
-                    .key("thread-find-count")
-                    .pl(4.0)
-                    .pr(2.0)
-                    .min_w(72.0)
-                    .max_w(200.0)
-                    .grow(1.0)
-                    .truncate(),
+                    // v1 count is a polite status region:
+                    // the wrapper carries role/live/label,
+                    // the label paints as before.
+                    row()
+                        .key("thread-find-count")
+                        .role("status")
+                        .live_region(LiveRegion::Polite)
+                        .label(count.clone())
+                        .pl(4.0)
+                        .pr(2.0)
+                        .min_w(72.0)
+                        .max_w(200.0)
+                        .grow(1.0)
+                        .child(
+                            label(
+                                &count,
+                                12.0,
+                                400.0,
+                                if failed { t.red } else { t.dim(0.58) },
+                            )
+                            .truncate(),
+                        ),
                 )
                 .child(find_btn(
                     "thread-find-previous",
@@ -11824,22 +11833,22 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     .ml(1.0),
                 )
                 .child(
-                    if rows.is_empty()
-                        || (live && (s.rest.find.loading() || s.rest.find.error().is_some()))
-                    {
-                        // v1 paints Showing only once the search
-                        // for the current criteria is done; a
-                        // re-search keeps the rows, not the line.
-                        el().size(0.0, 0.0)
-                    } else {
-                        // v1: Showing {shown} of {total|loaded+}
-                        let of = page.and_then(|page| page.total).map_or_else(
-                            || format!("{}{}", rows.len(), if more_loaded { "+" } else { "" }),
-                            |total| total.to_string(),
-                        );
-                        label(&format!("Showing {shown} of {of}"), 11.0, 400.0, faint)
-                            .mt(2.0)
-                            .truncate()
+                    // v1 paints Showing only once the search
+                    // for the current criteria is done — an
+                    // empty result included ("Showing 0 of
+                    // 0"); a re-search keeps the rows, not
+                    // the line.
+                    match find_showing(&FindShowing {
+                        criteria: criteria.is_some(),
+                        searched_current,
+                        done: !(live && (s.rest.find.loading() || s.rest.find.error().is_some())),
+                        shown,
+                        hits: rows.len(),
+                        truncated: more_loaded,
+                        total: page.and_then(|page| page.total),
+                    }) {
+                        Some(line) => label(&line, 11.0, 400.0, faint).mt(2.0).truncate(),
+                        None => el().size(0.0, 0.0),
                     },
                 ),
         );

@@ -109,6 +109,51 @@ pub fn find_count(count: &FindCount<'_>) -> String {
     )
 }
 
+/// The fields the bar's "Showing" line reads (v1
+/// `FindBar.tsx`): the edited criteria, whether the
+/// held hits are for them, and whether that search
+/// settled done.
+pub struct FindShowing {
+    /// The fields search for anything (v1
+    /// `hasFindCriteria`).
+    pub criteria: bool,
+    /// The held hits are for the current criteria.
+    pub searched_current: bool,
+    /// That search settled done (v1 status `done`;
+    /// searching and failed paint no line).
+    pub done: bool,
+    /// Result rows drawn under the render cap.
+    pub shown: usize,
+    /// Hits the session holds for the criteria.
+    pub hits: usize,
+    /// More matches exist beyond the held page.
+    pub truncated: bool,
+    /// Every match; `None` when the daemon did not count.
+    pub total: Option<u64>,
+}
+
+/// The date row's "Showing {shown} of {…}" line, or
+/// `None` when v1 paints none: only a settled search
+/// for the criteria as edited earns it, so an empty
+/// result still reads "Showing 0 of 0" while a
+/// re-search, a failure, or stale hits paint nothing.
+pub fn find_showing(showing: &FindShowing) -> Option<String> {
+    if !showing.criteria || !showing.searched_current || !showing.done {
+        return None;
+    }
+    let of = showing.total.map_or_else(
+        || {
+            format!(
+                "{}{}",
+                showing.hits,
+                if showing.truncated { "+" } else { "" }
+            )
+        },
+        |total| total.to_string(),
+    );
+    Some(format!("Showing {} of {of}", showing.shown))
+}
+
 /// Which thread status one history call searches (v1
 /// `statuses: term ? [false, true] : [true]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1132,6 +1177,58 @@ mod tests {
             }),
             ""
         );
+    }
+
+    #[test]
+    fn find_showing_matches_v1_showing_line() {
+        // v1 FindBar: criteria + searched-current + done
+        // paints the line, empty result included; any
+        // other state paints none.
+        let base = FindShowing {
+            criteria: true,
+            searched_current: true,
+            done: true,
+            shown: 50,
+            hits: 50,
+            truncated: true,
+            total: Some(1234),
+        };
+        assert_eq!(find_showing(&base).as_deref(), Some("Showing 50 of 1234"));
+        assert_eq!(
+            find_showing(&FindShowing {
+                total: None,
+                ..base
+            })
+            .as_deref(),
+            Some("Showing 50 of 50+")
+        );
+        assert_eq!(
+            find_showing(&FindShowing {
+                shown: 0,
+                hits: 0,
+                truncated: false,
+                total: Some(0),
+                ..base
+            })
+            .as_deref(),
+            Some("Showing 0 of 0")
+        );
+        for hidden in [
+            FindShowing {
+                criteria: false,
+                ..base
+            },
+            FindShowing {
+                searched_current: false,
+                ..base
+            },
+            FindShowing {
+                done: false,
+                ..base
+            },
+        ] {
+            assert_eq!(find_showing(&hidden), None);
+        }
     }
 
     #[test]
