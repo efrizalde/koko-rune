@@ -1843,6 +1843,12 @@ pub struct Request {
     /// (v1 UserInputPanel `fieldEntries`); empty on
     /// every other card.
     pub form_fields: Vec<FormField>,
+    /// Per-option description lines, parallel to
+    /// `options` (v1 `QuestionOption.description`, Card.tsx
+    /// `OptionRow`): a question option's `description`
+    /// paints under its label; empty string = no line,
+    /// and empty on every non-question card.
+    pub option_descriptions: Vec<String>,
 }
 
 /// One MCP elicitation schema field (v1
@@ -1925,6 +1931,7 @@ pub fn seed_requests() -> Vec<Request> {
             normalized: false,
             multiple: false,
             form_fields: Vec::new(),
+            option_descriptions: Vec::new(),
         },
         Request {
             id: "r4-approval-2".to_owned(),
@@ -1955,6 +1962,7 @@ pub fn seed_requests() -> Vec<Request> {
             normalized: false,
             multiple: false,
             form_fields: Vec::new(),
+            option_descriptions: Vec::new(),
         },
         Request {
             id: "r4-approval-3".to_owned(),
@@ -1982,6 +1990,7 @@ pub fn seed_requests() -> Vec<Request> {
             normalized: false,
             multiple: false,
             form_fields: Vec::new(),
+            option_descriptions: Vec::new(),
         },
     ]
 }
@@ -3484,6 +3493,7 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
     // the folder (v1 model.ts `chip: { label: … }`).
     let mut chip_override: Option<String> = None;
     let mut form_fields: Vec<FormField> = Vec::new();
+    let mut option_descriptions: Vec<String> = Vec::new();
     // v1 connectorApproval: Codex per-app Computer Use
     // consent as an MCP elicitation with no form fields.
     let connector = (tool == "mcp_elicitation"
@@ -4101,19 +4111,37 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("A question is waiting")
             .to_owned();
-        let labels: Vec<String> = q
+        // v1 `option` (userInput.ts): a bare string is
+        // its own label with no description; an object
+        // carries `label` + `description` (non-string
+        // reads empty), in both the normalized and the
+        // harness shape.
+        let pairs: Vec<(String, String)> = q
             .and_then(|q| q.get("options"))
             .and_then(serde_json::Value::as_array)
             .map(|opts| {
                 opts.iter()
                     .filter_map(|o| {
-                        o.as_str()
-                            .or_else(|| o.get("label").and_then(serde_json::Value::as_str))
+                        let label = o
+                            .as_str()
+                            .or_else(|| o.get("label").and_then(serde_json::Value::as_str))?;
+                        let description = o
+                            .get("description")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default();
+                        Some((label.to_owned(), description.to_owned()))
                     })
-                    .map(str::to_owned)
                     .collect()
             })
             .unwrap_or_default();
+        let labels: Vec<String> = pairs.iter().map(|(label, _)| label.clone()).collect();
+        option_descriptions = pairs
+            .into_iter()
+            .map(|(_, description)| description)
+            .collect();
+        // The Decline row carries no description; keep
+        // the vec parallel to `options`.
+        option_descriptions.push(String::new());
         let mut options: Vec<(String, String)> = labels
             .iter()
             .map(|l| (l.clone(), "submit_answer".to_owned()))
@@ -4338,6 +4366,7 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
         normalized,
         multiple,
         form_fields,
+        option_descriptions,
     }
 }
 
@@ -28748,13 +28777,26 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
         let highlighted = i == highlight || selected;
         let fg = if highlighted { accent_fg(t) } else { t.text };
         let open = note_open && kind == "decline";
+        // v1 OptionRow `description`: a secondary line
+        // under the label; a row carrying one (or the
+        // note field) is `tall`, padding-bottom 8.
+        let description = front
+            .option_descriptions
+            .get(i)
+            .map(String::as_str)
+            .unwrap_or_default();
         let mut option = col()
             .key(format!("request-option-{i}"))
             .role("button")
             .label(name.clone())
             .min_h(32.0)
             .px(8.0)
-            .py(7.0)
+            .pt(7.0)
+            .pb(if open || !description.is_empty() {
+                8.0
+            } else {
+                7.0
+            })
             .radius(8.0)
             .fill(if highlighted {
                 accent(t).alpha(if t.dark { 0.17 } else { 0.09 })
@@ -28841,6 +28883,18 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                         el().size(13.0, 13.0)
                     }),
             );
+        if !description.is_empty() {
+            // Under the label on its text column (digit
+            // tile 24 + gap 10), 1 below it, 12/17 in
+            // secondary ink, wrapping (v1 OptionRow).
+            option = option.child(
+                label(description, 12.0, 400.0, t.dim(0.62))
+                    .font(font(12.0, 400.0).lh(17.0))
+                    .wrap()
+                    .mt(1.0)
+                    .ml(34.0),
+            );
+        }
         if open {
             // Decline note field inside the row (v1
             // Card.tsx NoteField: under the label, 7
@@ -32488,6 +32542,59 @@ mod tests {
         assert!(st.settle_request_send("p1", SendSettled::Landed).is_none());
         assert_eq!(st.request_custom.text, "");
         assert_eq!(st.answered, vec!["submit_secret".to_owned()]);
+    }
+
+    #[test]
+    fn question_option_descriptions_ride_their_rows() {
+        // v1 `option` (userInput.ts): an object option
+        // carries `description` under its label in both
+        // shapes; a bare string has none, a non-string
+        // description reads empty, and the Decline row's
+        // slot stays empty so the vec stays parallel.
+        let normalized = request_from_approval(
+            &serde_json::json!({
+                "id": "d1", "tool_name": "AskUserQuestion", "thread_id": "t1",
+                "questions": [{"id": "db", "question": "Which database?",
+                    "options": [
+                        {"label": "Postgres", "description": "Relational, with pooling"},
+                        {"label": "SQLite"},
+                        {"label": "DuckDB", "description": 42},
+                    ]}],
+                "input": {},
+            }),
+            "/seed",
+        );
+        assert_eq!(
+            normalized.option_descriptions,
+            vec![
+                "Relational, with pooling".to_owned(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ]
+        );
+        assert_eq!(normalized.options.len(), 4);
+        let harness = request_from_approval(
+            &serde_json::json!({
+                "id": "d2", "tool_name": "AskUserQuestion", "thread_id": "t1",
+                "input": {"questions": [{"question": "Retry?",
+                    "options": ["Three", {"label": "Five", "description": "Slower, surer"}]}]},
+            }),
+            "/seed",
+        );
+        assert_eq!(
+            harness.option_descriptions,
+            vec![String::new(), "Slower, surer".to_owned(), String::new()]
+        );
+        // A non-question card carries none.
+        let approval = request_from_approval(
+            &serde_json::json!({
+                "id": "d3", "tool_name": "Bash", "thread_id": "t1",
+                "input": {"command": "ls"},
+            }),
+            "/seed",
+        );
+        assert!(approval.option_descriptions.is_empty());
     }
 
     #[test]
