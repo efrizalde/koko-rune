@@ -177,7 +177,10 @@ fn cap_code_units(text: &str, max: usize) -> &str {
 pub fn clean_link_prompt(raw: &str) -> (String, usize) {
     let removed = raw.chars().filter(|c| is_invisible(*c)).count();
     let stripped: String = raw.chars().filter(|c| !is_invisible(*c)).collect();
-    (cap_code_units(&stripped, PROMPT_LINK_MAX).to_owned(), removed)
+    (
+        cap_code_units(&stripped, PROMPT_LINK_MAX).to_owned(),
+        removed,
+    )
 }
 
 fn percent_decode(raw: &str) -> String {
