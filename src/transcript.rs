@@ -2124,8 +2124,9 @@ const RETRY_MAX_COUNTDOWN_MS: i64 = 60 * 60 * 1000;
 /// when there is nothing to count down: no
 /// reported delay, a delay too long to watch, an
 /// unparseable stamp, or a turn no longer running.
-fn retry_remaining_ms(turn: &Turn, now_ms: i64, live: bool) -> Option<i64> {
-    if !live || turn.retry_at_ms == 0 {
+fn retry_remaining_ms(turn: &Turn, now_ms: Option<i64>) -> Option<i64> {
+    let now_ms = now_ms?;
+    if turn.retry_at_ms == 0 {
         return None;
     }
     let delay = turn.retry_delay_ms?;
@@ -2195,15 +2196,16 @@ fn retry_stated_wait(text: &str) -> Option<std::ops::Range<usize>> {
     None
 }
 
-/// The notice line at `now_ms` (v1
-/// `retryNoticeText`): counting down while live,
+/// The notice line at `now_ms` (`None` once the
+/// turn settles; v1 `retryNoticeText`): counting
+/// down while live,
 /// retrying now once due, settled text after. A
 /// delay with no stated wait gains one, with its
 /// attempt; an attempt with no delay never
 /// invents a wait.
-fn retry_notice_text(turn: &Turn, now_ms: i64, live: bool) -> String {
+fn retry_notice_text(turn: &Turn, now_ms: Option<i64>) -> String {
     let text = retry_one_line(&turn.retry_notice);
-    let Some(remaining) = retry_remaining_ms(turn, now_ms, live) else {
+    let Some(remaining) = retry_remaining_ms(turn, now_ms) else {
         return text;
     };
     let wait = if remaining <= 0 {
@@ -2269,7 +2271,7 @@ pub(crate) fn retry_tick(s: &mut State) -> bool {
             continue;
         }
         let live = retry_live(s, idx);
-        let line = retry_notice_text(&s.transcript[idx], now, live);
+        let line = retry_notice_text(&s.transcript[idx], live.then_some(now));
         if s.transcript[idx].retry_shown != line {
             s.transcript[idx].retry_shown = line;
             changed = true;
@@ -2284,7 +2286,8 @@ pub(crate) fn retry_pending(s: &State) -> bool {
     let now = epoch_now_ms();
     s.transcript.iter().enumerate().any(|(idx, turn)| {
         !turn.retry_notice.is_empty()
-            && retry_remaining_ms(turn, now, retry_live(s, idx)).is_some_and(|left| left > 0)
+            && retry_remaining_ms(turn, retry_live(s, idx).then_some(now))
+                .is_some_and(|left| left > 0)
     })
 }
 
@@ -4840,7 +4843,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
         // the turn runs the stated wait counts down
         // each second (v1 `retryNoticeText`); settled
         // history keeps the daemon's words.
-        let line = retry_notice_text(turn, epoch_now_ms(), live);
+        let line = retry_notice_text(turn, live.then_some(epoch_now_ms()));
         col_el = col_el.child(
             row()
                 .key(format!("retry-notice-{idx}"))
@@ -10031,7 +10034,7 @@ fn retry_positive_int(value: Option<&serde_json::Value>) -> Option<i64> {
     reason = "delay clamped to 9e15 ms, well inside i64"
 )]
 fn retry_fields(data: Option<&serde_json::Value>) -> (Option<i64>, Option<i64>, Option<i64>) {
-    fn record<'a>(value: Option<&'a serde_json::Value>) -> Option<&'a serde_json::Value> {
+    fn record(value: Option<&serde_json::Value>) -> Option<&serde_json::Value> {
         value.filter(|v| v.is_object())
     }
     let inner = record(data.and_then(|d| d.get("api_retry")))
@@ -11321,43 +11324,40 @@ mod tests {
             ..Turn::default()
         };
         assert!(
-            retry_notice_text(&turn, start, true).contains("Retrying in 13 s (attempt 3 of 10).")
+            retry_notice_text(&turn, Some(start)).contains("Retrying in 13 s (attempt 3 of 10).")
         );
         assert!(
-            retry_notice_text(&turn, start + 5_000, true)
+            retry_notice_text(&turn, Some(start + 5_000))
                 .contains("Retrying in 8 s (attempt 3 of 10).")
         );
         assert!(
-            retry_notice_text(&turn, start + 12_400, true)
+            retry_notice_text(&turn, Some(start + 12_400))
                 .contains("Retrying now (attempt 3 of 10).")
         );
-        assert_eq!(retry_remaining_ms(&turn, start + 12_400, true), Some(0));
+        assert_eq!(retry_remaining_ms(&turn, Some(start + 12_400)), Some(0));
         assert_eq!(
-            retry_remaining_ms(&turn, start - 60_000, true),
+            retry_remaining_ms(&turn, Some(start - 60_000)),
             Some(12_400)
         );
-        assert_eq!(retry_remaining_ms(&turn, start + 5_000, false), None);
-        assert_eq!(
-            retry_notice_text(&turn, start + 60_000, false),
-            turn.retry_notice
-        );
+        assert_eq!(retry_remaining_ms(&turn, None), None);
+        assert_eq!(retry_notice_text(&turn, None), turn.retry_notice);
         let absurd = Turn {
             retry_delay_ms: Some(999_999_999),
             ..turn.clone()
         };
-        assert_eq!(retry_remaining_ms(&absurd, start, true), None);
-        assert_eq!(retry_notice_text(&absurd, start, true), absurd.retry_notice);
+        assert_eq!(retry_remaining_ms(&absurd, Some(start)), None);
+        assert_eq!(retry_notice_text(&absurd, Some(start)), absurd.retry_notice);
         // A wait just under a minute reads in minutes.
         let minute = Turn {
             retry_delay_ms: Some(59_500),
             ..turn.clone()
         };
-        assert!(retry_notice_text(&minute, start, true).contains("Retrying in 1 min"));
+        assert!(retry_notice_text(&minute, Some(start)).contains("Retrying in 1 min"));
         let under = Turn {
             retry_delay_ms: Some(59_000),
             ..turn
         };
-        assert!(retry_notice_text(&under, start, true).contains("Retrying in 59 s"));
+        assert!(retry_notice_text(&under, Some(start)).contains("Retrying in 59 s"));
     }
 
     #[test]
@@ -11376,7 +11376,7 @@ mod tests {
             ..Turn::default()
         };
         assert_eq!(
-            retry_notice_text(&turn, start + 10_000, true),
+            retry_notice_text(&turn, Some(start + 10_000)),
             "Temporary network block. Retrying in 20 s (attempt 1 of 3)."
         );
         let bare = Turn {
@@ -11385,7 +11385,7 @@ mod tests {
             ..Turn::default()
         };
         assert_eq!(
-            retry_notice_text(&bare, start + 5_000, true),
+            retry_notice_text(&bare, Some(start + 5_000)),
             "retrying (provider error)"
         );
         let woman = "\u{1F469}\u{200D}\u{1F4BB}";
@@ -11395,7 +11395,7 @@ mod tests {
             ..Turn::default()
         };
         assert_eq!(
-            retry_notice_text(&long, start, true),
+            retry_notice_text(&long, Some(start)),
             format!("{}{woman}\u{2026}", "a".repeat(178))
         );
     }
