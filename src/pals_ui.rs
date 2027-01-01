@@ -9804,6 +9804,7 @@ mod tests {
             recap: None,
             next_turn_label: None,
             coordinator_project_id: None,
+            delegation_task_id: None,
             keep_out_of_older: false,
             older_at: String::new(),
             branch: None,
