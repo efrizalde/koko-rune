@@ -26,11 +26,13 @@ semantics cross-checked against Node's RegExp `gu`
   only, `\-` inside only) plus syntax-character
   identity escapes, and reports the rest as
   `Bad pattern`, as v1 does.
-- **Rust-only groups matched.** `(?i)foo`, `(?s).`,
-  `(?P<n>a)` compiled here, throw in JS. A `(?`
-  group now must open `(?:`, `(?=`, `(?!`, or
-  `(?<…` (lookaround still fails to compile, as
-  before).
+- **Rust-only groups matched, JS named groups
+  didn't.** `(?i)foo`, `(?s).`, `(?P<n>a)` compiled
+  here, throw in JS; JS's `(?<n>a)` reported
+  `Bad pattern` here. A `(?` group now must open
+  `(?:`, `(?=`, `(?!`, or `(?<…`, and a named
+  group rewrites to Rust's `(?P<n>` spelling
+  (lookaround still fails to compile, as before).
 - **Class literals diverged silently.** `[` inside
   a class is a JS literal set member, Rust's
   nested/POSIX class — `[[:alpha:]` is the set
@@ -45,8 +47,8 @@ semantics cross-checked against Node's RegExp `gu`
 
 ## Checked, already matching
 
-- Named groups `(?<n>a)`, non-capturing groups,
-  `\p{…}` property escapes, `{n,m}` quantifiers,
+- Non-capturing groups, `\p{…}` property escapes,
+  `{n,m}` quantifiers,
   and the r85 rewrites (`\d`/`\w`/`\s`/`\b`, `.`,
   `$`, `[]`/`[^]`, `\cX`, class-escape ranges) are
   untouched and still pass.

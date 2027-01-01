@@ -213,13 +213,28 @@ fn js_pattern(query: &str) -> Option<String> {
             }
             // JS groups: `(?:`, `(?=`, `(?!`, `(?<…`.
             // Rust's `(?i)`, `(?i:…)`, `(?P<name>)` are
-            // JS errors.
+            // JS errors. A JS named group rewrites to
+            // Rust's `(?P<name>` spelling, the one this
+            // `regex` build accepts; lookbehind
+            // `(?<=`/`(?<!` passes through and still
+            // fails to compile.
             '(' if !in_class => {
                 let mut look = chars.clone();
-                if look.next() == Some('?') && !matches!(look.next(), Some(':' | '=' | '!' | '<')) {
+                let second = look.next();
+                let third = look.next();
+                if second == Some('?') && !matches!(third, Some(':' | '=' | '!' | '<')) {
                     return None;
                 }
-                out.push('(');
+                if second == Some('?')
+                    && third == Some('<')
+                    && !matches!(look.next(), Some('=' | '!'))
+                {
+                    chars.next();
+                    chars.next();
+                    out.push_str("(?P<");
+                } else {
+                    out.push('(');
+                }
             }
             // Lone `]`/`}` are JS errors under `u`;
             // Rust reads both as literals.
