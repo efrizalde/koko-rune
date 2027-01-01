@@ -856,7 +856,11 @@ struct Grid {
     fg_override: Option<(u8, u8, u8)>,
     bg_override: Option<(u8, u8, u8)>,
     cursor_override: Option<(u8, u8, u8)>,
-    last_char: Option<char>,
+    /// Width of the last printed glyph (v1
+    /// `joinWidth`); zero after any control
+    /// sequence, so CSI `b` repeats only the
+    /// cell printed immediately before it.
+    join_width: usize,
 }
 
 /// One styled paint run (v1 `Run`).
@@ -2438,7 +2442,7 @@ impl Grid {
             fg_override: None,
             bg_override: None,
             cursor_override: None,
-            last_char: None,
+            join_width: 0,
         };
         grid.normal = grid.new_buffer();
         grid.alt = grid.new_buffer();
@@ -2759,7 +2763,9 @@ impl Grid {
         let ch = text.chars().next().unwrap_or(raw);
         let width = char_width(ch);
         if width == 0 {
-            // Combining mark joins the previous cell.
+            // Combining mark joins the previous cell;
+            // v1 `print` keeps `joinWidth` at the base
+            // glyph's width across the join.
             let (x, y) = (self.x, self.y);
             let row = &mut self.buf_mut().screen[y];
             let at = if x > 0 && row.cells.get(x - 1).is_some_and(|c| c.width == 0) {
@@ -2780,7 +2786,7 @@ impl Grid {
             }
             return;
         }
-        self.last_char = Some(raw);
+        self.join_width = width;
         if self.x + width > self.cols {
             if self.wrap {
                 self.x = 0;
@@ -2847,6 +2853,38 @@ impl Grid {
             let row = &mut self.buf_mut().screen[y];
             if row.cells.get(x).is_some_and(|c| c.width == 0) {
                 row.cells[x] = Cell::blank(Pen::default());
+            }
+        }
+    }
+
+    /// CSI `b` (v1 `repeatPreceding`): reprint the
+    /// cell text ending at the cursor `count` times
+    /// through `print_char`, so a two-char `ij` cell
+    /// repeats as separate `i`/`j` cells and a
+    /// combining cluster repeats whole. `width` is
+    /// the join width captured before the CSI
+    /// cleared it; zero (any intervening control)
+    /// repeats nothing.
+    fn repeat_preceding(&mut self, count: usize, width: usize) {
+        if width == 0 {
+            return;
+        }
+        let Some(at) = self.x.checked_sub(width) else {
+            return;
+        };
+        let text = self
+            .buf()
+            .screen
+            .get(self.y)
+            .and_then(|row| row.cells.get(at))
+            .map(|cell| cell.text.clone())
+            .unwrap_or_default();
+        if text.is_empty() {
+            return;
+        }
+        for _ in 0..count {
+            for ch in text.chars() {
+                self.print_char(ch);
             }
         }
     }
@@ -3025,6 +3063,11 @@ impl Grid {
     }
 
     fn control(&mut self, ch: char) {
+        // v1 `control` clears the join width; DEL is
+        // ignored in ground state there and keeps it.
+        if ch != '\u{7f}' {
+            self.join_width = 0;
+        }
         match ch {
             '\u{8}' => {
                 if self.x > 0 {
@@ -3954,6 +3997,9 @@ impl Session {
             self.apply_csi(rest);
             return;
         }
+        // v1 `escape` and OSC termination clear the
+        // join width (CSI captures it in `apply_csi`).
+        self.grid.join_width = 0;
         if let Some(rest) = sequence.strip_prefix("\u{1b}]") {
             self.apply_osc(rest);
             return;
@@ -4010,6 +4056,7 @@ impl Session {
                     }
                     self.grid.x = 0;
                 }
+                self.grid.join_width = 0;
                 self.grid.set_cursor(0, 0);
             }
             _ => {}
@@ -4017,6 +4064,9 @@ impl Session {
     }
 
     fn apply_csi(&mut self, rest: &str) {
+        // v1 `csi`: capture then clear the join
+        // width; only `b` reads the captured value.
+        let joined = std::mem::take(&mut self.grid.join_width);
         let Some(final_byte) = rest.chars().last() else {
             return;
         };
@@ -4247,12 +4297,8 @@ impl Session {
                 self.grid.replace_cells(y, x, x + n);
             }
             ('\0', 'b') => {
-                if let Some(ch) = self.grid.last_char {
-                    let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
-                    for _ in 0..n {
-                        self.grid.print_char(ch);
-                    }
-                }
+                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                self.grid.repeat_preceding(n, joined);
             }
             ('\0', 'd') => {
                 let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
@@ -8497,5 +8543,76 @@ mod tests {
         session.push_bytes(b"\x1b*0\x1bn\x1b[!p");
         assert_eq!(session.grid.charsets, [None; 4]);
         assert_eq!((session.grid.glevel, session.grid.charset), (0, None));
+    }
+
+    #[test]
+    fn repeat_preceding_reprints_cell_text_only_when_joined() {
+        fn run(bytes: &[u8]) -> Session {
+            let mut session = Session::new(info("term-1"));
+            session.push_bytes(bytes);
+            session
+        }
+        fn row0(session: &Session) -> String {
+            session.grid.buf().screen[0]
+                .cells
+                .iter()
+                .map(|cell| cell.text.as_str())
+                .collect()
+        }
+        // Cell text, not the raw char: DEC `q` printed
+        // as U+2500 repeats as U+2500 (v1
+        // `repeatPreceding` reads `line.chars[at]`).
+        let session = run(b"\x1b(0q\x1b[2b");
+        assert_eq!(row0(&session), "\u{2500}\u{2500}\u{2500}");
+        // A two-char `ij` cell repeats through `print`
+        // as separate `i`/`j` cells: 1 + 2*2 columns.
+        let session = run(b"\x1b(4[\x1b[2b");
+        assert_eq!(row0(&session), "ijijij");
+        assert_eq!(session.grid.x, 5);
+        assert_eq!(session.grid.buf().screen[0].cells.len(), 5);
+        // Wide glyph plus combining mark repeats whole;
+        // the join width survives the combining print.
+        let session = run("\u{3042}\u{301}\u{1b}[2b".as_bytes());
+        assert_eq!(
+            row0(&session),
+            "\u{3042}\u{301}\u{3042}\u{301}\u{3042}\u{301}"
+        );
+        assert_eq!(session.grid.x, 6);
+        // Chained repeats keep joining (the repeat's
+        // own prints set the join width again).
+        let session = run(b"a\x1b[2b\x1b[2b");
+        assert_eq!(row0(&session), "aaaaa");
+        // DEL is ignored in ground state and keeps the
+        // join (v1 `writeInner` ground branch).
+        let session = run(b"a\x7f\x1b[2b");
+        assert_eq!(row0(&session), "aaa");
+        // Any intervening control sequence clears the
+        // join width: SGR, cursor move, charset
+        // designate, OSC, ESC, BEL and LF all repeat
+        // nothing (v1 `csi`/`escape`/`control`).
+        for bytes in [
+            &b"a\x1b[31m\x1b[3b"[..],
+            &b"ab\x1b[D\x1b[3b"[..],
+            &b"q\x1b(0\x1b[3b"[..],
+            &b"a\x1b]2;t\x07\x1b[3b"[..],
+            &b"a\x1b7\x1b[3b"[..],
+            &b"a\x07\x1b[3b"[..],
+            &b"\x1b[3b"[..],
+        ] {
+            let session = run(bytes);
+            assert!(
+                !row0(&session).contains("aaa"),
+                "{bytes:?} repeated: {:?}",
+                row0(&session)
+            );
+        }
+        assert_eq!(row0(&run(b"a\x1b[31m\x1b[3b")), "a");
+        assert_eq!(row0(&run(b"ab\x1b[D\x1b[3b")), "ab");
+        assert_eq!(row0(&run(b"\x1b[3b")), "");
+        // LF clears too, and the repeat does not land
+        // on the next row.
+        let session = run(b"a\n\x1b[3b");
+        assert_eq!(row0(&session), "a");
+        assert!(session.grid.buf().screen[1].cells.is_empty());
     }
 }
