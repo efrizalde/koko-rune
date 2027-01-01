@@ -7568,6 +7568,17 @@ impl Settings {
             .is_some_and(|schedule| schedule.get("repo").is_some_and(|repo| !repo.is_null()))
     }
 
+    /// About > Update track pick (v1 About.tsx
+    /// `choose`): picking the current track writes
+    /// nothing; a change patches `update_track`.
+    pub(crate) fn choose_update_track(&mut self, dev: bool) {
+        if dev == self.update_track_dev {
+            return;
+        }
+        self.update_track_dev = dev;
+        self.patch("update_track", if dev { "dev" } else { "stable" });
+    }
+
     /// Trigger press (v1 Select onClick): opens the
     /// popover highlighting the selected option, or
     /// closes it when already open on this trigger.
@@ -13668,6 +13679,13 @@ pub(crate) fn button(
 /// One settings row: title 14/500 + description 14 secondary
 /// (max 451, wraps), control trailing. Pad 18/16, gap 20.
 pub(crate) fn setting_row(title: &str, desc: &str, control: El, t: Tokens) -> El {
+    setting_row_status(title, desc, None, control, t)
+}
+
+/// `setting_row` with v1 Row's `status` line: a third
+/// secondary line under the description (controls.tsx
+/// `status`, 14, paddingTop 4 over the column gap).
+fn setting_row_status(title: &str, desc: &str, status: Option<&str>, control: El, t: Tokens) -> El {
     let mut text_col = col().grow(1.0).shrink().gap(4.0);
     if !title.is_empty() {
         text_col = text_col.child(
@@ -13683,6 +13701,16 @@ pub(crate) fn setting_row(title: &str, desc: &str, control: El, t: Tokens) -> El
                 .wrap()
                 .w(451.0)
                 .shrink(),
+        );
+    }
+    if let Some(status) = status {
+        text_col = text_col.child(
+            label(status, 14.0, 400.0, t.dim(0.57))
+                .font(font(14.0, 400.0).lh(22.4))
+                .wrap()
+                .w(451.0)
+                .shrink()
+                .mt(4.0),
         );
     }
     // Pad 17/15, not 16/16: v1's border box insets the
@@ -20764,6 +20792,31 @@ fn allowed_apps_value(st: &Settings) -> String {
     }
 }
 
+/// Update track status line (v1 About.tsx
+/// `UpdateTrackRow`): on Dev, leaving never
+/// downgrades; on Stable with a prerelease build
+/// (`isDevBuild`, `0.21.0-dev.2`), the build stays
+/// until a stable release is newer.
+fn update_track_status(dev: bool, version: &str) -> Option<String> {
+    if dev {
+        return Some(
+            "Switching back to Stable keeps this version until a stable release is newer."
+                .to_owned(),
+        );
+    }
+    let core = version.strip_prefix('v').unwrap_or(version);
+    let mut parts = core.splitn(3, '.');
+    let numeric = |part: Option<&str>| {
+        part.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let prerelease = numeric(parts.next())
+        && numeric(parts.next())
+        && parts
+            .next()
+            .is_some_and(|patch| patch.split_once('-').is_some_and(|(n, _)| numeric(Some(n))));
+    prerelease.then(|| format!("Koko stays on {version} until a stable release is newer."))
+}
+
 /// About rows (v1 About.tsx): app version (this build),
 /// update track, daemon facts from `daemon.info`
 /// (Daemon/Protocol/Host/Data, "…" until info lands),
@@ -20807,22 +20860,21 @@ fn about_rows(st: &Settings, t: Tokens) -> Vec<El> {
             ));
         }
     }
-    rows.push(setting_row(
+    // v1 UpdateTrackRow is a Segmented (Stable | Dev),
+    // not a select; picking the current track is a
+    // no-op (`choose`), and the status line explains
+    // the no-downgrade rule.
+    let status = update_track_status(st.update_track_dev, crate::whats_new::APP_VERSION);
+    rows.push(setting_row_status(
         "Update track",
         "Dev gets new features first and may have rough edges. Stable gets them once they have settled.",
-        select(
+        status.as_deref(),
+        segmented(
             "settings-update-track",
-            if st.update_track_dev { "Dev" } else { "Stable" },
+            &["Stable", "Dev"],
+            usize::from(st.update_track_dev),
             t,
-            |s: &mut State| {
-                s.settings.update_track_dev = !s.settings.update_track_dev;
-                let track = if s.settings.update_track_dev {
-                    "dev"
-                } else {
-                    "stable"
-                };
-                s.settings.patch("update_track", track);
-            },
+            |s, i| s.settings.choose_update_track(i == 1),
         ),
         t,
     ));
@@ -33407,6 +33459,37 @@ mod tests {
             serde_json::json!({"enabled": false, "max_seconds": 900})
         );
         assert!(doc.get("background").is_none());
+    }
+
+    #[test]
+    fn update_track_segmented_pick_and_status() {
+        // v1 About.tsx choose: same track writes
+        // nothing, a change patches once.
+        let mut st = Settings::default();
+        st.choose_update_track(false);
+        assert!(st.patches.is_empty());
+        st.choose_update_track(true);
+        assert!(st.update_track_dev);
+        assert_eq!(st.patches, ["update_track=dev"]);
+        st.choose_update_track(true);
+        assert_eq!(st.patches.len(), 1);
+        st.choose_update_track(false);
+        assert_eq!(
+            st.patches.last().map(String::as_str),
+            Some("update_track=stable")
+        );
+        // Status: Dev always; Stable only on a
+        // prerelease build (v1 isDevBuild).
+        assert_eq!(
+            update_track_status(true, "0.5.8").as_deref(),
+            Some("Switching back to Stable keeps this version until a stable release is newer.")
+        );
+        assert_eq!(update_track_status(false, "0.5.8"), None);
+        assert_eq!(
+            update_track_status(false, "v0.21.0-dev.2").as_deref(),
+            Some("Koko stays on v0.21.0-dev.2 until a stable release is newer.")
+        );
+        assert_eq!(update_track_status(false, "0.21-dev"), None);
     }
 
     #[test]
