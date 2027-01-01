@@ -565,6 +565,15 @@ pub struct Ui {
     /// Row key the pill asked to reveal; poll scrolls it
     /// into view (v1 `focusRow`).
     pub pill_scroll: Option<String>,
+    /// Show-current-thread outline (v1 `revealedId`):
+    /// flat row index + deadline (ms); the row paints
+    /// the focus ring until it passes (1600ms).
+    pub reveal_outline: Option<(usize, u64)>,
+    /// Row the reveal press asked to scroll to:
+    /// (activity list?, flat index); poll scrolls it
+    /// into its list (v1 `scrollToItem`, two rows of
+    /// context is the renderer's own margin here).
+    pub reveal_scroll: Option<(bool, usize)>,
     pub hide_empty: bool,
     /// Sidebar thread row under the pointer (v1 row
     /// `useHover`): its resting glyph swaps for the
@@ -677,6 +686,13 @@ pub struct Ui {
 }
 
 impl Ui {
+    /// Whether row `idx` wears the reveal outline now
+    /// (v1 `revealedId === row.thread.id`).
+    pub fn reveal_outlined(&self, idx: usize) -> bool {
+        self.reveal_outline
+            .is_some_and(|(at, until)| at == idx && crate::thread_cue::now_ms() < until)
+    }
+
     pub fn filtering(&self) -> bool {
         self.filter != Filter::All || self.agent.is_some() || self.tag.is_some() || self.attention
     }
@@ -3456,6 +3472,15 @@ fn child_row(
         } else {
             Color::TRANSPARENT
         })
+        // v1 revealed row ring (see Ui::reveal_outline).
+        .border(
+            if s.projects_ui.reveal_outlined(idx) {
+                1.0
+            } else {
+                0.0
+            },
+            t.accent(),
+        )
         .hover(t.wash(0.037))
         .press_fill(t.wash(0.06))
         .on_press(move |s: &mut State| s.select_thread(idx))
@@ -3889,6 +3914,15 @@ fn activity_row(
         } else {
             Color::TRANSPARENT
         })
+        // v1 revealed row ring (see Ui::reveal_outline).
+        .border(
+            if s.projects_ui.reveal_outlined(idx) {
+                1.0
+            } else {
+                0.0
+            },
+            t.accent(),
+        )
         .hover(t.wash(0.037))
         .press_fill(t.wash(0.06))
         .on_press(move |s: &mut State| {

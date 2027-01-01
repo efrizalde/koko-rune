@@ -10456,6 +10456,16 @@ fn thread_row(
         } else {
             Color::TRANSPARENT
         })
+        // v1 revealed row: inset focus ring (here a
+        // 1px border, only while the outline lives).
+        .border(
+            if s.projects_ui.reveal_outlined(idx) {
+                1.0
+            } else {
+                0.0
+            },
+            t.accent(),
+        )
         .hover(t.wash(0.037))
         .press_fill(t.wash(0.06))
         .on_press(move |s: &mut State| {
@@ -11724,6 +11734,275 @@ fn machines_footer(s: &State, t: Tokens) -> Option<El> {
     )
 }
 
+/// Show-current-thread plan (v1 `sidebar/reveal.ts`
+/// `revealPlan` at 4dcaca7): only the disclosures on
+/// the selected row's own path that are closed.
+/// `None` = outside the sidebar's current scope
+/// (another machine/space, filtered out, archived,
+/// past the Recents bound), so the header control
+/// stays hidden instead of changing the scope.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RevealPlan {
+    /// Collapsed project card holding the thread.
+    project: Option<usize>,
+    /// Collapsed Recents holding the thread.
+    recents: bool,
+    /// Closed Settled/Snoozed group: (project, snoozed?).
+    group: Option<(usize, bool)>,
+    /// Thread past the project's bounded list.
+    show_all: Option<usize>,
+    /// Closed Activity section holding the thread.
+    activity_section: Option<&'static str>,
+    /// Ancestors explicitly folded over the thread.
+    ancestors: Vec<String>,
+}
+
+fn reveal_plan(s: &State) -> Option<RevealPlan> {
+    if s.new_chat || s.rest.palette_open || s.rest.page != rest::Page::Home {
+        return None;
+    }
+    let ui = &s.projects_ui;
+    // Locate the selected row: (project index or None
+    // for Recents, thread).
+    let mut base = 0usize;
+    let mut found: Option<(Option<usize>, &Thread)> = None;
+    for (pi, p) in s.projects.iter().enumerate() {
+        if s.selected >= base && s.selected < base + p.threads.len() {
+            found = Some((Some(pi), &p.threads[s.selected - base]));
+            break;
+        }
+        base += p.threads.len();
+    }
+    let (project, th) = match found {
+        Some(pair) => pair,
+        None => (None, s.recents.get(s.selected - base)?),
+    };
+    if th.archived || !s.thread_on_machine(th) || !projects::shown(th, ui) {
+        return None;
+    }
+    // Ancestors the reader folded over the thread
+    // (v1 walks `parent_thread_id`, 16 hops).
+    let by_id = |id: &str| {
+        s.projects
+            .iter()
+            .flat_map(|p| p.threads.iter())
+            .chain(s.recents.iter())
+            .find(|row| row.id == id && !id.is_empty())
+    };
+    let mut ancestors = Vec::new();
+    let mut parent = th.parent_thread_id.clone();
+    for _ in 0..16 {
+        let Some(id) = parent else { break };
+        if ui.children_expanded.get(&id) == Some(&false) {
+            ancestors.push(id.clone());
+        }
+        parent = by_id(&id).and_then(|row| row.parent_thread_id.clone());
+    }
+    let mut plan = RevealPlan {
+        ancestors,
+        ..RevealPlan::default()
+    };
+    // The bell and the filter force projects open and
+    // list every match, so a collapsed flag under
+    // them is not hiding the row (v1 `shown`).
+    let forced = ui.filtering();
+    if ui.view == projects::View::Activity {
+        // Roots classify into a section; a nested child
+        // rides its root's section, so classify the
+        // root the child attaches under.
+        let root = if nested_child(th) {
+            let children: Vec<(usize, &Thread)> = s
+                .projects
+                .iter()
+                .flat_map(|p| p.threads.iter())
+                .chain(s.recents.iter())
+                .enumerate()
+                .filter(|(_, row)| nested_child(row))
+                .collect();
+            projects::child_root_id(th, &children)
+                .and_then(|id| by_id(&id))
+                .unwrap_or(th)
+        } else {
+            th
+        };
+        if nested_child(root) {
+            return None;
+        }
+        let mentioned = projects::newest_mention(ui, &root.id).is_some();
+        let busy = !root.id.is_empty()
+            && s.projects
+                .iter()
+                .flat_map(|p| p.threads.iter())
+                .chain(s.recents.iter())
+                .any(|row| {
+                    nested_child(row)
+                        && projects::child_working(row)
+                        && row.parent_thread_id.as_deref() == Some(root.id.as_str())
+                });
+        let section = match projects::activity_section(
+            root,
+            mentioned,
+            busy,
+            ui.dismissals.get(&root.id).copied(),
+            ui.settled_mark(root, mentioned),
+            ui.signals(&root.id),
+        ) {
+            projects::ActivitySection::Pinned => "pinned",
+            projects::ActivitySection::Active => "active",
+            projects::ActivitySection::Working => "working",
+            projects::ActivitySection::Snoozed => "snoozed",
+            projects::ActivitySection::Settled => "settled",
+        };
+        let closed = if section == "settled" {
+            !ui.activity_settled_open
+        } else {
+            ui.activity_collapsed.contains(section)
+        };
+        if closed {
+            plan.activity_section = Some(section);
+        }
+        return Some(plan);
+    }
+    match project {
+        None => {
+            // Recents roots cap at MAX_PROJECT_THREADS
+            // newest-first; past the bound there is no
+            // plan (v1), a child rides its root's place.
+            let mut roots: Vec<&Thread> = s
+                .recents
+                .iter()
+                .filter(|row| {
+                    s.thread_on_machine(row) && projects::shown(row, ui) && !nested_child(row)
+                })
+                .collect();
+            roots.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            let root_id = if nested_child(th) {
+                th.parent_thread_id.as_deref().unwrap_or(&th.id)
+            } else {
+                &th.id
+            };
+            let place = roots.iter().position(|row| {
+                row.id == root_id || (!nested_child(th) && std::ptr::eq(*row, th))
+            })?;
+            if place >= projects::MAX_PROJECT_THREADS {
+                return None;
+            }
+            if !forced && ui.recents_collapsed {
+                plan.recents = true;
+            }
+        }
+        Some(pi) => {
+            let p = &s.projects[pi];
+            if !s.project_on_machine(p)
+                || !s.project_in_space(p)
+                || !projects::project_visible(p, ui)
+            {
+                return None;
+            }
+            if !forced && p.collapsed {
+                plan.project = Some(pi);
+            }
+            let visible = |row: &Thread| projects::shown(row, ui) && s.thread_on_machine(row);
+            let snoozed_grouped = |row: &Thread| {
+                projects::snoozed_grouped(
+                    row.snoozed,
+                    row.status == Status::Pending,
+                    forced,
+                    row.coordinator(),
+                    ui.signals(&row.id).waiting(),
+                )
+            };
+            let settled_grouped = |row: &Thread| {
+                projects::settled_grouped(
+                    row,
+                    projects::newest_mention(ui, &row.id).is_some(),
+                    ui.dismissals.get(&row.id).copied(),
+                    daemon::now_unix(),
+                    ui.signals(&row.id).waiting(),
+                )
+            };
+            if snoozed_grouped(th) {
+                if !p.snoozed_open {
+                    plan.group = Some((pi, true));
+                }
+            } else if settled_grouped(th) {
+                if !p.settled_open {
+                    plan.group = Some((pi, false));
+                }
+            } else if !forced && !p.show_all {
+                // Plain-list place among top-level rows;
+                // a child rides on its root's place.
+                let listed: Vec<&Thread> = p
+                    .threads
+                    .iter()
+                    .filter(|row| visible(row) && !settled_grouped(row) && !snoozed_grouped(row))
+                    .collect();
+                let mut place = 0usize;
+                for row in &listed {
+                    if std::ptr::eq(*row, th) {
+                        if !nested_child(th) {
+                            place += 1;
+                        }
+                        break;
+                    }
+                    if !nested_child(row) {
+                        place += 1;
+                    }
+                }
+                if place > projects::MAX_PROJECT_THREADS {
+                    plan.show_all = Some(pi);
+                }
+            }
+        }
+    }
+    Some(plan)
+}
+
+/// Header press (v1 `revealCurrent`): open only the
+/// plan's disclosures, scroll the list to the row
+/// (poll), and outline it for 1600ms. Selection,
+/// focus and the transcript never move.
+fn reveal_current(s: &mut State) {
+    let Some(plan) = reveal_plan(s) else { return };
+    if let Some(pi) = plan.project
+        && let Some(p) = s.projects.get_mut(pi)
+    {
+        p.collapsed = false;
+    }
+    if plan.recents {
+        s.projects_ui.recents_collapsed = false;
+    }
+    if let Some((pi, snoozed)) = plan.group
+        && let Some(p) = s.projects.get_mut(pi)
+    {
+        if snoozed {
+            p.snoozed_open = true;
+            s.projects_ui.snoozed_open.insert(p.id.clone());
+        } else {
+            p.settled_open = true;
+            s.projects_ui.older_open.insert(p.id.clone());
+        }
+    }
+    if let Some(pi) = plan.show_all
+        && let Some(p) = s.projects.get_mut(pi)
+    {
+        p.show_all = true;
+    }
+    if let Some(section) = plan.activity_section {
+        if section == "settled" {
+            s.projects_ui.activity_settled_open = true;
+        } else {
+            s.projects_ui.activity_collapsed.remove(section);
+        }
+    }
+    for ancestor in plan.ancestors {
+        s.projects_ui.children_expanded.insert(ancestor, true);
+    }
+    s.projects_ui.reveal_scroll =
+        Some((s.projects_ui.view == projects::View::Activity, s.selected));
+    s.projects_ui.reveal_outline = Some((s.selected, thread_cue::now_ms() + 1600));
+}
+
 fn sidebar(s: &State, t: Tokens) -> El {
     // Notification bell (v1 `NotificationBell` at
     // 7d6028d): the dot is the strongest attention claim
@@ -11837,8 +12116,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 .shrink()
                 .truncate(),
         )
-        .child(icon(&CHEV_R, 11.0).color(t.dim(0.45)))
-        .child(icon(&TARGET, 15.0).color(t.dim(0.62)));
+        .child(icon(&CHEV_R, 11.0).color(t.dim(0.45)));
     let header = row()
         .key("sidebar-header")
         .w_full()
@@ -11849,6 +12127,22 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .pt(10.0)
         .pb(5.0)
         .child(machine)
+        .child(if reveal_plan(s).is_some() {
+            // v1 `sidebar-reveal-current`: crosshair
+            // between the machine filter and search,
+            // hidden out of scope / while searching.
+            press_button(
+                "sidebar-reveal-current",
+                &TARGET,
+                t,
+                t.dim(0.62),
+                reveal_current,
+            )
+            .label("Show current thread")
+            .help("Show current thread")
+        } else {
+            el().size(0.0, 0.0)
+        })
         .child(press_button(
             "search",
             &SEARCH,
@@ -25383,6 +25677,28 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.scroll_into_view_in("row-list", key);
         changed = true;
     }
+    // Show-current-thread scroll (v1 `scrollToItem`)
+    // into whichever list paints the row; the outline
+    // expires on the same clock (v1 1600ms timer).
+    if let Some((activity, idx)) = s.projects_ui.reveal_scroll.take() {
+        tx.scroll_into_view_in(
+            if activity {
+                "activity-list"
+            } else {
+                "row-list"
+            },
+            format!("thread-{idx}"),
+        );
+        changed = true;
+    }
+    if let Some((_, until)) = s.projects_ui.reveal_outline {
+        if thread_cue::now_ms() >= until {
+            s.projects_ui.reveal_outline = None;
+            changed = true;
+        } else {
+            tx.request_poll();
+        }
+    }
     if take_usage_profile_reveal(s, tx) {
         changed = true;
     }
@@ -28852,6 +29168,117 @@ mod tests {
             s.attachments[0].state,
             AttachState::Ready { ref media_type, .. } if media_type == "image/png"
         ));
+    }
+
+    #[test]
+    fn reveal_plan_matches_v1() {
+        // v1 sidebar/reveal.test.ts at 4dcaca7, mapped
+        // onto the seeded cards (Alpha 0-2, Beta 3-5,
+        // Gamma 6-7, Recents 8-9; selected 2).
+        let s = State::default();
+        assert_eq!(reveal_plan(&s), Some(RevealPlan::default()));
+
+        // A collapsed project is the only group opened;
+        // the press opens it, scrolls and outlines.
+        let mut s = State::default();
+        s.projects[0].collapsed = true;
+        s.projects[1].collapsed = true;
+        let plan = reveal_plan(&s).expect("in scope");
+        assert_eq!(plan.project, Some(0));
+        reveal_current(&mut s);
+        assert!(!s.projects[0].collapsed && s.projects[1].collapsed);
+        assert_eq!(s.projects_ui.reveal_scroll, Some((false, 2)));
+        assert!(s.projects_ui.reveal_outlined(2));
+
+        // Collapsed Recents opens for a free chat; a
+        // free chat past the Recents bound has no plan.
+        let mut s = State::default();
+        s.selected = 8;
+        s.projects_ui.recents_collapsed = true;
+        assert!(reveal_plan(&s).expect("in scope").recents);
+        let mut s = State::default();
+        let chat = s.recents[0].clone();
+        s.recents = (0..9)
+            .map(|i| {
+                let mut row = chat.clone();
+                row.updated_at = format!("2026-10-{:02}T00:00:00Z", 28 - i);
+                row
+            })
+            .collect();
+        s.selected = 16;
+        assert_eq!(reveal_plan(&s), None);
+
+        // Past the bounded list opens Show more for
+        // its project only; inside it needs nothing.
+        let mut s = State::default();
+        let row = s.projects[0].threads[1].clone();
+        while s.projects[0].threads.len() < 10 {
+            s.projects[0].threads.push(row.clone());
+        }
+        s.selected = 9;
+        assert_eq!(reveal_plan(&s).expect("in scope").show_all, Some(0));
+        s.selected = 7;
+        assert_eq!(reveal_plan(&s), Some(RevealPlan::default()));
+
+        // Snoozed/Settled groups open by name, not
+        // Show more.
+        let mut s = State::default();
+        s.projects[0].threads[2].snoozed = true;
+        assert_eq!(reveal_plan(&s).expect("in scope").group, Some((0, true)));
+        let mut s = State::default();
+        s.projects[0].threads[2].settled = true;
+        assert_eq!(reveal_plan(&s).expect("in scope").group, Some((0, false)));
+
+        // A closed Activity section opens (Settled
+        // starts closed); an open one needs nothing.
+        let mut s = State::default();
+        s.projects_ui.view = projects::View::Activity;
+        s.projects[0].threads[2].settled = true;
+        assert_eq!(
+            reveal_plan(&s).expect("in scope").activity_section,
+            Some("settled")
+        );
+        let mut s = State::default();
+        s.projects_ui.view = projects::View::Activity;
+        s.projects_ui.activity_collapsed.insert("active");
+        assert_eq!(
+            reveal_plan(&s).expect("in scope").activity_section,
+            Some("active")
+        );
+        s.projects_ui.activity_collapsed.clear();
+        assert_eq!(reveal_plan(&s), Some(RevealPlan::default()));
+
+        // An explicitly folded ancestor reopens.
+        let mut s = State::default();
+        s.projects[0].threads[0].id = "a".to_owned();
+        s.projects[0].threads[1].id = "kid".to_owned();
+        s.projects[0].threads[1].parent_thread_id = Some("a".to_owned());
+        s.projects[0].threads[1].machine_id = Some("m".to_owned());
+        s.projects_ui
+            .children_expanded
+            .insert("a".to_owned(), false);
+        s.selected = 1;
+        assert_eq!(
+            reveal_plan(&s).expect("in scope").ancestors,
+            vec!["a".to_owned()]
+        );
+
+        // Outside the current scope there is no plan:
+        // filtered out, palette open, new-chat surface.
+        // A filter that keeps the thread does not
+        // reopen its collapsed project.
+        let mut s = State::default();
+        s.projects_ui.filter = projects::Filter::Pinned;
+        assert_eq!(reveal_plan(&s), None);
+        s.selected = 0;
+        s.projects[0].collapsed = true;
+        assert_eq!(reveal_plan(&s), Some(RevealPlan::default()));
+        let mut s = State::default();
+        s.rest.palette_open = true;
+        assert_eq!(reveal_plan(&s), None);
+        s.rest.palette_open = false;
+        s.new_chat = true;
+        assert_eq!(reveal_plan(&s), None);
     }
 
     #[test]
