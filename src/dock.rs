@@ -1383,6 +1383,9 @@ pub struct Dock {
     project_path: String,
     /// Editor file-actions menu open (v1 FileViewer menu).
     file_menu: bool,
+    /// Reopen-as submenu expanded in the file menu
+    /// (v1 `MenuSub` encoding); resets with the menu.
+    encoding_menu: bool,
     connected: bool,
     pending: Vec<DockFetch>,
     turns: Vec<TurnRow>,
@@ -1687,6 +1690,7 @@ impl Default for Dock {
             project_id: String::new(),
             project_path: String::new(),
             file_menu: false,
+            encoding_menu: false,
             connected: false,
             pending: Vec::new(),
             turns: Vec::new(),
@@ -3494,6 +3498,7 @@ impl Dock {
         self.file_tabs.clear();
         self.preview_file = None;
         self.file_menu = false;
+        self.encoding_menu = false;
         self.tab_menu = None;
         self.file = Load::Idle;
         self.buffer = None;
@@ -3994,6 +3999,27 @@ impl Dock {
         self.queue(DockFetch::File {
             project_id: self.project_id.clone(),
             path: self.file_path.clone(),
+            encoding: None,
+        });
+    }
+
+    /// Reopen as (v1 `reopenAs`, #167): re-read decoded
+    /// as the chosen encoding. Only a clean buffer, so
+    /// edits are never reinterpreted; the landed read
+    /// folds through `adopt_read` like any fresh read.
+    fn reopen_as(&mut self, encoding: &str) {
+        if self.seeded
+            || self.project_id.is_empty()
+            || self.file_path.is_empty()
+            || self.buffer.as_ref().is_some_and(FileBuffer::dirty)
+        {
+            return;
+        }
+        self.file.begin();
+        self.queue(DockFetch::File {
+            project_id: self.project_id.clone(),
+            path: self.file_path.clone(),
+            encoding: Some(encoding.to_owned()),
         });
     }
 
@@ -4998,9 +5024,12 @@ impl Dock {
             {
                 self.search.fail(reason);
             }
-            (DockFetch::File { project_id, path }, Ok(DockData::File(data)))
-                if *project_id == self.project_id && *path == self.file_path =>
-            {
+            (
+                DockFetch::File {
+                    project_id, path, ..
+                },
+                Ok(DockData::File(data)),
+            ) if *project_id == self.project_id && *path == self.file_path => {
                 self.conflict_read = false;
                 self.file_gone = false;
                 if data.editable() {
@@ -5024,9 +5053,12 @@ impl Dock {
                 }
                 self.file = Load::Ready(data);
             }
-            (DockFetch::File { project_id, path }, Err(reason))
-                if *project_id == self.project_id && *path == self.file_path =>
-            {
+            (
+                DockFetch::File {
+                    project_id, path, ..
+                },
+                Err(reason),
+            ) if *project_id == self.project_id && *path == self.file_path => {
                 if self.conflict_read {
                     // The conflict re-read failed too: v1's
                     // copy, edits kept, error line retries
@@ -6607,6 +6639,7 @@ impl Dock {
             self.file_gone = false;
             self.outside_open_pending = None;
             self.outside_opened_for = None;
+            self.encoding_menu = false;
             self.confirm_close = false;
             self.close_after_save = false;
             // A stashed draft shows at once; the re-read
@@ -12903,6 +12936,21 @@ fn wrap_menu_enabled(binary: bool) -> bool {
     !binary
 }
 
+/// Encodings the Reopen-as submenu offers, in v1's
+/// order (FileViewer `MenuSub` encoding).
+const REOPEN_ENCODINGS: [&str; 5] = ["UTF-8", "GBK", "Shift_JIS", "CP949", "Windows-1252"];
+
+/// Whether a Reopen-as encoding row is enabled (v1
+/// `disabled={!!buffer?.dirty || buffer.saving}`; no
+/// buffer yet stays enabled).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
+fn reopen_as_enabled(dirty: bool, saving: bool) -> bool {
+    !dirty && !saving
+}
+
 /// Whether the editor header offers Preview (v1
 /// `canPreview`: a preview kind, a landed read, and
 /// neither binary nor truncated; a truncated read
@@ -12912,10 +12960,10 @@ fn can_preview(kind: Option<PreviewKind>, file: Option<&FileData>) -> bool {
 }
 
 /// Editor file-actions menu (v1 FileViewer menu subset:
-/// Save, Wrap lines, separator, Open, Reveal, Copy file,
-/// Copy relative path, Copy absolute path, Copy
-/// contents, in v1's order; Send-to and the Reopen-as
-/// row are not ported yet, docs/delta-141-b.md). Save hides for
+/// Save, Wrap lines, Reopen as, separator, Open, Reveal,
+/// Copy file, Copy relative path, Copy absolute path,
+/// Copy contents, in v1's order; Send-to is not ported
+/// yet, docs/delta-141-b.md). Save hides for
 /// PDFs (their row is Reload, not ported) and disables
 /// unless the buffer is dirty and not saving, with the
 /// \u{2318}S shortcut shown as v1. Open/Reveal disable
@@ -12959,6 +13007,7 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
         if enabled {
             row_ = row_.hover(t.wash(0.05)).on_press(move |s: &mut State| {
                 s.dock.file_menu = false;
+                s.dock.encoding_menu = false;
                 on_press(s);
             });
         }
@@ -13035,8 +13084,45 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
                 save_enabled,
                 Box::new(move |s: &mut State| s.dock.save_file(On::No)),
             ))
-            .child(wrap_row)
-            .child(tab_menu_separator(t));
+            .child(wrap_row);
+        // Reopen as (v1 `MenuSub` encoding, width 180):
+        // paints only on a landed text read; the submenu
+        // expands in flow under its row, keeping the menu
+        // open like v1's hover submenu. Rows disable
+        // while dirty or saving.
+        if dock.file.data().is_some_and(|file| !file.binary) {
+            let reopen_row = row()
+                .key("file-action-reopen-as".to_owned())
+                .role("button")
+                .label("Reopen as".to_owned())
+                .h(28.0)
+                .items_center()
+                .px(8.0)
+                .radius(6.0)
+                .hover(t.wash(0.05))
+                .on_press(|s: &mut State| {
+                    s.dock.encoding_menu = !s.dock.encoding_menu;
+                })
+                .child(label("Reopen as", 13.0, 400.0, t.text).grow(1.0))
+                .child(label("\u{203a}", 12.0, 400.0, t.dim(0.45)));
+            menu = menu.child(reopen_row);
+            if dock.encoding_menu {
+                let enabled = reopen_as_enabled(
+                    buffer.is_some_and(FileBuffer::dirty),
+                    buffer.is_some_and(|b| b.saving),
+                );
+                for encoding in REOPEN_ENCODINGS {
+                    menu = menu.child(item(
+                        &format!("file-encoding-{encoding}"),
+                        encoding,
+                        None,
+                        enabled,
+                        Box::new(move |s: &mut State| s.dock.reopen_as(encoding)),
+                    ));
+                }
+            }
+        }
+        menu = menu.child(tab_menu_separator(t));
     }
     menu = menu
         .child(item(
@@ -13879,7 +13965,10 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                     if t.dark { &MORE_DARK } else { &MORE_LIGHT },
                     t,
                     t.dim(0.68),
-                    |s: &mut State| s.dock.file_menu = !s.dock.file_menu,
+                    |s: &mut State| {
+                        s.dock.file_menu = !s.dock.file_menu;
+                        s.dock.encoding_menu = false;
+                    },
                 )
                 // Ref more ink y109-110; mt-1 sat ours
                 // y110-111 in the 49fe014 refs.
@@ -20961,6 +21050,7 @@ mod tests {
             vec![DockFetch::File {
                 project_id: "p1".into(),
                 path: "src/lib.rs".into(),
+                encoding: None,
             }],
             "opening a file reads it"
         );
@@ -21273,6 +21363,7 @@ mod tests {
         let fetch = DockFetch::File {
             project_id: "p1".into(),
             path: path.into(),
+            encoding: None,
         };
         dock.apply(&fetch, Ok(DockData::File(file_data(content, version))));
     }
@@ -21319,6 +21410,15 @@ mod tests {
         assert!(wrap_menu_enabled(false));
         assert!(!wrap_menu_enabled(true));
         assert!(live_dock().wrap_lines);
+        // Reopen-as rows disable while dirty or saving,
+        // in v1's encoding order.
+        assert!(reopen_as_enabled(false, false));
+        assert!(!reopen_as_enabled(true, false));
+        assert!(!reopen_as_enabled(false, true));
+        assert_eq!(
+            REOPEN_ENCODINGS,
+            ["UTF-8", "GBK", "Shift_JIS", "CP949", "Windows-1252"]
+        );
         // Preview offers only on a landed, whole, text
         // read of a previewable kind (v1 `canPreview`).
         let whole = file_data("# hi\n", "v1");
@@ -21356,6 +21456,7 @@ mod tests {
         let fetch = DockFetch::File {
             project_id: "p1".into(),
             path: "blob.bin".into(),
+            encoding: None,
         };
         let mut binary = file_data("", "v1");
         binary.binary = true;
@@ -21367,6 +21468,40 @@ mod tests {
         assert_eq!(dock.take_outside_open(), None);
         dock.apply(&fetch, Ok(DockData::File(binary)));
         assert_eq!(dock.take_outside_open().as_deref(), Some("blob.bin"));
+    }
+
+    #[test]
+    fn reopen_as_rereads_with_encoding_only_when_clean() {
+        // v1 `reopenAs` at 4dcaca7: a clean buffer
+        // re-reads decoded as the chosen encoding; a
+        // dirty one never reinterprets its edits.
+        let mut dock = live_dock();
+        open_live_file(&mut dock, "notes.txt", "caf\u{e9}\n", "v1");
+        dock.reopen_as("GBK");
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::File {
+                project_id: "p1".into(),
+                path: "notes.txt".into(),
+                encoding: Some("GBK".into()),
+            }]
+        );
+        // The landed re-read adopts text and encoding.
+        let fetch = DockFetch::File {
+            project_id: "p1".into(),
+            path: "notes.txt".into(),
+            encoding: Some("GBK".into()),
+        };
+        let mut reread = file_data("decoded\n", "v1");
+        reread.encoding = Some("GBK".into());
+        dock.apply(&fetch, Ok(DockData::File(reread)));
+        let buffer = dock.buffer.as_ref().unwrap();
+        assert_eq!(buffer.edit.text, "decoded\n");
+        assert_eq!(buffer.encoding.as_deref(), Some("GBK"));
+        assert!(!buffer.dirty());
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("edited\n");
+        dock.reopen_as("UTF-8");
+        assert!(dock.take_pending().is_empty(), "dirty reopen is a no-op");
     }
 
     #[test]
@@ -21430,12 +21565,14 @@ mod tests {
             vec![DockFetch::File {
                 project_id: "p1".into(),
                 path: "src/lib.rs".into(),
+                encoding: None,
             }],
             "conflict re-reads the disk"
         );
         let fetch = DockFetch::File {
             project_id: "p1".into(),
             path: "src/lib.rs".into(),
+            encoding: None,
         };
         dock.apply(&fetch, Ok(DockData::File(file_data("theirs\n", "v2"))));
         let buffer = dock.buffer.as_ref().unwrap();
@@ -21540,6 +21677,7 @@ mod tests {
         let fetch = DockFetch::File {
             project_id: "p1".into(),
             path: "src/lib.rs".into(),
+            encoding: None,
         };
         dock.apply(&fetch, Ok(DockData::File(file_data("base\n", "v1"))));
         assert!(dock.file_dirty());
@@ -21624,6 +21762,7 @@ mod tests {
             vec![DockFetch::File {
                 project_id: "p1".into(),
                 path: "src/lib.rs".into(),
+                encoding: None,
             }]
         );
         assert!(!dock.tick(11.9), "no poll inside 2s");
@@ -21632,6 +21771,7 @@ mod tests {
         let fetch = DockFetch::File {
             project_id: "p1".into(),
             path: "src/lib.rs".into(),
+            encoding: None,
         };
         dock.apply(&fetch, Ok(DockData::File(file_data("newer\n", "v2"))));
         assert_eq!(dock.buffer.as_ref().unwrap().edit.text, "newer\n");
