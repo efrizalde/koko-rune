@@ -2854,11 +2854,13 @@ pub fn activity_row_label(
     parts.join(", ")
 }
 
-/// A delegated remote child nested under its parent
-/// (main `nested_child`, r59): machine-tagged with the
-/// delegating thread named.
+/// A child nested under its parent (main
+/// `nested_child`): the parent named, local
+/// subagent/delegated children (v1 nav `children`,
+/// loaded per parent) and delegated remote children
+/// (r59) alike.
 pub fn is_nested_child(th: &crate::Thread) -> bool {
-    th.machine_id.is_some() && th.parent_thread_id.is_some()
+    th.parent_thread_id.is_some()
 }
 
 /// A child still working or waiting on its root
@@ -5254,15 +5256,15 @@ mod tests {
     fn nested_children_attach_to_root_not_sections() {
         // v1 activityRows: children nest under their root
         // in the root's section, uncounted, and are never
-        // promoted when the root is filtered out; only a
-        // machine-tagged child with a named parent nests.
+        // promoted when the root is filtered out; a
+        // named parent nests, local or machine-tagged.
         let mut s = State::default();
         let root = &mut s.projects[0].threads[0];
         root.id = "root-1".to_owned();
         let child = &mut s.projects[0].threads[1];
         child.id = "child-1".to_owned();
         child.parent_thread_id = Some("root-1".to_owned());
-        assert!(!is_nested_child(&s.projects[0].threads[1]));
+        assert!(is_nested_child(&s.projects[0].threads[1]));
         s.projects[0].threads[1].machine_id = Some("vps".to_owned());
         assert!(is_nested_child(&s.projects[0].threads[1]));
         assert!(!is_nested_child(&s.projects[0].threads[0]));
