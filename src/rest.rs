@@ -2343,6 +2343,11 @@ pub struct Rest {
     pub term_paste_from_open: bool,
     /// Highlighted Paste from… source row.
     pub term_paste_active: Option<usize>,
+    /// Paste-guard ticket of the Paste from… read
+    /// in flight (v1 `pasteGuard.run` around
+    /// `pasteFrom`): blur/hide before the settle
+    /// drops its text and its error silently.
+    pub term_paste_ticket: Option<u64>,
     /// New-terminal menu open (v1 tabs-add menu:
     /// New terminal + Agent CLIs).
     pub term_cli_menu: bool,
@@ -2744,6 +2749,7 @@ impl Default for Rest {
             term_menu_active: None,
             term_paste_from_open: false,
             term_paste_active: None,
+            term_paste_ticket: None,
             term_cli_menu: false,
             term_cli_active: None,
             term_secret_hold: None,
@@ -4092,6 +4098,17 @@ impl Rest {
         self.publish_find_target();
         true
     }
+
+    /// Whether the Paste from… read in flight is
+    /// still fresh (v1 pasteGuard `stale()`): no
+    /// ticket stands when none was queued through
+    /// the menu (direct settles in tests), which
+    /// reads fresh, as an unguarded settle did.
+    fn term_paste_fresh(&self) -> bool {
+        self.term_paste_ticket
+            .is_none_or(|ticket| self.term.paste_fresh(ticket))
+    }
+
     /// Queues one machines call for the daemon client.
     /// Mutations are single-flight: a second press while one
     /// flies is dropped, never a twin join/remove (v1/v2).
@@ -4695,12 +4712,30 @@ impl Rest {
                 }
             }
             Ok(MachineOutcome::ClipboardText(text)) => {
-                if text.is_empty() {
+                if matches!(
+                    action,
+                    MachineAction::ClipboardPaste {
+                        terminal_id: Some(_),
+                        ..
+                    }
+                ) && !self.term_paste_fresh()
+                {
+                    // Blur/hide while the read was pending
+                    // drops the paste silently (v1
+                    // pasteGuard): no text, no notice.
+                    self.term_paste_ticket = None;
+                } else if text.is_empty() {
                     // v1 info toast; nothing inserts.
-                    if let MachineAction::ClipboardPaste { name, .. } = action {
+                    if let MachineAction::ClipboardPaste {
+                        name, terminal_id, ..
+                    } = action
+                    {
                         self.notice = Some(format!(
                             "{name} has nothing to paste · Its clipboard has no text."
                         ));
+                        if terminal_id.is_some() {
+                            self.term_paste_ticket = None;
+                        }
                     }
                 } else if let MachineAction::ClipboardPaste {
                     terminal_id: Some(terminal_id),
@@ -4717,6 +4752,7 @@ impl Rest {
                     };
                     let bytes = crate::terminal::paste_bytes(&text, mode);
                     self.term.send_raw_to(terminal_id, &bytes);
+                    self.term_paste_ticket = None;
                 } else {
                     self.clipboard_paste_pending = Some(text);
                 }
@@ -4752,8 +4788,20 @@ impl Rest {
                 } else if let MachineAction::ClipboardSend { name, .. } = action {
                     // v1 error toast, not the pane problem.
                     self.notice = Some(format!("Unable to send the clipboard to {name}: {reason}"));
-                } else if let MachineAction::ClipboardPaste { name, .. } = action {
-                    self.notice = Some(format!("Unable to paste from {name}: {reason}"));
+                } else if let MachineAction::ClipboardPaste {
+                    name, terminal_id, ..
+                } = action
+                {
+                    // A stale terminal paste drops its
+                    // error too (v1 pasteGuard onError
+                    // only while fresh); the composer
+                    // paste is not guarded.
+                    if terminal_id.is_none() || self.term_paste_fresh() {
+                        self.notice = Some(format!("Unable to paste from {name}: {reason}"));
+                    }
+                    if terminal_id.is_some() {
+                        self.term_paste_ticket = None;
+                    }
                 } else if matches!(action, MachineAction::UpdateAll) {
                     // v1: the Updates summary line, not
                     // the pane problem; checking rows fail
@@ -13625,20 +13673,31 @@ pub fn stage_term_ask(s: &mut State, page: Option<crate::terminal::HistoryPage>)
 /// asked. A dead session pastes nothing (the menu
 /// disables the row; the chord keeps v1's write to
 /// the exited pty, which the daemon settles named).
-fn paste_term(_s: &mut State, tx: &mut rune::Tx) {
-    tx.read_clipboard(|s: &mut State, content, _| {
-        let mode = if s
-            .rest
-            .term
-            .active_session()
-            .is_some_and(|session| session.bracketed_paste)
-        {
+fn paste_term(s: &mut State, tx: &mut rune::Tx) {
+    // The paste belongs to this moment and surface
+    // (v1 `pasteGuard.run`): capture the guard
+    // ticket and the session it was invoked on, so
+    // blur/hide while the clipboard read is pending
+    // drops it instead of landing in whatever
+    // terminal is active when the read settles.
+    let ticket = s.rest.term.paste_ticket();
+    let terminal_id = s
+        .rest
+        .term
+        .active_session()
+        .map(|session| session.info.id.clone())
+        .unwrap_or_default();
+    tx.read_clipboard(move |s: &mut State, content, _| {
+        if !s.rest.term.paste_fresh(ticket) {
+            return;
+        }
+        let mode = if s.rest.term.bracketed_paste_of(&terminal_id) {
             crate::terminal::Paste::Bracketed
         } else {
             crate::terminal::Paste::Plain
         };
         let bytes = crate::terminal::paste_bytes(content.text(), mode);
-        s.rest.term.send_raw(&bytes);
+        s.rest.term.send_raw_to(&terminal_id, &bytes);
     });
 }
 
@@ -20052,11 +20111,14 @@ fn pick_term_paste_from(s: &mut State, tx: &mut rune::Tx, at: usize) {
     s.rest.term_menu_active = None;
     s.rest.term_paste_from_open = false;
     s.rest.term_paste_active = None;
-    if !s.rest.queue_machine(MachineAction::ClipboardPaste {
+    let ticket = s.rest.term.paste_ticket();
+    if s.rest.queue_machine(MachineAction::ClipboardPaste {
         machine_id: source.id,
         name: source.name,
         terminal_id,
     }) {
+        s.rest.term_paste_ticket = Some(ticket);
+    } else {
         s.rest.notice = Some("Another machine change is in flight — try again in a moment.".into());
     }
     tx.focus("terminal-screen", false);

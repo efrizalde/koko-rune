@@ -6165,6 +6165,15 @@ pub struct Terminals {
     /// blink interval skips its toggle (v1
     /// `isWindowVisible` check inside the timer).
     window_hidden: bool,
+    /// Paste-guard epoch (v1 `pasteGuard.ts`): a
+    /// paste belongs to the moment and surface it
+    /// was invoked on, so blur, window hide, or
+    /// unmount while the clipboard read is pending
+    /// drops the result instead of sending stale
+    /// text into a terminal the person has left.
+    /// Refocusing or showing again does not revive
+    /// it; pasting again reads the clipboard fresh.
+    paste_epoch: u64,
     /// Host reduced-motion preference (caller told
     /// from the view's `Cx`): the cursor stays solid
     /// and the blink timer stops (v1 `REDUCED_MOTION`).
@@ -6433,7 +6442,37 @@ impl Terminals {
         reason = "v1-shaped flag parameter; an enum would only rename it"
     )]
     pub fn set_window_visible(&mut self, visible: bool) {
+        // Hiding drops a pending paste (v1
+        // `onWindowVisibility` -> `pasteGuard.invalidate`);
+        // showing again does not revive it. The caller
+        // reports visibility every tick, so only the
+        // transition into hidden invalidates.
+        if !visible && !self.window_hidden {
+            self.invalidate_pastes();
+        }
         self.window_hidden = !visible;
+    }
+
+    /// Ticket for a paste starting now (v1
+    /// `pasteGuard.run` captures the epoch): deliver
+    /// only while [`Self::paste_fresh`] still holds.
+    #[must_use]
+    pub fn paste_ticket(&self) -> u64 {
+        self.paste_epoch
+    }
+
+    /// Whether no blur/hide/unmount has dropped the
+    /// paste `ticket` was taken for (v1 `stale()`).
+    #[must_use]
+    pub fn paste_fresh(&self, ticket: u64) -> bool {
+        ticket == self.paste_epoch
+    }
+
+    /// Drop every paste started before this (v1
+    /// `pasteGuard.invalidate`): blur, window hide,
+    /// or the pane unmounting.
+    pub fn invalidate_pastes(&mut self) {
+        self.paste_epoch = self.paste_epoch.wrapping_add(1);
     }
 
     /// Whether the active cursor is blinking: the
@@ -7009,6 +7048,10 @@ impl Terminals {
 
     /// Screen lost focus; see [`Self::focus_in`].
     pub fn focus_out(&mut self) {
+        // Blur drops a pending paste (v1 onBlur ->
+        // `pasteGuard.invalidate`); refocusing does
+        // not revive it.
+        self.invalidate_pastes();
         self.focused = false;
         if let Some(session) = self.active_session_mut() {
             session.note_blur();
@@ -11014,5 +11057,40 @@ mod tests {
         session.resize(40, 5);
         assert_eq!(stops(&session.grid.alt.tabs), [3, 11, 19, 27, 35]);
         assert_eq!(stops(&session.grid.normal.tabs), [0, 8, 16, 24, 32]);
+    }
+
+    #[test]
+    fn paste_guard_matches_v1() {
+        // v1 pasteGuard.test.ts: a paste resolving
+        // while focused delivers; blur or hide before
+        // the clipboard resolves drops it, refocus /
+        // show does not revive it, pasting again
+        // reads fresh.
+        let mut term = Terminals::default();
+        let ticket = term.paste_ticket();
+        assert!(term.paste_fresh(ticket), "focused paste delivers");
+        // Blur drops the pending paste.
+        term.focus_out();
+        assert!(!term.paste_fresh(ticket), "blur drops");
+        term.focus_in();
+        assert!(!term.paste_fresh(ticket), "refocus does not revive");
+        // Pasting again after refocus is fresh.
+        let ticket = term.paste_ticket();
+        assert!(term.paste_fresh(ticket));
+        // Hide drops it; show does not revive; the
+        // per-tick visibility report must not drop a
+        // paste started while already hidden/shown.
+        term.set_window_visible(false);
+        assert!(!term.paste_fresh(ticket), "hide drops");
+        term.set_window_visible(true);
+        assert!(!term.paste_fresh(ticket), "show does not revive");
+        let ticket = term.paste_ticket();
+        term.set_window_visible(true);
+        assert!(term.paste_fresh(ticket), "steady visible keeps");
+        term.set_window_visible(false);
+        term.set_window_visible(false);
+        let ticket = term.paste_ticket();
+        term.set_window_visible(false);
+        assert!(term.paste_fresh(ticket), "steady hidden keeps");
     }
 }
