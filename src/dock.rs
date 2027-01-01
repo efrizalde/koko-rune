@@ -995,6 +995,13 @@ fn middle_truncate_name(name: &str, budget: usize) -> String {
     format!("{head}\u{2026}{tail}")
 }
 
+/// Break chances after each slash and hyphen, so a wrapped
+/// archive-entry tooltip breaks there before mid-word
+/// (v1 `breakablePath`, previewFiles.ts).
+fn breakable_path(name: &str) -> String {
+    name.replace('/', "/\u{200b}").replace('-', "-\u{200b}")
+}
+
 /// Open note editor (v1 `NoteEditor`/`NoteSession` subset):
 /// title + markdown body fields, 500ms debounced autosave
 /// (`notes.update` with the loaded revision as base).
@@ -14980,10 +14987,11 @@ fn file_goto_bar(goto: &FileGoto, t: Tokens) -> El {
 /// ZIP contents as a plain list (v1 `ArchiveListingView`,
 /// 4dcaca7): summary header that wraps, entry rows with
 /// middle-truncated names and size/locked meta, nothing
-/// unpacked or opened. v1's hover tooltip with the full
-/// breakable path has no Rune substrate yet (the row's
-/// accessible label carries the full name); the middle
-/// truncation keeps the file name and extension visible.
+/// unpacked or opened. The name carries v1's hover
+/// tooltip with the full breakable path (Rune `help`,
+/// top side; v1's align-start has no Rune knob); the
+/// middle truncation keeps the file name and extension
+/// visible.
 fn archive_listing_view(dock: &Dock, listing: &ArchiveListing, size: u64, t: Tokens) -> El {
     // Characters that fit beside the size at 12px, so a long
     // name can cut from the middle and keep its file name.
@@ -15011,13 +15019,15 @@ fn archive_listing_view(dock: &Dock, listing: &ArchiveListing, size: u64, t: Tok
             .key(format!("dock-archive-entry-{index}"))
             // Full name as the accessible label: the painted
             // name middle-truncates, so a reader must not
-            // inherit the cut (v1 `Tip` carries the full
-            // breakable path; the visual hover is still owed).
+            // inherit the cut.
             .label(shown_name.to_owned())
             .items_center()
             .min_h(24.0)
             .px(12.0)
             .child(
+                // v1 wraps only the name (not the meta) in a
+                // top `Tip` with the full breakable path,
+                // shown even when the name is not cut.
                 label(
                     &middle_truncate_name(shown_name, name_budget),
                     12.0,
@@ -15026,7 +15036,9 @@ fn archive_listing_view(dock: &Dock, listing: &ArchiveListing, size: u64, t: Tok
                 )
                 .grow(1.0)
                 .shrink()
-                .truncate(),
+                .truncate()
+                .help(breakable_path(shown_name))
+                .help_side(rune::Side::Top),
             );
         if !meta.is_empty() {
             row_ = row_.child(label(&meta, 12.0, 400.0, t.dim(0.62)).pl(12.0));
@@ -20944,6 +20956,14 @@ mod tests {
         assert_eq!(single_name.chars().count(), 72);
         assert!(single_name.ends_with("tooltip-check.txt"), "{single_name}");
         assert_eq!(middle_truncate_name("short.txt", 72), "short.txt");
+        // v1 breakablePath: ZWSP after each slash/hyphen,
+        // nothing else touched (tooltip label, r85).
+        assert_eq!(
+            breakable_path("docs/user-guide/file.txt"),
+            "docs/\u{200b}user-\u{200b}guide/\u{200b}file.txt"
+        );
+        assert_eq!(breakable_path("docs/"), "docs/\u{200b}");
+        assert_eq!(breakable_path("Unnamed entry"), "Unnamed entry");
         // 1023.5 promotion (v1 fileSizeLabel): just under
         // 1 MB reads 1 MB, never 1024 KB.
         assert_eq!(file_size_label(1_048_064), "1 MB");
