@@ -372,6 +372,24 @@ pub enum DockFetch {
         /// 0 = list; otherwise the artifact to read.
         artifact_id: u64,
     },
+    /// Post a timeline comment (`github.pr.action`
+    /// `{action: "comment", head_sha, inline_comments: []}`,
+    /// v1 CommentBox PR arm): `pending_id` names the
+    /// optimistic timeline row the settle keeps or drops.
+    PullComment {
+        /// Owning project.
+        project_id: String,
+        /// Pull-request number.
+        number: u64,
+        /// Group member path, when the row named one.
+        repo: Option<String>,
+        /// Head commit the comment is posted against.
+        head_sha: String,
+        /// Comment body, trimmed (v1 `send`).
+        body: String,
+        /// Optimistic row id (`pending:N`, v1).
+        pending_id: String,
+    },
     /// Artifacts list page (`threads.artifacts.list`).
     Artifacts {
         /// Thread whose artifact receipts are read.
@@ -2027,6 +2045,9 @@ pub enum DockData {
     PullDetail(Box<PrDetail>),
     /// One timeline page (`github.pr.page` timeline).
     PullTimeline(PrTimeline),
+    /// Timeline comment posted (`github.pr.action`
+    /// comment; v1 keeps the optimistic row as-is).
+    PullComment,
     /// Report artifacts / one artifact's report files
     /// (`github.actions.artifacts`).
     PullReports(ReportsAnswer),
