@@ -2350,9 +2350,12 @@ pub struct NestedRow {
 /// facts plus the visible descendants in tree order.
 /// A folded branch hides its descendants (never
 /// promoted); a branch the reader never touched is
-/// open. Children keep list order: v1 sorts by the
-/// child's start stamp, which Rune does not parse
-/// yet. Cycles attach nowhere reachable, and a
+/// open. Siblings paint in launch order, never list
+/// order: v1 sorts the visible children by start
+/// stamp (`visibleSubagentThreads`, and
+/// `descendantsOf` for Recents) before nesting, ties
+/// by id, so a row never moves when its state
+/// changes. Cycles attach nowhere reachable, and a
 /// repeated id paints once.
 pub fn activity_children(
     root_idx: usize,
@@ -2364,11 +2367,20 @@ pub fn activity_children(
         parent_id: &str,
         children: &[(usize, &'a crate::Thread)],
     ) -> Vec<(usize, &'a crate::Thread)> {
-        children
+        let mut siblings: Vec<(usize, &'a crate::Thread)> = children
             .iter()
             .filter(|(_, th)| th.parent_thread_id.as_deref() == Some(parent_id))
             .copied()
-            .collect()
+            .collect();
+        // Launch order (v1 `childStartedAt` stamp,
+        // id tiebreak); an absent stamp reads as the
+        // epoch, as v1 `timeOf(null)` does.
+        siblings.sort_by(|a, b| {
+            a.1.child_started_at
+                .cmp(&b.1.child_started_at)
+                .then_with(|| a.1.id.cmp(&b.1.id))
+        });
+        siblings
     }
     #[expect(
         clippy::fn_params_excessive_bools,
@@ -4021,6 +4033,50 @@ mod tests {
         let (root, rows) = activity_children(0, "elsewhere", &children, &expanded);
         assert_eq!(root.child_count, 0);
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn nested_siblings_paint_in_launch_order() {
+        // v1 `visibleSubagentThreads`/`descendantsOf`
+        // at 4dcaca7: siblings sort by child start
+        // stamp, ties by id, whatever the list order;
+        // a grandchild still rides under its parent.
+        let mut s = State::default();
+        let extra = s.projects[0].threads[1].clone();
+        while s.projects[0].threads.len() < 5 {
+            s.projects[0].threads.push(extra.clone());
+        }
+        s.projects[0].threads[0].id = "root-1".to_owned();
+        // List order is newest first; kid-b and kid-a
+        // share a stamp, so id breaks their tie.
+        for (at, id, parent, stamp) in [
+            (1, "kid-c", "root-1", "2026-01-03T00:00:00Z"),
+            (2, "kid-b", "root-1", "2026-01-01T00:00:00Z"),
+            (3, "kid-a", "root-1", "2026-01-01T00:00:00Z"),
+            (4, "grand-1", "kid-c", "2026-01-04T00:00:00Z"),
+        ] {
+            let th = &mut s.projects[0].threads[at];
+            th.id = id.to_owned();
+            th.parent_thread_id = Some(parent.to_owned());
+            th.machine_id = Some("vps".to_owned());
+            th.child_started_at = stamp.to_owned();
+        }
+        let children: Vec<(usize, &crate::Thread)> = s.projects[0]
+            .threads
+            .iter()
+            .enumerate()
+            .filter(|(_, th)| is_nested_child(th))
+            .collect();
+        let expanded = std::collections::HashMap::new();
+        let (_, rows) = activity_children(0, "root-1", &children, &expanded);
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.idx, row.depth))
+                .collect::<Vec<_>>(),
+            [(3, 1), (2, 1), (1, 1), (4, 2)],
+            "launch order, id tiebreak, grandchild under kid-c"
+        );
+        assert!(rows[3].last && !rows[0].last);
     }
 
     #[test]

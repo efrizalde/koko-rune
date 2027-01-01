@@ -345,6 +345,12 @@ pub struct ThreadRow {
     /// Creation instant (wire `created_at`, ISO); orders
     /// comparison runs oldest first. Empty when absent.
     pub created_at: String,
+    /// Child launch stamp (v1 `childStartedAt`):
+    /// `delegation.started_at`, else
+    /// `subagent.started_at`, else `created_at`;
+    /// orders nested siblings in launch order.
+    /// Empty when the wire carries none of them.
+    pub child_started_at: String,
     /// Inbound thread (wire `inbound`): never a
     /// comparison run for labelling (v1 `comparisonLabels`).
     pub inbound: bool,
@@ -2469,6 +2475,20 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         (!group.is_empty()).then(|| group.to_owned())
                     },
                     created_at: str_field(row, "created_at").to_owned(),
+                    // v1 `childStartedAt`: the delegation
+                    // clock wins, then the subagent clock,
+                    // then creation.
+                    child_started_at: {
+                        let stamp = |key: &str| {
+                            row.get(key)
+                                .map(|info| str_field(info, "started_at").trim())
+                                .filter(|at| !at.is_empty())
+                        };
+                        stamp("delegation")
+                            .or_else(|| stamp("subagent"))
+                            .unwrap_or_else(|| str_field(row, "created_at").trim())
+                            .to_owned()
+                    },
                     // Wire `inbound` is an info object, not
                     // a bool (v1 `isInboundThread`: presence).
                     inbound: row.get("inbound").is_some_and(|v| !v.is_null()),
@@ -7554,11 +7574,15 @@ mod tests {
                     {"id": "t2", "project_id": "p1", "title": "Broke", "status": "failed",
                      "coordinator_project_id": "p1"},
                     {"id": "t3", "project_id": FREE_CHAT_PROJECT_ID, "title": "Free"},
-                    {"id": "t4", "project_id": "p1", "title": "Kid", "subagent": {"x": 1},
-                     "parent_thread_id": "pal-thread", "delegation": {"x": 1}},
+                    {"id": "t4", "project_id": "p1", "title": "Kid",
+                     "subagent": {"started_at": "2026-11-02T09:02:00Z"},
+                     "created_at": "2026-11-02T09:03:00Z",
+                     "parent_thread_id": "pal-thread",
+                     "delegation": {"started_at": "2026-11-02T09:01:00Z"}},
                     {"id": "t5", "project_id": "p1", "title": "Old", "status": "archived"},
                     {"id": "t6", "project_id": "p1", "title": "Remote kid",
                      "delegation": {"x": 1},
+                     "created_at": "2026-11-02T09:04:00Z",
                      "origin": {"machine_id": "m-mac", "thread_id": "parent-1"},
                      "inbound": {"machine_id": "m-mac"}},
                 ],
@@ -7593,6 +7617,12 @@ mod tests {
             Some("pal-thread")
         );
         assert!(lists.threads[3].delegation && lists.threads[3].subagent);
+        // Child launch stamp (v1 `childStartedAt`):
+        // delegation clock over subagent clock over
+        // creation; no clock at all stays empty.
+        assert_eq!(lists.threads[3].child_started_at, "2026-11-02T09:01:00Z");
+        assert_eq!(lists.threads[5].child_started_at, "2026-11-02T09:04:00Z");
+        assert_eq!(lists.threads[0].child_started_at, "");
         assert_eq!(lists.threads[0].parent_thread_id, None);
         assert!(lists.threads[4].archived);
         assert_eq!(lists.archived_projects, ["p1"]);
