@@ -8773,7 +8773,11 @@ pub(crate) fn move_project_to_space_undo(
 /// deleted thread's entry is dropped. Page/draft
 /// entries carry no thread id and stay valid.
 fn nav_entry_valid(s: &State, entry: &NavEntry) -> bool {
-    let Some(id) = &entry.thread_id else {
+    // Seed rows carry an empty id (no daemon thread
+    // yet); that names no thread, like a page entry,
+    // never whichever row happens to share the empty
+    // id.
+    let Some(id) = entry.thread_id.as_deref().filter(|id| !id.is_empty()) else {
         return true;
     };
     let loaded = matches!(s.conn, crate::daemon::Conn::Connected)
@@ -8797,10 +8801,13 @@ fn apply_nav(s: &mut State, entry: NavEntry) {
     // flat index it held when recorded: the lists
     // reorder under a standing stack. The clamped
     // index is the fallback while lists are unloaded
-    // (validity keeps those entries, as v1).
+    // (validity keeps those entries, as v1) and for
+    // seed rows, whose empty id every seed row shares
+    // and so names no thread at all.
     s.selected = entry
         .thread_id
         .as_deref()
+        .filter(|id| !id.is_empty())
         .and_then(|id| {
             (0..s.thread_count()).find(|&idx| s.thread_at(idx).is_some_and(|th| th.id == id))
         })
