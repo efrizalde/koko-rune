@@ -174,9 +174,30 @@ impl TurnFailure {
                 subject: word(p, "subject"),
                 title: word(p, "title"),
                 hint: word(p, "hint"),
-                detail: word(p, "detail"),
+                // Verbatim, presence kept: v1's detail is
+                // `problem.detail ?? error`, so an empty
+                // detail suppresses the error fallback
+                // instead of naming it (r80).
+                detail: p
+                    .get("detail")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
             });
         (!error.is_empty() || problem.is_some()).then_some(Self { error, problem })
+    }
+
+    /// Technical text behind the row's Show details
+    /// disclosure (v1 `ProblemView.detail`:
+    /// `problem.detail ?? error`, and no problem at all
+    /// still names the error via `TurnTextProblem`).
+    /// Empty is no disclosure (v1 `detail || undefined`).
+    #[must_use]
+    pub fn detail(&self) -> Option<&str> {
+        let detail = match &self.problem {
+            Some(problem) => problem.detail.as_deref().unwrap_or(&self.error),
+            None => &self.error,
+        };
+        (!detail.is_empty()).then_some(detail)
     }
 
     /// Headline + body for the turn's problem row (v1
@@ -4309,20 +4330,86 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
             .thread_at(s.selected)
             .map_or("", |th| th.provider_kind.as_str());
         let (title, body) = failure.view(provider);
-        col_el = col_el.child(
-            col()
-                .key(format!("turn-problem-{idx}"))
-                .gap(6.0)
-                // Unified shell (feac857): padding 12,
-                // codeSurface well, 1px borderLight rim
-                // (was padding 14, settings card, wash).
-                .padding(12.0)
-                .radius(crate::output_view::CARD_RADIUS)
-                .fill(t.code_bg)
-                .border(1.0, t.border_light())
-                .child(label(&title, 13.0, 600.0, t.text))
-                .child(label(&body, 13.0, 400.0, t.dim(0.75)).wrap()),
-        );
+        let mut card = col()
+            .key(format!("turn-problem-{idx}"))
+            .gap(6.0)
+            // Unified shell (feac857): padding 12,
+            // codeSurface well, 1px borderLight rim
+            // (was padding 14, settings card, wash).
+            .padding(12.0)
+            .radius(crate::output_view::CARD_RADIUS)
+            .fill(t.code_bg)
+            .border(1.0, t.border_light())
+            .child(label(&title, 13.0, 600.0, t.text))
+            .child(label(&body, 13.0, 400.0, t.dim(0.75)).wrap());
+        // Show details disclosure (v1 `useDetails`, r80):
+        // ghost toggle under the words, then the mono
+        // detail box with its copy button. No detail, no
+        // toggle. Open state rides `details_open` keyed
+        // by content, like markdown details blocks.
+        if let Some(detail) = failure.detail() {
+            let key = content_key("turn-problem", &failure.error, detail);
+            let open = s.details_open.get(&key).copied().unwrap_or(false);
+            let toggle_key = key.clone();
+            card = card.child(
+                row()
+                    .key(format!("turn-problem-details-{idx}"))
+                    .role("button")
+                    .label(if open { "Hide details" } else { "Show details" }.to_owned())
+                    .items_center()
+                    .gap(4.0)
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(6.0)
+                    .hover(t.wash(0.05))
+                    .on_press(move |s: &mut State| {
+                        s.details_open.insert(toggle_key.clone(), !open);
+                    })
+                    .child(label(
+                        if open { "Hide details" } else { "Show details" },
+                        12.5,
+                        500.0,
+                        t.dim(0.75),
+                    ))
+                    .child(
+                        icon(if open { &crate::CHEV_D } else { &crate::CHEV_R }, 11.0)
+                            .color(t.dim(0.75)),
+                    ),
+            );
+            if open {
+                let copy_text = detail.to_owned();
+                card = card.child(
+                    row()
+                        .key(format!("turn-problem-detail-{idx}"))
+                        .gap(4.0)
+                        .pl(10.0)
+                        .pr(4.0)
+                        .py(8.0)
+                        .radius(8.0)
+                        .border(1.0, t.border_light())
+                        .fill(t.wash(0.025))
+                        .child(
+                            label(detail, 12.0, 400.0, t.dim(0.8))
+                                .font(font(12.0, 400.0).mono().lh(18.0))
+                                .wrap()
+                                .grow(1.0)
+                                .shrink(),
+                        )
+                        .child(
+                            el().size(24.0, 24.0)
+                                .role("button")
+                                .label("Copy details".to_owned())
+                                .radius(6.0)
+                                .hover(t.wash(0.05))
+                                .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                                    tx.copy(copy_text.clone());
+                                })
+                                .child(icon(&COPY, 13.0).color(t.dim(0.66))),
+                        ),
+                );
+            }
+        }
+        col_el = col_el.child(card);
     }
     if turn.edited_card {
         // Card top 402 in every 4dcaca7 framing; the dock
@@ -11865,6 +11952,27 @@ mod tests {
                 "Wait for the limit to reset, or use another account or model, then send your message again.".to_owned(),
             )
         );
+        // Show details text (r80): the problem's detail
+        // verbatim, else the error; an empty detail
+        // suppresses the fallback (v1 `??`), and no
+        // problem still names the error.
+        assert_eq!(failure.detail(), Some("429"));
+        let named = TurnFailure::parse(
+            &json!({"error":"boom","problem":{"kind":"internal",
+                "detail":"  stack line  "}}),
+            "error",
+        )
+        .expect("failure decoded");
+        assert_eq!(named.detail(), Some("  stack line  "));
+        let empty = TurnFailure::parse(
+            &json!({"error":"boom","problem":{"kind":"internal",
+                "detail":""}}),
+            "error",
+        )
+        .expect("failure decoded");
+        assert_eq!(empty.detail(), None);
+        let bare = TurnFailure::parse(&json!({"error":"boom"}), "error").expect("failure decoded");
+        assert_eq!(bare.detail(), Some("boom"));
         // A retry notice that lands: turn settles clean,
         // failure stays decoded but never paints (paint
         // gates on `failed`).
