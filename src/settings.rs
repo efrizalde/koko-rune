@@ -7539,7 +7539,10 @@ impl Settings {
     /// Index of the editor draft's current choice in
     /// one schedule MenuChip table; an absent/unknown
     /// value highlights the first option, as its
-    /// trigger label already painted.
+    /// trigger label already painted — except
+    /// Permissions, whose absent value is the new
+    /// schedule's `auto` (see `new_schedule_editor`),
+    /// so its chip and menu open on Approve for me.
     fn schedule_choice(&self, key: &str, choices: &[(&str, &str, &str)]) -> usize {
         let current = self
             .schedule_editor
@@ -7548,7 +7551,16 @@ impl Settings {
             .and_then(serde_json::Value::as_str);
         current
             .and_then(|value| choices.iter().position(|(wire, _, _)| *wire == value))
-            .unwrap_or(0)
+            .unwrap_or_else(|| {
+                if key == "permission_mode" {
+                    choices
+                        .iter()
+                        .position(|(wire, _, _)| *wire == "auto")
+                        .unwrap_or(0)
+                } else {
+                    0
+                }
+            })
     }
 
     /// Whether the open schedule is shared/locked
@@ -35175,12 +35187,21 @@ mod tests {
         assert!(request_key(&mut s, &key(Key::Escape)));
         assert_eq!(s.settings.request_custom.text, "x", "Esc keeps the text");
         // Decline's digit stands past the free row.
+        // The typed free-row answer Esc kept returns
+        // to the composer once the decline lands (v1
+        // declined-draft return), opening no note field.
         assert!(request_key(&mut s, &key(Key::Text("4".to_owned()))));
-        assert!(
-            s.settings
-                .settle_request_send("q2", SendSettled::Landed)
-                .is_none()
+        let returned = s
+            .settings
+            .settle_request_send("q2", SendSettled::Landed)
+            .expect("declined return on landed");
+        assert_eq!(returned.key, "q2");
+        assert_eq!(returned.thread_id, "t1");
+        assert_eq!(
+            returned.lines,
+            vec!["For \u{201c}Which?\u{201d}: x".to_owned()]
         );
+        assert!(returned.attachments.is_empty());
         assert_eq!(
             s.settings.answered,
             vec!["submit_answer".to_owned(), "decline".to_owned()],
@@ -36856,11 +36877,13 @@ mod tests {
 
     #[test]
     fn pair_expiry_select_picks_instead_of_cycling() {
-        let mut st = Settings::default();
-        st.pair = Some(PairDialog {
-            expiry: 4,
-            ..PairDialog::default()
-        });
+        let mut st = Settings {
+            pair: Some(PairDialog {
+                expiry: 4,
+                ..PairDialog::default()
+            }),
+            ..Settings::default()
+        };
         // Opens highlighting the current expiry, with
         // v1's option labels for type-ahead.
         st.toggle_select_menu(SelectMenu::PairExpiry);
@@ -36892,23 +36915,25 @@ mod tests {
 
     #[test]
     fn schedule_menu_chips_pick_instead_of_cycling() {
-        let mut st = Settings::default();
-        st.schedule_editor = Some(ScheduleEditor {
-            id: None,
-            draft: serde_json::json!({
-                "thread_policy": "fresh_session",
-                "delivery": "steer_or_start",
-                "missed": "skip",
+        let mut st = Settings {
+            schedule_editor: Some(ScheduleEditor {
+                id: None,
+                draft: serde_json::json!({
+                    "thread_policy": "fresh_session",
+                    "delivery": "steer_or_start",
+                    "missed": "skip",
+                }),
+                saved: None,
+                preset: "weekdays".to_owned(),
+                more_open: true,
+                saving: false,
+                error: None,
+                preview: None,
+                confirming_delete: false,
+                time_picker_open: false,
             }),
-            saved: None,
-            preset: "weekdays".to_owned(),
-            more_open: true,
-            saving: false,
-            error: None,
-            preview: None,
-            confirming_delete: false,
-            time_picker_open: false,
-        });
+            ..Settings::default()
+        };
         // Each chip opens highlighting its current
         // choice, labels served for type-ahead, and a
         // pick writes the draft directly (no cycle lap,
