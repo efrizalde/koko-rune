@@ -4969,6 +4969,41 @@ impl Client<'_> {
                     other => other,
                 }
             }
+            Call::HandOff { thread_id, .. } => {
+                // v1 handOff reads the thread itself
+                // (project/permission + transcript), so a
+                // menu pick on an unselected row seeds its
+                // own conversation on the picked agent.
+                let fetched = self.call_rpc("threads.get", json!({ "thread_id": thread_id }));
+                let created = match fetched {
+                    Ok(Ok(value)) => {
+                        let thread = value.get("thread").cloned().unwrap_or(Value::Null);
+                        let entries = value
+                            .get("transcript")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let seed =
+                            crate::features::handoff_seed(&crate::features::transcript_text(
+                                &crate::transcript::fold_entries(&entries),
+                            ));
+                        self.call_rpc("threads.create", call.handoff_create_params(&thread, &seed))
+                    }
+                    other => other,
+                };
+                match created {
+                    Ok(Ok(value)) => {
+                        let new_id = str_field(&value, "id").to_owned();
+                        if new_id.is_empty() {
+                            Ok(Err("threads.create answered without a thread id".to_owned()))
+                        } else {
+                            self.lists_dirty = true;
+                            Ok(Ok(json!({ "thread_id": new_id })))
+                        }
+                    }
+                    other => other,
+                }
+            }
             Call::QueueSteer {
                 thread_id,
                 id,
@@ -11112,7 +11147,8 @@ mod tests {
                     }
                     "threads.get" => {
                         assert_eq!(params, &json!({"thread_id": "t1"}));
-                        json!({"thread": {"id": "t1", "title": "Fix it",
+                        json!({"thread": {"id": "t1", "project_id": "p1",
+                                "title": "Fix it",
                                 "provider": {"kind": "codex", "instance": "work"},
                                 "permission_mode": "auto", "model": "gpt-x",
                                 "effort": "high", "cwd": "/old"},
@@ -11121,6 +11157,22 @@ mod tests {
                                     {"type": "text", "text": "hello old"}]}},
                                 {"role": "assistant", "parts": [
                                     {"type": "text", "text": "hi there"}]}]})
+                    }
+                    "threads.create" if params["project_id"] == json!("p1") => {
+                        // Hand-off: same project, picked agent
+                        // on its default instance + model, the
+                        // original's permission, no title.
+                        assert_eq!(
+                            params["provider"],
+                            json!({"kind": "claude-code", "instance": "default"})
+                        );
+                        assert_eq!(params["permission_mode"], json!("auto"));
+                        assert_eq!(params["model"], json!("opus"));
+                        assert!(params.get("title").is_none());
+                        let seed = params["message"]["parts"][0]["text"].as_str().unwrap();
+                        assert!(seed.contains("taking over a coding session"), "{seed}");
+                        assert!(seed.contains("hello old"), "{seed}");
+                        json!({"id": "t3"})
                     }
                     "threads.create" => {
                         assert_eq!(params["project_id"], json!("p2"));
@@ -11332,6 +11384,16 @@ mod tests {
         assert_eq!(merged["head"], json!("aaa1111"));
         assert_eq!(migrated["thread_id"], json!("t2"));
         assert!(migrated.get("archive_error").is_none());
+        let handed_off = run(
+            &handle,
+            crate::features::Call::HandOff {
+                thread_id: "t1".into(),
+                kind: "claude-code".into(),
+                model: Some("opus".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(handed_off["thread_id"], json!("t3"));
         drop(handle);
         server.join().unwrap();
     }

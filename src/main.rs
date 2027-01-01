@@ -16583,6 +16583,159 @@ fn migrate_overlay(s: &State, t: Tokens) -> Option<El> {
     )
 }
 
+/// Hand-off dialog (v1 nav/Handoff): installed agents
+/// other than the thread's own, picking a row starts a
+/// seeded thread in the same project (no confirm).
+fn handoff_overlay(s: &State, t: Tokens) -> Option<El> {
+    let f = &s.features;
+    if !f.handoff_open {
+        return None;
+    }
+    let thread_id = f.handoff_thread.clone()?;
+    let kind = s
+        .projects
+        .iter()
+        .flat_map(|p| p.threads.iter())
+        .find(|th| th.id == thread_id && !th.id.is_empty())
+        .map(|th| th.provider_kind.clone())
+        .unwrap_or_default();
+    // v1 selectableProviders: Cursor's entry only where
+    // still needed (no Grok Build, or Cursor works and
+    // Grok Build does not).
+    let grok = s.catalog.iter().find(|p| p.kind == "grok-build");
+    let choices: Vec<&daemon::ProviderRow> = s
+        .catalog
+        .iter()
+        .filter(|p| {
+            p.available
+                && p.kind != kind
+                && (p.kind != "cursor" || grok.is_none_or(|g| !g.available))
+        })
+        .collect();
+    let mut body = col()
+        .key("handoff-dialog")
+        .w(448.0)
+        .gap(8.0)
+        .padding(20.0)
+        .radius(14.0)
+        .fill(t.content)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.18))
+        .child(
+            row()
+                .items_center()
+                .child(label("Hand off to another agent", 15.0, 600.0, t.text).grow(1.0))
+                .child(
+                    el().key("handoff-close")
+                        .role("button")
+                        .label("Close")
+                        .size(28.0, 28.0)
+                        .radius(7.0)
+                        .center()
+                        .hover(t.wash(0.06))
+                        .on_press(|s: &mut State| {
+                            if s.features.handoff_busy.is_none() {
+                                s.features.handoff_open = false;
+                            }
+                        })
+                        .child(label("×", 16.0, 400.0, t.dim(0.62))),
+                ),
+        )
+        .child(
+            label(
+                "Starts a new thread in the same project. The new agent gets the conversation so far and continues from there.",
+                13.0,
+                400.0,
+                t.dim(0.62),
+            )
+            .font(font(13.0, 400.0).lh(18.0))
+            .wrap(),
+        );
+    if choices.is_empty() {
+        body = body.child(label(
+            "No other agent is installed in this environment.",
+            13.0,
+            400.0,
+            t.dim(0.62),
+        ));
+    }
+    for provider in choices {
+        let model = provider
+            .models
+            .iter()
+            .find(|m| m.is_default)
+            .or_else(|| provider.models.first());
+        let (kind, model_id) = (provider.kind.clone(), model.map(|m| m.id.clone()));
+        let busy = f.handoff_busy.as_deref() == Some(provider.kind.as_str());
+        let mut choice = row()
+            .key(format!("handoff-{}", provider.kind))
+            .role("button")
+            .label(match model {
+                Some(model) => format!(
+                    "Hand off to {}, {}",
+                    provider.display_name, model.display_name
+                ),
+                None => format!("Hand off to {}", provider.display_name),
+            })
+            .items_center()
+            .gap(10.0)
+            .px(10.0)
+            .py(6.0)
+            .radius(10.0)
+            .hover(t.wash(0.05))
+            .on_press(move |s: &mut State| {
+                if s.features.handoff_busy.is_some() {
+                    return;
+                }
+                let Some(thread_id) = s.features.handoff_thread.clone() else {
+                    return;
+                };
+                s.features.handoff_busy = Some(kind.clone());
+                s.features.handoff_error = None;
+                s.features.outbox.push(features::Call::HandOff {
+                    thread_id,
+                    kind: kind.clone(),
+                    model: model_id.clone(),
+                });
+            })
+            .child(
+                el().size(16.0, 16.0)
+                    .center()
+                    .child(settings::provider_mark(&provider.kind, 17.0, t)),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .child(label(&provider.display_name, 14.0, 400.0, t.text).truncate())
+                    .child(match model {
+                        Some(model) => {
+                            label(&model.display_name, 13.0, 400.0, t.dim(0.62)).truncate()
+                        }
+                        None => el().size(0.0, 0.0),
+                    }),
+            );
+        if busy {
+            choice = choice.child(label("Handing off…", 12.5, 400.0, t.dim(0.62)));
+        }
+        body = body.child(choice);
+    }
+    if let Some(error) = &f.handoff_error {
+        body = body.child(label(error, 13.0, 400.0, t.red).wrap());
+    }
+    Some(
+        col()
+            .key("handoff-overlay")
+            .w_full()
+            .h_full()
+            .center()
+            .items_center()
+            .fill(Color::BLACK.alpha(0.32))
+            .child(body)
+            .absolute(0.0, 0.0),
+    )
+}
+
 /// Worktree-merge eligibility (v1 TitleBar
 /// `mergeSupported` + worktree + not subagent): the
 /// selected thread runs in a worktree on this computer
@@ -22711,6 +22864,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(overlay);
     }
     if let Some(overlay) = migrate_overlay(s, t) {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = handoff_overlay(s, t) {
         root = root.child(overlay);
     }
     if let Some(menu) = thread_actions_menu(s, t) {

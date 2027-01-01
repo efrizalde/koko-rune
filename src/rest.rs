@@ -290,6 +290,12 @@ static MIGRATE: Icon = glyph(
     // across, not the hand-off arrows.
     r#"<path d="M4 20 14 10M9 10h5v5M20 4 10 14M15 14h-5v-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
+static HANDOFF: Icon = glyph(
+    "handoff-thread",
+    // v1 `arrow-data-transfer-horizontal`: two arrows
+    // passing each other sideways.
+    r#"<path d="M4 8h13M13 4l4 4-4 4M20 16H7M11 12l-4 4 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
 static MAIL: Icon = glyph(
     "mark-unread",
     r#"<rect x="3" y="5.5" width="18" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="m4 7 8 6 8-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -20494,7 +20500,7 @@ fn menu_row(key: &'static str, label: &str, glyph: &'static Icon) -> SidebarMenu
 }
 
 /// Rows for the open menu, in v1 order. Only rows with
-/// a real backing action paint — handoff, split-open
+/// a real backing action paint — split-open
 /// and the rest of v1's long menu stay owed rather
 /// than inert.
 fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
@@ -20600,8 +20606,21 @@ fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
                     &COPY,
                 ));
                 rows.push(menu_row("thread-menu-export", "Export thread…", &DOWNLOAD));
-                // v1 Migrate to project…, after Export
-                // (handoff between them stays owed): never
+                // v1 Hand off to another agent, between
+                // Export and Migrate, for every row kind
+                // (coordinator/child included). A remote
+                // row stays owed until the sequenced
+                // get/create routes to its machine (v1
+                // `rpc({thread})`), as with Migrate.
+                if th.machine_id.is_none() {
+                    rows.push(menu_row(
+                        "thread-menu-handoff",
+                        "Hand off to another agent",
+                        &HANDOFF,
+                    ));
+                }
+                // v1 Migrate to project…, after Hand off:
+                // never
                 // the coordinator or a child thread
                 // (`!coordinator_project_id &&
                 // !parent_thread_id`). A remote row stays
@@ -21128,6 +21147,12 @@ fn pick_sidebar_menu(s: &mut State, tx: &mut rune::Tx, at: usize) {
                         let (thread_id, machine, title) =
                             (th.id.clone(), th.machine_id.clone(), th.title.clone());
                         s.features.open_export(thread_id, machine, title);
+                    }
+                }
+                "thread-menu-handoff" => {
+                    if let Some(th) = s.thread_at(idx) {
+                        let thread_id = th.id.clone();
+                        s.features.open_handoff(thread_id);
                     }
                 }
                 "thread-menu-migrate" => {
@@ -25931,9 +25956,10 @@ mod tests {
                 .iter()
                 .any(|row| row.label == "Never auto-settle" && row.checked)
         );
-        // Migrate to project… (v1 rows.tsx, after
-        // Export): a daemon row offers it and the pick
-        // targets that row, not the selection.
+        // Hand off / Migrate to project… (v1 rows.tsx,
+        // after Export, in that order): a daemon row
+        // offers both and each pick targets that row,
+        // not the selection.
         if let Some(th) = s.thread_at_mut(1) {
             th.id = "t-row".to_owned();
         }
@@ -25946,14 +25972,21 @@ mod tests {
             .iter()
             .position(|label| label == "Export thread…")
             .expect("export row");
-        assert_eq!(labels[export_at + 1], "Migrate to project…");
+        assert_eq!(labels[export_at + 1], "Hand off to another agent");
+        assert_eq!(labels[export_at + 2], "Migrate to project…");
         pick_sidebar_menu(&mut s, &mut tx, export_at + 1);
+        assert!(s.features.handoff_open, "handoff dialog opens");
+        assert_eq!(s.features.handoff_thread.as_deref(), Some("t-row"));
+        assert_eq!(s.selected, 2, "selection untouched");
+        s.features.handoff_open = false;
+        open_thread_menu(&mut s, 1, 40.0, 40.0);
+        pick_sidebar_menu(&mut s, &mut tx, export_at + 2);
         assert!(s.features.migrate_open, "migrate dialog opens");
         assert_eq!(s.features.migrate_thread.as_deref(), Some("t-row"));
         assert_eq!(s.selected, 2, "selection untouched");
         s.features.migrate_open = false;
-        // A child thread never offers it (v1
-        // `!parent_thread_id`).
+        // A child thread never offers Migrate (v1
+        // `!parent_thread_id`) but still offers Hand off.
         if let Some(th) = s.thread_at_mut(1) {
             th.parent_thread_id = Some("t-parent".to_owned());
         }
@@ -25963,6 +25996,12 @@ mod tests {
                 .iter()
                 .any(|row| row.label == "Migrate to project…"),
             "child exclusion"
+        );
+        assert!(
+            sidebar_menu_rows(&s)
+                .iter()
+                .any(|row| row.label == "Hand off to another agent"),
+            "child still hands off"
         );
         if let Some(th) = s.thread_at_mut(1) {
             th.parent_thread_id = None;
@@ -25985,6 +26024,12 @@ mod tests {
                 || label == "Reopen thread"
                 || label == "Migrate to project…"),
             "coordinator exclusions: {labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|label| label == "Hand off to another agent"),
+            "coordinator still hands off: {labels:?}"
         );
         // Archive is direct from the menu (v1): the
         // seeded row drops, no confirm dialog.

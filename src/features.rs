@@ -324,6 +324,20 @@ pub fn migration_seed(
     .join("\n")
 }
 
+/// The first message of a handed-off thread (v1
+/// `handOff` seed, verbatim framing).
+pub fn handoff_seed(transcript: &str) -> String {
+    [
+        "You are taking over a coding session that another agent started in this repository. Continue from where it left off.",
+        "Do not redo completed work. Read the transcript, then ask what to do next if the last request is already done.",
+        "",
+        "Transcript so far:",
+        "",
+        transcript,
+    ]
+    .join("\n")
+}
+
 /// Plain-text transcript for a migrate/handoff seed (v1
 /// `transcriptText` over the folded turns).
 pub fn transcript_text(turns: &[crate::transcript::Turn]) -> String {
@@ -5633,6 +5647,20 @@ pub enum Call {
         /// Archive the original after creation.
         archive: bool,
     },
+    /// Hand off: `threads.get` the original (its project,
+    /// permission and transcript, v1 `handOff` reads the
+    /// thread itself), then `threads.create` in the same
+    /// project on the picked agent, seeded with the
+    /// conversation so far.
+    HandOff {
+        /// Original thread id.
+        thread_id: String,
+        /// Picked agent kind (never the thread's own).
+        kind: String,
+        /// Picked agent's default model, when it lists one
+        /// (v1 `model?.id`, omitted when absent).
+        model: Option<String>,
+    },
     /// `providers.accounts.list {}` for the account
     /// sheet's finish values (colours/default/duplicates),
     /// on `machine` (`None` = this computer).
@@ -6076,7 +6104,9 @@ impl Call {
             Self::QueueSteer { thread_id, id, .. } => {
                 ("queue.remove", json!({ "thread_id": thread_id, "id": id }))
             }
-            Self::Migrate { thread_id, .. } => ("threads.get", json!({ "thread_id": thread_id })),
+            Self::Migrate { thread_id, .. } | Self::HandOff { thread_id, .. } => {
+                ("threads.get", json!({ "thread_id": thread_id }))
+            }
             Self::AccountList { .. } => ("providers.accounts.list", json!({})),
             Self::MachineInfo { .. } => ("daemon.info", json!({})),
             Self::MachineProviders { .. } => ("providers.list", json!({})),
@@ -6248,6 +6278,37 @@ impl Call {
                 if let Some(value) = word(path) {
                     obj.insert(key.into(), json!(value));
                 }
+            }
+        }
+        params
+    }
+
+    /// `threads.create` params for a hand-off (v1
+    /// `handOff` shape: the original's project and
+    /// permission off its `threads.get` row, the picked
+    /// agent on its default instance, its default model
+    /// when listed; no title/effort carry over).
+    pub fn handoff_create_params(&self, thread: &Value, seed: &str) -> Value {
+        let Self::HandOff { kind, model, .. } = self else {
+            return Value::Null;
+        };
+        let word = |path: &str| {
+            thread
+                .pointer(path)
+                .and_then(Value::as_str)
+                .filter(|word| !word.trim().is_empty())
+        };
+        let mut params = json!({
+            "project_id": word("/project_id").unwrap_or_default(),
+            "provider": { "kind": kind, "instance": "default" },
+            "message": { "parts": [{ "type": "text", "text": seed }] },
+        });
+        if let Some(obj) = params.as_object_mut() {
+            if let Some(value) = word("/permission_mode") {
+                obj.insert("permission_mode".into(), json!(value));
+            }
+            if let Some(model) = model {
+                obj.insert("model".into(), json!(model));
             }
         }
         params
@@ -6501,6 +6562,15 @@ pub struct Features {
     pub migrate_busy: Option<String>,
     /// Migrate error line.
     pub migrate_error: Option<String>,
+    /// Hand-off dialog open.
+    pub handoff_open: bool,
+    /// Thread the hand-off dialog targets (v1
+    /// `handoff: {threadId}`).
+    pub handoff_thread: Option<String>,
+    /// Agent kind a hand-off is in flight to.
+    pub handoff_busy: Option<String>,
+    /// Hand-off error line.
+    pub handoff_error: Option<String>,
     /// Queued follow-ups of `queued_thread`.
     pub queued: Vec<QueuedItem>,
     /// Thread `queued` belongs to.
@@ -6711,6 +6781,10 @@ impl Default for Features {
             migrate_archive: true,
             migrate_busy: None,
             migrate_error: None,
+            handoff_open: false,
+            handoff_thread: None,
+            handoff_busy: None,
+            handoff_error: None,
             queued: Vec::new(),
             queued_thread: String::new(),
             queued_hold: None,
@@ -6960,6 +7034,15 @@ impl Features {
         self.migrate_query = TextEdit::default();
         self.migrate_archive = true;
         self.migrate_error = None;
+    }
+
+    /// Opens the hand-off dialog on one thread (v1
+    /// `setNav({handoff: {threadId, target: null}})`).
+    /// Fresh error, as v1 mounts it.
+    pub fn open_handoff(&mut self, thread_id: String) {
+        self.handoff_open = true;
+        self.handoff_thread = Some(thread_id);
+        self.handoff_error = None;
     }
 
     /// Opens the export dialog for a thread and queues
@@ -9607,6 +9690,19 @@ impl Features {
                 self.migrate_error = Some(format!("Couldn't migrate the thread. {reason}"));
                 None
             }
+            (Call::HandOff { .. }, Ok(_)) => {
+                self.handoff_busy = None;
+                self.handoff_open = false;
+                self.handoff_error = None;
+                Some(crate::notify::Announce::plain(
+                    "Handed off to the new agent.".to_owned(),
+                ))
+            }
+            (Call::HandOff { .. }, Err(reason)) => {
+                self.handoff_busy = None;
+                self.handoff_error = Some(format!("Couldn't hand off the thread. {reason}"));
+                None
+            }
             (
                 Call::AccountList {
                     machine,
@@ -10464,6 +10560,31 @@ mod tests {
         assert!(seed.contains("continues in new (`/b/new`)"));
         assert!(seed.ends_with("User:\nhi"));
         assert!(migration_seed(None, "/a", "n", "/b", "").ends_with("(no messages yet)"));
+        // Hand-off seed framing is v1 `handOff` verbatim,
+        // and its create params keep the original's
+        // project/permission on the picked agent's
+        // default instance (no title/effort).
+        let seed = handoff_seed("User:\nhi");
+        assert!(seed.starts_with("You are taking over a coding session"));
+        assert!(seed.ends_with("Transcript so far:\n\nUser:\nhi"));
+        let call = Call::HandOff {
+            thread_id: "t1".into(),
+            kind: "claude-code".into(),
+            model: Some("opus".into()),
+        };
+        let params = call.handoff_create_params(
+            &json!({"project_id": "p1", "permission_mode": "auto",
+                    "title": "Fix it", "effort": "high"}),
+            &seed,
+        );
+        assert_eq!(params["project_id"], json!("p1"));
+        assert_eq!(
+            params["provider"],
+            json!({"kind": "claude-code", "instance": "default"})
+        );
+        assert_eq!(params["permission_mode"], json!("auto"));
+        assert_eq!(params["model"], json!("opus"));
+        assert!(params.get("title").is_none() && params.get("effort").is_none());
         assert_eq!(migration_path_label("/short"), "/short");
         let long = migration_path_label(&format!("/{}", "x".repeat(80)));
         assert_eq!(long.chars().count(), 48);
