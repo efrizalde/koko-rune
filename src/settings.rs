@@ -1741,6 +1741,19 @@ pub struct Request {
     /// requests/Prompt.tsx + browserTools consent copy);
     /// `None` on ordinary approval/question cards.
     pub card: Option<CardNote>,
+    /// Normalized question id (v1 `UserInputQuestion.id`):
+    /// the key a `koko_answers` answer goes under; empty
+    /// when the daemon sent no normalized `questions`.
+    pub question_id: String,
+    /// The daemon sent normalized `questions`, so the
+    /// answer rides `koko_answers` and the daemon builds
+    /// the harness response (v1 `normalizedResponse`);
+    /// otherwise the harness shape is built here (v1
+    /// `questionResponse`).
+    pub normalized: bool,
+    /// Multi-select question (v1 `multiple`): its answer
+    /// is a list, never a comma-joined string.
+    pub multiple: bool,
 }
 
 /// The lines a password or browser-consent card paints
@@ -1797,6 +1810,9 @@ pub fn seed_requests() -> Vec<Request> {
             summary: String::new(),
             card: None,
             provider: String::new(),
+            question_id: String::new(),
+            normalized: false,
+            multiple: false,
         },
         Request {
             id: "r4-approval-2".to_owned(),
@@ -1823,6 +1839,9 @@ pub fn seed_requests() -> Vec<Request> {
             summary: String::new(),
             card: None,
             provider: String::new(),
+            question_id: String::new(),
+            normalized: false,
+            multiple: false,
         },
         Request {
             id: "r4-approval-3".to_owned(),
@@ -1846,6 +1865,9 @@ pub fn seed_requests() -> Vec<Request> {
             summary: String::new(),
             card: None,
             provider: String::new(),
+            question_id: String::new(),
+            normalized: false,
+            multiple: false,
         },
     ]
 }
@@ -3710,7 +3732,12 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
             options
         })
     } else if tool == "AskUserQuestion" {
-        let q = input.pointer("/questions/0");
+        // Normalized `questions` win over the harness
+        // input shape (v1 `questionsFor`); both carry
+        // `question` + option `label`s.
+        let q = v
+            .pointer("/questions/0")
+            .or_else(|| input.pointer("/questions/0"));
         let title = q
             .and_then(|q| q.get("question"))
             .and_then(serde_json::Value::as_str)
@@ -3728,7 +3755,7 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
             .unwrap_or_default();
         let mut options: Vec<(String, String)> = labels
             .iter()
-            .map(|l| (l.clone(), "allow_once".to_owned()))
+            .map(|l| (l.clone(), "submit_answer".to_owned()))
             .collect();
         options.push(decline);
         (title, labels.join(" · "), false, options)
@@ -3748,7 +3775,7 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
                 .unwrap_or_default()
                 .to_owned(),
             false,
-            vec![("Send".to_owned(), "allow_once".to_owned()), decline],
+            vec![("Send".to_owned(), "submit_value".to_owned()), decline],
         )
     } else {
         (
@@ -3794,6 +3821,19 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
     } else {
         false
     };
+    let normalized = v
+        .get("questions")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|questions| !questions.is_empty());
+    let multiple = flag(&["multi_select", "multiSelect", "multiple"]);
+    let question_id = if normalized {
+        spec.and_then(|spec| spec.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        String::new()
+    };
     Request {
         id: get("id").to_owned(),
         title,
@@ -3815,6 +3855,60 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
         summary: get("summary").to_owned(),
         card,
         provider: String::new(),
+        question_id,
+        normalized,
+        multiple,
+    }
+}
+
+/// The `submit` response one answered question sends
+/// (v1 Question.tsx `questionAnswers` + userInput.ts
+/// `normalizedResponse`/`questionResponse`, single
+/// question): the picked label, with a typed note
+/// beside it where a written answer is accepted
+/// (`custom && !secret`); a typed answer alone stands
+/// by itself. Normalized questions ride `koko_answers`
+/// under the question id; the harness shape keys by
+/// question title, a note in `annotations`, a
+/// multi-select answer as a list.
+fn question_submit_response(
+    front: &Request,
+    picked: Option<&str>,
+    typed: &str,
+) -> serde_json::Value {
+    let note = typed.trim();
+    let note = (front.custom && !front.secret && !note.is_empty()).then_some(note);
+    let mut answers: Vec<&str> = Vec::new();
+    if let Some(picked) = picked {
+        answers.push(picked);
+    }
+    if let Some(note) = note {
+        answers.push(note);
+    }
+    if front.normalized {
+        return serde_json::json!({
+            "koko_answers": [{ "id": front.question_id, "answers": answers }],
+        });
+    }
+    let mut by_title = serde_json::Map::new();
+    if front.multiple {
+        by_title.insert(front.title.clone(), serde_json::json!(answers));
+        return serde_json::json!({ "answers": by_title });
+    }
+    match (picked, note) {
+        (Some(picked), Some(note)) => {
+            by_title.insert(front.title.clone(), serde_json::json!(picked));
+            let mut annotations = serde_json::Map::new();
+            annotations.insert(front.title.clone(), serde_json::json!({ "notes": note }));
+            serde_json::json!({ "answers": by_title, "annotations": annotations })
+        }
+        _ => {
+            by_title.insert(
+                front.title.clone(),
+                serde_json::json!(answers.first().copied().unwrap_or_default()),
+            );
+            serde_json::json!({ "answers": by_title })
+        }
     }
 }
 
@@ -10126,7 +10220,29 @@ impl Settings {
     /// with nothing typed returns `None` and leaves the
     /// composer untouched.
     pub fn answer(&mut self, i: usize) -> Option<DeclinedReturn> {
-        self.answer_row(i, None, false)
+        self.answer_row(Some(i), None, false)
+    }
+
+    /// Return in a question's typed-answer field sends
+    /// the typed answer alone (v1 QuestionCard field
+    /// Enter -> `next`/`send`): no row is picked, so
+    /// nothing stands beside it. False when the front
+    /// card is no custom-answer question or nothing is
+    /// typed, so the key stays with the field.
+    pub fn answer_typed(&mut self) -> bool {
+        self.sync_request_custom();
+        let ready = self.requests.first().is_some_and(|front| {
+            front.tool == "AskUserQuestion"
+                && front.custom
+                && !front.secret
+                && !self.request_custom.text.trim().is_empty()
+        });
+        if !ready {
+            return false;
+        }
+        let before = self.outbox.len();
+        self.answer_row(None, None, false);
+        self.outbox.len() > before
     }
 
     /// The decline note went in (Return in the field, v1
@@ -10145,7 +10261,7 @@ impl Settings {
         };
         let reason = self.request_note.text.trim().to_owned();
         let (id, before) = (front.id.clone(), self.answered.len());
-        self.answer_row(at, (!reason.is_empty()).then_some(reason), true);
+        self.answer_row(Some(at), (!reason.is_empty()).then_some(reason), true);
         // Answered at once, or claimed for the send
         // settle (live row card, v1 `sendDecline`).
         self.answered.len() > before || self.request_sending_for == id
@@ -10157,7 +10273,7 @@ impl Settings {
     )]
     fn answer_row(
         &mut self,
-        i: usize,
+        i: Option<usize>,
         decline_reason: Option<String>,
         sending_decline: bool,
     ) -> Option<DeclinedReturn> {
@@ -10177,7 +10293,7 @@ impl Settings {
         let kind_probe = self
             .requests
             .first()
-            .and_then(|front| front.options.get(i))
+            .and_then(|front| i.and_then(|i| front.options.get(i)))
             .map(|(_, kind)| kind.clone())
             .unwrap_or_default();
         // v1 answerFloorMs: computer/browser consent
@@ -10216,7 +10332,7 @@ impl Settings {
             // Opening the note clears a refused send's
             // error line (v1 `chooseRow` decline patch).
             self.request_send_error_for = String::new();
-            self.request_highlight = i;
+            self.request_highlight = i.unwrap_or_default();
             self.request_highlight_for = front.id.clone();
             return None;
         }
@@ -10235,11 +10351,21 @@ impl Settings {
         } else {
             self.requests.remove(0)
         };
-        let kind = front
-            .options
-            .get(i)
-            .map_or("decline", |(_, kind)| kind.as_str())
-            .to_owned();
+        // No row picked is the typed answer alone
+        // (`answer_typed`), a question submit.
+        let kind = i.map_or_else(
+            || "submit_answer".to_owned(),
+            |i| {
+                front
+                    .options
+                    .get(i)
+                    .map_or("decline", |(_, kind)| kind.as_str())
+                    .to_owned()
+            },
+        );
+        let picked = i
+            .and_then(|i| front.options.get(i))
+            .map(|(label, _)| label.clone());
         let (decision, response) = match kind.as_str() {
             "decline" => ("deny".to_owned(), None),
             "submit_always" => (
@@ -10264,6 +10390,24 @@ impl Settings {
             "submit_secret" => (
                 "submit".to_owned(),
                 Some(serde_json::json!({ "secret": self.request_custom.text })),
+            ),
+            // A question pick (or the typed answer alone)
+            // submits its answers, never a bare allow
+            // (v1 `submit` with `questionResponse` /
+            // `normalizedResponse`).
+            "submit_answer" => (
+                "submit".to_owned(),
+                Some(question_submit_response(
+                    &front,
+                    picked.as_deref(),
+                    &self.request_custom.text,
+                )),
+            ),
+            // A form's Send submits the typed value as
+            // typed (v1 UserInputPanel `submit({ value })`).
+            "submit_value" => (
+                "submit".to_owned(),
+                Some(serde_json::json!({ "value": self.request_custom.text })),
             ),
             _ => (kind.clone(), None),
         };
@@ -10294,7 +10438,7 @@ impl Settings {
                 .then(|| self.declined_return(&front, &typed))
                 .flatten();
             self.request_sending_for = front.id.clone();
-            self.request_sending_row = Some(i);
+            self.request_sending_row = i;
             self.request_send_error_for = String::new();
             self.request_note_for = String::new();
             self.pending_send = Some(PendingSend {
@@ -27363,12 +27507,30 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                                     )
                                     .on_edit(|s: &mut State| &mut s.settings.request_custom)
                                     .on_submit(|s: &mut State, _: &mut rune::Tx| {
-                                        if s.settings
+                                        // Return sends: the prompt
+                                        // value, a form's value
+                                        // (v1 ui_input `onSubmit`),
+                                        // or a question's typed
+                                        // answer alone (v1 field
+                                        // Enter). ui_editor keeps
+                                        // Return for its lines.
+                                        let tool = s
+                                            .settings
                                             .requests
                                             .first()
-                                            .is_some_and(|front| front.tool == "koko_askpass")
-                                        {
-                                            crate::answer_request(s, 1);
+                                            .map(|front| front.tool.clone())
+                                            .unwrap_or_default();
+                                        match tool.as_str() {
+                                            Some("koko_askpass") => {
+                                                crate::answer_request(s, 1);
+                                            }
+                                            Some("ui_input") => {
+                                                crate::answer_request(s, 0);
+                                            }
+                                            Some("AskUserQuestion") => {
+                                                s.settings.answer_typed();
+                                            }
+                                            _ => {}
                                         }
                                     });
                                 if front.secret && !st.prompt_revealed {
@@ -31275,6 +31437,161 @@ mod tests {
     }
 
     #[test]
+    fn question_and_form_submit_payloads_match_v1() {
+        // Normalized questions ride `koko_answers` under
+        // the question id, picked label then typed note
+        // (v1 `normalizedResponse` + `questionAnswers`).
+        let normalized = request_from_approval(
+            &serde_json::json!({
+                "id": "n1", "tool_name": "AskUserQuestion", "thread_id": "t1",
+                "questions": [{"id": "db", "question": "Which database?",
+                    "multi_select": false, "allow_custom": true,
+                    "options": [{"label": "Postgres"}, {"label": "SQLite"}]}],
+                "input": {"questions": [{"question": "Stale?",
+                    "options": [{"label": "Stale"}]}]},
+            }),
+            "/seed",
+        );
+        assert_eq!(normalized.title, "Which database?");
+        let mut st = Settings {
+            requests: vec![normalized],
+            requests_open: true,
+            ..Settings::default()
+        };
+        st.sync_request_custom();
+        st.request_custom = TextEdit::new("  with pooling  ");
+        assert!(st.answer(0).is_none(), "live pick claims");
+        assert_eq!(
+            st.outbox,
+            vec![Out::Respond {
+                id: "n1".to_owned(),
+                decision: "submit".to_owned(),
+                response: Some(serde_json::json!({
+                    "koko_answers": [{
+                        "id": "db",
+                        "answers": ["Postgres", "with pooling"],
+                    }],
+                })),
+                reason: None,
+            }]
+        );
+        assert!(st.settle_request_send("n1", SendSettled::Landed).is_none());
+        assert_eq!(st.answered, vec!["submit_answer".to_owned()]);
+        // Harness shape: the note rides `annotations`,
+        // the pick stays the exact answer; a typed
+        // answer alone (field Return) stands by itself.
+        let harness = |id: &str| {
+            request_from_approval(
+                &serde_json::json!({
+                    "id": id, "tool_name": "AskUserQuestion", "thread_id": "t1",
+                    "input": {"questions": [{"question": "Which database?",
+                        "options": [{"label": "Postgres"}]}]},
+                }),
+                "/seed",
+            )
+        };
+        let mut st = Settings {
+            requests: vec![harness("h1")],
+            requests_open: true,
+            ..Settings::default()
+        };
+        st.sync_request_custom();
+        st.request_custom = TextEdit::new("local only");
+        assert!(st.answer(0).is_none());
+        assert!(matches!(
+            st.outbox.last(),
+            Some(Out::Respond { decision, response: Some(response), .. })
+                if decision == "submit"
+                    && *response == serde_json::json!({
+                        "answers": {"Which database?": "Postgres"},
+                        "annotations": {
+                            "Which database?": {"notes": "local only"},
+                        },
+                    })
+        ));
+        let mut st = Settings {
+            requests: vec![harness("h2")],
+            requests_open: true,
+            ..Settings::default()
+        };
+        st.sync_request_custom();
+        assert!(!st.answer_typed(), "nothing typed, no send");
+        st.request_custom = TextEdit::new("  DuckDB  ");
+        assert!(st.answer_typed());
+        assert!(matches!(
+            st.outbox.last(),
+            Some(Out::Respond { response: Some(response), .. })
+                if *response
+                    == serde_json::json!({"answers": {"Which database?": "DuckDB"}})
+        ));
+        // A secret question never sends the typed field,
+        // even stale: the pick alone goes.
+        let secret = request_from_approval(
+            &serde_json::json!({
+                "id": "s1", "tool_name": "AskUserQuestion", "thread_id": "t1",
+                "input": {"questions": [{"question": "Token?",
+                    "isSecret": true, "options": [{"label": "Use stored"}]}]},
+            }),
+            "/seed",
+        );
+        let mut st = Settings {
+            requests: vec![secret],
+            requests_open: true,
+            ..Settings::default()
+        };
+        st.request_custom = TextEdit::new("hunter2");
+        assert!(!st.answer_typed());
+        assert!(st.answer(0).is_none());
+        assert!(matches!(
+            st.outbox.last(),
+            Some(Out::Respond { response: Some(response), .. })
+                if *response == serde_json::json!({"answers": {"Token?": "Use stored"}})
+        ));
+        // Multi-select answers as a list, note last,
+        // never comma-joined (v1 `questionResponse`).
+        let multi = request_from_approval(
+            &serde_json::json!({
+                "id": "m1", "tool_name": "AskUserQuestion", "thread_id": "t1",
+                "input": {"questions": [{"question": "Which, exactly?",
+                    "multiSelect": true,
+                    "options": [{"label": "A, B"}]}]},
+            }),
+            "/seed",
+        );
+        assert!(multi.multiple);
+        assert_eq!(
+            question_submit_response(&multi, Some("A, B"), "and C"),
+            serde_json::json!({"answers": {"Which, exactly?": ["A, B", "and C"]}})
+        );
+        // A form's Send submits the value as typed
+        // (v1 `submit({ value })`), spaces kept.
+        let form = request_from_approval(
+            &serde_json::json!({
+                "id": "f9", "tool_name": "ui_input", "thread_id": "t1",
+                "summary": "Branch name?", "input": {"prefill": "feat/"},
+            }),
+            "/seed",
+        );
+        let mut st = Settings {
+            requests: vec![form],
+            requests_open: true,
+            ..Settings::default()
+        };
+        st.sync_request_custom();
+        st.request_custom = TextEdit::new("feat/delta ");
+        assert!(st.answer(0).is_none());
+        assert_eq!(
+            st.outbox,
+            vec![Out::Respond {
+                id: "f9".to_owned(),
+                decision: "submit".to_owned(),
+                response: Some(serde_json::json!({"value": "feat/delta "})),
+                reason: None,
+            }]
+        );
+    }
+
+    #[test]
     fn request_keys_match_v1_choices() {
         use rune::{Key, KeyEvent, Mods};
         let key = |key: Key| KeyEvent {
@@ -31346,10 +31663,10 @@ mod tests {
             key,
             mods: Mods::NONE,
         };
-        let question = || {
+        let question = |id: &str| {
             request_from_approval(
                 &serde_json::json!({
-                    "id": "q1", "tool_name": "AskUserQuestion", "thread_id": "t1",
+                    "id": id, "tool_name": "AskUserQuestion", "thread_id": "t1",
                     "input": {"questions": [{"question": "Which?",
                         "options": [{"label": "A"}, {"label": "B"}]}]},
                 }),
@@ -31357,7 +31674,7 @@ mod tests {
             )
         };
         let mut s = State::default();
-        s.settings.requests = vec![question()];
+        s.settings.requests = vec![question("q1")];
         s.settings.requests_open = true;
         assert!(s.settings.requests[0].custom);
         // Unengaged: digits and Return are typed-answer
@@ -31384,15 +31701,28 @@ mod tests {
         // chooses its row at once, as a click does.
         assert!(request_key(&mut s, &key(Key::Down)));
         assert!(request_key(&mut s, &key(Key::Enter)));
-        assert_eq!(s.settings.answered, vec!["allow_once".to_owned()]);
-        s.settings.requests = vec![question()];
+        // Live card: the pick claims its send (r76);
+        // the answer records once it lands.
+        assert!(s.settings.answered.is_empty());
+        assert!(
+            s.settings
+                .settle_request_send("q1", SendSettled::Landed)
+                .is_none()
+        );
+        assert_eq!(s.settings.answered, vec!["submit_answer".to_owned()]);
+        s.settings.requests = vec![question("q2")];
         s.settings.requests_open = true;
         assert!(request_key(&mut s, &key(Key::Down)));
         assert!(request_key(&mut s, &key(Key::Text("3".to_owned()))));
+        assert!(
+            s.settings
+                .settle_request_send("q2", SendSettled::Landed)
+                .is_none()
+        );
         assert_eq!(
             s.settings.answered,
-            vec!["allow_once".to_owned(), "decline".to_owned()],
-            "question decline answers at once, no note field"
+            vec!["submit_answer".to_owned(), "decline".to_owned()],
+            "question decline opens no note field"
         );
         // A form card (ui_input) keeps its field keys:
         // arrows do not engage it.
@@ -31520,6 +31850,7 @@ mod tests {
         };
         let decline_at = st.requests[0].options.len() - 1;
         st.answer(decline_at);
+        assert!(st.settle_request_send("q1", SendSettled::Landed).is_none());
         assert_eq!(st.answered, vec!["decline".to_owned()]);
         assert!(st.request_note_for.is_empty());
     }
