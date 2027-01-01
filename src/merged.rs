@@ -36,7 +36,7 @@ use crate::daemon::{FREE_CHAT_PROJECT_ID, ProjectRow, RepoIdentity, ThreadRow};
 
 /// One other machine's lists, as its daemon listed them
 /// (or the last cached copy while it is unreachable).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MachineLists {
     /// Owning machine id.
     pub machine_id: String,
@@ -44,6 +44,16 @@ pub struct MachineLists {
     pub projects: Vec<ProjectRow>,
     /// Its `threads.list` rows, daemon order.
     pub threads: Vec<ThreadRow>,
+    /// Its threads' subagent/delegated children, held
+    /// beside the lists (v1 `RemoteChildStore`):
+    /// `threads.list` leaves them out, so they load
+    /// per parent over the relay and follow that
+    /// machine's events; list reads never replace them.
+    pub children: Vec<ThreadRow>,
+    /// Child ids archived on that machine (v1 store
+    /// tombstones): a late update or stale read must
+    /// not bring the row back.
+    pub archived_children: Vec<String>,
     /// Its live signals by thread id (v1 remote
     /// activity maps, `nav/remoteLive.ts`).
     pub signals: Vec<(String, crate::projects::Signals)>,
@@ -376,12 +386,10 @@ pub fn merge_lists(
     let mut threads: Vec<ThreadRow> = Vec::new();
     let mut children: Vec<ThreadRow> = Vec::new();
     for remote in remotes {
-        for thread in &remote.threads {
-            // Hidden inbound records and archived threads
-            // of other machines are never listed.
-            if thread.inbound || thread.archived {
-                continue;
-            }
+        // One row of this machine as the merged lists
+        // show it: listed project remapped (own kept),
+        // machine tagged, offline copy marked.
+        let listed_row = |thread: &ThreadRow| {
             let listed = project_key
                 .get(&(remote.machine_id.as_str(), thread.project_id.as_str()))
                 .and_then(|key| shown.get(key))
@@ -403,6 +411,15 @@ pub fn merge_lists(
             } else {
                 None
             };
+            row
+        };
+        for thread in &remote.threads {
+            // Hidden inbound records and archived threads
+            // of other machines are never listed.
+            if thread.inbound || thread.archived {
+                continue;
+            }
+            let mut row = listed_row(thread);
             if is_remote_child(thread) {
                 if let Some(origin) = &thread.origin {
                     row.parent_thread_id = Some(origin.thread_id.clone());
@@ -411,6 +428,25 @@ pub fn merge_lists(
             } else if !thread.child {
                 threads.push(row);
             }
+        }
+        // Held same-machine children list with that
+        // machine's threads, as local children ride
+        // the local lists (v1 nav `children`): nesting,
+        // folds and dismissal then read them alike. A
+        // child the machine lists itself wins, so no
+        // id paints twice; parentless, archived and
+        // tombstoned rows name no branch.
+        for child in &remote.children {
+            if child.inbound
+                || child.archived
+                || !child.child
+                || child.parent_thread_id.is_none()
+                || remote.threads.iter().any(|row| row.id == child.id)
+                || remote.archived_children.contains(&child.id)
+            {
+                continue;
+            }
+            threads.push(listed_row(child));
         }
     }
     // Newest first across machines, scoped key breaking
@@ -737,9 +773,7 @@ mod tests {
             machine_id: "vps".to_owned(),
             projects,
             threads,
-            signals: Vec::new(),
-            offline: false,
-            last_seen_at: None,
+            ..Default::default()
         }
     }
 
@@ -875,6 +909,50 @@ mod tests {
             Some("parent-1")
         );
         assert_eq!(lists.children[0].machine_id.as_deref(), Some("vps"));
+    }
+
+    // v1 RemoteChildStore + nav children: a held
+    // same-machine child lists with its machine's
+    // threads (machine tag, listed project, parent
+    // kept) even idle; a listed copy of the same id
+    // wins, and parentless/tombstoned rows stay out.
+    #[test]
+    fn remote_same_machine_child_lists_with_its_machine() {
+        let local = vec![project("p-mac", "repo", Some("r1"))];
+        let child = |id: &str, parent: Option<&str>| {
+            let mut row = thread(id, "p-vps", "2026-10-03T00:00:00Z");
+            row.child = true;
+            row.subagent = true;
+            row.parent_thread_id = parent.map(str::to_owned);
+            row
+        };
+        let mut machine = remote(
+            vec![project("p-vps", "repo", Some("r1"))],
+            vec![
+                thread("parent-1", "p-vps", "2026-10-03T00:00:00Z"),
+                thread("listed", "p-vps", "2026-10-03T00:00:00Z"),
+            ],
+        );
+        machine.children = vec![
+            child("kid", Some("parent-1")),
+            child("listed", Some("parent-1")),
+            child("orphan", None),
+            child("gone", Some("parent-1")),
+        ];
+        machine.archived_children = vec!["gone".to_owned()];
+        let lists = merge_lists("mac", &local, &[machine], Some("s-default"));
+        let ids: Vec<&str> = lists.threads.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids.len(), 3, "parent, listed once, kid: {ids:?}");
+        let kid = lists
+            .threads
+            .iter()
+            .find(|t| t.id == "kid")
+            .expect("kid lists");
+        assert_eq!(kid.parent_thread_id.as_deref(), Some("parent-1"));
+        assert_eq!(kid.machine_id.as_deref(), Some("vps"));
+        assert_eq!(kid.project_id, "p-mac");
+        assert_eq!(kid.own_project_id.as_deref(), Some("p-vps"));
+        assert!(lists.children.is_empty());
     }
 
     // v1 underParents + visibleSubagentThreads: a
