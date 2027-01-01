@@ -10,6 +10,12 @@
 //! no lookaround): a rejected match advances one char and
 //! the search retries, so a match starting inside a
 //! rejected one is still found, as v1's lookbehind does.
+//! When only the trailing boundary fails, v1's lookahead
+//! backtracks into the pattern for another match at the
+//! same start (`cat|catx` whole-word matches `catx`, lazy
+//! `a+?` matches `aa`); that retry appends the boundary
+//! as a consuming suffix group and lets the engine's
+//! leftmost-first preference pick the same alternative.
 
 /// Match options (v1 `FindOptions`), all off by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -421,6 +427,10 @@ pub fn find_matches(
     };
     let mut matches = Vec::new();
     let mut at = 0;
+    // Compiled on the first trailing-boundary rejection;
+    // the inner `None` is a build that failed (the suffix
+    // is valid whenever the pattern itself compiled).
+    let mut bounded_pattern: Option<Option<regex::Regex>> = None;
     while matches.len() < cap && at <= text.len() {
         let Some(caps) = pattern.captures_at(text, at) else {
             break;
@@ -428,6 +438,43 @@ pub fn find_matches(
         let Some(hit) = caps.get(0) else { break };
         let (start, end) = (hit.start(), hit.end());
         if options.whole_word && !bounded(text, start, end) {
+            // Only the trailing boundary failed: v1's
+            // lookahead backtracks for another match at
+            // this start. The suffix group consumes the
+            // boundary char (or is empty at end of text),
+            // so the match proper ends where it starts;
+            // a leftmost hit starting later means no
+            // alternative at this start satisfies it.
+            let before = text[..start].chars().next_back();
+            if !before.is_some_and(word_char) {
+                let bounded_pattern = bounded_pattern.get_or_insert_with(|| {
+                    regex::RegexBuilder::new(&format!(r"(?:{source})([^\p{{L}}\p{{N}}_]|\z)"))
+                        .case_insensitive(!options.case_sensitive)
+                        .build()
+                        .ok()
+                });
+                if let Some(retry) = bounded_pattern
+                    .as_ref()
+                    .and_then(|pattern| pattern.captures_at(text, start))
+                    && retry.get(0).is_some_and(|hit| hit.start() == start)
+                    && let Some(boundary) = retry.get(retry.len() - 1)
+                {
+                    let end = boundary.start();
+                    matches.push(FileMatch {
+                        start,
+                        end,
+                        groups: (1..caps.len())
+                            .map(|i| retry.get(i).map(|group| group.as_str().to_owned()))
+                            .collect(),
+                    });
+                    at = if end > start {
+                        end
+                    } else {
+                        end + text[end..].chars().next().map_or(1, char::len_utf8)
+                    };
+                    continue;
+                }
+            }
             // Retry from inside the rejected match.
             at = start + text[start..].chars().next().map_or(1, char::len_utf8);
             continue;
@@ -673,6 +720,35 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn whole_word_regex_backtracks_like_v1_lookahead() {
+        // v1 wraps the source in lookbehind/lookahead, so
+        // a trailing-boundary failure backtracks into the
+        // pattern instead of rejecting the start outright.
+        let word_regex = FindOptions {
+            whole_word: true,
+            regex: true,
+            ..PLAIN
+        };
+        let spans = |text: &str, query: &str| {
+            find_matches(text, query, word_regex, MAX_MATCHES)
+                .0
+                .iter()
+                .map(|m| (m.start, m.end))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(spans("catx cat", "cat|catx"), [(0, 4), (5, 8)]);
+        assert_eq!(spans("aa bb", "a+?"), [(0, 2)]);
+        assert_eq!(spans("foo-barx foo", "foo-bar|foo"), [(0, 3), (9, 12)]);
+        // No alternative satisfies the boundary: `\w+`
+        // cannot stop before `é`, and starts inside the
+        // word fail the leading boundary.
+        assert_eq!(spans("caf\u{e9} x", r"\w+"), [(6, 7)]);
+        // Capture groups ride the retried match.
+        let matched = find_matches("catx", "(cat)|(catx)", word_regex, MAX_MATCHES).0;
+        assert_eq!(matched[0].groups, [None, Some("catx".to_owned())]);
     }
 
     #[test]
