@@ -144,6 +144,10 @@ pub struct TurnProblem {
     pub hint: Option<String>,
     /// Technical text, detail only, never the headline.
     pub detail: Option<String>,
+    /// Daemon-named fix (v1 `problem.action` id +
+    /// label), when it sent one. The ACP arm paints
+    /// it verbatim; only `retry` runs here yet.
+    pub action: Option<(String, String)>,
 }
 
 /// One failed turn (v1 `TurnFailure`): the raw error plus
@@ -260,6 +264,10 @@ impl TurnFailure {
                     .get("detail")
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned),
+                action: p
+                    .get("action")
+                    .filter(|a| a.is_object())
+                    .and_then(|a| Some((word(a, "id")?, word(a, "label").unwrap_or_default()))),
             });
         (!error.is_empty() || problem.is_some()).then_some(Self { error, problem })
     }
@@ -306,6 +314,17 @@ impl TurnFailure {
         };
         let tool = tool_of(provider_kind);
         let subject = problem.subject.as_deref();
+        // ACP arm first, as v1: a daemon-titled ACP
+        // problem paints its named action, or `retry`
+        // when it named none — never the native arms
+        // below. Only `retry` runs here; another named
+        // action paints no button rather than a wrong
+        // one (its copyDetail secondary is filtered
+        // beside the details disclosure, as v1).
+        if tool == "acp" && problem.title.is_some() {
+            let retry = can_resend && problem.action.as_ref().is_none_or(|(id, _)| id == "retry");
+            return (retry.then_some(ProblemFix::TryAgain), None);
+        }
         if problem.kind == "signed_out" && subject == Some(tool) {
             // Sign in always paints (v1 `signIn.available`);
             // its press falls back to Settings > Accounts
@@ -327,6 +346,23 @@ impl TurnFailure {
         } else {
             (None, None)
         }
+    }
+
+    /// Button words for one fix of this failure: the
+    /// ACP arm's daemon-named `retry` keeps its own
+    /// label (v1 passes `problem.action.label`
+    /// through); every other fix wears its v1 label.
+    #[must_use]
+    pub fn fix_label(&self, fix: ProblemFix) -> &str {
+        if fix == ProblemFix::TryAgain
+            && let Some(problem) = &self.problem
+            && let Some((id, label)) = &problem.action
+            && id == "retry"
+            && !label.is_empty()
+        {
+            return label;
+        }
+        fix.label()
     }
 
     /// Headline + body for the turn's problem row (v1
@@ -4737,6 +4773,7 @@ struct FixTarget {
 fn problem_fix_button(
     idx: usize,
     fix: ProblemFix,
+    words: &str,
     variant: FixVariant,
     target: FixTarget,
     t: Tokens,
@@ -4757,7 +4794,7 @@ fn problem_fix_button(
             }
         ))
         .role("button")
-        .label(fix.label().to_owned())
+        .label(words.to_owned())
         .h(24.0)
         .items_center()
         .px(8.0)
@@ -4846,9 +4883,9 @@ fn problem_fix_button(
             }
         })
         .child(if variant == FixVariant::Primary {
-            label(fix.label(), 12.0, 600.0, t.accent_fg())
+            label(words, 12.0, 600.0, t.accent_fg())
         } else {
-            label(fix.label(), 12.0, 500.0, t.text)
+            label(words, 12.0, 500.0, t.text)
         })
 }
 
@@ -5116,6 +5153,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
                 actions = actions.child(problem_fix_button(
                     idx,
                     fix,
+                    failure.fix_label(fix),
                     FixVariant::Primary,
                     target.clone(),
                     t,
@@ -5125,6 +5163,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
                 actions = actions.child(problem_fix_button(
                     idx,
                     fix,
+                    failure.fix_label(fix),
                     FixVariant::Secondary,
                     target,
                     t,
@@ -13228,6 +13267,50 @@ mod tests {
         assert_eq!(
             TurnFailure::default().fixes("codex", false, true),
             (None, None)
+        );
+        // ACP arm (v1 first, daemon-titled): no named
+        // action resends as Try again; a named `retry`
+        // keeps the daemon's label; another named
+        // action paints none here; no stored parts
+        // paints none. It outranks the native arms,
+        // so a titled ACP signed_out never paints
+        // Sign in.
+        let acp = |action: Option<(String, String)>| TurnFailure {
+            error: "boom".to_owned(),
+            problem: Some(TurnProblem {
+                kind: "signed_out".to_owned(),
+                subject: Some("acp".to_owned()),
+                title: Some("Agent stopped".to_owned()),
+                action,
+                ..TurnProblem::default()
+            }),
+        };
+        assert_eq!(
+            acp(None).fixes("acp", false, true),
+            (Some(ProblemFix::TryAgain), None)
+        );
+        assert_eq!(acp(None).fixes("acp", false, false), (None, None));
+        let named = acp(Some(("retry".to_owned(), "Run it again".to_owned())));
+        assert_eq!(
+            named.fixes("acp", false, true),
+            (Some(ProblemFix::TryAgain), None)
+        );
+        assert_eq!(named.fix_label(ProblemFix::TryAgain), "Run it again");
+        assert_eq!(
+            acp(Some(("sign_in".to_owned(), "Sign in".to_owned()))).fixes("acp", false, true),
+            (None, None)
+        );
+        // The wire action decodes off the entry.
+        let parsed = TurnFailure::parse(
+            &json!({"error":"boom","problem":{"kind":"internal",
+                "title":"Agent stopped",
+                "action":{"id":"retry","label":"Run it again"}}}),
+            "error",
+        )
+        .expect("failure decoded");
+        assert_eq!(
+            parsed.problem.expect("problem").action,
+            Some(("retry".to_owned(), "Run it again".to_owned()))
         );
         assert_eq!(ProblemFix::SignIn.label(), "Sign in");
         assert_eq!(ProblemFix::AnotherAccount.label(), "Use another account");

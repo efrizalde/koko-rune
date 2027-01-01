@@ -393,6 +393,8 @@ fn failure_line(event: &Value, provider_kind: &str) -> String {
                 title: word(p, "title"),
                 hint: word(p, "hint"),
                 detail: word(p, "detail"),
+                // Toast paints the headline only.
+                action: None,
             });
     match problem {
         Some(problem) => {
