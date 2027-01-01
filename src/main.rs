@@ -4246,7 +4246,7 @@ fn pals_detail_action(s: &mut State, action: pals_detail::Action) {
                 s.settings.queue_call(settings::Call::BrowserStatus);
             }
         }
-        pals_detail::Action::JumpPin { thread_id, seq } => {
+        pals_detail::Action::JumpPin { thread_id, target } => {
             // Reveal in poll (it owns the Tx); a jump for
             // another thread opens it first, as v1's
             // pane-scoped request lands on its thread.
@@ -4259,7 +4259,7 @@ fn pals_detail_action(s: &mut State, action: pals_detail::Action) {
                 s.pending_open = Some(thread_id.clone());
                 s.transcript.clear();
             }
-            s.pals_detail.pin_jump = Some((thread_id, seq));
+            s.pals_detail.pin_jump = Some((thread_id, target));
         }
         pals_detail::Action::UnpinPin {
             thread_id,
@@ -11088,14 +11088,23 @@ fn dismiss_all_attention(s: &mut State) {
 
 /// Jump to a mention's message and settle its reminder
 /// (v1 `jumpToMention`): open the group thread, reveal
-/// the mentioning turn via the pin-jump landing, draft
+/// the mentioning message via the pin-jump landing
+/// (its message/turn identity, not seq alone), draft
 /// untouched (drafts are per-thread).
 fn jump_to_mention(s: &mut State, reminder: &attention::MentionReminder) {
     attention::settle_reminder(&mut s.projects_ui.mentions, &reminder.id);
     s.projects_ui.bell_menu = None;
     if let Some((idx, _, _)) = known_thread(s, &reminder.group_id) {
         s.select_thread(idx);
-        s.pals_detail.pin_jump = Some((reminder.group_id.clone(), reminder.seq));
+        s.pals_detail.pin_jump = Some((
+            reminder.group_id.clone(),
+            transcript::MessageJump {
+                message_id: reminder.message_id.clone(),
+                turn_id: reminder.turn_id.clone(),
+                seq: reminder.seq,
+                role: reminder.role.clone(),
+            },
+        ));
     }
 }
 
@@ -24788,10 +24797,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // loaded (v1 `requestPinJump`); a loaded transcript
     // without the turn drops it (older-history paging
     // owed, as with find).
-    if let Some((thread_id, seq)) = s.pals_detail.pin_jump.clone() {
+    if let Some((thread_id, target)) = s.pals_detail.pin_jump.clone() {
         if thread_id != s.open_thread {
             s.pals_detail.pin_jump = None;
-        } else if transcript::jump_to_seq(tx, &s.transcript, seq) {
+        } else if transcript::jump_to_message(tx, &s.transcript, &target) {
             s.pals_detail.pin_jump = None;
             changed = true;
         } else if s.transcript.is_empty() {
@@ -32500,7 +32509,12 @@ mod tests {
             rt.state.pals_detail.action,
             Some(pals_detail::Action::JumpPin {
                 thread_id: "seed-thread".into(),
-                seq: 1,
+                target: transcript::MessageJump {
+                    message_id: "m1".into(),
+                    turn_id: "t1".into(),
+                    seq: 1,
+                    role: "assistant".into(),
+                },
             }),
             "row press asks for the jump"
         );
