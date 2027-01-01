@@ -413,6 +413,7 @@ mod tests {
             media_type: "image/png".into(),
             size: 42,
             borrowed: true,
+            hash: Some("a9993e364706816aba3e25717850c26c9cd0d89d".into()),
         };
         let mut drafts = Vec::new();
         keep(
