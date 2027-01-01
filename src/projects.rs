@@ -2734,18 +2734,69 @@ fn amber_text(t: Tokens) -> Color {
     }
 }
 
+/// Words for a thread row's status glyph (v1
+/// `sidebar/statusLabel.ts` `threadStatusLabel` at
+/// 4dcaca7, riding the glyph's tooltip/accessible
+/// name in `rows.tsx` `StatusGlyph`): the pending
+/// badge says which wait it is ("Needs input", or
+/// "Pending" while the daemon names no kind) and
+/// wins outright; then pending, working, damage
+/// ("Damaged", not the generic failure), failed,
+/// monitoring, unread, pinned. An idle read thread
+/// has no status to name. (Rune `Status` carries no
+/// archived word, so v1's archived label has no row
+/// here.)
+pub fn status_glyph_words(th: &crate::Thread, signals: Signals) -> Option<&'static str> {
+    if let Some(badge) = signals.badge(th) {
+        return Some(badge);
+    }
+    if th.status == Status::Pending {
+        Some("Pending approval")
+    } else if th.status == Status::Running || signals.activity == Some(ActivityState::Working) {
+        Some("Working")
+    } else if let Some(problem) = th.problem {
+        Some(problem.label())
+    } else if th.status == Status::Failed {
+        Some("Failed")
+    } else if signals.activity == Some(ActivityState::Monitoring) {
+        Some("Monitoring")
+    } else if th.unread {
+        Some("Unread")
+    } else if is_pinned(th) {
+        Some("Pinned")
+    } else {
+        None
+    }
+}
+
 pub fn status_glyph_el(glyph: StatusGlyph, t: Tokens) -> El {
+    let words = match glyph {
+        StatusGlyph::Pending => "Pending approval",
+        StatusGlyph::Working => "Working",
+        StatusGlyph::Failed => "Failed",
+        StatusGlyph::Monitoring => "Monitoring",
+        StatusGlyph::Unread => "Unread",
+        StatusGlyph::Pinned => "Pinned",
+    };
+    status_glyph_el_words(glyph, words, t)
+}
+
+/// The glyph with its row's own words (v1
+/// `threadStatusLabel`): a waiting question reads
+/// "Needs input", a damaged thread "Damaged",
+/// where the bare glyph kind would say "Pending
+/// approval" / "Failed".
+fn status_glyph_el_words(glyph: StatusGlyph, words: &str, t: Tokens) -> El {
     let amber = amber_text(t);
-    let (art, words) = match glyph {
-        StatusGlyph::Pending => (icon(&HOURGLASS, 13.0).color(amber), "Pending approval"),
-        StatusGlyph::Working => (working_mark_el(working_mark(false), t), "Working"),
-        StatusGlyph::Failed => (icon(&ALERT, 13.0).color(t.red), "Failed"),
-        StatusGlyph::Monitoring => (icon(&RADAR, 13.0).color(t.muted(0.75)), "Monitoring"),
-        StatusGlyph::Unread => (
-            icon(&MAIL, 13.0).color(hue(if t.dark { 0x00E0_F9AA } else { 0x0052_6D28 })),
-            "Unread",
-        ),
-        StatusGlyph::Pinned => (icon(&PIN_FILLED, 12.0).color(t.dim(0.20)), "Pinned"),
+    let art = match glyph {
+        StatusGlyph::Pending => icon(&HOURGLASS, 13.0).color(amber),
+        StatusGlyph::Working => working_mark_el(working_mark(false), t),
+        StatusGlyph::Failed => icon(&ALERT, 13.0).color(t.red),
+        StatusGlyph::Monitoring => icon(&RADAR, 13.0).color(t.muted(0.75)),
+        StatusGlyph::Unread => {
+            icon(&MAIL, 13.0).color(hue(if t.dark { 0x00E0_F9AA } else { 0x0052_6D28 }))
+        }
+        StatusGlyph::Pinned => icon(&PIN_FILLED, 12.0).color(t.dim(0.20)),
     };
     el().key("status-glyph")
         .label(words)
@@ -4090,7 +4141,13 @@ fn activity_row(
             ));
         }
         if let Some(glyph) = status_glyph(th, signals) {
-            resting = resting.child(status_glyph_el(glyph, t));
+            // The glyph's words name this row's wait
+            // or damage (v1 `threadStatusLabel`), not
+            // just the glyph kind.
+            resting = resting.child(match status_glyph_words(th, signals) {
+                Some(words) => status_glyph_el_words(glyph, words, t),
+                None => status_glyph_el(glyph, t),
+            });
         }
         resting
     };
@@ -5287,6 +5344,48 @@ mod tests {
         assert_eq!(
             status_glyph(th, Signals::default()),
             Some(StatusGlyph::Pending)
+        );
+    }
+
+    #[test]
+    fn status_glyph_words_name_the_wait_and_the_damage() {
+        // v1 `threadStatusLabel` (statusLabel.ts at
+        // 4dcaca7): the pending badge wins, damage
+        // names itself, idle read stays silent.
+        let mut s = State::default();
+        let th = &mut s.projects[0].threads[0];
+        th.status = Status::Idle;
+        th.pinned = false;
+        th.unread = false;
+        th.problem = None;
+        assert_eq!(status_glyph_words(th, Signals::default()), None);
+        let child_question = Signals {
+            activity: None,
+            pending: Some(Pending {
+                own: None,
+                child: Some(PendingKind::Question),
+            }),
+        };
+        assert_eq!(
+            status_glyph_words(th, child_question),
+            Some("Needs input")
+        );
+        th.status = Status::Pending;
+        assert_eq!(
+            status_glyph_words(th, Signals::default()),
+            Some("Pending"),
+            "no kind named yet"
+        );
+        th.status = Status::Failed;
+        th.problem = Some(crate::daemon::ThreadProblem::StoredEventUnreadable);
+        assert_eq!(
+            status_glyph_words(th, Signals::default()),
+            Some("Damaged")
+        );
+        th.problem = None;
+        assert_eq!(
+            status_glyph_words(th, Signals::default()),
+            Some("Failed")
         );
     }
 
