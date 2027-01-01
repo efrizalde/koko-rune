@@ -9531,6 +9531,7 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
                             th,
                             now,
                             s.projects_ui.dismissals.get(&th.id).copied(),
+                            s.projects_ui.signals(&th.id).child_waiting(),
                         )
                     {
                         items.push((rank, std::cmp::Reverse(th.updated_at.clone()), idx));
@@ -9539,9 +9540,12 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
                 }
             }
             for th in &s.recents {
-                if let Some(rank) =
-                    crate::attention_rank(th, now, s.projects_ui.dismissals.get(&th.id).copied())
-                {
+                if let Some(rank) = crate::attention_rank(
+                    th,
+                    now,
+                    s.projects_ui.dismissals.get(&th.id).copied(),
+                    s.projects_ui.signals(&th.id).child_waiting(),
+                ) {
                     items.push((rank, std::cmp::Reverse(th.updated_at.clone()), idx));
                 }
                 idx += 1;
@@ -20804,6 +20808,7 @@ fn menu_settle_stamp(s: &State, idx: usize, th: &crate::Thread) -> Option<Settle
     }
     let mentioned = crate::projects::newest_mention(&s.projects_ui, &th.id).is_some();
     let dismissed = s.projects_ui.dismissals.get(&th.id).copied();
+    let signals = s.projects_ui.signals(&th.id);
     if crate::projects::reopen_stamp(
         th,
         form,
@@ -20812,9 +20817,13 @@ fn menu_settle_stamp(s: &State, idx: usize, th: &crate::Thread) -> Option<Settle
         dismissed,
         s.projects_ui.filtering(),
         s.projects_ui.settled_mark(th, mentioned),
+        signals,
     ) {
         Some(Settlement::Reopen)
-    } else if matches!(th.status, Status::Running | Status::Pending) {
+    } else if signals.waiting()
+        || signals.activity.is_some()
+        || matches!(th.status, Status::Running | Status::Pending)
+    {
         None
     } else {
         Some(Settlement::Settle)

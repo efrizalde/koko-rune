@@ -573,6 +573,12 @@ pub struct Lists {
     /// scenes never see it. `apply_lists` folds these
     /// through `crate::merged::merge_lists`.
     pub remote: Vec<crate::merged::MachineLists>,
+    /// Live signals by thread id (v1 `threads.list`
+    /// `activity` summaries through `activityMaps`):
+    /// background working/monitoring state and waiting
+    /// requests the thread rows' status words do not
+    /// carry. Absent on an older daemon = empty.
+    pub signals: Vec<(String, crate::projects::Signals)>,
 }
 
 /// One model row from `providers.list` (`ProviderModel` subset).
@@ -2363,6 +2369,49 @@ fn is_future_rfc3339(stamp: &str) -> bool {
     !stamp.is_empty() && stamp > rfc3339_utc(now_unix()).as_str()
 }
 
+/// Live signals from a `threads.list` result's
+/// `activity` summaries (v1 `activityMaps` over
+/// `ThreadActivitySummary`): a summary naming no
+/// thread, or neither a state nor a waiting
+/// request, carries nothing and drops; unknown
+/// state/kind words read as absent, as an older
+/// daemon's missing fields do.
+fn parse_signals(threads: &Value) -> Vec<(String, crate::projects::Signals)> {
+    use crate::projects::{ActivityState, Pending, PendingKind, Signals};
+    let kind = |row: &Value, key: &str| match str_field(row, key).trim() {
+        "approval" => Some(PendingKind::Approval),
+        "question" => Some(PendingKind::Question),
+        _ => None,
+    };
+    threads
+        .get("activity")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let id = str_field(row, "thread_id").trim();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    let activity = match str_field(row, "state").trim() {
+                        "working" => Some(ActivityState::Working),
+                        "monitoring" => Some(ActivityState::Monitoring),
+                        _ => None,
+                    };
+                    let pending = Pending {
+                        own: kind(row, "pending_request"),
+                        child: kind(row, "pending_child_request"),
+                    };
+                    let pending =
+                        (pending.own.is_some() || pending.child.is_some()).then_some(pending);
+                    (activity.is_some() || pending.is_some())
+                        .then(|| (id.to_owned(), Signals { activity, pending }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Decodes `projects.list` + `threads.list` results, skipping
 /// rows that do not carry the fields the sidebar paints.
 fn parse_lists(projects: &Value, threads: &Value) -> Lists {
@@ -2544,9 +2593,11 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                 .collect()
         })
         .unwrap_or_default();
+    let signals = parse_signals(threads);
     Lists {
         projects,
         threads: thread_rows,
+        signals,
         archived_projects,
         head_seq: head_seq_of(threads),
         complete: threads
@@ -4203,6 +4254,7 @@ impl Client<'_> {
                         machine_id: machine.clone(),
                         projects: lists.projects,
                         threads: lists.threads,
+                        signals: lists.signals,
                         offline: false,
                         last_seen_at: Some(now_ms()),
                     };
@@ -7702,6 +7754,19 @@ mod tests {
                      "inbound": {"machine_id": "m-mac"}},
                 ],
                 "archived": [{"project_id": "p1", "count": 2}, {"project_id": "p2", "count": 0}],
+                "activity": [
+                    {"thread_id": "t1", "state": "monitoring", "active_agents": 0,
+                     "active_processes": 0, "active_monitors": 1},
+                    {"thread_id": "t2", "state": "working", "active_agents": 1,
+                     "active_processes": 0, "active_monitors": 0,
+                     "pending_child_request": "question"},
+                    {"thread_id": "t3", "pending_request": "approval"},
+                    {"thread_id": "", "state": "working"},
+                    {"thread_id": "t4", "state": "from_the_future",
+                     "pending_request": "from_the_future"},
+                    {"thread_id": "t5", "active_agents": 0, "active_processes": 0,
+                     "active_monitors": 0},
+                ],
                 "head_seq": 41,
             }),
         );
@@ -7764,6 +7829,41 @@ mod tests {
         assert_eq!(
             remote_kid.origin.as_ref().map(|o| o.thread_id.as_str()),
             Some("parent-1")
+        );
+        // Live signals (v1 `activityMaps`): state and
+        // waiting kinds ride by thread id; blank ids,
+        // unknown words and empty summaries drop.
+        assert_eq!(
+            lists.signals,
+            [
+                (
+                    "t1".to_owned(),
+                    crate::projects::Signals {
+                        activity: Some(crate::projects::ActivityState::Monitoring),
+                        pending: None,
+                    },
+                ),
+                (
+                    "t2".to_owned(),
+                    crate::projects::Signals {
+                        activity: Some(crate::projects::ActivityState::Working),
+                        pending: Some(crate::projects::Pending {
+                            own: None,
+                            child: Some(crate::projects::PendingKind::Question),
+                        }),
+                    },
+                ),
+                (
+                    "t3".to_owned(),
+                    crate::projects::Signals {
+                        activity: None,
+                        pending: Some(crate::projects::Pending {
+                            own: Some(crate::projects::PendingKind::Approval),
+                            child: None,
+                        }),
+                    },
+                ),
+            ]
         );
         assert_eq!(lists.head_seq, 41);
         // Absent `complete` (pre-9f61367 kokod) is

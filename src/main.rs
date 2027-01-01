@@ -867,24 +867,24 @@ enum Status {
 /// separate a11y description/tooltip, so the words ride
 /// the row label after the title (v1 keeps the name as
 /// title only — named deviation, docs/v1-f568c48-delta.md).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReadState {
-    Read,
-    Unread,
-}
-
-fn thread_status_label(
-    status: Status,
-    read: ReadState,
-    problem: Option<daemon::ThreadProblem>,
-) -> Option<&'static str> {
-    match status {
+fn thread_status_label(th: &Thread, signals: projects::Signals) -> Option<&'static str> {
+    // v1 `threadStatusLabel`: the pending badge's
+    // words win, then pending, working (status or
+    // background activity), damage, failed,
+    // monitoring, unread, pinned.
+    if let Some(badge) = signals.badge(th) {
+        return Some(badge);
+    }
+    match th.status {
         Status::Pending => Some("Pending approval"),
         Status::Running => Some("Working"),
-        _ if problem.is_some() => problem.map(daemon::ThreadProblem::label),
+        _ if signals.activity == Some(projects::ActivityState::Working) => Some("Working"),
+        _ if th.problem.is_some() => th.problem.map(daemon::ThreadProblem::label),
         Status::Failed => Some("Failed"),
-        Status::Pinned | Status::Idle if read == ReadState::Unread => Some("Unread"),
+        _ if signals.activity == Some(projects::ActivityState::Monitoring) => Some("Monitoring"),
+        Status::Pinned | Status::Idle if th.unread => Some("Unread"),
         Status::Pinned => Some("Pinned"),
+        Status::Idle if th.pinned => Some("Pinned"),
         Status::Idle => None,
     }
 }
@@ -901,15 +901,32 @@ fn thread_status_label(
 /// failed claim until newer events pass it; a done
 /// claim is cleared by reading, never by dismissal
 /// (v1 `attentionKind` tail).
-pub(crate) fn attention_rank(th: &Thread, now: i64, dismissed: Option<i64>) -> Option<u8> {
-    if th.settled || th.archived || th.subagent || th.parent_thread_id.is_some() {
+pub(crate) fn attention_rank(
+    th: &Thread,
+    now: i64,
+    dismissed: Option<i64>,
+    child_waiting: bool,
+) -> Option<u8> {
+    if th.archived || th.subagent || th.parent_thread_id.is_some() {
         return None;
     }
-    let rank = match th.status {
-        Status::Pending => 0,
-        Status::Failed => 1,
-        Status::Idle | Status::Pinned if th.unread => 2,
-        Status::Idle | Status::Pinned | Status::Running => return None,
+    // A settled row asks nothing for itself, but a
+    // delegated agent waiting on the reader blocks
+    // through it (v1 `attentionKind` reads no
+    // `older_at`; `inOlder` holds such a row out of
+    // Settled for the same reason).
+    if th.settled && !child_waiting {
+        return None;
+    }
+    let rank = if child_waiting {
+        0
+    } else {
+        match th.status {
+            Status::Pending => 0,
+            Status::Failed => 1,
+            Status::Idle | Status::Pinned if th.unread => 2,
+            Status::Idle | Status::Pinned | Status::Running => return None,
+        }
     };
     if rank != 0 && th.snoozed {
         return None;
@@ -8628,18 +8645,29 @@ impl State {
             .iter()
             .find(|space| space.is_default)
             .map(|space| space.id.clone());
-        let (project_rows, remote_threads, remote_children) = match self.local_machine() {
-            Some(local) => {
-                let merged = merged::merge_lists(
-                    local,
-                    &lists.projects,
-                    &lists.remote,
-                    default_space.as_deref(),
-                );
-                (merged.projects, merged.threads, merged.children)
-            }
-            None => (lists.projects.clone(), Vec::new(), Vec::new()),
-        };
+        let (project_rows, remote_threads, remote_children, remote_signals) =
+            match self.local_machine() {
+                Some(local) => {
+                    let merged = merged::merge_lists(
+                        local,
+                        &lists.projects,
+                        &lists.remote,
+                        default_space.as_deref(),
+                    );
+                    (
+                        merged.projects,
+                        merged.threads,
+                        merged.children,
+                        merged.signals,
+                    )
+                }
+                None => (lists.projects.clone(), Vec::new(), Vec::new(), Vec::new()),
+            };
+        // Live signals replace whole on each list read
+        // (v1 nav `activity`/`pending`): local summaries
+        // first, other machines' filling unnamed ids.
+        self.projects_ui
+            .set_signals(&lists.signals, &remote_signals);
         let all_threads: Vec<daemon::ThreadRow> = merged::nest_children(
             lists
                 .threads
@@ -10228,26 +10256,29 @@ fn thread_row(
     } else {
         hue(0x00E1_7100)
     };
-    let trailing = match th.status {
-        // Damaged (v1 9f61367): the failed octagon, even
-        // when the status word is archived/pinned.
-        _ if th.problem.is_some() && !matches!(th.status, Status::Pending | Status::Running) => {
-            icon(&ALERT, 13.0).color(t.red)
-        }
-        // The pending words ride the cue label after
-        // the title now (v1 threadRowCue); the glyph
-        // alone stays trailing.
-        Status::Pending => icon(&HOURGLASS, 13.0).color(amber),
-        Status::Running => {
+    let signals = s.projects_ui.signals(&th.id);
+    // v1 `StatusGlyph` precedence (projects::
+    // status_glyph): a waiting delegated agent
+    // paints pending, background activity working /
+    // monitoring; damaged paints the failed octagon
+    // even when the status word is archived/pinned.
+    // The pending words ride the cue label after the
+    // title (v1 threadRowCue); the glyph alone stays
+    // trailing.
+    let trailing = match projects::status_glyph(th, signals) {
+        Some(projects::StatusGlyph::Pending) => icon(&HOURGLASS, 13.0).color(amber),
+        Some(projects::StatusGlyph::Working) => {
             icon(&WORKING_RING, 14.0).color(hue(if t.dark { 0x006A_A7F4 } else { 0x0027_6ED2 }))
         }
-        Status::Failed => icon(&ALERT, 13.0).color(t.red),
-        Status::Pinned | Status::Idle if th.unread => {
+        Some(projects::StatusGlyph::Failed) => icon(&ALERT, 13.0).color(t.red),
+        Some(projects::StatusGlyph::Monitoring) => {
+            icon(&projects::RADAR, 13.0).color(t.muted(0.75))
+        }
+        Some(projects::StatusGlyph::Unread) => {
             icon(&MAIL, 13.0).color(hue(if t.dark { 0x00E0_F9AA } else { 0x0052_6D28 }))
         }
-        Status::Pinned => icon(&PIN, 12.0).color(t.dim(0.20)),
-        Status::Idle if th.pinned => icon(&PIN, 12.0).color(t.dim(0.20)),
-        Status::Idle => el().size(0.0, 0.0),
+        Some(projects::StatusGlyph::Pinned) => icon(&PIN, 12.0).color(t.dim(0.20)),
+        None => el().size(0.0, 0.0),
     };
     let hovered = s.projects_ui.hover_thread == Some(idx);
     // v1 settle stamp for this row (`buildRows`): a
@@ -10266,14 +10297,14 @@ fn thread_row(
     let flat = s.projects_ui.filtering();
     let busy = nested.is_some_and(|nested| nested.busy);
     let mark = s.projects_ui.settled_mark(th, mentioned);
-    let dim = projects::reopen_stamp(th, form, busy, mentioned, dismissed, flat, mark)
+    let dim = projects::reopen_stamp(th, form, busy, mentioned, dismissed, flat, mark, signals)
         && !selected
         && !hovered;
     // Micro-token cue (v1 `rowAttentionCue`): one quiet
     // status word after the title; narrow sidebar, so
     // extras hide while a cue paints (v1
     // `showProjectLineExtras` = wide || !cue).
-    let cue = thread_cue::cue_for_thread(th, daemon::now_unix());
+    let cue = thread_cue::cue_for_thread(th, signals, daemon::now_unix());
     let mentions = thread_cue::mention_count(s, th);
     let peek_eligible = thread_cue::should_show_peek(thread_cue::PeekFacts {
         title: if th.title.is_empty() {
@@ -10323,15 +10354,7 @@ fn thread_row(
             if let Some(next_turn) = &th.next_turn_label {
                 parts.push(next_turn.clone());
             }
-            if let Some(words) = thread_status_label(
-                th.status,
-                if th.unread {
-                    ReadState::Unread
-                } else {
-                    ReadState::Read
-                },
-                th.problem,
-            ) {
+            if let Some(words) = thread_status_label(th, s.projects_ui.signals(&th.id)) {
                 parts.push(words.to_owned());
             }
             parts.join(", ")
@@ -10542,6 +10565,7 @@ fn thread_row(
                 dismissed,
                 flat,
                 mark,
+                signals,
             },
             t,
         ))
@@ -10656,6 +10680,24 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                     .truncate(),
             )
         })
+        // v1 `CollapsedStatus`: a folded card keeps
+        // one status glyph (pending > working >
+        // monitoring) beside its name; open cards and
+        // quiet folds paint none.
+        .child(if p.collapsed && !s.projects_ui.filtering() {
+            let rows: Vec<(Status, projects::Signals)> = p
+                .threads
+                .iter()
+                .filter(|th| !nested_child(th))
+                .map(|th| (th.status, s.projects_ui.signals(&th.id)))
+                .collect();
+            match projects::collapsed_glyph(&rows) {
+                Some(glyph) => projects::status_glyph_el(glyph, t),
+                None => el().size(0.0, 0.0),
+            }
+        } else {
+            el().size(0.0, 0.0)
+        })
         // Trailing cluster: 24px buttons at 24px pitch
         // (62b5248 ref ink centres 24 apart); the header
         // row's 4px gap is folder-to-name only.
@@ -10745,6 +10787,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
             th.status == Status::Pending,
             s.projects_ui.filtering(),
             th.coordinator(),
+            s.projects_ui.signals(&th.id).waiting(),
         )
     };
     // Settled grouping is v1 `inOlder` whole
@@ -10758,6 +10801,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
             projects::newest_mention(&s.projects_ui, &th.id).is_some(),
             s.projects_ui.dismissals.get(&th.id).copied(),
             daemon::now_unix(),
+            s.projects_ui.signals(&th.id).waiting(),
         )
     };
     let settled_count = p
@@ -11168,7 +11212,14 @@ fn space_attention(s: &State, space_id: &str) -> Option<u8> {
         .iter()
         .filter(|p| p.space_id.as_deref() == Some(space_id))
         .flat_map(|p| &p.threads)
-        .filter_map(|th| attention_rank(th, now, s.projects_ui.dismissals.get(&th.id).copied()))
+        .filter_map(|th| {
+            attention_rank(
+                th,
+                now,
+                s.projects_ui.dismissals.get(&th.id).copied(),
+                s.projects_ui.signals(&th.id).child_waiting(),
+            )
+        })
         .min()
 }
 
@@ -11178,7 +11229,14 @@ fn bell_top(s: &State) -> Option<u8> {
     let now = daemon::now_unix();
     bell_threads(s)
         .into_iter()
-        .filter_map(|th| attention_rank(th, now, s.projects_ui.dismissals.get(&th.id).copied()))
+        .filter_map(|th| {
+            attention_rank(
+                th,
+                now,
+                s.projects_ui.dismissals.get(&th.id).copied(),
+                s.projects_ui.signals(&th.id).child_waiting(),
+            )
+        })
         .min()
 }
 
@@ -11192,7 +11250,13 @@ fn dismiss_all_attention(s: &mut State) {
     let ids: Vec<(String, i64)> = bell_threads(s)
         .into_iter()
         .filter(|th| {
-            attention_rank(th, now, s.projects_ui.dismissals.get(&th.id).copied()).is_some()
+            attention_rank(
+                th,
+                now,
+                s.projects_ui.dismissals.get(&th.id).copied(),
+                s.projects_ui.signals(&th.id).child_waiting(),
+            )
+            .is_some()
         })
         .map(|th| (th.id.clone(), th.last_seq))
         .collect();
@@ -11430,7 +11494,7 @@ fn below_fold_pill<'a>(s: &'a State, t: Tokens) -> Option<El> {
             push(&mut rows, Some(th), 30.0);
         }
     }
-    let below = attention::below_fold(&rows, &ui.dismissals, daemon::now_unix())?;
+    let below = attention::below_fold(&rows, &ui.dismissals, &ui.pending, daemon::now_unix())?;
     let title = if below.title.is_empty() {
         "Untitled".to_owned()
     } else {
@@ -28356,54 +28420,59 @@ mod tests {
 
     #[test]
     fn thread_status_label_follows_glyph_precedence() {
-        // v1 statusLabel.ts at f568c48, mapped to rune Status.
-        assert_eq!(
-            thread_status_label(Status::Pending, ReadState::Unread, None),
-            Some("Pending approval")
-        );
-        assert_eq!(
-            thread_status_label(Status::Running, ReadState::Unread, None),
-            Some("Working")
-        );
-        assert_eq!(
-            thread_status_label(Status::Failed, ReadState::Unread, None),
-            Some("Failed")
-        );
-        assert_eq!(
-            thread_status_label(Status::Pinned, ReadState::Unread, None),
-            Some("Unread")
-        );
-        assert_eq!(
-            thread_status_label(Status::Idle, ReadState::Unread, None),
-            Some("Unread")
-        );
-        assert_eq!(
-            thread_status_label(Status::Pinned, ReadState::Read, None),
-            Some("Pinned")
-        );
-        assert_eq!(
-            thread_status_label(Status::Idle, ReadState::Read, None),
-            None
-        );
+        // v1 statusLabel.ts at 4dcaca7, mapped to rune
+        // Status + Signals: badge words win, then
+        // pending, working, damaged, failed,
+        // monitoring, unread, pinned.
+        let mut s = State::default();
+        let th = &mut s.projects[0].threads[0];
+        th.pinned = false;
+        let label = |th: &Thread, signals: projects::Signals| thread_status_label(th, signals);
+        let none = projects::Signals::default();
+        for (status, unread, words) in [
+            (Status::Pending, true, Some("Pending approval")),
+            (Status::Running, true, Some("Working")),
+            (Status::Failed, true, Some("Failed")),
+            (Status::Pinned, true, Some("Unread")),
+            (Status::Idle, true, Some("Unread")),
+            (Status::Pinned, false, Some("Pinned")),
+            (Status::Idle, false, None),
+        ] {
+            th.status = status;
+            th.unread = unread;
+            assert_eq!(label(th, none), words, "{status:?} unread={unread}");
+        }
         // Damaged beats Failed/Unread/Pinned, loses to
         // Pending/Working (v1 9f61367 statusLabel).
-        let damaged = Some(daemon::ThreadProblem::StoredEventUnreadable);
-        assert_eq!(
-            thread_status_label(Status::Failed, ReadState::Unread, damaged),
-            Some("Damaged")
-        );
-        assert_eq!(
-            thread_status_label(Status::Pinned, ReadState::Read, damaged),
-            Some("Damaged")
-        );
-        assert_eq!(
-            thread_status_label(Status::Pending, ReadState::Read, damaged),
-            Some("Pending approval")
-        );
-        assert_eq!(
-            thread_status_label(Status::Running, ReadState::Read, damaged),
-            Some("Working")
-        );
+        th.problem = Some(daemon::ThreadProblem::StoredEventUnreadable);
+        th.unread = true;
+        for (status, words) in [
+            (Status::Failed, Some("Damaged")),
+            (Status::Pinned, Some("Damaged")),
+            (Status::Pending, Some("Pending approval")),
+            (Status::Running, Some("Working")),
+        ] {
+            th.status = status;
+            assert_eq!(label(th, none), words, "damaged {status:?}");
+        }
+        th.problem = None;
+        // Background activity and waiting requests
+        // name themselves on an idle row.
+        th.status = Status::Idle;
+        th.unread = false;
+        let monitoring = projects::Signals {
+            activity: Some(projects::ActivityState::Monitoring),
+            pending: None,
+        };
+        assert_eq!(label(th, monitoring), Some("Monitoring"));
+        let child_waiting = projects::Signals {
+            activity: None,
+            pending: Some(projects::Pending {
+                own: None,
+                child: Some(projects::PendingKind::Question),
+            }),
+        };
+        assert_eq!(label(th, child_waiting), Some("Needs input"));
     }
 
     #[test]
@@ -28471,47 +28540,79 @@ mod tests {
         let failed = &s.projects[1].threads[0];
         assert_eq!(failed.status, Status::Failed);
         assert_eq!(
-            attention_rank(failed, now, None),
+            attention_rank(failed, now, None, false),
             None,
             "seed failure expired"
         );
         let mut th = failed.clone();
         th.updated_at = daemon::rfc3339_utc(now - 3600);
-        assert_eq!(attention_rank(&th, now, None), Some(1), "fresh failure");
+        assert_eq!(
+            attention_rank(&th, now, None, false),
+            Some(1),
+            "fresh failure"
+        );
         th.updated_at = daemon::rfc3339_utc(now - 4 * 3600);
-        assert_eq!(attention_rank(&th, now, None), None, "four-hour bound");
+        assert_eq!(
+            attention_rank(&th, now, None, false),
+            None,
+            "four-hour bound"
+        );
         th.updated_at = "junk".to_owned();
         assert_eq!(
-            attention_rank(&th, now, None),
+            attention_rank(&th, now, None, false),
             Some(1),
             "unreadable stamp keeps"
         );
         th.snoozed = true;
-        assert_eq!(attention_rank(&th, now, None), None, "snoozed failed");
+        assert_eq!(
+            attention_rank(&th, now, None, false),
+            None,
+            "snoozed failed"
+        );
         th.status = Status::Pending;
-        assert_eq!(attention_rank(&th, now, None), Some(0), "blocked wakes");
+        assert_eq!(
+            attention_rank(&th, now, None, false),
+            Some(0),
+            "blocked wakes"
+        );
         th.parent_thread_id = Some("p".to_owned());
-        assert_eq!(attention_rank(&th, now, None), None, "children never ask");
+        assert_eq!(
+            attention_rank(&th, now, None, false),
+            None,
+            "children never ask"
+        );
         th.parent_thread_id = None;
         th.status = Status::Idle;
         th.unread = true;
-        assert_eq!(attention_rank(&th, now, None), None, "snoozed unread");
+        assert_eq!(
+            attention_rank(&th, now, None, false),
+            None,
+            "snoozed unread"
+        );
         th.snoozed = false;
-        assert_eq!(attention_rank(&th, now, None), Some(2), "done");
+        assert_eq!(attention_rank(&th, now, None, false), Some(2), "done");
         th.archived = true;
-        assert_eq!(attention_rank(&th, now, None), None, "archived");
+        assert_eq!(attention_rank(&th, now, None, false), None, "archived");
         // Dismissal lifts blocked/failed until newer
         // events pass it; done is cleared by reading.
         th.archived = false;
         th.status = Status::Pending;
         th.unread = false;
         th.last_seq = 10;
-        assert_eq!(attention_rank(&th, now, Some(10)), None, "dismissed");
+        assert_eq!(attention_rank(&th, now, Some(10), false), None, "dismissed");
         th.last_seq = 11;
-        assert_eq!(attention_rank(&th, now, Some(10)), Some(0), "newer event");
+        assert_eq!(
+            attention_rank(&th, now, Some(10), false),
+            Some(0),
+            "newer event"
+        );
         th.status = Status::Idle;
         th.unread = true;
-        assert_eq!(attention_rank(&th, now, Some(99)), Some(2), "done stands");
+        assert_eq!(
+            attention_rank(&th, now, Some(99), false),
+            Some(2),
+            "done stands"
+        );
     }
 
     #[test]
@@ -28554,11 +28655,24 @@ mod tests {
             (Some(&unread), false),
             (Some(&waiting), false),
         ];
-        let below =
-            attention::below_fold(&rows, &s.projects_ui.dismissals, now).expect("waiting below");
+        let below = attention::below_fold(
+            &rows,
+            &s.projects_ui.dismissals,
+            &s.projects_ui.pending,
+            now,
+        )
+        .expect("waiting below");
         assert!(below.waiting && below.count == 1 && below.title == "Waiting");
         let unanchored = vec![(Some(&waiting), false)];
-        assert!(attention::below_fold(&unanchored, &s.projects_ui.dismissals, now).is_none());
+        assert!(
+            attention::below_fold(
+                &unanchored,
+                &s.projects_ui.dismissals,
+                &s.projects_ui.pending,
+                now
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -31643,6 +31757,7 @@ mod tests {
             head_seq: 41,
             complete: true,
             remote: Vec::new(),
+            signals: Vec::new(),
         })));
         assert_eq!(s.projects.len(), 1);
         assert!(s.projects[0].archived);
@@ -31724,6 +31839,7 @@ mod tests {
             head_seq: 42,
             complete: true,
             remote: Vec::new(),
+            signals: Vec::new(),
         })));
         assert_eq!(s.projects.len(), 2);
         // Unmentioned projects paint alphabetically
@@ -31759,6 +31875,7 @@ mod tests {
                 head_seq: 1,
                 complete,
                 remote: Vec::new(),
+                signals: Vec::new(),
             }))
         };
         let row = |id: &str| daemon::ThreadRow {
@@ -31851,6 +31968,7 @@ mod tests {
                 head_seq: 1,
                 complete: true,
                 remote: Vec::new(),
+                signals: Vec::new(),
             }))
         };
         let row = |id: &str, woke: &str| daemon::ThreadRow {
@@ -31985,6 +32103,7 @@ mod tests {
                 head_seq: 1,
                 complete: true,
                 remote: Vec::new(),
+                signals: Vec::new(),
             }))
         };
         let row =
@@ -32097,6 +32216,7 @@ mod tests {
                 head_seq: 1,
                 complete: true,
                 remote: Vec::new(),
+                signals: Vec::new(),
             }))
         };
         let row = |id: &str| daemon::ThreadRow {
@@ -32276,6 +32396,7 @@ mod tests {
             head_seq: 1,
             complete: true,
             remote: Vec::new(),
+            signals: Vec::new(),
         })));
         let ids: Vec<&str> = s.projects[0]
             .threads
@@ -32375,9 +32496,11 @@ mod tests {
                 // checkouts) + a remote-only project.
                 projects: vec![project("p-there", "root-1"), project("p-only", "root-2")],
                 threads: vec![thread("t-remote", "p-there"), thread("t-only", "p-only")],
+                signals: Vec::new(),
                 offline: false,
                 last_seen_at: None,
             }],
+            signals: Vec::new(),
         })));
         assert_eq!(s.projects.len(), 2, "same repo merges to one row");
         assert_eq!(
@@ -32503,6 +32626,7 @@ mod tests {
             machine_id: machine_id.to_owned(),
             projects,
             threads,
+            signals: Vec::new(),
             offline: false,
             last_seen_at: None,
         };
@@ -32524,6 +32648,7 @@ mod tests {
                 ),
                 remote("m-other", vec![project("p-far", "root-5")], Vec::new()),
             ],
+            signals: Vec::new(),
         })));
         let env = Env {
             system_dark: false,
@@ -32667,9 +32792,11 @@ mod tests {
                 machine_id: "m-studio".to_owned(),
                 projects: vec![project("p-there", "root-1")],
                 threads: vec![child("c-run", true), child("c-idle", false)],
+                signals: Vec::new(),
                 offline: false,
                 last_seen_at: None,
             }],
+            signals: Vec::new(),
         })));
         let ids: Vec<&str> = s.projects[0]
             .threads
@@ -32823,6 +32950,7 @@ mod tests {
             head_seq: 7,
             complete: true,
             remote: Vec::new(),
+            signals: Vec::new(),
         })));
         // Pal thread filtered out, open Pal not yanked,
         // running state feeds the composer + mark.

@@ -343,6 +343,7 @@ pub struct BelowFold {
 pub fn below_fold(
     rows: &[(Option<&Thread>, bool)],
     dismissals: &HashMap<String, i64>,
+    pending: &HashMap<String, crate::projects::Pending>,
     now: i64,
 ) -> Option<BelowFold> {
     let fold = rows.iter().rposition(|(_, visible)| *visible)?;
@@ -355,7 +356,13 @@ pub fn below_fold(
             continue;
         }
         seen.push(th.id.as_str());
-        if attention_rank(th, now, dismissals.get(&th.id).copied()) == Some(0) {
+        if attention_rank(
+            th,
+            now,
+            dismissals.get(&th.id).copied(),
+            pending.get(&th.id).is_some_and(|wait| wait.child.is_some()),
+        ) == Some(0)
+        {
             waiting.push(th);
         } else if !th.archived && th.parent_thread_id.is_none() && !th.subagent && th.unread {
             // v1 reads `isUnread` here, not the done rank:
