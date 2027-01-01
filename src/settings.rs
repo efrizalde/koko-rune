@@ -12267,6 +12267,16 @@ fn select_disabled(key: &str, value: &str, t: Tokens) -> El {
         .child(icon(&CHEV_D, 12.0).color(t.dim(0.45)))
 }
 
+/// Whether a closed select trigger's arrow key opens
+/// it (v1 `PickerMenu` trigger `onKeyDown`: Down/Up
+/// `setOpen(true)`, as Enter/Space do). While a
+/// popover is open the arrows move its highlight
+/// instead (the global select keys in rest.rs), so
+/// the trigger leg stands down then.
+fn select_trigger_arrow(key: &rune::Key, menu_open: bool) -> bool {
+    !menu_open && matches!(key, rune::Key::Down | rune::Key::Up)
+}
+
 /// Select with a leading provider mark (v1 default-agent
 /// trigger carries the agent glyph).
 fn select_mark(
@@ -12276,13 +12286,32 @@ fn select_mark(
     t: Tokens,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
+    // One press, two legs: pointer/Enter/Space and the
+    // Down/Up open share it, so they cannot drift.
+    let on_press = std::rc::Rc::new(on_press);
+    let arrow_press = std::rc::Rc::clone(&on_press);
     let mut trigger = row()
         .key(key.to_owned())
         .role("button")
         .label(value.to_owned())
-        // v1 SelectTrigger is in the tab order; focus
-        // returns here when its popover closes by key.
+        // v1 PickerMenu trigger: `tabIndex={0}` (always
+        // a Tab stop, not AppKit's controls-only order),
+        // Enter/Space/Down/Up open; focus returns here
+        // when its popover closes by key. No closed
+        // type-ahead: PickerMenu has none (that is the
+        // kit Select's, another surface).
         .focusable(true)
+        .tab_always(true)
+        .press_on_return()
+        .on_key(
+            move |s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| {
+                if !select_trigger_arrow(&ev.key, s.settings.select_menu.is_some()) {
+                    return false;
+                }
+                arrow_press(s);
+                true
+            },
+        )
         .h(28.0)
         .items_center()
         .gap(6.0)
@@ -12291,7 +12320,7 @@ fn select_mark(
         .radius(8.0)
         .fill(t.wash(if t.dark { 0.075 } else { 0.05 }))
         .hover(t.wash(0.08))
-        .on_press(on_press);
+        .on_press(move |s: &mut State| on_press(s));
     if let Some((glyph, color)) = mark {
         trigger = trigger.child(icon(glyph, 14.0).color(color));
     }
@@ -35185,6 +35214,19 @@ mod tests {
         assert_eq!(nav_focus_target(&keys, 0, -1).as_deref(), Some("a"));
         assert_eq!(nav_focus_target(&keys, 2, 1).as_deref(), Some("c"));
         assert_eq!(nav_focus_target(&[], 0, 1), None);
+    }
+
+    #[test]
+    fn select_trigger_arrows_open_only_when_closed() {
+        // v1 PickerMenu trigger: Down/Up open a closed
+        // select; with the popover up they move its
+        // highlight, never re-press the trigger.
+        assert!(select_trigger_arrow(&rune::Key::Down, false));
+        assert!(select_trigger_arrow(&rune::Key::Up, false));
+        assert!(!select_trigger_arrow(&rune::Key::Down, true));
+        assert!(!select_trigger_arrow(&rune::Key::Up, true));
+        assert!(!select_trigger_arrow(&rune::Key::Enter, false));
+        assert!(!select_trigger_arrow(&rune::Key::Escape, false));
     }
 
     #[test]
