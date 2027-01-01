@@ -1654,15 +1654,26 @@ fn code_more_label(text: &str, preview: &str) -> String {
     )
 }
 
-/// v1 kit Button ghost sm (dock.rs `button` metrics):
-/// h24, px8, radius 8, 12/500 dim ink, wash hover.
+/// How wide a code ghost button paints: the header
+/// toggle hugs its words, the `CodeMore` footer
+/// button stretches (v1 `CodeMore`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodeGhostWidth {
+    Inline,
+    Stretch,
+}
+
+/// v1 kit Button ghost sm: h24, px8, radius 8,
+/// 12/500 ghost ink, ghost hover/press ink washes
+/// (0.06 / 0.09 in kit/controls.ts at 4dcaca7).
 fn code_ghost_button(
     key: &'static str,
     text: String,
     t: Tokens,
+    width: CodeGhostWidth,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    row()
+    let button = row()
         .key(key)
         .role("button")
         .label(text.clone())
@@ -1671,10 +1682,43 @@ fn code_ghost_button(
         .justify_center()
         .px(8.0)
         .radius(8.0)
-        .hover(t.wash(0.08))
-        .press_fill(t.wash(0.10))
+        .hover(t.wash(0.06))
+        .press_fill(t.wash(0.09))
         .on_press(on_press)
-        .child(label(&text, 12.0, 500.0, t.dim(0.68)))
+        .child(label(&text, 12.0, 500.0, t.dim(0.68)));
+    if width == CodeGhostWidth::Stretch {
+        button.w_full()
+    } else {
+        button
+    }
+}
+
+/// Whether a code header icon button is toggled on
+/// (v1 `IconButton` `active`: accent tint, and hover/
+/// press keep that tint instead of the ghost wash).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodeIconState {
+    Rest,
+    Active,
+}
+
+/// v1 kit `IconButton` size sm (kit/IconButton.tsx +
+/// kit/controls.ts at 4dcaca7): a 24px square hit
+/// box, radius 8, glyph centred, ghost hover/press
+/// washes at rest.
+fn code_icon_button(t: Tokens, state: CodeIconState) -> El {
+    let button = row()
+        .size(24.0, 24.0)
+        .radius(8.0)
+        .items_center()
+        .justify_center()
+        .role("button");
+    if state == CodeIconState::Active {
+        // `selected` accent tint: 0.16 dark / 0.11 light.
+        button.fill(t.accent().alpha(if t.dark { 0.16 } else { 0.11 }))
+    } else {
+        button.hover(t.wash(0.06)).press_fill(t.wash(0.09))
+    }
 }
 
 fn code_block(
@@ -1713,22 +1757,22 @@ fn code_block(
     } else {
         body
     };
-    let mut wrap_button = el()
-        .size(14.0, 14.0)
-        .radius(4.0)
-        .role("button")
-        // v1 `CodeHeader` toggle words.
-        .label(if wrap {
-            "Disable line wrap"
+    // v1 `CodeHeader` wrap toggle: IconButton sm,
+    // glyph 13, active while wrapped.
+    let mut wrap_button = code_icon_button(
+        t,
+        if wrap {
+            CodeIconState::Active
         } else {
-            "Wrap lines"
-        })
-        .child(icon(&WRAP_ICON, 14.0).color(if wrap { t.accent_fg() } else { t.dim(0.58) }));
-    if wrap {
-        // v1 IconButton `active`: accent tint behind
-        // the glyph (`selected` in kit/controls.ts).
-        wrap_button = wrap_button.fill(t.accent().alpha(if t.dark { 0.16 } else { 0.11 }));
-    }
+            CodeIconState::Rest
+        },
+    )
+    .label(if wrap {
+        "Disable line wrap"
+    } else {
+        "Wrap lines"
+    })
+    .child(icon(&WRAP_ICON, 13.0).color(if wrap { t.accent_fg() } else { t.dim(0.58) }));
     if wrap_state.is_some() {
         wrap_button = wrap_button.on_press(move |s: &mut State| {
             s.code_wrap.insert(key, !wrap);
@@ -1758,20 +1802,20 @@ fn code_block(
             "code-expand",
             if expanded { "Show less" } else { "Show more" }.to_owned(),
             t,
+            CodeGhostWidth::Inline,
             move |s: &mut State| {
                 s.code_expanded.insert(expand_key.clone(), !expanded);
             },
         ));
     }
     let header = header.child(wrap_button).child(
-        el().size(14.0, 14.0)
-            .role("button")
+        code_icon_button(t, CodeIconState::Rest)
             .label("Copy code")
             .on_press({
                 let body = body.to_owned();
                 move |_: &mut State, tx: &mut rune::Tx| tx.copy(body.clone())
             })
-            .child(icon(&COPY, 14.0).color(t.dim(0.58))),
+            .child(icon(&COPY, 13.5).color(t.dim(0.58))),
     );
     let mut lines: Vec<El> = Vec::new();
     for line in shown.lines() {
@@ -1817,7 +1861,7 @@ fn code_block(
                 "code-more-button",
                 code_more_label(body, chunks[0]),
                 t,
-                true,
+                CodeGhostWidth::Stretch,
                 move |s: &mut State| {
                     s.code_expanded.insert(more_key.clone(), true);
                 },
@@ -1891,14 +1935,13 @@ fn suggestion_block(
         )
         .child(el().grow(1.0))
         .child(
-            el().size(14.0, 14.0)
-                .role("button")
+            code_icon_button(t, CodeIconState::Rest)
                 .label("Copy code")
                 .on_press({
                     let body = body.to_owned();
                     move |_: &mut State, tx: &mut rune::Tx| tx.copy(body.clone())
                 })
-                .child(icon(&COPY, 14.0).color(t.dim(0.58))),
+                .child(icon(&COPY, 13.5).color(t.dim(0.58))),
         );
     let mut body_el = col()
         .key("suggestion-body")
