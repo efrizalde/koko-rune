@@ -13515,6 +13515,27 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
     spans
 }
 
+/// Syntax spans for the whole live editor buffer (v1
+/// FileEditor's native syntax document, reparsed as the
+/// text changes): the per-line `highlight` classes at
+/// buffer byte offsets, painted over the field with
+/// `El::spans` so the `TextEdit` itself stays plain —
+/// no marks to drift under typing, undo, or save.
+fn editor_spans(text: &str, t: Tokens) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let mut offset = 0;
+    for line in text.split('\n') {
+        for span in highlight(line, t) {
+            let mut span = span;
+            span.start += u32::try_from(offset).unwrap_or(u32::MAX);
+            span.end += u32::try_from(offset).unwrap_or(u32::MAX);
+            spans.push(span);
+        }
+        offset += line.len() + 1;
+    }
+    spans
+}
+
 /// The save chord (v1 \u{2318}S; Ctrl+S off macOS, as
 /// `is_command` reports both): no Shift/Alt variants.
 fn save_chord(ev: &KeyEvent) -> bool {
@@ -15083,10 +15104,10 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
         Some(data) if data.editable() => match buffer {
             Some(buffer) => {
                 // Editable buffer (v1 FileEditor geometry:
-                // mono 12/20, gutter, pt 4). Rune has no
-                // syntax spans in a field yet, so live text
-                // paints plain ink; the seeded scene keeps
-                // the highlighted rows for parity.
+                // mono 12/20, gutter, pt 4, syntax document
+                // over the field): the same highlight
+                // classes as the seeded/read-only rows,
+                // painted per frame with `El::spans`.
                 const MAX_LINES: usize = 5000;
                 let lines = (buffer.edit.text.matches('\n').count() + 1).min(MAX_LINES);
                 let mut gutter = col().w(44.0).pr(10.0);
@@ -15110,7 +15131,15 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                 let mut field = text_input(&buffer.edit, font(12.0, 400.0).mono().lh(20.0))
                     .key("dock-file-input")
                     .label(format!("Edit {name}"))
-                    .color(t.text)
+                    // Plain code ink as in `code_line`:
+                    // ref cores a step under the text
+                    // token (dark dim 0.94, light 0.985).
+                    .color(if t.dark {
+                        t.dim(0.94)
+                    } else {
+                        t.text.alpha(0.985)
+                    })
+                    .spans(editor_spans(&buffer.edit.text, t))
                     .return_inserts_newline(true)
                     .on_edit(|s: &mut State| {
                         &mut s.dock.buffer.get_or_insert_with(FileBuffer::empty).edit
@@ -20448,6 +20477,21 @@ mod tests {
         // coloured; await plain.
         let body = "let order = self.orders.get(event.order_id).await?;";
         assert_eq!(highlight(body, t).len(), 5);
+    }
+
+    #[test]
+    fn editor_spans_offset_each_line_into_the_buffer() {
+        let t = Tokens::of(crate::Mode::Dark);
+        let text = "// note\npub fn main() {}";
+        let spans = editor_spans(text, t);
+        // Comment line whole, then pub/fn/main on line 2,
+        // every range inside its own line's bytes.
+        assert_eq!(spans.len(), 4);
+        assert_eq!((spans[0].start, spans[0].end), (0, 7));
+        let line2 = u32::try_from(text.find('\n').unwrap() + 1).unwrap();
+        assert!(spans[1..].iter().all(|s| s.start >= line2));
+        assert_eq!(&text[spans[1].start as usize..spans[1].end as usize], "pub");
+        assert!(editor_spans("", t).is_empty());
     }
 
     #[test]
