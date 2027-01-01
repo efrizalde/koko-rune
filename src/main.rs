@@ -16952,14 +16952,14 @@ fn handoff_overlay(s: &State, t: Tokens) -> Option<El> {
     // (free chat, remote children); its kind excludes
     // itself from the choices and its machine routes
     // the sequenced get/create (v1 `rpc({thread})`).
-    let row = s
+    let thread_row = s
         .projects
         .iter()
         .flat_map(|p| p.threads.iter())
         .chain(s.recents.iter())
         .find(|th| th.id == thread_id && !th.id.is_empty());
-    let kind = row.map_or_else(String::new, |th| th.provider_kind.clone());
-    let machine = row.and_then(|th| th.machine_id.clone());
+    let kind = thread_row.map_or_else(String::new, |th| th.provider_kind.clone());
+    let machine = thread_row.and_then(|th| th.machine_id.clone());
     // v1 selectableProviders: Cursor's entry only where
     // still needed (no Grok Build, or Cursor works and
     // Grok Build does not).
