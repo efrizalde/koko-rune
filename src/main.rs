@@ -6879,6 +6879,13 @@ impl State {
         if !viewed_id.is_empty() && self.toasts.viewed(&viewed_id) {
             notify::dismiss_group(&viewed_id);
         }
+        // An explicit row pick leaves an open delegated
+        // child (a list refresh must not, which is what
+        // `request_open`'s child guard is for); clearing
+        // it lets the pick actually open.
+        if !quiet && self.toast_children.contains_key(&self.open_thread) {
+            self.open_thread.clear();
+        }
         self.request_open();
         if !quiet {
             rest::follow_space(self);
@@ -31892,8 +31899,11 @@ mod tests {
             older_at: String::new(),
         };
         let mut s = State::default();
-        // t1 lands selected: its wake is silent. t2's
-        // wake marks unread and toasts for 8s.
+        // t1 is the selected row: its wake is silent.
+        // (The seed selection index clamps onto t2 in a
+        // two-row list, so name the pick explicitly.)
+        // t2's wake marks unread and toasts for 8s.
+        s.selected = 0;
         s.apply(lists(vec![
             row("t1", "2027-01-01T09:00:00Z"),
             row("t2", "2027-01-01T09:00:00Z"),
@@ -32997,7 +33007,10 @@ mod tests {
                 "kind": kind, "thread_id": thread, "seq": seq,
                 "at": "1970-01-01T01:00:00Z", "error": "boom",
                 "stop_reason": "completed", "turn_id": format!("turn{seq}"),
-                "approval": {"id": "a1", "tool_name": "Bash", "summary": "Run tests"},
+                // Distinct input requests carry distinct
+                // approval ids; the toast id keys on it,
+                // so a reused id would replace, not stack.
+                "approval": {"id": format!("a{seq}"), "tool_name": "Bash", "summary": "Run tests"},
             })))
         };
         // Viewing it focused: no toast.
@@ -33026,6 +33039,9 @@ mod tests {
         // root thread (title from the root, toast keyed
         // on the child); its failure/done stay silent,
         // and a native subagent's approval does too.
+        // Viewing the root would suppress it (v1), so
+        // look back at the first thread first.
+        open_thread_by_id(&mut s, "t-viewed");
         let root_title = s.thread_at(1).unwrap().title.clone();
         for (id, delegation) in [("t-delegated", true), ("t-subagent", false)] {
             s.toast_children.insert(
