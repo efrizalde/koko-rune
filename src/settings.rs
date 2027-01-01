@@ -8248,6 +8248,15 @@ impl Settings {
             return None;
         }
         self.request_sent_for = id.to_owned();
+        // The typed answer leaves with the landed send
+        // (v1 Question.tsx `clearSecrets`, Prompt.tsx
+        // value cleared); a refused send kept it above
+        // for the retry.
+        if self.request_custom_for == id {
+            self.request_custom = TextEdit::default();
+            self.request_custom_for = String::new();
+            self.prompt_revealed = false;
+        }
         let pending = pending?;
         self.answered.push(pending.kind.clone());
         if let Some((thread_id, text)) = pending.follow_up {
@@ -10009,6 +10018,82 @@ impl Settings {
         self.save_question_drafts();
     }
 
+    /// A declined card's typed/kept answer held for the
+    /// composer (v1 Question.tsx `submit` decline half):
+    /// merged into the kept draft and saved, secret
+    /// answers never kept; `None` when nothing typed or
+    /// kept, leaving the composer untouched.
+    fn declined_return(&mut self, front: &Request, typed: &str) -> Option<DeclinedReturn> {
+        let touched =
+            front.custom && !front.secret && !typed.is_empty() && typed != front.prefill.trim();
+        // Kept draft (reopened card / attachments) merges
+        // with what was typed on this card.
+        let mut draft = self
+            .question_drafts
+            .iter()
+            .find(|draft| draft.key == front.id)
+            .cloned()
+            .unwrap_or_else(|| QuestionDraft {
+                key: front.id.clone(),
+                thread_id: front.thread_id.clone(),
+                answers: Vec::new(),
+                updated_at: 0,
+                restore_pending: false,
+            });
+        if front.secret {
+            draft.answers.clear();
+        } else if touched {
+            let title = if front.tool == "ui_input" || front.tool == "ui_editor" {
+                if front.summary.is_empty() {
+                    "Question".to_owned()
+                } else {
+                    front.summary.clone()
+                }
+            } else {
+                front.title.clone()
+            };
+            let id = if front.tool == "ui_input" || front.tool == "ui_editor" {
+                "form"
+            } else {
+                "0"
+            };
+            if let Some(answer) = draft.answers.first_mut() {
+                answer.title = title;
+                answer.custom = typed.to_owned();
+                answer.touched = true;
+            } else {
+                draft.answers.push(QuestionDraftAnswer {
+                    id: id.to_owned(),
+                    title,
+                    selected: Vec::new(),
+                    custom: typed.to_owned(),
+                    attachments: Vec::new(),
+                    touched: true,
+                });
+            }
+        }
+        draft.thread_id = front.thread_id.clone();
+        draft.updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(0));
+        draft.restore_pending = false;
+        let lines = draft_restore_lines(&draft);
+        let attachments = draft_restore_attachments(&draft);
+        if lines.is_empty() && attachments.is_empty() {
+            self.clear_question_draft(&front.id);
+            return None;
+        }
+        self.question_drafts.retain(|held| held.key != front.id);
+        self.question_drafts.push(draft);
+        self.save_question_drafts();
+        Some(DeclinedReturn {
+            key: front.id.clone(),
+            thread_id: front.thread_id.clone(),
+            lines,
+            attachments,
+        })
+    }
+
     /// Answer the front request with option `i`; the queue
     /// advances and the decision kind is recorded.
     /// Declining a question returns its typed answer (and
@@ -10111,20 +10196,17 @@ impl Settings {
             self.request_highlight_for = front.id.clone();
             return None;
         }
-        // A live row card (v1 ApprovalCard: not a
-        // question/form/prompt, a thread behind it)
-        // stays until `approvals.respond` settles;
-        // seeded rows and the other card families keep
-        // answering at once as before.
-        let live_row = self.requests.first().is_some_and(|front| {
-            !front.thread_id.is_empty()
-                && !front.custom
-                && front
-                    .card
-                    .as_ref()
-                    .is_none_or(|card| card.placeholder.is_empty())
-        });
-        let front = if live_row {
+        // A live card (a thread behind it) stays until
+        // `approvals.respond` settles: row cards claim
+        // in v1 actions.ts `send`, question/form cards
+        // hold `busy` in Question.tsx `submit`, prompt
+        // cards claim in Prompt.tsx `respond`. Seeded
+        // rows (no thread) answer at once as before.
+        let live = self
+            .requests
+            .first()
+            .is_some_and(|front| !front.thread_id.is_empty());
+        let front = if live {
             self.requests[0].clone()
         } else {
             self.requests.remove(0)
@@ -10170,7 +10252,7 @@ impl Settings {
             response,
             reason: reason.clone(),
         });
-        if live_row {
+        if live {
             // One synchronous claim (v1 `claimCardSend`):
             // the card stays, rows/note/cancel/keys lock,
             // the note closes keeping its text for a
@@ -10183,22 +10265,9 @@ impl Settings {
                     && !front.thread_id.is_empty())
                 .then(|| (front.thread_id.clone(), text))
             });
+            let typed = self.request_custom.text.trim().to_owned();
             let declined = (kind == "decline")
-                .then(|| {
-                    self.question_drafts
-                        .iter()
-                        .find(|draft| draft.key == front.id)
-                        .and_then(|draft| {
-                            let lines = draft_restore_lines(draft);
-                            let attachments = draft_restore_attachments(draft);
-                            (!lines.is_empty() || !attachments.is_empty()).then(|| DeclinedReturn {
-                                key: front.id.clone(),
-                                thread_id: front.thread_id.clone(),
-                                lines,
-                                attachments,
-                            })
-                        })
-                })
+                .then(|| self.declined_return(&front, &typed))
                 .flatten();
             self.request_sending_for = front.id.clone();
             self.request_sending_row = Some(i);
@@ -10236,8 +10305,6 @@ impl Settings {
             self.requests_open = false;
         }
         let typed = self.request_custom.text.trim().to_owned();
-        let touched =
-            front.custom && !front.secret && !typed.is_empty() && typed != front.prefill.trim();
         self.request_custom = TextEdit::default();
         self.request_custom_for = String::new();
         self.prompt_revealed = false;
@@ -10245,72 +10312,7 @@ impl Settings {
             self.clear_question_draft(&front.id);
             return None;
         }
-        // Kept draft (reopened card / attachments) merges
-        // with what was typed on this card.
-        let mut draft = self
-            .question_drafts
-            .iter()
-            .find(|draft| draft.key == front.id)
-            .cloned()
-            .unwrap_or_else(|| QuestionDraft {
-                key: front.id.clone(),
-                thread_id: front.thread_id.clone(),
-                answers: Vec::new(),
-                updated_at: 0,
-                restore_pending: false,
-            });
-        if front.secret {
-            draft.answers.clear();
-        } else if touched {
-            let title = if front.tool == "ui_input" || front.tool == "ui_editor" {
-                if front.summary.is_empty() {
-                    "Question".to_owned()
-                } else {
-                    front.summary.clone()
-                }
-            } else {
-                front.title.clone()
-            };
-            let id = if front.tool == "ui_input" || front.tool == "ui_editor" {
-                "form"
-            } else {
-                "0"
-            };
-            if let Some(answer) = draft.answers.first_mut() {
-                answer.title = title;
-                answer.custom = typed;
-                answer.touched = true;
-            } else {
-                draft.answers.push(QuestionDraftAnswer {
-                    id: id.to_owned(),
-                    title,
-                    selected: Vec::new(),
-                    custom: typed,
-                    attachments: Vec::new(),
-                    touched: true,
-                });
-            }
-        }
-        draft.thread_id = front.thread_id.clone();
-        draft.updated_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(0));
-        draft.restore_pending = false;
-        let lines = draft_restore_lines(&draft);
-        let attachments = draft_restore_attachments(&draft);
-        if lines.is_empty() && attachments.is_empty() {
-            self.clear_question_draft(&front.id);
-            return None;
-        }
-        self.question_drafts.retain(|held| held.key != front.id);
-        self.question_drafts.push(draft);
-        self.save_question_drafts();
-        Some(DeclinedReturn {
-            key: front.id,
-            thread_id: front.thread_id,
-            lines,
-            attachments,
-        })
+        self.declined_return(&front, &typed)
     }
 
     /// Tab indices matching the search query (label +
@@ -27278,6 +27280,29 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             );
         }
         let has_value = !st.request_custom.text.is_empty();
+        // v1 Prompt.tsx `busy`: the pressed button names
+        // the wait ("Sending\u{2026}" / "Cancelling\u{2026}"),
+        // both buttons disabled until the respond
+        // settles; a landed send stays locked.
+        let prompt_busy_row = (st.request_sending_for == front.id)
+            .then_some(st.request_sending_row)
+            .flatten();
+        let prompt_busy = prompt_busy_row.is_some() || st.request_sent_for == front.id;
+        if st.request_send_error_for == front.id && !prompt_busy {
+            // v1 Prompt.tsx Hints error, above the
+            // button row: red 12/17.
+            body = body.child(
+                label(
+                    "Couldn\u{2019}t send your answer. Try again. Check the connection and try again.",
+                    12.0,
+                    400.0,
+                    t.red,
+                )
+                .font(font(12.0, 400.0).lh(17.0))
+                .wrap()
+                .mt(8.0),
+            );
+        }
         body = body.child(
             row()
                 .mt(10.0)
@@ -27285,15 +27310,32 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 .gap(8.0)
                 .child(label(&card.hint, 12.0, 400.0, t.dim(0.5)).wrap().shrink())
                 .child(el().grow(1.0))
-                .child(ghost_button(
-                    "prompt-cancel",
-                    "Cancel",
-                    t,
-                    |s: &mut State| {
+                .child(if prompt_busy {
+                    disabled_button(
+                        "prompt-cancel",
+                        if prompt_busy_row == Some(0) {
+                            "Cancelling\u{2026}"
+                        } else {
+                            "Cancel"
+                        },
+                        t,
+                    )
+                } else {
+                    ghost_button("prompt-cancel", "Cancel", t, |s: &mut State| {
                         crate::answer_request(s, 0);
-                    },
-                ))
-                .child(if has_value {
+                    })
+                })
+                .child(if prompt_busy {
+                    disabled_button(
+                        "prompt-send",
+                        if prompt_busy_row == Some(1) {
+                            "Sending\u{2026}"
+                        } else {
+                            &card.send
+                        },
+                        t,
+                    )
+                } else if has_value {
                     primary_btn("prompt-send", &card.send, t, |s: &mut State| {
                         crate::answer_request(s, 1);
                     })
@@ -27501,14 +27543,23 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
     let hint = |text: &str| label(text, 12.0, 400.0, t.dim(0.36));
     if !is_prompt && send_error && !sending && !cancelling {
         // v1 Hints error line above the hint row:
-        // red 12/17, 6 below it.
+        // red 12/17, 6 below it. Row cards paint
+        // actions.ts `SEND_ERROR`; question/form cards
+        // paint Question.tsx `sendFailed`
+        // (problemSentence "send your answer"); prompt
+        // cards paint theirs above their buttons.
+        let error_line = if front.custom {
+            "Couldn\u{2019}t send your answer. Try again."
+        } else {
+            REQUEST_SEND_ERROR
+        };
         body = body.child(
             col()
                 .mt(8.0)
                 .pt(8.0)
                 .border_sides([1.0, 0.0, 0.0, 0.0], t.border_light())
                 .child(
-                    label(REQUEST_SEND_ERROR, 12.0, 400.0, t.red)
+                    label(error_line, 12.0, 400.0, t.red)
                         .font(font(12.0, 400.0).lh(17.0))
                         .wrap(),
                 ),
@@ -30935,6 +30986,77 @@ mod tests {
     }
 
     #[test]
+    fn question_form_prompt_send_claim_until_settle() {
+        // Live form decline: claimed, typed answer kept
+        // in the field over a refusal, returned only
+        // once the retry lands (v1 Question.tsx busy).
+        let form = request_from_approval(
+            &serde_json::json!({
+                "id": "f1", "tool_name": "ui_input",
+                "thread_id": "t1", "summary": "Branch name?",
+                "input": {"prefill": "feat/"},
+            }),
+            "/seed",
+        );
+        let mut st = Settings {
+            requests: vec![form],
+            requests_open: true,
+            ..Settings::default()
+        };
+        st.sync_request_custom();
+        st.request_custom = TextEdit::new("feat/delta");
+        assert!(st.answer(1).is_none());
+        assert_eq!(st.requests.len(), 1);
+        assert!(st.answered.is_empty());
+        assert_eq!(st.outbox.len(), 1);
+        assert!(st.answer(0).is_none(), "busy locks rows");
+        assert_eq!(st.outbox.len(), 1);
+        assert!(st.settle_request_send("f1", SendSettled::Failed).is_none());
+        assert_eq!(st.request_send_error_for, "f1");
+        assert_eq!(st.request_custom.text, "feat/delta", "typed kept");
+        assert!(st.answer(1).is_none(), "retry claims");
+        assert!(st.request_send_error_for.is_empty());
+        let ret = st
+            .settle_request_send("f1", SendSettled::Landed)
+            .expect("declined return on landed");
+        assert_eq!(
+            ret.lines,
+            vec!["For \u{201c}Branch name?\u{201d}: feat/delta".to_owned()]
+        );
+        assert_eq!(st.answered, vec!["decline".to_owned()]);
+        assert_eq!(st.request_custom.text, "");
+        // Live prompt send: claimed on its row, a refusal
+        // keeps the value for the retry, landed clears it
+        // (v1 Prompt.tsx busy / clear on settle).
+        let prompt = request_from_approval(
+            &serde_json::json!({
+                "id": "p1", "tool_name": "koko_askpass", "thread_id": "t1",
+                "input": {"purpose": "web_password", "prompt": "Password",
+                          "secret": true, "harness": "Claude Code",
+                          "host": "bank.example", "attempt": 1}
+            }),
+            "/seed",
+        );
+        let mut st = Settings {
+            requests: vec![prompt],
+            requests_open: true,
+            ..Settings::default()
+        };
+        st.sync_request_custom();
+        st.request_custom = TextEdit::new("hunter2");
+        assert!(st.answer(1).is_none());
+        assert_eq!(st.request_sending_row, Some(1));
+        assert!(st.answer(0).is_none(), "cancel locked while sending");
+        assert_eq!(st.outbox.len(), 1);
+        assert!(st.settle_request_send("p1", SendSettled::Failed).is_none());
+        assert_eq!(st.request_custom.text, "hunter2", "value kept");
+        assert!(st.answer(1).is_none());
+        assert!(st.settle_request_send("p1", SendSettled::Landed).is_none());
+        assert_eq!(st.request_custom.text, "");
+        assert_eq!(st.answered, vec!["submit_secret".to_owned()]);
+    }
+
+    #[test]
     fn request_keys_match_v1_choices() {
         use rune::{Key, KeyEvent, Mods};
         let key = |key: Key| KeyEvent {
@@ -31380,7 +31502,12 @@ mod tests {
         assert!(st.requests[0].custom);
         st.sync_request_custom();
         st.request_custom = TextEdit::new("sqlite, local only");
-        let ret = st.answer(1).expect("declined return");
+        // Live question card claims the decline; the
+        // typed line returns only once it lands.
+        assert!(st.answer(1).is_none());
+        let ret = st
+            .settle_request_send("q9", SendSettled::Landed)
+            .expect("declined return");
         assert_eq!(ret.thread_id, "t1");
         assert_eq!(
             ret.lines,
@@ -31422,7 +31549,10 @@ mod tests {
         st.sync_request_custom();
         assert_eq!(st.request_custom.text, "feat/");
         st.request_custom = TextEdit::new("feat/delta");
-        let ret = st.answer(1).expect("form return");
+        assert!(st.answer(1).is_none());
+        let ret = st
+            .settle_request_send("f1", SendSettled::Landed)
+            .expect("form return");
         assert_eq!(ret.lines, vec!["For “Branch name?”: feat/delta".to_owned()]);
     }
 
@@ -34403,7 +34533,10 @@ mod tests {
         assert_eq!(st.requests.len(), 1);
         st.request_custom = TextEdit::new("hunter2");
         st.answer(1);
-        assert!(st.requests.is_empty());
+        // Claimed until the respond settles (v1 busy).
+        assert_eq!(st.requests.len(), 1);
+        assert_eq!(st.request_sending_row, Some(1));
+        assert!(st.settle_request_send("p1", SendSettled::Landed).is_none());
         assert_eq!(st.request_custom.text, "");
         assert_eq!(
             st.outbox.last(),
@@ -34432,6 +34565,7 @@ mod tests {
         st.sync_request_custom();
         st.request_custom = TextEdit::new("123456");
         assert!(st.answer(0).is_none());
+        assert!(st.settle_request_send("p2", SendSettled::Landed).is_none());
         assert_eq!(st.request_custom.text, "");
         assert!(st.question_drafts.is_empty());
     }
