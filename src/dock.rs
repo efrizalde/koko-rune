@@ -1105,6 +1105,11 @@ impl Default for CommentDraftState {
 /// replacement). Boxed like the comment editor: Dock
 /// rides inside State on the stack.
 struct FileFind {
+    /// Bar showing (v1 `find` non-null). Closing keeps
+    /// the struct: v1 `options`/`replacement` are
+    /// separate component state and survive a close on
+    /// the same file; only the query resets.
+    open: bool,
     query: TextEdit,
     replacement: TextEdit,
     options: crate::file_find::FindOptions,
@@ -2918,10 +2923,18 @@ impl Dock {
         });
         match &mut self.file_find {
             Some(find) => {
+                // Reopening a closed bar starts a fresh
+                // query (v1 `previous` is null after
+                // close); options/replacement stand.
+                // ⌘F while open keeps the query.
                 if let Some(picked) = picked {
                     find.query = TextEdit::new(&picked);
                     find.seen_query = picked;
+                } else if !find.open {
+                    find.query = TextEdit::default();
+                    find.seen_query.clear();
                 }
+                find.open = true;
                 find.index = None;
                 find.count = 0;
                 find.error = None;
@@ -2929,6 +2942,7 @@ impl Dock {
             None => {
                 let query = picked.unwrap_or_default();
                 self.file_find = Some(Box::new(FileFind {
+                    open: true,
                     seen_query: query.clone(),
                     query: TextEdit::new(&query),
                     replacement: TextEdit::default(),
@@ -2942,6 +2956,25 @@ impl Dock {
             }
         }
         true
+    }
+
+    /// Close the find bar (v1 `closeFind`): the query,
+    /// count, and error go; match options and the
+    /// replacement stay for the next open on this file
+    /// (v1 keeps them as separate component state).
+    /// Switching files drops the whole struct, as v1
+    /// remounts the editor per buffer key.
+    fn close_file_find(&mut self) {
+        if let Some(find) = &mut self.file_find {
+            find.open = false;
+            find.query = TextEdit::default();
+            find.seen_query.clear();
+            find.index = None;
+            find.count = 0;
+            find.error = None;
+            find.query_focused = false;
+            find.replacement_focused = false;
+        }
     }
 
     /// Select the next/previous match (v1 `select`):
@@ -3027,7 +3060,7 @@ impl Dock {
     fn file_find_next(&mut self, step: crate::rest::Step) -> bool {
         self.file_find
             .as_ref()
-            .is_some_and(|find| !find.query.text.is_empty())
+            .is_some_and(|find| find.open && !find.query.text.is_empty())
             && self.select_file_match(step, None)
     }
 
@@ -5052,7 +5085,7 @@ impl Dock {
         let find_typed = self
             .file_find
             .as_ref()
-            .is_some_and(|find| find.query.text != find.seen_query);
+            .is_some_and(|find| find.open && find.query.text != find.seen_query);
         if find_typed {
             if let Some(find) = &mut self.file_find {
                 find.seen_query.clone_from(&find.query.text);
@@ -14495,6 +14528,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                         .file_find
                         .get_or_insert_with(|| {
                             Box::new(FileFind {
+                                open: true,
                                 query: TextEdit::default(),
                                 replacement: TextEdit::default(),
                                 options: crate::file_find::FindOptions::default(),
@@ -14521,7 +14555,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                         s.dock.select_file_match(crate::rest::Step::Prev, None);
                         true
                     } else if ev.key == Key::Escape {
-                        s.dock.file_find = None;
+                        s.dock.close_file_find();
                         tx.focus("dock-file-input", false);
                         true
                     } else {
@@ -14686,7 +14720,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                     // v1 `closeFind` hands focus back to
                     // the editor, as Escape already does.
                     |s: &mut State, tx: &mut rune::Tx| {
-                        s.dock.file_find = None;
+                        s.dock.close_file_find();
                         tx.focus("dock-file-input", false);
                     },
                 )),
@@ -14727,6 +14761,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                                         .file_find
                                         .get_or_insert_with(|| {
                                             Box::new(FileFind {
+                                                open: true,
                                                 query: TextEdit::default(),
                                                 replacement: TextEdit::default(),
                                                 options: crate::file_find::FindOptions::default(),
@@ -14751,7 +14786,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                                 .on_key_preview(
                                     |s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
                                         if ev.key == Key::Escape {
-                                            s.dock.file_find = None;
+                                            s.dock.close_file_find();
                                             tx.focus("dock-file-input", false);
                                             true
                                         } else {
@@ -15348,7 +15383,9 @@ fn editor_pane(dock: &Dock, details: &crate::transcript::DetailsOpen, t: Tokens)
     if let Some(goto) = &dock.file_goto {
         pane = pane.child(file_goto_bar(goto, t));
     }
-    if let Some(find) = &dock.file_find {
+    if let Some(find) = &dock.file_find
+        && find.open
+    {
         pane = pane.child(file_find_bar(dock, find, t));
     }
     if dock.file_preview
@@ -24488,6 +24525,28 @@ mod tests {
         assert!(find.query.text.is_empty());
         assert_eq!((find.index, find.count), (None, 0));
         assert!(find.error.is_none());
+        // Closing keeps options/replacement for the
+        // next open on this file (v1 separate state);
+        // the query resets, and ⌘G falls through.
+        dock.file_find.as_mut().unwrap().query.text = "dog".into();
+        dock.close_file_find();
+        let find = dock.file_find.as_ref().unwrap();
+        assert!(!find.open);
+        assert!(find.query.text.is_empty());
+        assert!(find.options.whole_word && find.options.regex);
+        assert_eq!(find.replacement.text, "dog");
+        assert!(!dock.file_find_next(crate::rest::Step::Next));
+        dock.buffer.as_mut().unwrap().edit.anchor = 0;
+        dock.buffer.as_mut().unwrap().edit.focus = 0;
+        assert!(dock.open_file_find());
+        let find = dock.file_find.as_ref().unwrap();
+        assert!(find.open && find.query.text.is_empty());
+        assert!(find.options.whole_word && find.options.regex);
+        assert_eq!(find.replacement.text, "dog");
+        // ⌘F while open keeps the standing query.
+        dock.file_find.as_mut().unwrap().query.text = "dog".into();
+        assert!(dock.open_file_find());
+        assert_eq!(dock.file_find.as_ref().unwrap().query.text, "dog");
         // Go to line: range error stays, good entry lands.
         assert!(dock.open_file_goto());
         dock.file_goto.as_mut().unwrap().value.text = "9".into();
