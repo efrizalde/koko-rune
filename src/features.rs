@@ -5658,6 +5658,12 @@ pub enum Call {
     HandOff {
         /// Original thread id.
         thread_id: String,
+        /// Machine owning the thread; `None` = local
+        /// daemon. The sequenced get/create routes
+        /// there (v1 `rpc({thread})`), so a remote
+        /// row seeds from its own daemon and the new
+        /// thread lands in its project there.
+        machine: Option<String>,
         /// Picked agent kind (never the thread's own).
         kind: String,
         /// Picked agent's default model, when it lists one
@@ -5887,6 +5893,7 @@ impl Call {
             | Self::LegacySignIn { machine, .. }
             | Self::WtMergePreview { machine, .. }
             | Self::ExportThread { machine, .. }
+            | Self::HandOff { machine, .. }
             | Self::WtMerge { machine, .. } => machine.as_deref(),
             Self::MachineInfo { machine }
             | Self::MachineProviders { machine }
@@ -10636,9 +10643,14 @@ mod tests {
         assert!(seed.ends_with("Transcript so far:\n\nUser:\nhi"));
         let call = Call::HandOff {
             thread_id: "t1".into(),
+            machine: Some("m-studio".into()),
             kind: "claude-code".into(),
             model: Some("opus".into()),
         };
+        // A remote hand-off names its machine, so the
+        // daemon sequences get/create there instead of
+        // seeding from the local daemon.
+        assert_eq!(call.machine(), Some("m-studio"));
         let params = call.handoff_create_params(
             &json!({"project_id": "p1", "permission_mode": "auto",
                     "title": "Fix it", "effort": "high"}),

@@ -16729,13 +16729,18 @@ fn handoff_overlay(s: &State, t: Tokens) -> Option<El> {
         return None;
     }
     let thread_id = f.handoff_thread.clone()?;
-    let kind = s
+    // The row may sit in a project card or Recents
+    // (free chat, remote children); its kind excludes
+    // itself from the choices and its machine routes
+    // the sequenced get/create (v1 `rpc({thread})`).
+    let row = s
         .projects
         .iter()
         .flat_map(|p| p.threads.iter())
-        .find(|th| th.id == thread_id && !th.id.is_empty())
-        .map(|th| th.provider_kind.clone())
-        .unwrap_or_default();
+        .chain(s.recents.iter())
+        .find(|th| th.id == thread_id && !th.id.is_empty());
+    let kind = row.map_or_else(String::new, |th| th.provider_kind.clone());
+    let machine = row.and_then(|th| th.machine_id.clone());
     // v1 selectableProviders: Cursor's entry only where
     // still needed (no Grok Build, or Cursor works and
     // Grok Build does not).
@@ -16803,6 +16808,7 @@ fn handoff_overlay(s: &State, t: Tokens) -> Option<El> {
             .find(|m| m.is_default)
             .or_else(|| provider.models.first());
         let (kind, model_id) = (provider.kind.clone(), model.map(|m| m.id.clone()));
+        let machine = machine.clone();
         let busy = f.handoff_busy.as_deref() == Some(provider.kind.as_str());
         let mut choice = row()
             .key(format!("handoff-{}", provider.kind))
@@ -16831,6 +16837,7 @@ fn handoff_overlay(s: &State, t: Tokens) -> Option<El> {
                 s.features.handoff_error = None;
                 s.features.outbox.push(features::Call::HandOff {
                     thread_id,
+                    machine: machine.clone(),
                     kind: kind.clone(),
                     model: model_id.clone(),
                 });
@@ -30766,6 +30773,7 @@ mod tests {
         s.apply(daemon::Event::Feature {
             call: Box::new(features::Call::HandOff {
                 thread_id: "t1".to_owned(),
+                machine: None,
                 kind: "codex".to_owned(),
                 model: None,
             }),
@@ -30794,6 +30802,7 @@ mod tests {
         s.apply(daemon::Event::Feature {
             call: Box::new(features::Call::HandOff {
                 thread_id: "t2".to_owned(),
+                machine: None,
                 kind: "codex".to_owned(),
                 model: None,
             }),
@@ -30805,6 +30814,7 @@ mod tests {
         s.apply(daemon::Event::Feature {
             call: Box::new(features::Call::HandOff {
                 thread_id: "t2".to_owned(),
+                machine: None,
                 kind: "codex".to_owned(),
                 model: None,
             }),
