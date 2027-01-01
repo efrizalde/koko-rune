@@ -2,16 +2,20 @@
 //! `4dcaca7`: detection, default pick, and opening a
 //! file at a line). macOS looks for app bundles,
 //! Windows the usual install paths, Linux the
-//! command-line tool on PATH; off macOS "Default app"
-//! is always offered. Opening goes through each
-//! editor's URL scheme or command-line tool so the
-//! file lands at the caret's line; editors without
-//! either open the file. Never through a shell, and
-//! never a Windows `.cmd` shim.
+//! command-line tool on the login shell's PATH (the
+//! fallback folders answer first, the login shell
+//! refreshes the list once it replies); off macOS
+//! "Default app" is always offered. Opening goes
+//! through each editor's URL scheme or command-line
+//! tool so the file lands at the caret's line; editors
+//! without either open the file. Never through a
+//! shell, and never a Windows `.cmd` shim.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 /// One detected editor (v1 `Editor`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,15 +154,134 @@ fn detect(
     found
 }
 
-/// The editors installed here, in fixed order, probed
-/// once per launch (v1 `installedEditors`).
-pub(crate) fn installed_editors() -> &'static [Editor] {
-    static FOUND: OnceLock<Vec<Editor>> = OnceLock::new();
-    FOUND.get_or_init(|| {
-        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// The inherited PATH folders (v1 `inheritedPath`
+/// split, empties dropped).
+fn inherited_dirs(path: Option<&str>) -> Vec<PathBuf> {
+    path.map(|path| {
+        std::env::split_paths(path)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Where Linux editors may be (v1 `linuxDirs` over
+/// `pathPlan`): the login shell's folders first, then
+/// the known fallback folders, then the inherited
+/// PATH, duplicates dropped in first-seen order.
+fn linux_dirs(login: &[PathBuf], home: Option<&str>, inherited: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |dir: PathBuf| {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    for dir in login {
+        push(dir.clone());
+    }
+    if let Some(home) = home {
+        for tail in [".local/bin", ".cargo/bin", ".bun/bin"] {
+            push(PathBuf::from(home).join(tail));
+        }
+    }
+    for dir in [
+        "/home/linuxbrew/.linuxbrew/bin",
+        "/snap/bin",
+        "/usr/local/bin",
+    ] {
+        push(PathBuf::from(dir));
+    }
+    for dir in inherited {
+        push(dir.clone());
+    }
+    dirs
+}
+
+/// The login shell's PATH answer (v1 `loginShellPath`
+/// settle): a non-empty reply splits on `:` with
+/// empties dropped; anything else keeps the inherited
+/// folders.
+fn parse_login_path(text: &str, inherited: &[PathBuf]) -> Vec<PathBuf> {
+    let dirs: Vec<PathBuf> = text
+        .trim()
+        .split(':')
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if dirs.is_empty() {
+        inherited.to_vec()
+    } else {
+        dirs
+    }
+}
+
+/// Ask the login shell for its PATH (v1 `pathPlan`
+/// shell + `loginShellPath`): `$SHELL -ilc` printing
+/// `$PATH`, 5s before the shell is killed and the
+/// inherited folders stand. A desktop-launched app
+/// has a thin PATH, so an editor a shell profile adds
+/// is only found through this.
+fn login_shell_dirs(shell: Option<String>, inherited: &[PathBuf]) -> Vec<PathBuf> {
+    let Some(shell) = shell.filter(|shell| Path::new(shell).exists()) else {
+        return inherited.to_vec();
+    };
+    let spawned = Command::new(&shell)
+        .args(["-ilc", "printf '%s' \"$PATH\""])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = spawned else {
+        return inherited.to_vec();
+    };
+    let reader = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = out.read_to_string(&mut text);
+            text
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let text = reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    if status.is_some_and(|status| status.success()) {
+        parse_login_path(&text, inherited)
+    } else {
+        inherited.to_vec()
+    }
+}
+
+/// The editors installed here, in fixed order (v1
+/// `installedEditors`). Linux answers from the
+/// fallback folders first, then refreshes once the
+/// login shell replies, so an already-open panel
+/// gains the editors only its PATH knows; the next
+/// paint reads the refreshed list.
+pub(crate) fn installed_editors() -> Vec<Editor> {
+    static FOUND: OnceLock<RwLock<Vec<Editor>>> = OnceLock::new();
+    static REFRESH: Once = Once::new();
+    let found = FOUND.get_or_init(|| {
         let roots: Vec<PathBuf> = if cfg!(target_os = "macos") {
             let mut roots = vec![PathBuf::from("/Applications")];
-            if let Some(home) = env("HOME") {
+            if let Some(home) = env_var("HOME") {
                 roots.push(PathBuf::from(home).join("Applications"));
             }
             roots.push(PathBuf::from("/System/Applications"));
@@ -166,17 +289,38 @@ pub(crate) fn installed_editors() -> &'static [Editor] {
         } else if cfg!(target_os = "windows") {
             Vec::new()
         } else {
-            let mut dirs: Vec<PathBuf> = env("PATH")
-                .map(|path| std::env::split_paths(&path).collect())
-                .unwrap_or_default();
-            if let Some(home) = env("HOME") {
-                dirs.push(PathBuf::from(home).join(".local/bin"));
-            }
-            dirs.push(PathBuf::from("/snap/bin"));
-            dirs
+            linux_dirs(
+                &[],
+                env_var("HOME").as_deref(),
+                &inherited_dirs(env_var("PATH").as_deref()),
+            )
         };
-        detect(std::env::consts::OS, env, &roots, |path| path.exists())
-    })
+        RwLock::new(detect(std::env::consts::OS, env_var, &roots, |path| {
+            path.exists()
+        }))
+    });
+    if cfg!(target_os = "linux") {
+        REFRESH.call_once(|| {
+            let shell = env_var("SHELL");
+            let home = env_var("HOME");
+            let inherited = inherited_dirs(env_var("PATH").as_deref());
+            std::thread::spawn(move || {
+                let login = login_shell_dirs(shell, &inherited);
+                let roots = linux_dirs(&login, home.as_deref(), &inherited);
+                let refreshed = detect("linux", env_var, &roots, |path| path.exists());
+                if let Some(lock) = FOUND.get() {
+                    match lock.write() {
+                        Ok(mut guard) => *guard = refreshed,
+                        Err(poisoned) => *poisoned.into_inner() = refreshed,
+                    }
+                }
+            });
+        });
+    }
+    match found.read() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
 }
 
 /// The editor "Open files in" shows (v1
@@ -426,6 +570,48 @@ mod tests {
         assert_eq!(
             default_editor(&found, Some("gone")).map(|e| e.id),
             Some("vscode")
+        );
+    }
+
+    #[test]
+    fn linux_dirs_login_first_then_fallback_then_inherited() {
+        let inherited = inherited_dirs(Some("/usr/bin:/opt/tools:"));
+        assert_eq!(
+            inherited,
+            [PathBuf::from("/usr/bin"), PathBuf::from("/opt/tools")]
+        );
+        // v1 `linuxDirs`: login folders lead, the known
+        // fallback folders follow, inherited last,
+        // duplicates keep their first place.
+        let login = vec![
+            PathBuf::from("/home/ada/.local/bin"),
+            PathBuf::from("/opt/tools"),
+        ];
+        assert_eq!(
+            linux_dirs(&login, Some("/home/ada"), &inherited),
+            [
+                PathBuf::from("/home/ada/.local/bin"),
+                PathBuf::from("/opt/tools"),
+                PathBuf::from("/home/ada/.cargo/bin"),
+                PathBuf::from("/home/ada/.bun/bin"),
+                PathBuf::from("/home/linuxbrew/.linuxbrew/bin"),
+                PathBuf::from("/snap/bin"),
+                PathBuf::from("/usr/local/bin"),
+                PathBuf::from("/usr/bin"),
+            ]
+        );
+        // The login answer trims and drops empties; an
+        // empty answer keeps the inherited folders.
+        assert_eq!(
+            parse_login_path(" /a::/b\n", &inherited),
+            [PathBuf::from("/a"), PathBuf::from("/b")]
+        );
+        assert_eq!(parse_login_path("  \n", &inherited), inherited);
+        // No shell to ask: inherited stands.
+        assert_eq!(login_shell_dirs(None, &inherited), inherited);
+        assert_eq!(
+            login_shell_dirs(Some("/no/such/shell".into()), &inherited),
+            inherited
         );
     }
 

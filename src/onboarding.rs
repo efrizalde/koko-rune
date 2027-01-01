@@ -852,7 +852,7 @@ fn editor_row(s: &State, t: Tokens) -> El {
         return el().size(0.0, 0.0);
     }
     let saved = s.rest.onboard_editor.clone().or_else(load_editor_pref);
-    let current = crate::editors::default_editor(editors, saved.as_deref())
+    let current = crate::editors::default_editor(&editors, saved.as_deref())
         .map_or("Default app", |editor| editor.name);
     col()
         .gap(14.0)
@@ -868,7 +868,7 @@ fn editor_row(s: &State, t: Tokens) -> El {
                         return;
                     }
                     let saved = s.rest.onboard_editor.clone().or_else(load_editor_pref);
-                    let at = crate::editors::default_editor(editors, saved.as_deref())
+                    let at = crate::editors::default_editor(&editors, saved.as_deref())
                         .and_then(|current| editors.iter().position(|e| e.id == current.id))
                         .unwrap_or(0);
                     let next = &editors[(at + 1) % editors.len()];

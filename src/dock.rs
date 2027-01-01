@@ -14318,7 +14318,7 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
         let editors = crate::editors::installed_editors();
         let saved = crate::onboarding::load_editor_pref();
         let preferred =
-            crate::editors::default_editor(editors, saved.as_deref()).map(|editor| editor.id);
+            crate::editors::default_editor(&editors, saved.as_deref()).map(|editor| editor.id);
         menu = menu.child(
             row()
                 .key("file-open-in-label".to_owned())
@@ -14334,7 +14334,7 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
                 (Some(editor.id) == preferred).then_some("\u{2318}\u{21e7}O"),
                 true,
                 Box::new(move |s: &mut State| {
-                    open_dock_file_in(s, editor, &absolute);
+                    open_dock_file_in(s, &editor, &absolute);
                 }),
             ));
         }
@@ -15210,10 +15210,9 @@ fn editor_pane(
                         crate::copy_file::absolute_file(&s.dock.project_path, &s.dock.file_path)
                 {
                     let saved = crate::onboarding::load_editor_pref();
-                    if let Some(editor) = crate::editors::default_editor(
-                        crate::editors::installed_editors(),
-                        saved.as_deref(),
-                    ) {
+                    let editors = crate::editors::installed_editors();
+                    if let Some(editor) = crate::editors::default_editor(&editors, saved.as_deref())
+                    {
                         let editor = editor.clone();
                         open_dock_file_in(s, &editor, &absolute);
                     }
