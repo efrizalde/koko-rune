@@ -1589,9 +1589,10 @@ pub struct TimelineEvent {
 
 impl TimelineEvent {
     /// Headline after the author's name (v1 Timeline
-    /// `describe` + `reviewVerb`, requestName "pull
-    /// request"); unknown kinds paint their own word.
-    pub fn headline(&self) -> String {
+    /// `describe` + `reviewVerb`); `request_name` is
+    /// v1's "merge request" for GitLab, else "pull
+    /// request". Unknown kinds paint their own word.
+    pub fn headline(&self, request_name: &str) -> String {
         match self.kind.as_str() {
             "comment" => "commented".to_owned(),
             "review" => match self.state.to_ascii_uppercase().as_str() {
@@ -1606,13 +1607,13 @@ impl TimelineEvent {
             "review_requested" if self.target.is_empty() => "requested a review".to_owned(),
             "review_requested" => format!("requested a review from {}", self.target),
             "ready_for_review" if self.id.starts_with("opened:") => {
-                "opened this pull request".to_owned()
+                format!("opened this {request_name}")
             }
-            "ready_for_review" => "marked this pull request as ready for review".to_owned(),
-            "converted_to_draft" => "converted this pull request to a draft".to_owned(),
-            "merged" => "merged this pull request".to_owned(),
-            "closed" => "closed this pull request".to_owned(),
-            "reopened" => "reopened this pull request".to_owned(),
+            "ready_for_review" => format!("marked this {request_name} as ready for review"),
+            "converted_to_draft" => format!("converted this {request_name} to a draft"),
+            "merged" => format!("merged this {request_name}"),
+            "closed" => format!("closed this {request_name}"),
+            "reopened" => format!("reopened this {request_name}"),
             other => other.replace('_', " "),
         }
     }
@@ -5545,7 +5546,7 @@ mod tests {
         let opened = detail.opened_event(7).expect("opening row");
         assert_eq!(opened.id, "opened:7");
         assert_eq!(opened.author, "ana");
-        assert_eq!(opened.headline(), "opened this pull request");
+        assert_eq!(opened.headline("pull request"), "opened this pull request");
         assert_eq!(opened.created_at, "2026-12-20T00:00:00Z");
         assert!(partial.opened_event(7).is_none());
         assert_eq!(detail.checks.len(), 3);
@@ -5678,8 +5679,11 @@ mod tests {
         );
         assert_eq!(pr_relative_time("", then), "");
         assert_eq!(pr_relative_time("not a date", then), "");
-        assert_eq!(first.events[0].headline(), "commented");
-        assert_eq!(first.events[1].headline(), "requested changes");
+        assert_eq!(first.events[0].headline("pull request"), "commented");
+        assert_eq!(
+            first.events[1].headline("pull request"),
+            "requested changes"
+        );
         assert_eq!(first.events[1].inline_count, Some(3));
         // Inline bodies ride the review (v1
         // `PrTimelineInline`); a missing line is the
@@ -5690,7 +5694,10 @@ mod tests {
         assert_eq!(inline[0].line, Some(12));
         assert_eq!(inline[0].body, "fix this");
         assert_eq!(inline[1].line, None);
-        assert_eq!(first.events[2].headline(), "requested a review from bo");
+        assert_eq!(
+            first.events[2].headline("pull request"),
+            "requested a review from bo"
+        );
         // has_more without its cursor is not more (v1).
         let stranded = parse_pr_timeline(&json!({
             "page": 2, "has_more": true, "timeline": []}));
@@ -5711,8 +5718,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["a", "b", "c", "d"]
         );
-        assert_eq!(held.events[1].headline(), "approved these changes");
-        assert_eq!(held.events[3].headline(), "merged this pull request");
+        assert_eq!(
+            held.events[1].headline("pull request"),
+            "approved these changes"
+        );
+        assert_eq!(
+            held.events[3].headline("pull request"),
+            "merged this pull request"
+        );
         assert!(!held.has_more && held.page == 2);
     }
 
