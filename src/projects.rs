@@ -29,8 +29,8 @@ pub(crate) use overlay::{FOLDER_PLUS, FOLDERS, Kind as AddKind, TAG, pick_folder
 use rune::{Color, El, TextEdit, col, el, icon, row};
 
 use crate::{
-    ALERT, ARCHIVE, CHECK, CHEV_D, CHEV_R, HOURGLASS, MAIL, MARK, PIN, State, Status, Tokens,
-    WORKING_RING, glyph, hue, label,
+    ALERT, ANTENNA, ARCHIVE, CHECK, CHEV_D, CHEV_R, HOURGLASS, MAIL, MARK, PIN, State, Status,
+    Tokens, WORKING_RING, glyph, hue, label,
 };
 
 /// v1 `pinFilled`: the pinned state's filled pin
@@ -2737,6 +2737,22 @@ pub fn working_mark_el(mark: WorkingMark, t: Tokens) -> El {
     }
 }
 
+/// Activity row painted title (v1 `ThreadRow` at
+/// 4dcaca7, shared by both views): a coordinator
+/// paints as "Coordinator", never its thread title
+/// (the spoken label and rename field keep the real
+/// title); any other row paints its title, or
+/// "Untitled" while it has none.
+pub fn activity_row_title(th: &crate::Thread) -> &str {
+    if th.coordinator() {
+        "Coordinator"
+    } else if th.title.is_empty() {
+        "Untitled"
+    } else {
+        &th.title
+    }
+}
+
 /// Activity row spoken label (v1 `ThreadRow`
 /// aria-label at 4dcaca7): title (project + remote
 /// machine only when a machine names itself), then
@@ -3677,13 +3693,28 @@ fn activity_row(
             .grow(1.0)
             .shrink()
             .min_w(0.0)
+    } else if th.coordinator() {
+        // v1 coordinator title: "Coordinator" at ink
+        // 0.8 at rest (full text selected/hovered,
+        // settled ink dimmed), provider mark after it
+        // below; no grow, so the mark hugs the word.
+        label(
+            activity_row_title(th),
+            14.0,
+            400.0,
+            if dim {
+                settled_ink
+            } else if selected || hovered {
+                t.text
+            } else {
+                t.dim(0.8)
+            },
+        )
+        .shrink()
+        .truncate()
     } else {
         label(
-            if th.title.is_empty() {
-                "Untitled"
-            } else {
-                &th.title
-            },
+            activity_row_title(th),
             14.0,
             400.0,
             if dim {
@@ -3698,6 +3729,15 @@ fn activity_row(
         .shrink()
         .truncate()
     });
+    if th.coordinator() && !renaming {
+        // v1: the provider mark rides after the
+        // "Coordinator" word (its slot holds the
+        // network mark instead); the spacer keeps the
+        // trailing reserve at the row's right edge.
+        top = top
+            .child(provider_mark_el(th, 12.0, t))
+            .child(el().grow(1.0));
+    }
     // Hover swaps the resting time + status glyph
     // for the reveal cluster (v1: both paint only
     // when not revealed, gap 5, glyph box 15). Both
@@ -3862,11 +3902,18 @@ fn activity_row(
         } else {
             // v1 dimmed mark slot: opacity 0.6 (the
             // toggle swap above only paints on hover,
-            // where dim is already off).
+            // where dim is already off). A coordinator
+            // wears the network mark here (v1
+            // `CoordinatorMark`, 14px ink 0.76); its
+            // provider mark rides after the title.
             el().size(16.0, 16.0)
                 .opacity(if dim { 0.6 } else { 1.0 })
                 .center()
-                .child(provider_mark_el(th, 12.0, t))
+                .child(if th.coordinator() {
+                    icon(&ANTENNA, 14.0).color(t.dim(0.76))
+                } else {
+                    provider_mark_el(th, 12.0, t)
+                })
         })
         .child(col().grow(1.0).shrink().child(top).child(bottom));
     // The stem below an open branch (v1 `TreeLines`
@@ -5682,6 +5729,23 @@ mod tests {
         assert!(!settled_dim(true, true, true), "both");
         assert!(!settled_dim(false, false, false), "unsettled");
         assert!(!settled_dim(false, true, true), "unsettled, lit");
+    }
+
+    #[test]
+    fn activity_coordinator_paints_coordinator_not_its_title() {
+        // v1 ThreadRow at 4dcaca7: the coordinator
+        // paints "Coordinator" in both views; other
+        // rows paint their title, "Untitled" if none.
+        let s = State::default();
+        let mut th = s.projects[0].threads[0].clone();
+        th.title = "Plan the release".to_owned();
+        th.coordinator_project_id = None;
+        assert_eq!(activity_row_title(&th), "Plan the release");
+        th.title.clear();
+        assert_eq!(activity_row_title(&th), "Untitled");
+        th.title = "Plan the release".to_owned();
+        th.coordinator_project_id = Some("p1".to_owned());
+        assert_eq!(activity_row_title(&th), "Coordinator");
     }
 
     #[test]
