@@ -6094,6 +6094,11 @@ struct PaletteItem {
     /// Archived thread rows only: paints v1's Archived
     /// pill ahead of the project/time meta.
     archived: bool,
+    /// v1 `current`: the open thread's row (active,
+    /// archived, or message-hit) or the active theme
+    /// preset; paints the current-row background
+    /// (`rowHighlightStyle`), ring only on highlight.
+    current: bool,
     action: PaletteAction,
 }
 
@@ -6520,6 +6525,11 @@ fn renamable_project(s: &State) -> Option<usize> {
 /// included, whichever tab is showing).
 fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
     let query = PaletteQuery::new(&s.rest.palette_query.text);
+    // v1 `selectedId`: none on the new-chat surface.
+    let selected_id = (!s.new_chat)
+        .then(|| s.thread_at(s.selected).map(|th| th.id.clone()))
+        .flatten()
+        .filter(|id| !id.is_empty());
     let mut items = Vec::new();
     // v1 Suggested order (b482d8f ref): the first ten rows
     // paint above the fold, the rest scroll. Caps spell
@@ -6934,6 +6944,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                     },
                     thread_icon: None,
                     archived: false,
+                    current: false,
                     action: PaletteAction::SwitchSpace(space.id.clone()),
                 };
                 if let Some((_, item)) = palette_ranked(&query, item) {
@@ -6960,6 +6971,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                     space_tile: None,
                     thread_icon: None,
                     archived: false,
+                    current: false,
                     action: PaletteAction::RenameSpace,
                 };
                 if let Some((_, item)) = palette_ranked(&query, item) {
@@ -6985,6 +6997,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             space_tile: None,
             thread_icon: None,
             archived: false,
+            current: false,
             action,
         };
         if !archived_tab && let Some((_, item)) = palette_ranked(&query, item) {
@@ -7037,6 +7050,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                         space_tile: None,
                         thread_icon: Some(palette_thread_icon(th)),
                         archived: false,
+                        current: selected_id.as_deref() == Some(th.id.as_str()),
                         action: PaletteAction::Thread(idx),
                     });
                 }
@@ -7062,6 +7076,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 space_tile: None,
                 thread_icon: Some(palette_thread_icon(th)),
                 archived: false,
+                current: selected_id.as_deref() == Some(th.id.as_str()),
                 action: PaletteAction::Thread(idx),
             });
             idx += 1;
@@ -7153,6 +7168,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                             PaletteThreadIcon::Provider(row.provider_kind.clone())
                         }),
                         archived: false,
+                        current: selected_id.as_deref() == Some(row.id.as_str()),
                         action: PaletteAction::HistoryThread(row.id.clone(), jump),
                     };
                     // v1 `activePaletteThreads` puts the hit
@@ -7230,6 +7246,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                     space_tile: None,
                     thread_icon: None,
                     archived: true,
+                    current: selected_id.as_deref() == Some(row.id.as_str()),
                     action: PaletteAction::HistoryThread(
                         row.id.clone(),
                         row.jump_target(&s.rest.palette_query.text),
@@ -7306,6 +7323,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 space_tile: None,
                 thread_icon: None,
                 archived: false,
+                current: false,
                 action,
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -7342,6 +7360,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                     space_tile: None,
                     thread_icon: None,
                     archived: false,
+                    current: false,
                     action: PaletteAction::Note {
                         id: note.id.clone(),
                         title: note.title.clone(),
@@ -7388,6 +7407,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 space_tile: None,
                 thread_icon: None,
                 archived: false,
+                current: false,
                 action: PaletteAction::Task(i),
             })
             .collect();
@@ -7421,6 +7441,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 space_tile: None,
                 thread_icon: None,
                 archived: false,
+                current: false,
                 action: PaletteAction::Project(i),
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -7459,6 +7480,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             space_tile: None,
             thread_icon: None,
             archived: false,
+            current: false,
             action: PaletteAction::ToggleTheme,
         };
         if let Some((_, item)) = palette_ranked(&query, item) {
@@ -7491,6 +7513,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 space_tile: None,
                 thread_icon: None,
                 archived: false,
+                current: def.id == active_id,
                 action: PaletteAction::SelectTheme(def.id),
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -7513,6 +7536,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
                 space_tile: None,
                 thread_icon: None,
                 archived: false,
+                current: false,
                 action: PaletteAction::ClearBackground,
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -11483,7 +11507,10 @@ fn palette(s: &State, t: Tokens) -> El {
                 .gap(9.0)
                 .px(8.0)
                 .radius(10.0)
-                .fill(if highlighted {
+                // v1 `rowHighlightStyle`: highlighted and
+                // current rows share the faint wash; only
+                // the highlighted row adds the ring below.
+                .fill(if highlighted || item.current {
                     t.wash(0.035)
                 } else {
                     Color::TRANSPARENT
@@ -26878,6 +26905,62 @@ mod tests {
         assert_eq!(
             palette_thread_meta(archived, at),
             Some((true, "Free chat", "3h".to_owned()))
+        );
+    }
+
+    #[test]
+    fn palette_current_rows_are_v1s() {
+        // v1 `current`: the open thread's row and the
+        // active theme preset paint the current-row
+        // background; every other row stays plain, and
+        // the new-chat surface has no current thread.
+        let mut state = State::default();
+        state.rest.open_palette();
+        state.projects.truncate(1);
+        state.projects[0].threads.truncate(2);
+        state.projects[0].threads[0].id = "thread-a".to_owned();
+        state.projects[0].threads[1].id = "thread-b".to_owned();
+        state.selected = 1;
+        let open_id = state.projects[0].threads[1].id.clone();
+        let items = palette_items(&state);
+        let current: Vec<&PaletteItem> = items.iter().filter(|i| i.current).collect();
+        assert_eq!(current.len(), 2, "open thread + active theme");
+        assert!(
+            current
+                .iter()
+                .any(|i| i.group == "Threads" && i.thread_id == open_id)
+        );
+        assert!(
+            current
+                .iter()
+                .any(|i| i.group == "Themes" && i.meta == "Active")
+        );
+        // Archived rows mark current by id too (v1), even
+        // though viewing one never un-archives it.
+        state.rest.palette_tab = PaletteTab::Archived;
+        state.rest.archived_key = Some(String::new());
+        state.rest.archived = Load::Ready(vec![HistoryRow {
+            id: open_id,
+            project_id: String::new(),
+            title: "archived open".to_owned(),
+            updated_at: "2026-12-09T09:00:00Z".to_owned(),
+            provider_kind: String::new(),
+            running: false,
+            matched_seq: None,
+            matched_item_id: None,
+            snippet: None,
+        }]);
+        let items = palette_items(&state);
+        assert!(items.iter().any(|i| i.current && i.archived));
+        // New chat: no selected thread, theme still current.
+        state.rest.palette_tab = PaletteTab::Active;
+        state.new_chat = true;
+        let items = palette_items(&state);
+        assert!(
+            items
+                .iter()
+                .filter(|i| i.current)
+                .all(|i| i.group == "Themes")
         );
     }
 
