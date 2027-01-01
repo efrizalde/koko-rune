@@ -9734,6 +9734,11 @@ fn thread_row(
     th: &Thread,
     depth: f32,
     nested: Option<projects::NestedRow>,
+    // v1 `nested` on the row: a project root paints
+    // the stem below its open branch, a Recents
+    // root (`nested: false`) only swaps its mark
+    // for the hover toggle.
+    stem: bool,
     s: &State,
     t: Tokens,
 ) -> El {
@@ -10146,7 +10151,7 @@ fn thread_row(
             row_ = row_.child(badge);
         }
     }
-    if let Some(nested) = nested {
+    if stem && let Some(nested) = nested {
         // The stem below an open branch (v1
         // `TreeLines` on the nested root): the row
         // box sits 6px inside the card, so the stem
@@ -10425,9 +10430,10 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
     // their root in every Projects list (plain,
     // worktree cluster, Settled), folded and
     // dismissed branches hidden, connectors and the
-    // root's hover toggle included; only the
-    // Snoozed and Recents lists still paint them as
-    // plain thread rows.
+    // root's hover toggle included. The Snoozed
+    // group stays plain thread rows, as in v1
+    // (`buildRows` snoozed rows carry no children);
+    // Recents nests below, outside the cards.
     let selected = (!s.new_chat).then_some(s.selected);
     let nested_of = |rows: &[usize]| {
         projects::project_nested_rows(
@@ -10445,7 +10451,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
         if nested_child(&p.threads[i]) {
             projects::project_child_row(nested.idx, &p.threads[i], nested, s, t)
         } else {
-            thread_row(nested.idx, &p.threads[i], 1.0, Some(*nested), s, t)
+            thread_row(nested.idx, &p.threads[i], 1.0, Some(*nested), true, s, t)
         }
     };
     // Plain-list cap (v1 `MAX_PROJECT_THREADS`):
@@ -10624,7 +10630,15 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
             for at in order {
                 let i = snoozed_rows[at];
                 block = block
-                    .child(thread_row(first_idx + i, &p.threads[i], 1.0, None, s, t))
+                    .child(thread_row(
+                        first_idx + i,
+                        &p.threads[i],
+                        1.0,
+                        None,
+                        false,
+                        s,
+                        t,
+                    ))
                     .child(el().h(2.0));
             }
         }
@@ -11509,18 +11523,32 @@ fn sidebar(s: &State, t: Tokens) -> El {
         if let Some(empty) = projects::empty_message(s, t) {
             list = list.child(empty);
         }
-        let recents: Vec<&Thread> = s
-            .recents
-            .iter()
-            .filter(|th| projects::shown(th, ui) && s.thread_on_machine(th))
-            .collect();
         // v1 Recents: the header paints for free
         // chats, or for a free-chat draft with none
         // yet (unless the bell narrows); press folds
-        // it, a filter/bell forces it open, and the
-        // list caps at MAX_PROJECT_THREADS.
+        // it, a filter/bell forces it open. Roots
+        // cap at MAX_PROJECT_THREADS before nesting
+        // and their children paint as `ChildRow`s
+        // under them (orphans nowhere), the root
+        // swapping its mark for the hover toggle
+        // with no stem below (`nested: false`).
         let free_draft = s.new_chat && s.draft_project.is_none() && !ui.attention;
-        if !recents.is_empty() || free_draft {
+        let recents_base = idx;
+        let recents_input: Vec<(usize, &Thread, bool)> = s
+            .recents
+            .iter()
+            .enumerate()
+            .filter(|(_, th)| s.thread_on_machine(th))
+            .map(|(i, th)| (recents_base + i, th, projects::shown(th, ui)))
+            .collect();
+        let recents_painted = projects::recents_nested_rows(
+            &recents_input,
+            &ui.children_expanded,
+            &ui.dismissed_children,
+            (!s.new_chat).then_some(s.selected),
+        );
+        idx += s.recents.len();
+        if !recents_painted.is_empty() || free_draft {
             let open = ui.filtering() || !ui.recents_collapsed;
             list =
                 list.child(
@@ -11550,26 +11578,20 @@ fn sidebar(s: &State, t: Tokens) -> El {
                                 .color(t.dim(if t.dark { 0.30 } else { 0.22 })),
                         ),
                 );
-            let mut painted = 0;
-            for th in &s.recents {
-                if open
-                    && painted < projects::MAX_PROJECT_THREADS
-                    && projects::shown(th, ui)
-                    && s.thread_on_machine(th)
-                {
-                    painted += 1;
+            if open {
+                for nested in &recents_painted {
+                    let at = nested.idx;
+                    let th = &s.recents[at - recents_base];
                     list = list
-                        .child(el().h(2.0).key(format!("recent-gap-{idx}")))
-                        .child(col().key(format!("recent-{idx}")).px(6.0).child(thread_row(
-                            idx,
-                            th,
-                            if nested_child(th) { 1.0 } else { 0.0 },
-                            None,
-                            s,
-                            t,
-                        )));
+                        .child(el().h(2.0).key(format!("recent-gap-{at}")))
+                        .child(col().key(format!("recent-{at}")).px(6.0).child(
+                            if nested_child(th) {
+                                projects::recents_child_row(at, th, nested, s, t)
+                            } else {
+                                thread_row(at, th, 0.0, Some(*nested), false, s, t)
+                            },
+                        ));
                 }
-                idx += 1;
             }
         }
         list.child(el().h(6.0).key("row-list-end"))
