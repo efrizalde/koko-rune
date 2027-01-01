@@ -4771,10 +4771,21 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
                 && (att.text.as_deref() == Some(content.text())
                     || s.paste_conversions
                         .iter()
-                        .any(|(k, text)| *k == att.key && text == content.text()))
+                        .any(|(k, text, _)| *k == att.key && text == content.text()))
         });
         if let Some(att) = duplicate {
-            let name = att.name.clone();
+            let (key, name) = (att.key, att.name.clone());
+            // Each duplicate paste is another
+            // `@pastedN` token in v1, so a later
+            // failure (or Paste inline) restores
+            // the text once per paste, not once
+            // per chip (`restorePastedText`).
+            // Rune has no token in the draft, so
+            // the conversion counts the pastes.
+            if let Some((_, _, copies)) = s.paste_conversions.iter_mut().find(|(k, _, _)| *k == key)
+            {
+                *copies += 1;
+            }
             s.rest.notice = Some(pasted_text::already_attached_text(&name));
             return true;
         }
@@ -4824,7 +4835,7 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
         if let Some(att) = s.attachments.last() {
             s.paste_notices.push(att.key);
             s.paste_conversions
-                .push((att.key, content.text().to_owned()));
+                .push((att.key, content.text().to_owned(), 1));
         }
         return true;
     }
@@ -6056,12 +6067,15 @@ struct State {
     /// the strip, until kept / inlined / removed.
     paste_notices: Vec<u64>,
     /// Converted large pastes whose upload has not
-    /// settled (v1 `addPastedText`): key + original
-    /// text, so a failed upload restores the text
-    /// inline instead of stranding a failed chip.
+    /// settled (v1 `addPastedText`): key, original
+    /// text, and how many pastes it stands for
+    /// (v1 inserts one `@pastedN` token per paste,
+    /// duplicates included), so a failed upload
+    /// restores the text once per paste inline
+    /// instead of stranding a failed chip.
     /// Dropped when the upload lands, or when the
     /// user inlines/removes first (v1 cancelled).
-    paste_conversions: Vec<(u64, String)>,
+    paste_conversions: Vec<(u64, String, usize)>,
     /// Converted pastes inlined/removed before
     /// their upload settled (v1 `cancelledPastes`):
     /// key, chip name, original text. The upload
@@ -12572,7 +12586,7 @@ fn finish_paste_notice(s: &mut State, key: u64, action: PasteNoticeAction) {
     };
     match action {
         PasteNoticeAction::Keep => {
-            let pending = s.paste_conversions.iter().any(|(k, _)| *k == key);
+            let pending = s.paste_conversions.iter().any(|(k, _, _)| *k == key);
             match pasted_text::paste_keep_spoken(pending, &name) {
                 Some(event) => offer_paste_spoken(s, &event),
                 None if !s.paste_kept.contains(&key) => s.paste_kept.push(key),
@@ -12617,25 +12631,33 @@ fn finish_paste_notice_quiet(s: &mut State, key: u64, action: PasteNoticeAction)
                 // a re-paste of the same text stays
                 // inline with feedback.
                 if matches!(att.state, AttachState::Uploading)
-                    && let Some(text) = &original
+                    && let Some((text, _)) = &original
                 {
                     s.cancelled_pastes
                         .push((key, att.name.clone(), text.clone()));
                 }
-                if action == PasteNoticeAction::Inline
-                    && let Some(text) = original.or(att.text)
-                {
-                    s.draft.insert(&text);
+                if action == PasteNoticeAction::Inline {
+                    // One copy per paste the chip
+                    // stands for (v1 replaces every
+                    // `@pastedN` token).
+                    let text = original
+                        .map(|(text, copies)| text.repeat(copies))
+                        .or(att.text);
+                    if let Some(text) = text {
+                        s.draft.insert(&text);
+                    }
                 }
             }
         }
     }
 }
 
-/// Take a tracked conversion's original text.
-fn take_paste_conversion(s: &mut State, key: u64) -> Option<String> {
-    let at = s.paste_conversions.iter().position(|(k, _)| *k == key)?;
-    Some(s.paste_conversions.remove(at).1)
+/// Take a tracked conversion's original text and
+/// the number of pastes it stands for.
+fn take_paste_conversion(s: &mut State, key: u64) -> Option<(String, usize)> {
+    let at = s.paste_conversions.iter().position(|(k, _, _)| *k == key)?;
+    let (_, text, copies) = s.paste_conversions.remove(at);
+    Some((text, copies))
 }
 
 /// A converted large paste's upload settled (v1
@@ -12657,7 +12679,7 @@ fn settle_paste_conversion(
     key: u64,
     result: &Result<daemon::AssetRow, String>,
 ) -> bool {
-    if !s.paste_conversions.iter().any(|(k, _)| *k == key) {
+    if !s.paste_conversions.iter().any(|(k, _, _)| *k == key) {
         return false;
     }
     // The chip and its draft, open or parked: the
@@ -12683,7 +12705,7 @@ fn settle_paste_conversion(
     s.paste_kept.retain(|k| *k != key);
     let Err(reason) = result else {
         let bytes = take_paste_conversion(s, key)
-            .map_or(0, |text| u64::try_from(text.len()).unwrap_or(u64::MAX));
+            .map_or(0, |(text, _)| u64::try_from(text.len()).unwrap_or(u64::MAX));
         let Some((identity, name, parked)) = chip else {
             return false;
         };
@@ -12747,8 +12769,8 @@ fn settle_paste_conversion(
         {
             stored.attachments.remove(at);
         }
-        if let Some(text) = take_paste_conversion(s, key) {
-            restore_into_parked_draft(s, &identity, &text);
+        if let Some((text, copies)) = take_paste_conversion(s, key) {
+            restore_into_parked_draft(s, &identity, &text.repeat(copies));
         }
         s.paste_spoken
             .offer(&identity, &pasted_text::PasteSpoken::Restored);
@@ -13121,7 +13143,7 @@ fn attachments_row(s: &State, t: Tokens) -> El {
                             // like the notice's remove
                             // but silent, as v1's strip
                             // remove speaks nothing.
-                            if s.paste_conversions.iter().any(|(k, _)| *k == att_key) {
+                            if s.paste_conversions.iter().any(|(k, _, _)| *k == att_key) {
                                 finish_paste_notice_quiet(s, att_key, PasteNoticeAction::Remove);
                             } else if i < s.attachments.len() {
                                 s.attachments.remove(i);
@@ -30564,6 +30586,92 @@ mod tests {
             &ClipboardContent::new(cancelled)
         ));
         assert_eq!(s.attachments.len(), chips + 1);
+    }
+
+    #[test]
+    fn duplicate_paste_restores_once_per_paste() {
+        // v1 inserts one `@pastedN` token per
+        // paste, duplicates included, and
+        // `restorePastedText` replaces every
+        // token: a duplicate consumed while the
+        // first upload is in flight restores its
+        // own copy when that upload fails (live
+        // or parked) or the notice is inlined,
+        // never just one copy per chip.
+        let mut s = State::default();
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        let large = "a".repeat(LARGE_PASTE_BYTES);
+        for _ in 0..3 {
+            assert!(paste_into_composer(
+                &mut s,
+                &ClipboardContent::new(large.clone())
+            ));
+        }
+        assert_eq!(s.attachments.len(), 1);
+        let key = s.attachments.last().unwrap().key;
+        let _ = commands_rx.try_recv().unwrap();
+        s.apply(daemon::Event::UploadSettled {
+            key,
+            result: Err("Upload failed (413)".to_owned()),
+        });
+        assert_eq!(s.draft.text, large.repeat(3));
+        assert!(s.attachments.is_empty());
+        // Paste inline restores per paste too, and
+        // the cancelled settle adds nothing.
+        s.draft = TextEdit::default();
+        for _ in 0..2 {
+            assert!(paste_into_composer(
+                &mut s,
+                &ClipboardContent::new(large.clone())
+            ));
+        }
+        let key = s.attachments.last().unwrap().key;
+        let _ = commands_rx.try_recv().unwrap();
+        finish_paste_notice(&mut s, key, PasteNoticeAction::Inline);
+        assert_eq!(s.draft.text, large.repeat(2));
+        s.apply(daemon::Event::UploadSettled {
+            key,
+            result: Err("Upload failed (500)".to_owned()),
+        });
+        assert_eq!(s.draft.text, large.repeat(2));
+        // Parked: the copies land in the parked
+        // draft, never the open one.
+        s.draft = TextEdit::default();
+        for _ in 0..2 {
+            assert!(paste_into_composer(
+                &mut s,
+                &ClipboardContent::new(large.clone())
+            ));
+        }
+        let key = s.attachments.last().unwrap().key;
+        let _ = commands_rx.try_recv().unwrap();
+        s.free_draft = "keep ".to_owned();
+        let stored = stored_attachments(&s);
+        drafts::keep(
+            &mut s.stored_drafts,
+            drafts::FREE_KEY,
+            "keep ",
+            &stored,
+            None,
+        );
+        stash_draft_attachments(&mut s, drafts::FREE_KEY);
+        s.draft = TextEdit::new("open draft");
+        s.apply(daemon::Event::UploadSettled {
+            key,
+            result: Err("Upload failed (413)".to_owned()),
+        });
+        assert_eq!(s.draft.text, "open draft");
+        assert_eq!(s.free_draft, format!("keep {}", large.repeat(2)));
+        assert_eq!(
+            drafts::text_for(&s.stored_drafts, drafts::FREE_KEY),
+            Some(format!("keep {}", large.repeat(2)).as_str())
+        );
+        assert!(s.paste_conversions.is_empty());
     }
 
     #[test]
