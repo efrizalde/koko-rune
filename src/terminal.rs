@@ -1568,6 +1568,20 @@ fn line_range(rows: &[SelRow], index: usize, cols: usize) -> Option<Selection> {
     })
 }
 
+/// Screen row a mouse report names for a paint row
+/// (v1 `reportMouse`: `min(model.rows - 1, ...)` and
+/// `terminalWheelCell(..., model.rows)`): history rows
+/// above the screen clamp to its top, and the bottom
+/// clamp is the session's fitted rows, not the create
+/// height — a tall pane reports rows past 24, a short
+/// one never reports past its last row.
+#[must_use]
+pub fn mouse_screen_row(paint_row: usize, history_offset: usize, grid_rows: usize) -> usize {
+    paint_row
+        .saturating_sub(history_offset)
+        .min(grid_rows.saturating_sub(1))
+}
+
 impl Session {
     /// A standalone session for an embedded terminal
     /// (the account sheet's login terminal, v1
@@ -2055,6 +2069,13 @@ impl Session {
     /// Grid columns (selection clamp).
     pub fn cols(&self) -> usize {
         self.grid.cols
+    }
+
+    /// Fitted grid rows (mouse-report clamp, v1
+    /// `model.rows`): the pane fit, not the create
+    /// height [`ROWS`].
+    pub fn rows(&self) -> usize {
+        self.grid.rows
     }
 
     /// Paint rows above the screen (history length;
@@ -8581,6 +8602,26 @@ mod tests {
         seeded.resize_pane(538.0, 800.0);
         assert_eq!(seeded.pane_size(), (COLS, ROWS));
         assert!(seeded.outbox.is_empty());
+    }
+
+    #[test]
+    fn mouse_screen_row_clamps_to_fitted_rows_like_v1() {
+        // Tall pane (fit_terminal 538x800 -> 35 rows):
+        // rows past the 24-row create height report as
+        // themselves, bottom clamps at 34, not 23.
+        let mut session = Session::new(info("term-1"));
+        session.resize(68, 35);
+        assert_eq!(session.rows(), 35);
+        assert_eq!(mouse_screen_row(30, 0, session.rows()), 30);
+        assert_eq!(mouse_screen_row(99, 0, session.rows()), 34);
+        // History rows above the screen clamp to its top;
+        // the offset shifts screen rows down first.
+        assert_eq!(mouse_screen_row(2, 5, session.rows()), 0);
+        assert_eq!(mouse_screen_row(40, 5, session.rows()), 34);
+        // Short pane: never report past its last row,
+        // even though the create height would allow it.
+        session.resize(68, 10);
+        assert_eq!(mouse_screen_row(20, 0, session.rows()), 9);
     }
 
     #[test]
