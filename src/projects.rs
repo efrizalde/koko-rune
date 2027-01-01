@@ -784,6 +784,10 @@ pub fn thread_visible(status: Status, filter: Filter, activity: Option<ActivityS
 /// press starts a new thread in the project (v1
 /// `ProjectHeader` onClick). An id-less seeded card
 /// is never active: the draft carries no project.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn project_header_active(
     new_chat: bool,
     draft_project: Option<&str>,
@@ -805,6 +809,10 @@ pub enum ProjectHeaderPress {
     NewThread,
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn project_header_press(active: bool, renaming: bool) -> Option<ProjectHeaderPress> {
     if renaming {
         None

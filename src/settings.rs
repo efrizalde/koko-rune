@@ -7571,6 +7571,10 @@ impl Settings {
     /// About > Update track pick (v1 About.tsx
     /// `choose`): picking the current track writes
     /// nothing; a change patches `update_track`.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     pub(crate) fn choose_update_track(&mut self, dev: bool) {
         if dev == self.update_track_dev {
             return;
@@ -20797,6 +20801,10 @@ fn allowed_apps_value(st: &Settings) -> String {
 /// downgrades; on Stable with a prerelease build
 /// (`isDevBuild`, `0.21.0-dev.2`), the build stays
 /// until a stable release is newer.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn update_track_status(dev: bool, version: &str) -> Option<String> {
     if dev {
         return Some(
@@ -28998,7 +29006,7 @@ fn request_free_row_el(
         .label(if draft.is_empty() {
             "Something else".to_owned()
         } else {
-            draft.clone()
+            draft
         })
         .a11y_selected(checked)
         .min_h(32.0)

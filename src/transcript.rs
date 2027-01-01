@@ -11248,7 +11248,10 @@ mod tests {
             blocks[..],
             [
                 Block::Heading { level: 1, ref text },
-                Block::Heading { level: 2, ref sub },
+                Block::Heading {
+                    level: 2,
+                    text: ref sub,
+                },
                 Block::Rule,
                 Block::Para(ref lone),
                 Block::Para(ref deep),

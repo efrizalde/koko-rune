@@ -15632,6 +15632,10 @@ fn visible_tasks(s: &State) -> Vec<usize> {
 /// What the tasks search announcer says (v1
 /// `tasksSpoken.ts`): browsing stays silent; a query
 /// names its count, or the empty line word for word.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn tasks_spoken(query: &str, count: usize, loaded: bool, empty_text: &str) -> String {
     let q = query.trim();
     if q.is_empty() || !loaded {

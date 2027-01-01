@@ -229,6 +229,10 @@ pub enum HistoryPick {
 /// the new filter, a settled read names only loaded
 /// rows, and a full page may hide older matches.
 #[must_use]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn history_spoken(
     query: &str,
     failures: bool,

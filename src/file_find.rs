@@ -120,6 +120,10 @@ fn js_script_value(value: &str) -> bool {
 /// `Cn`/`Co` union. `Changes_When_NFKC_Casefolded`
 /// still
 /// fails to compile here, as before.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn js_property(content: &str, negated: bool) -> Option<String> {
     let verbatim = || format!("\\{}{{{content}}}", if negated { 'P' } else { 'p' });
     let surrogate = || {

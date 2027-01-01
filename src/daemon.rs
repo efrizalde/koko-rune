@@ -3328,6 +3328,10 @@ fn record_parents_of(threads: &Value) -> Vec<String> {
     activity_parents_of(threads, true)
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn activity_parents_of(threads: &Value, children_only: bool) -> Vec<String> {
     threads
         .get("activity")

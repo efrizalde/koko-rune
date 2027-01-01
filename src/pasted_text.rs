@@ -65,7 +65,7 @@ pub fn format_bytes(size: u64) -> String {
         format!("{} {unit}", (size + unit_bytes / 2) / unit_bytes)
     } else {
         let tenths = (size * 10 + unit_bytes / 2) / unit_bytes;
-        if tenths % 10 == 0 {
+        if tenths.is_multiple_of(10) {
             format!("{} {unit}", tenths / 10)
         } else {
             format!("{}.{} {unit}", tenths / 10, tenths % 10)

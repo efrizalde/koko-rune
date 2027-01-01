@@ -2490,6 +2490,10 @@ fn advance_to_next_thread(s: &mut State, from: &str) {
 /// (v1 `onAdvance`: a failed bubble keeps the
 /// reader here, and moving on meanwhile is never
 /// yanked back).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn advance_settled(s: &mut State, send_ok: bool) {
     let Some((thread_id, left, deadline)) = s.advance_pending.take() else {
         return;
@@ -9527,7 +9531,7 @@ impl State {
         // Settled threads still on the daemon (v1
         // state `omitted`), replaced whole per read.
         self.projects_ui.omitted.clone_from(&lists.omitted);
-        let mut all_threads: Vec<daemon::ThreadRow> = merged::nest_children(
+        let all_threads: Vec<daemon::ThreadRow> = merged::nest_children(
             lists
                 .threads
                 .iter()
@@ -11511,8 +11515,8 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
         })
         .fill(t.wash(if active { 0.09 } else { 0.04 }))
         .hover(t.wash(if active { 0.09 } else { 0.075 }))
-        .on_press(move |s: &mut State| {
-            match projects::project_header_press(active, renaming) {
+        .on_press(
+            move |s: &mut State| match projects::project_header_press(active, renaming) {
                 Some(projects::ProjectHeaderPress::Toggle) => {
                     if let Some(p) = s.projects.get_mut(pi) {
                         p.collapsed = !p.collapsed;
@@ -11522,8 +11526,8 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                     rest::new_thread_in_project(s, pi);
                 }
                 None => {}
-            }
-        })
+            },
+        )
         // v1 project context menu at the pointer
         // (New thread / Rename / Move to space… /
         // Remove project).
@@ -11665,7 +11669,11 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                     )
                     .role("button")
                     .expanded(open)
-                    .label(if open { "Collapse project" } else { "Expand project" })
+                    .label(if open {
+                        "Collapse project"
+                    } else {
+                        "Expand project"
+                    })
                     .on_press(move |s: &mut State| {
                         if let Some(p) = s.projects.get_mut(pi) {
                             p.collapsed = !p.collapsed;
@@ -37280,7 +37288,10 @@ mod tests {
         assert_eq!(rt.state.selected, 6, "Gamma thread press lands");
         click(&mut rt, "project-0");
         assert!(rt.state.new_chat, "Alpha header opens its draft");
-        assert!(!rt.state.projects[0].collapsed, "header press does not fold");
+        assert!(
+            !rt.state.projects[0].collapsed,
+            "header press does not fold"
+        );
         click(&mut rt, "thread-6");
         assert_eq!(rt.state.selected, 6, "back to the Gamma thread");
         click(&mut rt, "project-2-open");

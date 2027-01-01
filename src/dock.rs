@@ -3030,6 +3030,7 @@ impl Dock {
     /// Fold the current project's dirty buffers (open +
     /// stashed) into the kept copies (v1 `scheduleDraft`
     /// + `keepDraft`): other projects' copies stand.
+    ///
     /// Writes debounce 300ms behind typing; a change
     /// that only drops copies (saved, discarded, typed
     /// back to base) writes at once, so a crash right
@@ -14278,6 +14279,10 @@ fn indent_unit(text: &str) -> &'static str {
 /// nothing to remove) lets the native key run, as v1.
 /// Returns (start, end, text, caret, caret_end) byte
 /// offsets into `text`.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn tab_edit(
     text: &str,
     start: usize,
@@ -17917,6 +17922,7 @@ fn pull_row(
         })
 }
 
+#[expect(clippy::too_many_arguments, reason = "v1 issue row fields")]
 fn issue_row(
     number: u64,
     title: &str,
