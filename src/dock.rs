@@ -713,12 +713,16 @@ fn file_size_label(size: u64) -> String {
         divisor *= 1024;
         unit = next;
     }
+    // Whole at/above 100, rounded half up from the raw
+    // value like v1 Math.round(value); going through
+    // tenths double-rounds 1023.49.. up to 1024.
+    if u128::from(size) >= divisor * 100 {
+        return format!("{} {unit}", (u128::from(size) + divisor / 2) / divisor);
+    }
     // Tenths, rounded half up like v1 Math.round. u128 so a
     // declared ZIP64 entry size cannot overflow the scale.
     let tenths = (u128::from(size) * 10 + divisor / 2) / divisor;
-    if tenths >= 1000 {
-        format!("{} {unit}", (tenths + 5) / 10)
-    } else if tenths.is_multiple_of(10) {
+    if tenths.is_multiple_of(10) {
         format!("{} {unit}", tenths / 10)
     } else {
         format!("{}.{} {unit}", tenths / 10, tenths % 10)
@@ -20169,7 +20173,10 @@ mod tests {
         // original (paint chooses by expanded state).
         let noted = format!("intro [^1]\n{sixteen}\n[^1]: note");
         let preview = timeline_body_preview(&noted).expect("tall body clamps");
-        assert!(preview.starts_with("intro\nline 1"), "{preview}");
+        // v1 keeps the space before a removed reference
+        // (only space-before-punctuation goes, as in the
+        // quoted case above), so "intro " keeps its space.
+        assert!(preview.starts_with("intro \nline 1"), "{preview}");
         assert!(!preview.contains("[^1]"), "{preview}");
         // Host word (v1 Timeline footer + client
         // `isGitLabMergeRequest`).
