@@ -11628,6 +11628,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
             .fill(shell.fill)
             .border(shell.edge_width, shell.edge)
             .hover_border(shell.hover_edge)
+            .outline(3.0, 0.0, shell.halo)
             .child(
                 // v1 kit field `aria-invalid` while the
                 // day text is not a real day.
