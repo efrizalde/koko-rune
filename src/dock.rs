@@ -18328,6 +18328,63 @@ fn avatar_disc(login: &str) -> El {
         .child(label(&avatar_letter(login), 8.0, 600.0, Color::WHITE))
 }
 
+/// State pill word/tone (v1 `StatePill`, Heading.tsx):
+/// draft wins the word, open (non-draft) is green,
+/// merged purple, everything else secondary on the
+/// quiet ink wash. `None` until a state loads.
+fn pr_state_word(fetched: &PrDetail) -> Option<(&'static str, u8)> {
+    let (state, draft) = (fetched.state.as_str(), fetched.draft);
+    if state.is_empty() {
+        return None;
+    }
+    let open = state.eq_ignore_ascii_case("OPEN") && !draft;
+    let merged = state.eq_ignore_ascii_case("MERGED");
+    let word = if draft {
+        "Draft"
+    } else if state.eq_ignore_ascii_case("OPEN") {
+        "Open"
+    } else if merged {
+        "Merged"
+    } else {
+        "Closed"
+    };
+    // 0 green, 1 merged purple, 2 secondary.
+    Some((
+        word,
+        if open {
+            0
+        } else if merged {
+            1
+        } else {
+            2
+        },
+    ))
+}
+
+/// The state pill itself: h20 radius6, glyph + word at
+/// 12/500, tone at 12% behind (secondary: ink 7%).
+fn pr_state_pill(fetched: &PrDetail, t: Tokens) -> Option<El> {
+    let (word, tone) = pr_state_word(fetched)?;
+    let (ink, fill) = match tone {
+        0 => (t.green, t.green.alpha(0.12)),
+        1 => (t.pr_merged, t.pr_merged.alpha(0.12)),
+        _ => (t.dim(0.72), t.wash(0.07)),
+    };
+    Some(
+        row()
+            .key("dock-link-detail-state")
+            .items_center()
+            .gap(4.0)
+            .h(20.0)
+            .pl(5.0)
+            .pr(7.0)
+            .radius(6.0)
+            .fill(fill)
+            .child(icon(&PR, 13.0).color(ink))
+            .child(label(word, 12.0, 500.0, ink)),
+    )
+}
+
 /// Inspector person (v1 Sidebar `Person`): avatar disc,
 /// then the login at 13px in full ink (no `@`).
 fn pr_person(login: &str, t: Tokens) -> El {
@@ -18512,23 +18569,12 @@ fn link_detail_pane(
     if detail.issue {
         meta.push(format!("Issue #{}", detail.number));
     } else if let Some(fetched) = fetched {
-        let state = if fetched.draft && fetched.state.eq_ignore_ascii_case("OPEN") {
-            "Draft".to_owned()
-        } else if fetched.state.is_empty() {
-            format!("Pull request #{}", detail.number)
+        if fetched.state.is_empty() {
+            meta.push(format!("Pull request #{}", detail.number));
         } else {
-            let mut word = fetched.state.to_lowercase();
-            if let Some(first) = word.get_mut(..1) {
-                first.make_ascii_uppercase();
-            }
-            word
-        };
-        if fetched.state.eq_ignore_ascii_case("MERGED") {
-            // The purple state pill below carries the word
-            // (v1 `StatePill`, #2439); meta keeps the number.
+            // The state pill below carries the word (v1
+            // `StatePill`); meta keeps the number.
             meta.push(format!("#{}", detail.number));
-        } else {
-            meta.push(format!("{state} \u{b7} #{}", detail.number));
         }
         if !fetched.review.is_empty() {
             meta.push(fetched.review.to_lowercase().replace('_', " "));
@@ -18679,22 +18725,11 @@ fn link_detail_pane(
             |s: &mut State| s.dock.close_link_detail(),
         )))
         .child(title_block);
-    if fetched.is_some_and(|fetched| fetched.state.eq_ignore_ascii_case("MERGED")) {
-        // v1 `StatePill` merged: purple ink on a 12% purple
-        // wash, h20 radius6 (Heading.tsx, #2439).
-        body = body.child(
-            row()
-                .key("dock-link-detail-merged")
-                .items_center()
-                .gap(4.0)
-                .h(20.0)
-                .pl(5.0)
-                .pr(7.0)
-                .radius(6.0)
-                .fill(t.pr_merged.alpha(0.12))
-                .child(icon(&PR, 13.0).color(t.pr_merged))
-                .child(label("Merged", 12.0, 500.0, t.pr_merged)),
-        );
+    if !detail.issue
+        && let Some(fetched) = fetched
+        && let Some(pill) = pr_state_pill(fetched, t)
+    {
+        body = body.child(pill);
     }
     body = body.child(label(&meta.join(" \u{b7} "), 12.0, 400.0, t.dim(0.62)).wrap());
     if !detail.labels.is_empty() {
@@ -22241,6 +22276,19 @@ mod tests {
         assert_eq!(avatar_letter(""), "");
         assert_eq!(crate::pals_ui::pal_hue("ana", None), 244);
         assert_eq!(crate::pals_ui::pal_hue("", None), 0);
+        // State pill (v1 `StatePill`): draft wins the
+        // word, open green, merged purple, else
+        // secondary; no state, no pill.
+        let state = |state: &str, draft: bool| PrDetail {
+            state: state.to_owned(),
+            draft,
+            ..PrDetail::default()
+        };
+        assert_eq!(pr_state_word(&state("OPEN", false)), Some(("Open", 0)));
+        assert_eq!(pr_state_word(&state("OPEN", true)), Some(("Draft", 2)));
+        assert_eq!(pr_state_word(&state("MERGED", false)), Some(("Merged", 1)));
+        assert_eq!(pr_state_word(&state("CLOSED", false)), Some(("Closed", 2)));
+        assert_eq!(pr_state_word(&state("", false)), None);
         // Expanded state toggles per event and resets
         // with the detail (v1 `Body` local state).
         let mut dock = live_dock();
