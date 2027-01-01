@@ -4405,17 +4405,10 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
 /// question id, OpenCode sends the ordered answer
 /// lists, Cursor sends selected option ids (the label
 /// where no normalized value map rode along).
-fn question_submit_response(
-    front: &Request,
-    picked: Option<&str>,
-    typed: &str,
-) -> serde_json::Value {
+fn question_submit_response(front: &Request, picked: &[String], typed: &str) -> serde_json::Value {
     let note = typed.trim();
     let note = (front.custom && !front.secret && !note.is_empty()).then_some(note);
-    let mut answers: Vec<&str> = Vec::new();
-    if let Some(picked) = picked {
-        answers.push(picked);
-    }
+    let mut answers: Vec<&str> = picked.iter().map(String::as_str).collect();
     if let Some(note) = note {
         answers.push(note);
     }
@@ -4449,7 +4442,7 @@ fn question_submit_response(
         by_title.insert(front.title.clone(), serde_json::json!(answers));
         return serde_json::json!({ "answers": by_title });
     }
-    match (picked, note) {
+    match (picked.first(), note) {
         (Some(picked), Some(note)) => {
             by_title.insert(front.title.clone(), serde_json::json!(picked));
             let mut annotations = serde_json::Map::new();
@@ -6736,6 +6729,12 @@ pub struct Settings {
     pub request_custom: TextEdit,
     /// Approval id `request_custom` belongs to.
     pub request_custom_for: String,
+    /// Toggled option rows on a multi-select question
+    /// (v1 QuestionCard `selected`), in toggle order;
+    /// empty on every other card.
+    pub request_selected: Vec<usize>,
+    /// Approval id `request_selected` belongs to.
+    pub request_selected_for: String,
     /// Typed values of the front elicitation form, in
     /// schema order (v1 `fields` + masked secret ref);
     /// cleared with the card, never kept as a draft.
@@ -7038,6 +7037,8 @@ impl Default for Settings {
             requests: Vec::new(),
             request_custom: TextEdit::default(),
             request_custom_for: String::new(),
+            request_selected: Vec::new(),
+            request_selected_for: String::new(),
             request_fields: Vec::new(),
             request_fields_for: String::new(),
             request_field_revealed: Vec::new(),
@@ -10685,6 +10686,32 @@ impl Settings {
                 .collect();
             self.request_field_revealed = vec![false; front.form_fields.len()];
         }
+        if self.request_selected_for != front.id {
+            // A new front card starts unpicked, or with
+            // its kept draft's picks back on their rows
+            // (v1 reopen: `selected` from the draft).
+            self.request_selected_for = front.id.clone();
+            self.request_selected = if front.multiple {
+                self.question_drafts
+                    .iter()
+                    .find(|draft| draft.key == front.id)
+                    .and_then(|draft| draft.answers.first())
+                    .map(|answer| {
+                        answer
+                            .selected
+                            .iter()
+                            .filter_map(|label| {
+                                front.options.iter().position(|(name, kind)| {
+                                    kind == "submit_answer" && name == label
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+        }
         if self.request_custom_for == front.id {
             return;
         }
@@ -10781,8 +10808,24 @@ impl Settings {
     /// answers never kept; `None` when nothing typed or
     /// kept, leaving the composer untouched.
     fn declined_return(&mut self, front: &Request, typed: &str) -> Option<DeclinedReturn> {
-        let touched =
-            front.custom && !front.secret && !typed.is_empty() && typed != front.prefill.trim();
+        // Toggled multi-select picks are kept words too
+        // (v1 draft `selected`): declining returns them
+        // beside any typed note.
+        let picks: Vec<String> =
+            if front.multiple && !front.secret && self.request_selected_for == front.id {
+                self.request_selected
+                    .iter()
+                    .filter_map(|row| front.options.get(*row))
+                    .map(|(label, _)| label.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let touched = !picks.is_empty()
+            || (front.custom
+                && !front.secret
+                && !typed.is_empty()
+                && typed != front.prefill.trim());
         // Kept draft (reopened card / attachments) merges
         // with what was typed on this card.
         let mut draft = self
@@ -10818,13 +10861,16 @@ impl Settings {
             };
             if let Some(answer) = draft.answers.first_mut() {
                 answer.title = title;
+                if front.multiple {
+                    answer.selected = picks;
+                }
                 answer.custom = typed.to_owned();
                 answer.touched = true;
             } else {
                 draft.answers.push(QuestionDraftAnswer {
                     id: id.to_owned(),
                     title,
-                    selected: Vec::new(),
+                    selected: picks,
                     custom: typed.to_owned(),
                     attachments: Vec::new(),
                     touched: true,
@@ -10861,7 +10907,7 @@ impl Settings {
     /// with nothing typed returns `None` and leaves the
     /// composer untouched.
     pub fn answer(&mut self, i: usize) -> Option<DeclinedReturn> {
-        self.answer_row(Some(i), None, false)
+        self.answer_row(Some(i), None, false, false)
     }
 
     /// Return in a question's typed-answer field sends
@@ -10872,6 +10918,12 @@ impl Settings {
     /// typed, so the key stays with the field.
     pub fn answer_typed(&mut self) -> bool {
         self.sync_request_custom();
+        // A multi-select field's Return sends the picks
+        // with the note (v1 field Enter -> `next`), so
+        // it stands ready on picks alone too.
+        if self.requests.first().is_some_and(|front| front.multiple) {
+            return self.answer_selected();
+        }
         let ready = self.requests.first().is_some_and(|front| {
             is_question_tool(&front.tool)
                 && front.custom
@@ -10882,7 +10934,31 @@ impl Settings {
             return false;
         }
         let before = self.outbox.len();
-        self.answer_row(None, None, false);
+        self.answer_row(None, None, false, false);
+        self.outbox.len() > before
+    }
+
+    /// The explicit Send on a multi-select question
+    /// (v1 QuestionCard primary `Send`, disabled until
+    /// `canContinue`): the toggled picks, with a typed
+    /// note last, go as one answer. False when the
+    /// front card is no multi-select question or
+    /// nothing stands picked or typed.
+    pub fn answer_selected(&mut self) -> bool {
+        self.sync_request_custom();
+        let ready = self.requests.first().is_some_and(|front| {
+            front.multiple
+                && is_question_tool(&front.tool)
+                && (!self.request_selected.is_empty()
+                    || (front.custom
+                        && !front.secret
+                        && !self.request_custom.text.trim().is_empty()))
+        });
+        if !ready {
+            return false;
+        }
+        let before = self.outbox.len();
+        self.answer_row(None, None, false, true);
         self.outbox.len() > before
     }
 
@@ -10902,7 +10978,12 @@ impl Settings {
         };
         let reason = self.request_note.text.trim().to_owned();
         let (id, before) = (front.id.clone(), self.answered.len());
-        self.answer_row(Some(at), (!reason.is_empty()).then_some(reason), true);
+        self.answer_row(
+            Some(at),
+            (!reason.is_empty()).then_some(reason),
+            true,
+            false,
+        );
         // Answered at once, or claimed for the send
         // settle (live row card, v1 `sendDecline`).
         self.answered.len() > before || self.request_sending_for == id
@@ -10917,6 +10998,7 @@ impl Settings {
         i: Option<usize>,
         decline_reason: Option<String>,
         sending_decline: bool,
+        selected_send: bool,
     ) -> Option<DeclinedReturn> {
         if self.requests.is_empty() {
             return None;
@@ -10937,6 +11019,22 @@ impl Settings {
             .and_then(|front| i.and_then(|i| front.options.get(i)))
             .map(|(_, kind)| kind.clone())
             .unwrap_or_default();
+        // A multi-select pick only toggles its row (v1
+        // QuestionCard `choose`): the explicit Send (or
+        // Return once answered) is the answer, so a
+        // click/digit/Space never submits one label.
+        if !selected_send
+            && kind_probe == "submit_answer"
+            && self.requests.first().is_some_and(|front| front.multiple)
+            && let Some(i) = i
+        {
+            if let Some(at) = self.request_selected.iter().position(|row| *row == i) {
+                self.request_selected.remove(at);
+            } else {
+                self.request_selected.push(i);
+            }
+            return None;
+        }
         // v1 answerFloorMs: computer/browser consent
         // ignores answers for 750ms after it appears, so
         // a click meant for something else cannot approve
@@ -11019,19 +11117,34 @@ impl Settings {
         };
         // No row picked is the typed answer alone
         // (`answer_typed`), a question submit.
-        let kind = i.map_or_else(
-            || "submit_answer".to_owned(),
-            |i| {
-                front
-                    .options
-                    .get(i)
-                    .map_or("decline", |(_, kind)| kind.as_str())
-                    .to_owned()
-            },
-        );
-        let picked = i
-            .and_then(|i| front.options.get(i))
-            .map(|(label, _)| label.clone());
+        let kind = if selected_send {
+            "submit_answer".to_owned()
+        } else {
+            i.map_or_else(
+                || "submit_answer".to_owned(),
+                |i| {
+                    front
+                        .options
+                        .get(i)
+                        .map_or("decline", |(_, kind)| kind.as_str())
+                        .to_owned()
+                },
+            )
+        };
+        // The picks an answer carries: every toggled
+        // row on a multi-select Send, else the one row
+        // picked (v1 `questionAnswers`).
+        let picked: Vec<String> = if selected_send {
+            self.request_selected
+                .iter()
+                .filter_map(|row| front.options.get(*row))
+                .map(|(label, _)| label.clone())
+                .collect()
+        } else {
+            i.and_then(|i| front.options.get(i))
+                .map(|(label, _)| vec![label.clone()])
+                .unwrap_or_default()
+        };
         let (decision, response) = match kind.as_str() {
             "decline" => ("deny".to_owned(), None),
             "submit_always" => (
@@ -11092,7 +11205,7 @@ impl Settings {
                 "submit".to_owned(),
                 Some(question_submit_response(
                     &front,
-                    picked.as_deref(),
+                    &picked,
                     &self.request_custom.text,
                 )),
             ),
@@ -11130,6 +11243,8 @@ impl Settings {
             let declined = (kind == "decline")
                 .then(|| self.declined_return(&front, &typed))
                 .flatten();
+            self.request_selected = Vec::new();
+            self.request_selected_for = String::new();
             self.request_sending_for = front.id.clone();
             self.request_sending_row = i;
             self.request_send_error_for = String::new();
@@ -11173,10 +11288,15 @@ impl Settings {
         self.request_fields_for = String::new();
         self.request_field_revealed = Vec::new();
         if kind != "decline" {
+            self.request_selected = Vec::new();
+            self.request_selected_for = String::new();
             self.clear_question_draft(&front.id);
             return None;
         }
-        self.declined_return(&front, &typed)
+        let declined = self.declined_return(&front, &typed);
+        self.request_selected = Vec::new();
+        self.request_selected_for = String::new();
+        declined
     }
 
     /// Tab indices matching the search query (label +
@@ -27801,6 +27921,9 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
         select,
         url_form,
         schema_form,
+        multiple,
+        multi_answered,
+        highlight_kind,
     ) = {
         let st = &s.settings;
         if !st.requests_open
@@ -27856,6 +27979,19 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
                 .options
                 .iter()
                 .any(|(_, kind)| kind == "submit_elicitation"),
+            front.multiple && is_question_tool(&front.tool),
+            // v1 `canContinue`: picks stand, or a typed
+            // note does.
+            (st.request_selected_for == front.id && !st.request_selected.is_empty())
+                || (front.custom
+                    && !front.secret
+                    && st.request_custom_for == front.id
+                    && !st.request_custom.text.trim().is_empty()),
+            front
+                .options
+                .get(request_highlight(st, front))
+                .map(|(_, kind)| kind.clone())
+                .unwrap_or_default(),
         )
     };
     // Expand shortcut (v1 ExpandLink "or press cmd-E";
@@ -27893,7 +28029,8 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
     // rows, highlight and Esc claim nothing either).
     if cancel_locked || send_locked {
         return matches!(ev.key, Key::Up | Key::Down | Key::Enter | Key::Escape)
-            || matches!(&ev.key, Key::Text(text) if text.len() == 1 && text.bytes().all(|b| (b'1'..=b'9').contains(&b)));
+            || matches!(&ev.key, Key::Text(text) if text.len() == 1 && text.bytes().all(|b| (b'1'..=b'9').contains(&b)))
+            || (multiple && matches!(&ev.key, Key::Text(text) if text == " "));
     }
     // The decline note field owns its keys (v1
     // `handleCardKey` stands down while `ui.note`):
@@ -27917,6 +28054,17 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
     // (below), so its painted 1-N/Enter hint is live.
     if !s.draft.text.is_empty() || (custom && !question) || count == 0 {
         return false;
+    }
+    // Space toggles the cursor row on an engaged
+    // multi-select (v1 QuestionCard `space` ->
+    // `choose(cursor)`); the Decline row is no toggle.
+    if multiple
+        && engaged
+        && highlight_kind == "submit_answer"
+        && matches!(&ev.key, Key::Text(text) if text == " ")
+    {
+        crate::answer_request(s, highlight);
+        return true;
     }
     // Typing on an engaged question hands the keys back
     // to its answer field (v1: typing on the free row
@@ -27981,6 +28129,18 @@ pub fn request_key(s: &mut State, ev: &rune::KeyEvent) -> bool {
             }
             if !engaged {
                 return false;
+            }
+            // Multi-select Return sends once answered,
+            // else toggles the cursor row (v1 `enter`:
+            // `canContinue ? next() : choose(cursor)`);
+            // on Decline it declines.
+            if multiple && highlight_kind == "submit_answer" {
+                if multi_answered {
+                    s.settings.answer_selected();
+                } else {
+                    crate::answer_request(s, highlight);
+                }
+                return true;
             }
             crate::answer_request(s, highlight);
             true
@@ -29017,6 +29177,16 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 }),
         );
     }
+    // A multi-select says so above its rows (v1
+    // QuestionCard body: "Select all that apply.").
+    let multi = front.multiple && is_question_tool(&front.tool);
+    if multi && !is_prompt {
+        body = body.child(
+            label("Select all that apply.", 12.5, 400.0, t.dim(0.68))
+                .font(font(12.5, 400.0).lh(18.0))
+                .mt(10.0),
+        );
+    }
     // Numbered rows, bled 8 into the gutter (v1
     // OptionList gap 2, OptionRow minHeight 32 for
     // every row; ref highlight fill y597..629).
@@ -29073,6 +29243,13 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             && st.request_custom_for == front.id
             && st.request_custom.text == *name;
         let highlighted = i == highlight || selected;
+        // A toggled multi-select row (v1 OptionRow
+        // `checked`, role checkbox): the checkbox lead
+        // replaces the digit tile, cursor stays apart.
+        let checked = multi
+            && kind == "submit_answer"
+            && st.request_selected_for == front.id
+            && st.request_selected.contains(&i);
         let fg = if highlighted { accent_fg(t) } else { t.text };
         let open = note_open && kind == "decline";
         // v1 OptionRow `description`: a secondary line
@@ -29083,10 +29260,60 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             .get(i)
             .map(String::as_str)
             .unwrap_or_default();
+        let lead = if multi && kind == "submit_answer" {
+            el().w(24.0).h(18.0).center().child(
+                el().size(16.0, 16.0)
+                    .radius(4.0)
+                    .center()
+                    .fill(if checked {
+                        accent(t)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .border(
+                        1.0,
+                        if checked {
+                            accent(t).alpha(0.6)
+                        } else {
+                            t.wash(0.25)
+                        },
+                    )
+                    .child(if checked {
+                        icon(&CHECK, 11.0).color(t.on_accent())
+                    } else {
+                        el().size(11.0, 11.0)
+                    }),
+            )
+        } else {
+            el().w(24.0).h(18.0).center().child(
+                el().size(18.0, 18.0)
+                    .radius(5.0)
+                    .center()
+                    .border(
+                        1.0,
+                        if highlighted {
+                            accent(t).alpha(0.6)
+                        } else {
+                            t.wash(0.12)
+                        },
+                    )
+                    .child(label(
+                        &format!("{}", i + 1),
+                        11.0,
+                        600.0,
+                        if highlighted { fg } else { t.dim(0.62) },
+                    )),
+            )
+        };
         let mut option = col()
             .key(format!("request-option-{i}"))
-            .role("button")
+            .role(if multi && kind == "submit_answer" {
+                "checkbox"
+            } else {
+                "button"
+            })
             .label(name.clone())
+            .a11y_selected(checked)
             .min_h(32.0)
             .px(8.0)
             .pt(7.0)
@@ -29145,31 +29372,16 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 row()
                     .items_center()
                     .gap(10.0)
+                    .child(lead)
                     .child(
-                        el().w(24.0).h(18.0).center().child(
-                            el().size(18.0, 18.0)
-                                .radius(5.0)
-                                .center()
-                                .border(
-                                    1.0,
-                                    if highlighted {
-                                        accent(t).alpha(0.6)
-                                    } else {
-                                        t.wash(0.12)
-                                    },
-                                )
-                                .child(label(
-                                    &format!("{}", i + 1),
-                                    11.0,
-                                    600.0,
-                                    if highlighted { fg } else { t.dim(0.62) },
-                                )),
-                        ),
-                    )
-                    .child(
-                        option_label(name, fg, if highlighted { 600.0 } else { 500.0 }, t)
-                            .grow(1.0)
-                            .shrink(),
+                        option_label(
+                            name,
+                            fg,
+                            if highlighted || checked { 600.0 } else { 500.0 },
+                            t,
+                        )
+                        .grow(1.0)
+                        .shrink(),
                     )
                     .child(if sending_row == Some(i) {
                         // v1 OptionRow sending spinner
@@ -29377,6 +29589,59 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 .child(hint("·"))
                 .child(kbd("esc"))
                 .child(hint("to go back")),
+        );
+    } else if !is_prompt && multi {
+        // Multi-select footer (v1 Hints + primary):
+        // move/toggle hints, Cancel turn, and the
+        // explicit Send, disabled until answered.
+        let answered = (st.request_selected_for == front.id && !st.request_selected.is_empty())
+            || (front.custom
+                && !front.secret
+                && st.request_custom_for == front.id
+                && !st.request_custom.text.trim().is_empty());
+        body = body.child(
+            row()
+                .mt(if send_error { 6.0 } else { 8.0 })
+                .pt(if send_error { 0.0 } else { 8.0 })
+                .border_sides(
+                    [if send_error { 0.0 } else { 1.0 }, 0.0, 0.0, 0.0],
+                    t.border_light(),
+                )
+                .min_h(28.0)
+                .items_center()
+                .gap(5.0)
+                .child(kbd("\u{2191}"))
+                .child(kbd("\u{2193}"))
+                .child(hint("to move"))
+                .child(hint("\u{b7}"))
+                .child(kbd("space"))
+                .child(hint("to toggle"))
+                .child(el().grow(1.0))
+                .child(
+                    row()
+                        .key("request-cancel")
+                        .role("button")
+                        .label("Cancel turn")
+                        .h(22.0)
+                        .items_center()
+                        .gap(6.0)
+                        .pl(8.0)
+                        .pr(6.0)
+                        .radius(7.0)
+                        .hover(t.wash(0.06))
+                        .on_press(|s: &mut State| {
+                            s.settings.cancel_turn();
+                        })
+                        .child(label("Cancel turn", 12.0, 500.0, t.dim(0.50)))
+                        .child(kbd("esc")),
+                )
+                .child(if answered {
+                    primary_btn("question-send", "Send", t, |s: &mut State| {
+                        s.settings.answer_selected();
+                    })
+                } else {
+                    disabled_button("question-send", "Send", t)
+                }),
         );
     } else if !is_prompt {
         body = body.child(
@@ -33013,6 +33278,82 @@ mod tests {
     }
 
     #[test]
+    fn multi_select_toggles_until_explicit_send() {
+        // v1 QuestionCard `choose`/`next`: a pick only
+        // toggles its checkbox row, Send stays disabled
+        // until answered, and the answer is every pick
+        // in toggle order with a typed note last.
+        let multi = request_from_approval(
+            &serde_json::json!({
+                "id": "ms1", "tool_name": "AskUserQuestion", "thread_id": "t1",
+                "input": {"questions": [{"question": "Which sections?",
+                    "multiSelect": true,
+                    "options": [{"label": "Intro"}, {"label": "Body"},
+                        {"label": "Appendix"}]}]},
+            }),
+            "/seed",
+        );
+        assert!(multi.multiple);
+        let mut st = Settings {
+            requests: vec![multi],
+            requests_open: true,
+            ..Settings::default()
+        };
+        st.sync_request_custom();
+        assert!(!st.answer_selected(), "nothing picked, Send disabled");
+        assert!(st.answer(2).is_none());
+        assert!(st.answer(0).is_none());
+        assert_eq!(st.request_selected, vec![2, 0]);
+        assert!(st.outbox.is_empty(), "a toggle never submits");
+        assert!(st.answer(2).is_none(), "toggling again unpicks");
+        assert_eq!(st.request_selected, vec![0]);
+        assert!(st.answer(1).is_none());
+        st.request_custom = TextEdit::new("  and a note  ");
+        assert!(st.answer_typed(), "field Return sends picks + note");
+        assert!(matches!(
+            st.outbox.last(),
+            Some(Out::Respond { response: Some(response), .. })
+                if *response == serde_json::json!({
+                    "answers": {"Which sections?": ["Intro", "Body", "and a note"]}
+                })
+        ));
+        assert!(st.request_selected.is_empty(), "picks clear with the send");
+
+        // Declining keeps the picks as draft words, and
+        // a reopened card restores them onto their rows.
+        let multi = request_from_approval(
+            &serde_json::json!({
+                "id": "ms2", "tool_name": "AskUserQuestion", "thread_id": "",
+                "input": {"questions": [{"question": "Which sections?",
+                    "multiSelect": true,
+                    "options": [{"label": "Intro"}, {"label": "Body"}]}]},
+            }),
+            "/seed",
+        );
+        let decline = multi.options.len() - 1;
+        let mut st = Settings {
+            requests: vec![multi.clone()],
+            requests_open: true,
+            ..Settings::default()
+        };
+        st.sync_request_custom();
+        assert!(st.answer(1).is_none());
+        let returned = st.answer(decline).expect("picks return to the composer");
+        assert_eq!(
+            returned.lines,
+            vec!["For \u{201c}Which sections?\u{201d}: Body".to_owned()]
+        );
+        let mut st = Settings {
+            requests: vec![multi],
+            requests_open: true,
+            question_drafts: st.question_drafts.clone(),
+            ..Settings::default()
+        };
+        st.sync_request_custom();
+        assert_eq!(st.request_selected, vec![1], "draft picks reopen checked");
+    }
+
+    #[test]
     fn question_and_form_submit_payloads_match_v1() {
         // Normalized questions ride `koko_answers` under
         // the question id, picked label then typed note
@@ -33136,7 +33477,7 @@ mod tests {
         );
         assert!(multi.multiple);
         assert_eq!(
-            question_submit_response(&multi, Some("A, B"), "and C"),
+            question_submit_response(&multi, &["A, B".to_owned()], "and C"),
             serde_json::json!({"answers": {"Which, exactly?": ["A, B", "and C"]}})
         );
         // A form's Send submits the value as typed
@@ -33195,7 +33536,7 @@ mod tests {
         assert!(codex.custom && codex.multiple);
         assert_eq!(codex.options[0].1, "submit_answer");
         assert_eq!(
-            question_submit_response(&codex, Some("Intro"), "Custom section"),
+            question_submit_response(&codex, &["Intro".to_owned()], "Custom section"),
             serde_json::json!({"answers": {
                 "sections": {"answers": ["Intro", "Custom section"]},
             }})
@@ -33208,7 +33549,7 @@ mod tests {
         );
         assert!(!codex.custom, "custom:false closes the field");
         assert_eq!(
-            question_submit_response(&codex, Some("A"), "ignored"),
+            question_submit_response(&codex, &["A".to_owned()], "ignored"),
             serde_json::json!({"answers": {"0": {"answers": ["A"]}}})
         );
         // OpenCode: ordered answer lists.
@@ -33219,7 +33560,7 @@ mod tests {
         );
         assert!(opencode.custom);
         assert_eq!(
-            question_submit_response(&opencode, Some("A"), "note"),
+            question_submit_response(&opencode, &["A".to_owned()], "note"),
             serde_json::json!({"answers": [["A", "note"]]})
         );
         // Cursor: no written answer in the harness
@@ -33234,7 +33575,7 @@ mod tests {
         assert!(!cursor.custom);
         assert!(!decline_opens_note(&cursor));
         assert_eq!(
-            question_submit_response(&cursor, Some("Workspace"), "typed"),
+            question_submit_response(&cursor, &["Workspace".to_owned()], "typed"),
             serde_json::json!({"answers": [{
                 "questionId": "scope",
                 "selectedOptionIds": ["Workspace"],
@@ -33257,7 +33598,7 @@ mod tests {
         );
         assert!(!normalized.custom && normalized.normalized);
         assert_eq!(
-            question_submit_response(&normalized, Some("Workspace"), ""),
+            question_submit_response(&normalized, &["Workspace".to_owned()], ""),
             serde_json::json!({"koko_answers": [{
                 "id": "scope", "answers": ["Workspace"],
             }]})
