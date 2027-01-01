@@ -1511,6 +1511,10 @@ pub struct Dock {
     /// Open detail's view key (v1 dock `viewKey`);
     /// `None` for issues and no detail.
     pr_view_key: Option<String>,
+    /// Timeline bodies expanded past the 16-line clamp
+    /// (v1 `Body` local state, starts clamped; event ids,
+    /// reset per detail).
+    pr_timeline_expanded: Vec<String>,
     /// Folded passed/skipped checks expanded (v1
     /// `ChecksSection` local state, starts folded).
     pr_checks_expanded: bool,
@@ -1740,6 +1744,7 @@ impl Default for Dock {
             pr_views: Box::default(),
             pr_views_path: None,
             pr_view_key: None,
+            pr_timeline_expanded: Vec::new(),
             pr_checks_expanded: false,
             pr_head_copied: false,
             pr_reports: None,
@@ -3516,6 +3521,7 @@ impl Dock {
         self.pr_timeline_inline = true;
         self.pr_timeline_pages_wanted = 1;
         self.pr_view_key = None;
+        self.pr_timeline_expanded.clear();
         self.pr_checks_expanded = false;
         self.pr_head_copied = false;
         self.pr_reports = None;
@@ -4067,6 +4073,7 @@ impl Dock {
         self.links_detail = Some(detail);
         self.pr_detail = Load::Idle;
         self.pr_timeline = Load::Idle;
+        self.pr_timeline_expanded.clear();
         self.pr_checks_expanded = false;
         self.pr_head_copied = false;
         self.pr_reports = None;
@@ -4315,6 +4322,7 @@ impl Dock {
         self.pr_timeline_inline = true;
         self.pr_timeline_pages_wanted = 1;
         self.pr_view_key = None;
+        self.pr_timeline_expanded.clear();
         self.pr_checks_expanded = false;
         self.pr_head_copied = false;
         self.pr_reports = None;
@@ -4443,6 +4451,16 @@ impl Dock {
     fn toggle_pr_timeline_inline(&mut self) {
         self.pr_timeline_inline = !self.pr_timeline_inline;
         self.save_pr_view_field("inline", self.pr_timeline_inline.into());
+    }
+
+    /// Show more / Show less on a clamped timeline body
+    /// (v1 `Body` clamped state).
+    fn toggle_pr_timeline_body(&mut self, id: &str) {
+        if let Some(at) = self.pr_timeline_expanded.iter().position(|held| held == id) {
+            self.pr_timeline_expanded.remove(at);
+        } else {
+            self.pr_timeline_expanded.push(id.to_owned());
+        }
     }
 
     fn queue_artifacts(&mut self, refresh: Refresh) {
@@ -16579,6 +16597,206 @@ fn inline_more_text(count: Option<u64>, shown: usize) -> Option<String> {
     ))
 }
 
+/// Clamped timeline-body preview (v1 `Body`): a body
+/// past 16 lines previews its first 16, footnote syntax
+/// stripped; 16 or fewer paints whole (`None`).
+fn timeline_body_preview(body: &str) -> Option<String> {
+    if body.split('\n').count() <= 16 {
+        return None;
+    }
+    Some(
+        without_footnotes(body)
+            .split('\n')
+            .take(16)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+/// Footnote syntax out of a clamped preview (v1
+/// `withoutFootnotes`): definitions with their indented
+/// continuations never appear, references are omitted,
+/// fenced code and inline code spans keep their text.
+/// Bodies without footnotes come back unchanged.
+fn without_footnotes(source: &str) -> String {
+    if !source.contains("[^") {
+        return source.to_owned();
+    }
+    fn fence_marker(line: &str) -> Option<&str> {
+        let rest = line.trim_start_matches(' ');
+        if line.len() - rest.len() > 3 {
+            return None;
+        }
+        let tick = rest.chars().next().filter(|c| *c == '`' || *c == '~')?;
+        let run = rest.len() - rest.trim_start_matches(tick).len();
+        (run >= 3).then(|| &rest[..run])
+    }
+    fn dequote(line: &str) -> &str {
+        let mut rest = line;
+        let spaces = rest.len() - rest.trim_start_matches(' ').len();
+        if spaces <= 3 {
+            rest = &rest[spaces..];
+        }
+        if !rest.starts_with('>') {
+            return line;
+        }
+        while let Some(after) = rest.strip_prefix('>') {
+            rest = after.strip_prefix(' ').unwrap_or(after);
+        }
+        rest
+    }
+    fn definition_label(line: &str) -> Option<&str> {
+        let spaces = line.len() - line.trim_start_matches(' ').len();
+        if spaces > 3 {
+            return None;
+        }
+        let mut rest = &line[spaces..];
+        while let Some(after) = rest.strip_prefix('>') {
+            rest = after.strip_prefix(' ').unwrap_or(after);
+        }
+        let inner = rest.strip_prefix("[^")?;
+        let close = inner.find("]:")?;
+        let label = &inner[..close];
+        (!label.is_empty() && label.trim() == label).then_some(label)
+    }
+    fn omit_references(line: &str) -> String {
+        let chars: Vec<char> = line.chars().collect();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '`' {
+                let start = i;
+                while i < chars.len() && chars[i] == '`' {
+                    i += 1;
+                }
+                let ticks = i - start;
+                // The closing run is the same tick count;
+                // unclosed, the span runs to the line end.
+                let mut end = chars.len();
+                let mut j = i;
+                while j < chars.len() {
+                    if chars[j] == '`' {
+                        let run_start = j;
+                        while j < chars.len() && chars[j] == '`' {
+                            j += 1;
+                        }
+                        if j - run_start >= ticks {
+                            end = run_start + ticks;
+                            break;
+                        }
+                    } else {
+                        j += 1;
+                    }
+                }
+                out.extend(&chars[start..end]);
+                i = end;
+                continue;
+            }
+            if chars[i] == '['
+                && chars.get(i + 1) == Some(&'^')
+                && (i == 0 || chars[i - 1] != '!')
+                && let Some(close) = chars[i + 2..].iter().position(|c| *c == ']')
+            {
+                let label: String = chars[i + 2..i + 2 + close].iter().collect();
+                let after = i + 2 + close + 1;
+                if !label.is_empty() && label.trim() == label && chars.get(after) != Some(&'(') {
+                    i = after;
+                    if out.ends_with(' ') && chars.get(i).is_some_and(|c| ".,;:!?)]".contains(*c)) {
+                        out.pop();
+                    }
+                    continue;
+                }
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
+        out
+    }
+    let lines: Vec<&str> = source.split('\n').collect();
+    let mut kept: Vec<String> = Vec::new();
+    let mut fence: Option<&str> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let marker = fence_marker(line);
+        if let Some(open) = fence {
+            kept.push(line.to_owned());
+            if let Some(close) = marker
+                && close.starts_with(open.chars().next().unwrap_or('`'))
+                && close.len() >= open.len()
+            {
+                fence = None;
+            }
+            i += 1;
+            continue;
+        }
+        if marker.is_some() {
+            fence = marker;
+            kept.push(line.to_owned());
+            i += 1;
+            continue;
+        }
+        if definition_label(line).is_some() {
+            // Indented continuations (blanks between) go
+            // with the definition.
+            let mut end = i + 1;
+            let mut j = i + 1;
+            while j < lines.len() {
+                let next = dequote(lines[j]);
+                if next.starts_with("    ") || next.starts_with('\t') {
+                    end = j + 1;
+                } else if !next.trim().is_empty() {
+                    break;
+                }
+                j += 1;
+            }
+            // A blank separator after the block goes too
+            // when one already precedes it.
+            if kept
+                .last()
+                .is_some_and(|last| dequote(last).trim().is_empty())
+                && lines.get(end).is_some_and(|next| next.trim().is_empty())
+            {
+                end += 1;
+            }
+            i = end;
+            continue;
+        }
+        kept.push(omit_references(line));
+        i += 1;
+    }
+    kept.join("\n")
+}
+
+/// GitLab merge-request URL (v1 `isGitLabMergeRequest`):
+/// the path ends `/-/merge_requests/<n>`.
+fn is_gitlab_merge_request(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let Some(slash) = rest.find('/') else {
+        return false;
+    };
+    let path = rest[slash..].split(['?', '#']).next().unwrap_or_default();
+    let path = path.strip_suffix('/').unwrap_or(path);
+    path.rsplit_once("/-/merge_requests/")
+        .is_some_and(|(_, number)| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+/// Host word for the timeline-cap link (v1 Timeline
+/// footer): GitLab, Bitbucket, else GitHub.
+fn pr_host_word(url: &str) -> &'static str {
+    if is_gitlab_merge_request(url) {
+        "GitLab"
+    } else if url.starts_with("https://bitbucket.org/") {
+        "Bitbucket"
+    } else {
+        "GitHub"
+    }
+}
+
 /// Bucket ink (v1 `BUCKET_TONE`): danger, warning
 /// amber, success, neutral wash for skipped.
 fn check_bucket_color(bucket: CheckBucket, t: Tokens) -> Color {
@@ -17232,11 +17450,31 @@ fn link_detail_pane(
                                 t,
                             ));
                             if !event.body.trim().is_empty() {
+                                // v1 `Body`: past 16 lines the
+                                // body clamps to a footnote-free
+                                // preview behind Show more.
+                                let text = event.body.trim();
+                                let preview = timeline_body_preview(text);
+                                let expanded = dock.pr_timeline_expanded.contains(&event.id);
+                                let shown = match &preview {
+                                    Some(preview) if !expanded => preview.as_str(),
+                                    _ => text,
+                                };
                                 body = body.child(pr_markdown(
                                     &format!("dock-link-timeline-body-{}", event.id),
-                                    event.body.trim(),
+                                    shown,
                                     t,
                                 ));
+                                if preview.is_some() {
+                                    let id = event.id.clone();
+                                    body = body.child(button(
+                                        &format!("dock-link-timeline-body-more-{id}"),
+                                        if expanded { "Show less" } else { "Show more" },
+                                        t,
+                                        ButtonKind::Ghost,
+                                        move |s: &mut State| s.dock.toggle_pr_timeline_body(&id),
+                                    ));
+                                }
                             }
                             // Inline comments under a review
                             // (v1 InlineComment): file + line
@@ -17285,6 +17523,20 @@ fn link_detail_pane(
                         t,
                         ButtonKind::Ghost,
                         |s: &mut State| s.dock.queue_pr_timeline_more(),
+                    )));
+                }
+                // At the held-events cap v1 `full` offers
+                // the rest on the host (Load more above
+                // still paints while `has_more`, as in v1,
+                // and its press no-ops at the cap).
+                if timeline.events.len() >= TIMELINE_LIMIT && !url.is_empty() {
+                    let target = url.clone();
+                    body = body.child(row().child(button(
+                        "dock-link-timeline-full",
+                        &format!("Open on {} to read the rest", pr_host_word(&url)),
+                        t,
+                        ButtonKind::Ghost,
+                        move |s: &mut State| s.dock.open_url_pending = Some(target.clone()),
                     )));
                 }
             }
@@ -19678,6 +19930,72 @@ mod tests {
             inline_more_text(Some(25), 20).as_deref(),
             Some("and 5 more inline comments on GitHub")
         );
+    }
+
+    #[test]
+    fn timeline_body_clamp_and_cap_host_follow_v1() {
+        // v1 `Body`: 16 lines paint whole, the 17th
+        // clamps to the first 16 behind Show more.
+        let sixteen = (1..=16)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(timeline_body_preview(&sixteen), None);
+        let tall = format!("{sixteen}\nline 17");
+        assert_eq!(timeline_body_preview(&tall).as_deref(), Some(&*sixteen));
+        // v1 `withoutFootnotes`: definitions (with
+        // continuations) and references go, fenced and
+        // inline code keep theirs, a space before
+        // punctuation goes with its reference.
+        assert_eq!(
+            without_footnotes("plain text"),
+            "plain text",
+            "no footnotes, unchanged"
+        );
+        assert_eq!(
+            without_footnotes("see this [^1].\n\n[^1]: the note\n    more note\n\nafter"),
+            "see this.\n\nafter"
+        );
+        assert_eq!(
+            without_footnotes("`[^1]` stays\n\n```\n[^2]: fenced\n```"),
+            "`[^1]` stays\n\n```\n[^2]: fenced\n```"
+        );
+        assert_eq!(without_footnotes("> quoted [^a]\n> [^a]: def"), "> quoted ");
+        // A footnote definition inside the clamped range
+        // leaves the preview; the expanded body is the
+        // original (paint chooses by expanded state).
+        let noted = format!("intro [^1]\n{sixteen}\n[^1]: note");
+        let preview = timeline_body_preview(&noted).expect("tall body clamps");
+        assert!(preview.starts_with("intro\nline 1"), "{preview}");
+        assert!(!preview.contains("[^1]"), "{preview}");
+        // Host word (v1 Timeline footer + client
+        // `isGitLabMergeRequest`).
+        assert_eq!(pr_host_word("https://github.com/o/r/pull/7"), "GitHub");
+        assert_eq!(
+            pr_host_word("https://gitlab.com/o/r/-/merge_requests/7"),
+            "GitLab"
+        );
+        assert_eq!(
+            pr_host_word("https://gitlab.example.com/o/r/-/merge_requests/7/"),
+            "GitLab"
+        );
+        assert_eq!(
+            pr_host_word("https://bitbucket.org/o/r/pull-requests/7"),
+            "Bitbucket"
+        );
+        assert!(!is_gitlab_merge_request(
+            "https://gitlab.com/o/r/-/issues/7"
+        ));
+        assert!(!is_gitlab_merge_request("not a url"));
+        // Expanded state toggles per event and resets
+        // with the detail (v1 `Body` local state).
+        let mut dock = live_dock();
+        dock.toggle_pr_timeline_body("e1");
+        dock.toggle_pr_timeline_body("e2");
+        dock.toggle_pr_timeline_body("e1");
+        assert_eq!(dock.pr_timeline_expanded, ["e2"]);
+        dock.close_link_detail();
+        assert!(dock.pr_timeline_expanded.is_empty());
     }
 
     #[test]
