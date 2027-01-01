@@ -876,6 +876,16 @@ pub enum Event {
         /// Wake stamp (wire `snooze_woke_at`).
         woke_at: String,
     },
+    /// A turn finished on another machine (v1
+    /// `remoteLive.ts` `turn_completed`): a completed,
+    /// non-quiet, non-idle-compaction end, so the
+    /// merged row can mark unread like a local one.
+    RemoteFinished {
+        /// Thread whose turn finished.
+        thread_id: String,
+        /// Owning machine (the relay socket's).
+        machine_id: String,
+    },
     /// The daemon itself changed a thread's interaction
     /// mode (`interaction_mode_changed`, #111); only the
     /// daemon issues it (reason `plan_approved` today).
@@ -2618,6 +2628,50 @@ fn snooze_wake_of(event: &Value) -> Option<(String, String, String)> {
     ))
 }
 
+/// The thread a remote `turn_completed` finished
+/// (v1 `remoteLive.ts`): only a completed, non-quiet
+/// end marks unread; an interrupted/failed stop or a
+/// quiet scheduled check leaves no mark. The row
+/// lookup (known, top-level, not the open thread)
+/// stays with the UI, which owns the merged lists.
+fn remote_finished_of(event: &Value) -> Option<String> {
+    if str_field(event, "kind") != "turn_completed"
+        || str_field(event, "stop_reason") != "completed"
+        || event.get("quiet").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let id = str_field(event, "thread_id").trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+/// Whether a remote event belongs to an idle
+/// compaction and passes silently (v1
+/// `IdleCompactionTurns`, one follower for every
+/// other machine): the start is remembered (capped
+/// at 64, oldest dropped), its end is consumed and
+/// marks nothing unread.
+fn idle_compaction_silent(turns: &mut Vec<String>, event: &Value) -> bool {
+    let turn_id = str_field(event, "turn_id");
+    match str_field(event, "kind") {
+        "idle_compaction_started" => {
+            if !turn_id.is_empty() && !turns.iter().any(|t| t == turn_id) {
+                turns.push(turn_id.to_owned());
+                if turns.len() > 64 {
+                    turns.remove(0);
+                }
+            }
+            true
+        }
+        "turn_completed" | "turn_failed" if !turn_id.is_empty() => {
+            let before = turns.len();
+            turns.retain(|t| t != turn_id);
+            turns.len() != before
+        }
+        _ => false,
+    }
+}
+
 fn str_list(value: &Value, key: &str) -> Vec<String> {
     value
         .get(key)
@@ -3154,6 +3208,11 @@ struct Client<'a> {
     /// Machines whose own event stream said their lists
     /// moved; refetch just those.
     remote_dirty: HashSet<String>,
+    /// Idle-compaction turns running on other
+    /// machines, oldest first (v1 `remoteLive.ts`
+    /// `IdleCompactionTurns`): their end marks no
+    /// remote row unread.
+    remote_idle_turns: Vec<String>,
     /// Foreign task owners from the last merged
     /// (`machine: "all"`) list read (v1 `recordFederation`):
     /// `(task id, machine id, machine name)`. Writes to
@@ -3652,6 +3711,15 @@ impl Client<'_> {
                 let kind = event
                     .map(|event| str_field(event, "kind"))
                     .unwrap_or_default();
+                // An idle compaction on that machine
+                // passes silently (v1 `remoteLive.ts`
+                // checks before its switch): no unread
+                // mark for a turn Koko started itself.
+                if let Some(event) = event
+                    && idle_compaction_silent(&mut self.remote_idle_turns, event)
+                {
+                    return Ok(());
+                }
                 if refreshes_lists(kind) {
                     self.remote_dirty.insert(machine.to_owned());
                 }
@@ -3664,6 +3732,16 @@ impl Client<'_> {
                         title,
                         machine_id: Some(machine.to_owned()),
                         woke_at,
+                    });
+                }
+                // A finished turn nobody is reading
+                // marks its merged row unread, the same
+                // rule as the local daemon (v1
+                // `remoteLive.ts` `turn_completed`).
+                if let Some(thread_id) = event.and_then(remote_finished_of) {
+                    return self.post(Event::RemoteFinished {
+                        thread_id,
+                        machine_id: machine.to_owned(),
                     });
                 }
                 Ok(())
@@ -7008,6 +7086,7 @@ fn session(
         remote_sync: false,
         network_reread: false,
         remote_dirty: HashSet::new(),
+        remote_idle_turns: Vec::new(),
         task_owners: Vec::new(),
     };
     let end = serve_session(&mut client, ever_connected);
@@ -7835,6 +7914,42 @@ mod tests {
         let mut blank = thread;
         blank["snooze_woke_at"] = json!("  ");
         assert!(wake("thread_updated", blank).is_none());
+    }
+
+    #[test]
+    fn remote_finished_names_only_completed_non_quiet_turns() {
+        // v1 `remoteLive.ts`: a remote turn that
+        // completes marks unread; an interrupted stop,
+        // a quiet scheduled check, and an idle
+        // compaction's end leave no mark.
+        let done = json!({"kind": "turn_completed", "thread_id": "r1",
+            "stop_reason": "completed", "turn_id": "turn-1"});
+        assert_eq!(remote_finished_of(&done), Some("r1".to_owned()));
+        for mut event in [
+            done.clone(),
+            json!({"kind": "turn_completed", "thread_id": "  ",
+                "stop_reason": "completed"}),
+            json!({"kind": "turn_failed", "thread_id": "r1",
+                "stop_reason": "completed"}),
+        ] {
+            if event["thread_id"] == "r1" && event["kind"] == "turn_completed" {
+                event["stop_reason"] = json!("interrupted");
+            }
+            assert!(remote_finished_of(&event).is_none(), "{event}");
+        }
+        let mut quiet = done.clone();
+        quiet["quiet"] = json!(true);
+        assert!(remote_finished_of(&quiet).is_none());
+        // The idle start is remembered and its end
+        // consumed silently; an ordinary end is not.
+        let mut turns = Vec::new();
+        assert!(idle_compaction_silent(
+            &mut turns,
+            &json!({"kind": "idle_compaction_started", "turn_id": "turn-1"})
+        ));
+        assert!(idle_compaction_silent(&mut turns, &done));
+        assert!(turns.is_empty());
+        assert!(!idle_compaction_silent(&mut turns, &done));
     }
 
     #[test]

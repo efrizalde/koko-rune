@@ -6917,6 +6917,45 @@ impl State {
                 // and does not remind twice.
                 self.note_snooze_wakes(vec![(thread_id, title, machine_id, woke_at)]);
             }
+            daemon::Event::RemoteFinished {
+                thread_id,
+                machine_id,
+            } => {
+                // A finished turn on another machine
+                // marks its merged row unread (v1
+                // `remoteLive.ts`): the row must be
+                // listed under that machine, top-level
+                // and unarchived, and not the exact
+                // open thread (id + machine). The mark
+                // rides the same persisted
+                // `automaticUnread` record as a local
+                // finish, keyed by thread id.
+                let open = !self.new_chat
+                    && self.thread_at(self.selected).is_some_and(|th| {
+                        th.id == thread_id && th.machine_id.as_deref() == Some(machine_id.as_str())
+                    });
+                if !open {
+                    let mut listed = false;
+                    for th in self
+                        .projects
+                        .iter_mut()
+                        .flat_map(|p| p.threads.iter_mut())
+                        .chain(self.recents.iter_mut())
+                        .filter(|th| {
+                            th.id == thread_id
+                                && th.machine_id.as_deref() == Some(machine_id.as_str())
+                                && th.parent_thread_id.is_none()
+                                && !th.archived
+                        })
+                    {
+                        th.unread = true;
+                        listed = true;
+                    }
+                    if listed {
+                        self.projects_ui.automatic_unread.insert(thread_id);
+                    }
+                }
+            }
             daemon::Event::InteractionModeChanged {
                 thread_id,
                 mode,
@@ -8246,14 +8285,11 @@ impl State {
                 // flag (a clear must not reseed); a row
                 // newly listed seeds from the persisted
                 // finished-unseen marks (v1 prefs
-                // `unread`), local top-level only.
+                // `unread`, id-keyed for local and
+                // remote rows alike), top-level only.
                 unread: match kept {
                     Some((_, unread, _, _)) => *unread,
-                    None => {
-                        t.machine_id.is_none()
-                            && t.parent_thread_id.is_none()
-                            && persisted_unread.contains(&t.id)
-                    }
+                    None => t.parent_thread_id.is_none() && persisted_unread.contains(&t.id),
                 },
                 settled: t.settled || kept.is_some_and(|(_, _, settled, _)| *settled),
                 snoozed: t.snoozed,
@@ -24120,16 +24156,19 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
             }
             // Finished-unseen marks sync the same way
-            // (v1 prefs `unread`): present local rows
-            // record their flag, absent threads keep
-            // theirs, so a relaunch reseeds the
-            // envelope/attention/below-fold counts.
+            // (v1 prefs `unread`, id-keyed): present
+            // top-level rows, local or remote, record
+            // their flag — so reading a remote row
+            // clears its persisted mark — and absent
+            // threads keep theirs, so a relaunch
+            // reseeds the envelope/attention/
+            // below-fold counts.
             let marks: Vec<(String, bool)> = s
                 .projects
                 .iter()
                 .flat_map(|p| p.threads.iter())
                 .chain(s.recents.iter())
-                .filter(|th| th.machine_id.is_none() && th.parent_thread_id.is_none())
+                .filter(|th| th.parent_thread_id.is_none())
                 .map(|th| (th.id.clone(), th.unread))
                 .collect();
             for (id, unread) in &marks {
@@ -31371,6 +31410,119 @@ mod tests {
         s.apply(wake("r1", Some("m2".to_owned())));
         assert_eq!(s.toasts.visible.len(), 2, "remote wake toasts");
         assert!(!s.projects_ui.automatic_unread.contains("r1"));
+    }
+
+    #[test]
+    fn remote_finished_marks_merged_row_unread() {
+        // v1 `remoteLive.ts` + `remoteLive.test.ts`:
+        // a remote turn that completes while another
+        // thread is open marks it unread in the same
+        // persisted record; the open thread itself,
+        // an unlisted thread, and a child mark
+        // nothing.
+        let lists = |threads: Vec<daemon::ThreadRow>| {
+            daemon::Event::Lists(Box::new(daemon::Lists {
+                projects: vec![daemon::ProjectRow {
+                    id: "p1".to_owned(),
+                    name: "Live".to_owned(),
+                    path: "/repos/live".to_owned(),
+                    checkout_machines: Some(Vec::new()),
+                    space_id: None,
+                    group: false,
+                    is_git: false,
+                    repo: None,
+                    repos: Vec::new(),
+                }],
+                threads,
+                archived_projects: Vec::new(),
+                head_seq: 1,
+                complete: true,
+                remote: Vec::new(),
+            }))
+        };
+        let row =
+            |id: &str, machine_id: Option<String>, parent: Option<String>| daemon::ThreadRow {
+                id: id.to_owned(),
+                project_id: "p1".to_owned(),
+                title: id.to_owned(),
+                pinned: false,
+                failed: false,
+                pending: false,
+                running: false,
+                settled: false,
+                snoozed: false,
+                snoozed_until: None,
+                snoozed_indefinitely: false,
+                snooze_woke_at: None,
+                cwd: String::new(),
+                model: String::new(),
+                archived: false,
+                child: parent.is_some(),
+                parent_thread_id: parent,
+                delegation: false,
+                subagent: false,
+                machine_id,
+                own_project_id: None,
+                own_project_name: None,
+                machine_offline: false,
+                last_seen_at: None,
+                origin: None,
+                worktree_branch: None,
+                worktree_path: None,
+                updated_at: String::new(),
+                provider_kind: String::new(),
+                interaction_mode: String::new(),
+                problem: None,
+                comparison_group_id: None,
+                created_at: String::new(),
+                child_started_at: String::new(),
+                inbound: false,
+                last_seq: 0,
+                group_members: false,
+                tags: Vec::new(),
+                recap: None,
+                next_turn_label: None,
+                coordinator_project_id: None,
+                keep_out_of_older: false,
+            };
+        let finished = |id: &str| daemon::Event::RemoteFinished {
+            thread_id: id.to_owned(),
+            machine_id: "m2".to_owned(),
+        };
+        let mut s = State::default();
+        s.apply(lists(vec![
+            row("t1", None, None),
+            row("r1", Some("m2".to_owned()), None),
+            row("c1", Some("m2".to_owned()), Some("r1".to_owned())),
+        ]));
+        s.apply(finished("r1"));
+        let remote = s.projects[0]
+            .threads
+            .iter()
+            .find(|th| th.id == "r1")
+            .expect("remote row listed");
+        assert!(remote.unread, "remote finish marks unread");
+        assert!(s.projects_ui.automatic_unread.contains("r1"));
+        // Unlisted and child finishes mark nothing.
+        s.apply(finished("gone"));
+        s.apply(finished("c1"));
+        assert!(!s.projects_ui.automatic_unread.contains("gone"));
+        assert!(!s.projects_ui.automatic_unread.contains("c1"));
+        // The exact open thread (id + machine) read
+        // its own finish: no new mark.
+        s.projects_ui.automatic_unread.remove("r1");
+        for th in &mut s.projects[0].threads {
+            th.unread = false;
+        }
+        s.selected = s.projects[0]
+            .threads
+            .iter()
+            .position(|th| th.id == "r1")
+            .expect("remote row position");
+        s.new_chat = false;
+        s.apply(finished("r1"));
+        assert!(!s.projects_ui.automatic_unread.contains("r1"));
+        assert!(s.projects[0].threads.iter().all(|th| !th.unread));
     }
 
     #[test]
