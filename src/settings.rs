@@ -7097,6 +7097,8 @@ pub enum SelectMenu {
     AcpIdleLimit,
     /// Notes > Global notes.
     GlobalNotes,
+    /// Pair-a-device dialog > Access expires.
+    PairExpiry,
     /// Projects > Project picker (dynamic options).
     #[cfg_attr(
         not(test),
@@ -7167,6 +7169,7 @@ impl SelectMenu {
             Self::TitleAgent => AGENTS.len() + 1,
             Self::AcpIdleLimit => ACP_IDLE_LIMIT_CHOICES.len(),
             Self::GlobalNotes => 2,
+            Self::PairExpiry => PAIR_EXPIRY.len(),
             // Dynamic menus carry their options in
             // `Settings::select_options`; see
             // `select_len`.
@@ -7235,6 +7238,7 @@ impl SelectMenu {
             Self::TitleAgent => "settings-title-agent",
             Self::AcpIdleLimit => "settings-acp-idle-limit",
             Self::GlobalNotes => "settings-global-notes",
+            Self::PairExpiry => "pairing-expiry",
             _ => "",
         }
     }
@@ -7310,6 +7314,10 @@ impl Settings {
                 settle_index(&ACP_IDLE_LIMIT_CHOICES, Some(&self.acp_idle_limit))
             }
             SelectMenu::GlobalNotes => usize::from(self.global_notes_separate),
+            SelectMenu::PairExpiry => self
+                .pair
+                .as_ref()
+                .map_or(0, |pair| pair.expiry.min(PAIR_EXPIRY.len() - 1)),
             // Dynamic menus open through
             // `toggle_dynamic_select_menu` only.
             _ => self.select_selected,
@@ -7358,6 +7366,7 @@ impl Settings {
                 "Shared across environments".to_owned(),
                 "Separate per environment".to_owned(),
             ],
+            SelectMenu::PairExpiry => PAIR_EXPIRY.iter().map(|(_, l)| (*l).to_owned()).collect(),
             _ => Vec::new(),
         }
     }
@@ -7505,6 +7514,13 @@ impl Settings {
                     },
                 );
                 self.save_global_notes_home();
+            }
+            SelectMenu::PairExpiry => {
+                // Dialog form state only; the value
+                // rides `access.pairing.create`.
+                if let Some(pair) = &mut self.pair {
+                    pair.expiry = index;
+                }
             }
             SelectMenu::ProjectPick => {
                 let value = self.select_options[index].0.clone();
@@ -9617,6 +9633,7 @@ impl Settings {
     /// Opens the pair dialog fresh (v1 mounts per open)
     /// and re-reads exposure + devices.
     pub fn open_pair(&mut self) {
+        self.select_menu = None;
         self.pair = Some(PairDialog::default());
         self.queue_call(Call::Exposure);
         self.queue_call(Call::Devices);
@@ -12968,7 +12985,7 @@ pub(crate) fn switch(key: &str, on: On, t: Tokens, on_press: impl Fn(&mut State)
 /// Select trigger (v1 SelectTrigger): control fill, 14 label,
 /// 12 chevron at 50%. Settings triggers open the kit Select
 /// popover (`select_menu_view`); the remaining cycle-on-press
-/// callers are the schedule editor and pairing expiry.
+/// callers are the schedule editor's selects.
 pub(crate) fn select(
     key: &str,
     value: &str,
@@ -14318,6 +14335,67 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
     sections
 }
 
+/// Kit Select popup rows, shared by the pane
+/// popovers and the pair dialog: width is the
+/// trigger + 20, 21px rows, check on selected.
+fn select_popup(st: &Settings, t: Tokens, options: &[String], selected: usize, width: f32) -> El {
+    let mut popup = col()
+        .key("settings-select-menu")
+        .w(width + 20.0)
+        .radius(10.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.08))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    for (i, option) in options.iter().enumerate() {
+        let checked = i == selected;
+        let active = i == st.select_active;
+        popup = popup.child(
+            row()
+                .key(format!("settings-select-option-{i}"))
+                .role("menuitem")
+                .label(option.clone())
+                .a11y_selected(checked)
+                .h(21.0)
+                .items_center()
+                .gap(12.0)
+                .px(10.0)
+                .radius(10.0)
+                .hover(t.wash(0.037))
+                .fill(if active {
+                    t.wash(0.037)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
+                    // v1 Select onMouseMove: the hovered
+                    // row takes the highlight.
+                    if hovered {
+                        s.settings.select_active = i;
+                    }
+                })
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.settings.select_active = i;
+                    pick_select_in(s, i);
+                    // Mouse pick returns focus to the
+                    // trigger too (v1 kit Select
+                    // `focusTrigger` on commit), not
+                    // only the keyboard pick in rest.rs.
+                    let trigger = s.settings.select_trigger.clone();
+                    if !trigger.is_empty() {
+                        tx.focus(trigger, true);
+                    }
+                })
+                .child(if checked {
+                    icon(&CHECK, 12.0).color(t.text)
+                } else {
+                    el().size(12.0, 12.0)
+                })
+                .child(label(option, 14.0, 400.0, t.text).truncate()),
+        );
+    }
+    popup
+}
+
 /// General select popover (v1 kit Select, settings
 /// surface at 7d6028d): radius 10, 1px border,
 /// popover fill, no body padding, 21px rows with
@@ -14328,6 +14406,11 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
 /// column, row pr 19.
 fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
     let menu = st.select_menu?;
+    // The pair dialog paints its own popover over
+    // its trigger; the pane anchor never serves it.
+    if menu == SelectMenu::PairExpiry {
+        return None;
+    }
     // (options, selected, trigger width, insert index,
     // trigger-centre offset from the anchor). New
     // threads anchors after its section (index 1) with
@@ -14486,60 +14569,7 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
             st.select_center,
         ),
     };
-    let mut popup = col()
-        .key("settings-select-menu")
-        .w(width + 20.0)
-        .radius(10.0)
-        .fill(t.popover)
-        .border(1.0, t.wash(0.08))
-        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
-    for (i, option) in options.iter().enumerate() {
-        let checked = i == selected;
-        let active = i == st.select_active;
-        popup = popup.child(
-            row()
-                .key(format!("settings-select-option-{i}"))
-                .role("menuitem")
-                .label(option.clone())
-                .a11y_selected(checked)
-                .h(21.0)
-                .items_center()
-                .gap(12.0)
-                .px(10.0)
-                .radius(10.0)
-                .hover(t.wash(0.037))
-                .fill(if active {
-                    t.wash(0.037)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
-                    // v1 Select onMouseMove: the hovered
-                    // row takes the highlight.
-                    if hovered {
-                        s.settings.select_active = i;
-                    }
-                })
-                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                    s.settings.select_active = i;
-                    pick_select_in(s, i);
-                    // Mouse pick returns focus to the
-                    // trigger too (v1 kit Select
-                    // `focusTrigger` on commit), not
-                    // only the keyboard pick in rest.rs.
-                    let trigger = s.settings.select_trigger.clone();
-                    if !trigger.is_empty() {
-                        tx.focus(trigger, true);
-                    }
-                })
-                .child(if checked {
-                    icon(&CHECK, 12.0).color(t.text)
-                } else {
-                    el().size(12.0, 12.0)
-                })
-                .child(label(option, 14.0, 400.0, t.text).truncate()),
-        );
-    }
+    let popup = select_popup(st, t, &options, selected, width);
     // Item-aligned top. New threads: pane-relative
     // centre clamped to the pane top, anchor after
     // the first section (wrapper pad 1 + header 36 +
@@ -25913,13 +25943,19 @@ fn group_title(title: &str, detail: Option<String>, trailing: Option<El>, t: Tok
 }
 
 /// Bordered group card (v1 Dialogs Group): rows split by
-/// hairlines, pad 12/10.
-fn group_card(rows: Vec<El>, t: Tokens) -> El {
+/// hairlines, pad 12/10. The Access card passes
+/// `clip: On::No` so the expiry popover can paint
+/// past its bottom edge (v1 popover is unclipped);
+/// its rows are inset, so closed painting is the
+/// same.
+fn group_card(rows: Vec<El>, t: Tokens, clip: On) -> El {
     let mut card = col()
         .radius(12.0)
         .border(1.0, t.wash(0.09))
-        .fill(t.wash(if t.dark { 0.02 } else { 0.012 }))
-        .clip_rounded(12.0);
+        .fill(t.wash(if t.dark { 0.02 } else { 0.012 }));
+    if clip == On::Yes {
+        card = card.clip_rounded(12.0);
+    }
     for (i, row_el) in rows.into_iter().enumerate() {
         if i > 0 {
             card = card.child(el().h(1.0).fill(t.wash(0.09)));
@@ -25994,6 +26030,47 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
         return theme_sheet_view(s, t);
     }
     tools_sheet(s, t)
+}
+
+/// Access-expires trigger + popover (v1 kit Select
+/// `width={132}`): item-aligned over the trigger,
+/// right edges flush, outside press closes without
+/// picking and returns focus (the pane popover's
+/// scrim, anchored to this row instead).
+fn pair_expiry_select(s: &State, t: Tokens) -> El {
+    let st = &s.settings;
+    let selected = st
+        .pair
+        .as_ref()
+        .map_or(0, |pair| pair.expiry.min(PAIR_EXPIRY.len() - 1));
+    let mut anchor = el().key("pairing-expiry-anchor").size(132.0, 28.0).child(
+        select(
+            "pairing-expiry",
+            PAIR_EXPIRY[selected].1,
+            t,
+            |s: &mut State| {
+                s.settings.toggle_select_menu(SelectMenu::PairExpiry);
+            },
+        )
+        .w(132.0),
+    );
+    if st.select_menu == Some(SelectMenu::PairExpiry) {
+        let options: Vec<String> = PAIR_EXPIRY.iter().map(|(_, l)| (*l).to_owned()).collect();
+        #[expect(clippy::cast_precision_loss, reason = "option index is small")]
+        let y = 3.5 - selected as f32 * 21.0;
+        anchor = anchor
+            .child(
+                el().key("pairing-expiry-scrim")
+                    .size(4000.0, 4000.0)
+                    .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                        s.settings.select_menu = None;
+                        tx.focus("pairing-expiry", true);
+                    })
+                    .absolute(-2000.0, -2000.0),
+            )
+            .child(select_popup(st, t, &options, selected, 132.0).absolute(-20.0, y));
+    }
+    anchor
 }
 
 fn pair_dialog(s: &State, t: Tokens) -> El {
@@ -26131,7 +26208,7 @@ fn pair_dialog(s: &State, t: Tokens) -> El {
             col()
                 .gap(6.0)
                 .child(group_title("Connection", None, None, t))
-                .child(group_card(rows, t)),
+                .child(group_card(rows, t, On::Yes)),
         );
     }
     // Access form or invitation.
@@ -26331,7 +26408,7 @@ fn pair_dialog(s: &State, t: Tokens) -> El {
                     trailing,
                     t,
                 ))
-                .child(group_card(rows, t)),
+                .child(group_card(rows, t, On::Yes)),
         );
     } else if writes {
         let role = pair.role.min(3);
@@ -26399,21 +26476,12 @@ fn pair_dialog(s: &State, t: Tokens) -> El {
                         .child(label("Access expires", 13.0, 500.0, t.text))
                         .child(caption("When this device's access ends.", t)),
                 )
-                .child(select(
-                    "pairing-expiry",
-                    PAIR_EXPIRY[pair.expiry.min(4)].1,
-                    t,
-                    |s: &mut State| {
-                        if let Some(pair) = &mut s.settings.pair {
-                            pair.expiry = (pair.expiry + 1) % PAIR_EXPIRY.len();
-                        }
-                    },
-                )),
+                .child(pair_expiry_select(s, t)),
         );
         let mut access = col()
             .gap(6.0)
             .child(group_title("Access", None, None, t))
-            .child(group_card(rows, t))
+            .child(group_card(rows, t, On::No))
             .child(
                 row()
                     .key("pairing-create")
@@ -26526,7 +26594,7 @@ fn pair_dialog(s: &State, t: Tokens) -> El {
                 )
             })
             .collect();
-        devices_block = devices_block.child(group_card(rows, t));
+        devices_block = devices_block.child(group_card(rows, t, On::Yes));
     }
     if !writes {
         devices_block = devices_block.child(caption(
@@ -26605,7 +26673,7 @@ fn pair_dialog(s: &State, t: Tokens) -> El {
                     )
                 })
                 .collect();
-            devices_block = devices_block.child(group_card(rows, t));
+            devices_block = devices_block.child(group_card(rows, t, On::Yes));
         }
     }
     body = body.child(devices_block);
@@ -26679,7 +26747,10 @@ fn pair_dialog(s: &State, t: Tokens) -> El {
                         .radius(7.0)
                         .center()
                         .hover(t.wash(0.05))
-                        .on_press(|s: &mut State| s.settings.pair = None)
+                        .on_press(|s: &mut State| {
+                            s.settings.select_menu = None;
+                            s.settings.pair = None;
+                        })
                         .child(label("×", 18.0, 400.0, t.dim(0.62))),
                 ),
         )
@@ -35742,6 +35813,42 @@ mod tests {
         assert_eq!(st.select_menu, None);
         assert_eq!(st.default_provider, 0);
         assert_eq!(st.patches.len(), 1);
+    }
+
+    #[test]
+    fn pair_expiry_select_picks_instead_of_cycling() {
+        let mut st = Settings::default();
+        st.pair = Some(PairDialog {
+            expiry: 4,
+            ..PairDialog::default()
+        });
+        // Opens highlighting the current expiry, with
+        // v1's option labels for type-ahead.
+        st.toggle_select_menu(SelectMenu::PairExpiry);
+        assert_eq!(st.select_menu, Some(SelectMenu::PairExpiry));
+        assert_eq!(st.select_active, 4);
+        assert_eq!(st.select_trigger, "pairing-expiry");
+        assert_eq!(
+            st.select_labels(),
+            [
+                "Never",
+                "In 1 hour",
+                "In 24 hours",
+                "In 7 days",
+                "In 30 days"
+            ]
+        );
+        // Picking sets the form value directly (no
+        // cycle lap, no daemon patch) and closes.
+        st.pick_select(0);
+        assert_eq!(st.select_menu, None);
+        assert_eq!(st.pair.as_ref().map(|pair| pair.expiry), Some(0));
+        assert!(st.patches.is_empty());
+        // Re-pressing the trigger closes without a pick.
+        st.toggle_select_menu(SelectMenu::PairExpiry);
+        st.toggle_select_menu(SelectMenu::PairExpiry);
+        assert_eq!(st.select_menu, None);
+        assert_eq!(st.pair.as_ref().map(|pair| pair.expiry), Some(0));
     }
 
     #[test]
