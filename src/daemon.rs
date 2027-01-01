@@ -961,6 +961,17 @@ pub enum Event {
         /// Image bytes, or the failure status.
         result: Result<Vec<u8>, u16>,
     },
+    /// An attachment text-preview head settled
+    /// (`GET /assets/{id}` with a Range bound, v1
+    /// `assetTextHead`): the head bytes and the
+    /// file's full size, or `None` when the upload
+    /// cannot be read.
+    AssetTextHead {
+        /// Asset the preview names (stale-drop key).
+        asset_id: String,
+        /// Head bytes + full size, or `None`.
+        result: Option<(Vec<u8>, u64)>,
+    },
     /// A thread's resolved target: `threads.target.get` on
     /// open (`from_set` false) or the `threads.target.set`
     /// settle (`from_set` true), or the failure line.
@@ -1288,6 +1299,13 @@ pub enum Command {
     /// Fetch one viewer image (`GET
     /// /threads/{id}/image` / `/assets/{id}`).
     ImageFetch(Box<crate::image_viewer::Fetch>),
+    /// Fetch one attachment's bounded text head
+    /// (`GET /assets/{id}`, v1 `assetTextHead`) for
+    /// the read-only preview.
+    AssetTextHead {
+        /// Asset to read the head of.
+        asset_id: String,
+    },
     /// Switch model/effort inside an existing thread
     /// (`threads.target.set`).
     SetTarget(Box<TargetRequest>),
@@ -5187,6 +5205,19 @@ impl Client<'_> {
                     }),
                 }
             }
+            Command::AssetTextHead { asset_id } => {
+                // Own thread like an upload: a slow
+                // asset GET must not stall the WS
+                // event loop.
+                let endpoint = self.endpoint.clone();
+                let events = self.events.clone();
+                let waker = self.waker.clone();
+                std::thread::spawn(move || {
+                    let result = fetch_asset_text_head(&endpoint, &asset_id);
+                    let _ = emit(&events, &waker, Event::AssetTextHead { asset_id, result });
+                });
+                Ok(())
+            }
             Command::SetTarget(req) => {
                 self.in_flight = Some(InFlight::Target(req.thread_id.clone()));
                 let answered = self.call_rpc("threads.target.set", target_params(&req))?;
@@ -7028,6 +7059,73 @@ fn parse_image_response(raw: &[u8]) -> Result<Vec<u8>, u16> {
         return Err(415);
     }
     Ok(body.to_vec())
+}
+
+/// A bounded head of an upload for a text preview
+/// (v1 `assetTextHead`): at most
+/// `TEXT_PREVIEW_BYTES`, with the file's full size
+/// from `Content-Range` so the preview can say
+/// when it shows only the first part. `None` when
+/// the upload cannot be read.
+fn fetch_asset_text_head(endpoint: &Endpoint, asset_id: &str) -> Option<(Vec<u8>, u64)> {
+    let suffix = format!("/assets/{}", percent_encode(asset_id));
+    let target = http_target(&endpoint.ws_url, &suffix).ok()?;
+    let head = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nRange: {}\r\nConnection: close\r\n\r\n",
+        target.path,
+        target.host_header,
+        endpoint.token,
+        crate::pasted_text::text_preview_range(),
+    );
+    let raw = http_exchange(&target, "preview", head.as_bytes()).ok()?;
+    parse_asset_text_head_response(&raw)
+}
+
+/// Parses the preview-head response: any 2xx body
+/// (chunked decoded, short body refused), capped
+/// at the preview bound; the full size is the
+/// `Content-Range` total when it names one, else
+/// the bytes in hand (v1).
+fn parse_asset_text_head_response(raw: &[u8]) -> Option<(Vec<u8>, u64)> {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let status: u16 = head.split_whitespace().nth(1)?.parse().ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let mut body = &raw[split + 4..];
+    let chunked = head.lines().any(|line| {
+        line.to_ascii_lowercase().starts_with("transfer-encoding:") && line.contains("chunked")
+    });
+    let decoded;
+    if chunked {
+        decoded = decode_chunked(body)?;
+        body = &decoded;
+    }
+    let declared = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())?
+    });
+    if let Some(declared) = declared {
+        if body.len() < declared {
+            return None;
+        }
+        body = &body[..declared];
+    }
+    let range_total = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-range")
+            .then(|| value.rsplit('/').next()?.trim().parse::<u64>().ok())?
+    });
+    let bytes = body[..body.len().min(crate::pasted_text::TEXT_PREVIEW_BYTES)].to_vec();
+    let total = match range_total {
+        Some(total) if total > 0 => total,
+        _ => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+    };
+    Some((bytes, total))
 }
 
 /// One HTTP/1.1 request/response on the daemon origin.
@@ -9213,6 +9311,34 @@ mod tests {
             )
             .unwrap(),
             b"JPG"
+        );
+    }
+
+    #[test]
+    fn asset_text_head_parse_reads_range_total() {
+        // v1 `assetTextHead`: the Content-Range total
+        // is the full size; without one the bytes in
+        // hand are the whole file. A refusal or a
+        // short body is no preview at all.
+        assert_eq!(
+            parse_asset_text_head_response(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/9000\r\nContent-Length: 5\r\n\r\nhello"
+            ),
+            Some((b"hello".to_vec(), 9000))
+        );
+        assert_eq!(
+            parse_asset_text_head_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+            ),
+            Some((b"hello".to_vec(), 5))
+        );
+        assert_eq!(
+            parse_asset_text_head_response(b"HTTP/1.1 404 No\r\n\r\n"),
+            None
+        );
+        assert_eq!(
+            parse_asset_text_head_response(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort"),
+            None
         );
     }
 
