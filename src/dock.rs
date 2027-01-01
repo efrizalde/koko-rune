@@ -14233,6 +14233,117 @@ fn editor_spans(text: &str, t: Tokens) -> Vec<Span> {
     spans
 }
 
+/// The file's indent unit (v1 `codeEditing.indentUnit`,
+/// from the text as read): a tab when most indented lines
+/// start with one, else 4 spaces only when no 2-space step
+/// appears, else 2.
+fn indent_unit(text: &str) -> &'static str {
+    let (mut tabs, mut two, mut four) = (0usize, 0usize, 0usize);
+    let mut seen = 0usize;
+    for line in text.split('\n') {
+        seen += line.len() + 1;
+        if seen > 200_000 {
+            break;
+        }
+        if line.starts_with('\t') {
+            tabs += 1;
+            continue;
+        }
+        let spaces = line.len() - line.trim_start().len();
+        if spaces == 0 || spaces == line.len() {
+            continue;
+        }
+        if spaces % 4 == 0 {
+            four += 1;
+        } else if spaces % 2 == 0 {
+            two += 1;
+        }
+    }
+    if tabs > two + four {
+        "\t"
+    } else if four > two * 2 && two == 0 {
+        "    "
+    } else {
+        "  "
+    }
+}
+
+/// Tab / Shift-Tab in the file editor (v1
+/// `codeEditing.codeKeyEdit` tab branch + `indentLines`):
+/// Shift-Tab outdents the touched lines, Tab indents them
+/// when the selection spans lines and otherwise replaces
+/// the selection with one unit. A selection ending at a
+/// line start leaves that line out; blank lines inside a
+/// multi-line indent stay blank. `None` (outdent with
+/// nothing to remove) lets the native key run, as v1.
+/// Returns (start, end, text, caret, caret_end) byte
+/// offsets into `text`.
+fn tab_edit(
+    text: &str,
+    start: usize,
+    end: usize,
+    shift: bool,
+    unit: &str,
+) -> Option<(usize, usize, String, usize, usize)> {
+    if !shift && !(start != end && text[start..end].contains('\n')) {
+        return Some((
+            start,
+            end,
+            unit.to_owned(),
+            start + unit.len(),
+            start + unit.len(),
+        ));
+    }
+    let line_start = |at: usize| text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let from = line_start(start);
+    let end_at = if end > start && end == line_start(end) {
+        end - 1
+    } else {
+        end
+    };
+    let at = end_at.max(from);
+    let to = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    let lines: Vec<&str> = text[from..to].split('\n').collect();
+    let (mut first_delta, mut total) = (0isize, 0isize);
+    let mut next = Vec::with_capacity(lines.len());
+    for (index, line) in lines.iter().enumerate() {
+        let (out, delta) = if shift {
+            let mut remove = if line.starts_with('\t') {
+                1
+            } else {
+                let cap = if unit == "\t" { 4 } else { unit.len() };
+                cap.min(line.len() - line.trim_start().len())
+            };
+            while remove > 0 && !line.is_char_boundary(remove) {
+                remove -= 1;
+            }
+            (line[remove..].to_owned(), -(remove as isize))
+        } else if line.is_empty() && lines.len() > 1 {
+            (String::new(), 0)
+        } else {
+            (format!("{unit}{line}"), unit.len() as isize)
+        };
+        if index == 0 {
+            first_delta = delta;
+        }
+        total += delta;
+        next.push(out);
+    }
+    if total == 0 && shift {
+        return None;
+    }
+    let shifted = |at: usize, delta: isize| {
+        usize::try_from((at as isize + delta).max(from as isize)).unwrap_or(from)
+    };
+    let keep_start = start == from && !shift && start != end;
+    let caret = if keep_start {
+        from
+    } else {
+        shifted(start, first_delta)
+    };
+    Some((from, to, next.join("\n"), caret, shifted(end, total)))
+}
+
 /// The save chord (v1 \u{2318}S; Ctrl+S off macOS, as
 /// `is_command` reports both): no Shift/Alt variants.
 fn save_chord(ev: &KeyEvent) -> bool {
@@ -15556,6 +15667,39 @@ fn editor_pane(dock: &Dock, reader: &crate::transcript::ReaderState<'_>, t: Toke
                         open_dock_file_in(s, &editor, &absolute);
                     }
                 }
+                true
+            } else if ev.key == Key::Tab
+                && !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && tx.focused() == Some("dock-file-input")
+            {
+                // Tab / Shift-Tab indent in the live editor
+                // (v1 FileEditor `codeKeyEdit`): only while
+                // the file field itself has focus, so find,
+                // goto, and header controls keep native Tab.
+                // The unit comes from the text as read, as
+                // v1 memoizes it from the initial buffer.
+                let Some(buffer) = &mut s.dock.buffer else {
+                    return false;
+                };
+                let len = buffer.edit.text.len();
+                let start = buffer.edit.anchor.min(buffer.edit.focus).min(len);
+                let end = buffer.edit.anchor.max(buffer.edit.focus).min(len);
+                if !buffer.edit.text.is_char_boundary(start)
+                    || !buffer.edit.text.is_char_boundary(end)
+                {
+                    return false;
+                }
+                let unit = indent_unit(&buffer.base);
+                let Some((from, to, text, caret, caret_end)) =
+                    tab_edit(&buffer.edit.text, start, end, ev.mods.shift, unit)
+                else {
+                    return false;
+                };
+                buffer.edit.text.replace_range(from..to, &text);
+                buffer.edit.anchor = caret;
+                buffer.edit.focus = caret_end;
                 true
             } else {
                 false
@@ -24970,6 +25114,45 @@ mod tests {
         let buffer = dock.buffer.as_ref().unwrap();
         assert_eq!(buffer.edit.text, "mine\n");
         assert!(!buffer.dirty());
+    }
+
+    #[test]
+    fn tab_indent_matches_v1_code_editing() {
+        // Unit from the file as read (v1 `indentUnit`).
+        assert_eq!(indent_unit("\ta\n\tb\n  c\n"), "\t");
+        assert_eq!(indent_unit("    a\n    b\n"), "    ");
+        assert_eq!(indent_unit("    a\n  b\n"), "  ");
+        assert_eq!(indent_unit("a\nb\n"), "  ");
+        // Caret Tab inserts one unit; a single-line
+        // selection is replaced by it.
+        assert_eq!(
+            tab_edit("ab", 1, 1, false, "  "),
+            Some((1, 1, "  ".into(), 3, 3))
+        );
+        assert_eq!(
+            tab_edit("abcd", 1, 3, false, "\t"),
+            Some((1, 3, "\t".into(), 2, 2))
+        );
+        // Multi-line Tab indents touched lines, blank
+        // lines stay blank, a selection starting at the
+        // line start keeps its start.
+        assert_eq!(
+            tab_edit("a\n\nb\nc", 0, 4, false, "  "),
+            Some((0, 4, "  a\n\n  b".into(), 0, 8))
+        );
+        // Selection ending at a line start leaves it out.
+        assert_eq!(
+            tab_edit("a\nb", 0, 2, false, "  "),
+            Some((0, 1, "  a".into(), 0, 4))
+        );
+        // Shift-Tab removes up to one unit (a tab counts
+        // as one), caret clamped to the line start, and
+        // nothing to remove falls through to native.
+        assert_eq!(
+            tab_edit("    a\n\tb", 2, 7, true, "    "),
+            Some((0, 8, "a\nb".into(), 0, 2))
+        );
+        assert_eq!(tab_edit("a\nb", 0, 3, true, "  "), None);
     }
 
     #[test]
