@@ -16709,12 +16709,36 @@ fn timeline_items(events: &[TimelineEvent], filter: TimelineFilter) -> Vec<Timel
     items
 }
 
-/// Timeline headline row (v1 TimelineRow): author +
-/// verb left, the relative time right in tertiary ink;
-/// an unparsable stamp paints no time, as in v1.
-fn timeline_headline(text: &str, ink: Color, created_at: &str, t: Tokens) -> El {
+/// Author avatar letter (v1 `Avatar` fallback arm):
+/// first grapheme of the login, uppercased; an empty
+/// login (gone account) paints no letter. Logins are
+/// plain usernames, so the first char is the grapheme.
+fn avatar_letter(login: &str) -> String {
+    login
+        .chars()
+        .next()
+        .map_or_else(String::new, |c| c.to_uppercase().collect())
+}
+
+/// Timeline headline row (v1 TimelineRow): the author's
+/// 16px avatar disc (v1 `Avatar`: `oklch(0.62 0.12 hue)`
+/// from the login hash, white letter at half size; the
+/// picture arm needs the image cache, so the letter arm
+/// paints, as in v1 until a picture arrives), then
+/// author + verb, the relative time right in tertiary
+/// ink; an unparsable stamp paints no time, as in v1.
+fn timeline_headline(login: &str, text: &str, ink: Color, created_at: &str, t: Tokens) -> El {
     let mut head = row()
         .gap(6.0)
+        .child(
+            el().size(16.0, 16.0)
+                .radius(8.0)
+                .fill(crate::pals_ui::oklch_disc(crate::pals_ui::pal_hue(
+                    login, None,
+                )))
+                .center()
+                .child(label(&avatar_letter(login), 8.0, 600.0, Color::WHITE)),
+        )
         .child(label(text, 12.0, 500.0, ink).wrap().grow(1.0));
     let when = pr_relative_time(created_at, now_secs());
     if !when.is_empty() {
@@ -17560,6 +17584,7 @@ fn link_detail_pane(
                         &opened.author
                     };
                     body = body.child(timeline_headline(
+                        &opened.author,
                         &format!("{author} {}", opened.headline(pr_request_name(&url))),
                         t.text,
                         &opened.created_at,
@@ -17583,6 +17608,7 @@ fn link_detail_pane(
                 for item in items {
                     match item {
                         TimelineItem::Push { author, commits } => {
+                            let login = author;
                             let author = if author.is_empty() { "Someone" } else { author };
                             let verb = if commits.len() == 1 {
                                 "pushed 1 commit".to_owned()
@@ -17593,6 +17619,7 @@ fn link_detail_pane(
                             // (v1 `timelineItems`).
                             let when = commits.first().map_or("", |c| c.created_at.as_str());
                             body = body.child(timeline_headline(
+                                login,
                                 &format!("{author} {verb}"),
                                 t.text,
                                 when,
@@ -17639,6 +17666,7 @@ fn link_detail_pane(
                                 t.text
                             };
                             body = body.child(timeline_headline(
+                                &event.author,
                                 &headline,
                                 headline_ink,
                                 &event.created_at,
@@ -20233,6 +20261,15 @@ mod tests {
             };
             assert_eq!(event.headline("merge request"), want);
         }
+        // Avatar disc (v1 `Avatar` letter arm +
+        // `avatarHue`): first letter uppercased, empty
+        // login letterless, hue hashed h = h*31 + unit
+        // mod 360 over UTF-16 units (the pal_hue port).
+        assert_eq!(avatar_letter("ana"), "A");
+        assert_eq!(avatar_letter("bo"), "B");
+        assert_eq!(avatar_letter(""), "");
+        assert_eq!(crate::pals_ui::pal_hue("ana", None), 244);
+        assert_eq!(crate::pals_ui::pal_hue("", None), 0);
         // Expanded state toggles per event and resets
         // with the detail (v1 `Body` local state).
         let mut dock = live_dock();
