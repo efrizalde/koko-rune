@@ -1958,7 +1958,13 @@ fn parse_inline(src: &str, t: Tokens) -> (String, Vec<Span>, Vec<(usize, usize)>
             match kind {
                 0 => spans.push(Span::new(start, end).weight(700.0)),
                 1 => strikes.push((start, end)),
-                2 => spans.push(Span::new(start, end).mono().size(14.0).bg(t.code_bg, 5.0)),
+                // v1 inline code is CODE.size 13 on 14px
+                // prose (`inlineCodeSizeRatio` 13/14,
+                // `inlineCodePaddingX` 5.6 in
+                // native/markdown.ts at 4dcaca7), not
+                // prose-sized mono: at 14 the chip ran
+                // ~15px wide on the rich-bottom ref line.
+                2 => spans.push(Span::new(start, end).mono().size(13.0).bg(t.code_bg, 5.6)),
                 _ => spans.push(Span::new(start, end).italic()),
             }
             i = after + rel + marker.len();
@@ -11317,6 +11323,9 @@ mod tests {
         assert_eq!(plain, "a code bold it gone notes");
         assert_eq!(spans.len(), 4);
         assert!(spans[0].mono);
+        // v1 CODE.size / inlineCodePaddingX at 4dcaca7.
+        assert_eq!(spans[0].size, Some(13.0));
+        assert_eq!(spans[0].bg_pad, 5.6);
         assert_eq!(spans[1].weight, Some(700.0));
         assert!(spans[2].italic);
         assert!(spans[3].underline.is_some());
