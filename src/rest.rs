@@ -148,6 +148,13 @@ use crate::{
     WORKING_RING, X, font, glyph, hue, label, reconnect, term_font,
 };
 
+/// v1 `N.resume` (nav/glyphs.ts): the Line `rewind`
+/// artwork, stroke 1.75 — "rewind, not another clock
+/// circle" (project menu Resume session row).
+static REWIND: Icon = glyph(
+    "rewind",
+    r#"<path d="M19.5 7.73 A1.75 1.75 0 0 0 16.79 6.26 L10.25 10.53 A1.75 1.75 0 0 0 10.25 13.47 L16.79 17.74 A1.75 1.75 0 0 0 19.5 16.27 L19.5 7.73 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 5 V19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
 static TERM: Icon = glyph(
     "terminal",
     r#"<rect x="3" y="4.5" width="18" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15h4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -21497,9 +21504,14 @@ fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
             let Some(p) = pi.and_then(|at| s.projects.get(at)) else {
                 return Vec::new();
             };
+            // v1 project menu order (`ProjectHeader` at
+            // 4dcaca7): New thread, Resume session,
+            // Rename… (`PROJECT_RENAME_COPY.menu`), then
+            // the group/folders/move rows below.
             let mut rows = vec![
                 menu_row("project-menu-new", "New thread", &CHAT_PLUS),
-                menu_row("project-menu-rename", "Rename project", &PENCIL),
+                menu_row("project-menu-resume", "Resume session", &REWIND),
+                menu_row("project-menu-rename", "Rename…", &PENCIL),
             ];
             // v1 Move up/down: painted when either
             // direction is possible among the
@@ -22093,6 +22105,15 @@ fn pick_sidebar_menu(s: &mut State, tx: &mut rune::Tx, at: usize) {
             let Some(pi) = pi else { return };
             match key {
                 "project-menu-new" => new_thread_in_project(s, pi),
+                // v1 `openSessionScope(project.id, …)`:
+                // the Resume session picker scoped to this
+                // project (an id-less seeded card opens it
+                // unscoped, as the palette entry does).
+                "project-menu-resume" => {
+                    let project_id = s.projects[pi].id.clone();
+                    s.sessions
+                        .open((!project_id.is_empty()).then_some(project_id));
+                }
                 "project-menu-rename" => {
                     start_rename_project(s, pi);
                     tx.focus("project-rename-input", false);
@@ -27574,7 +27595,8 @@ mod tests {
             labels,
             [
                 "New thread",
-                "Rename project",
+                "Resume session",
+                "Rename…",
                 "Move up",
                 "Move down",
                 "Remove project"
@@ -27586,9 +27608,16 @@ mod tests {
         assert_eq!(s.draft_project.as_deref(), Some("p-alpha"));
         crate::enter_new_chat(&mut s);
         assert_eq!(s.draft_project, None, "free entry clears scope");
-        // Inline rename commits locally on a seeded card.
+        // Resume session opens the picker scoped to
+        // this project (v1 `openSessionScope`).
         open_project_menu(&mut s, 0, 40.0, 40.0);
         pick_sidebar_menu(&mut s, &mut tx, 1);
+        assert!(s.sessions.open, "resume picker opens");
+        assert_eq!(s.sessions.project_id.as_deref(), Some("p-alpha"));
+        s.sessions.close();
+        // Inline rename commits locally on a seeded card.
+        open_project_menu(&mut s, 0, 40.0, 40.0);
+        pick_sidebar_menu(&mut s, &mut tx, 2);
         assert_eq!(s.rest.rename_project, Some(0));
         s.rest.rename_project_input = TextEdit::new("Alpha Prime");
         commit_rename_project(&mut s);

@@ -11764,8 +11764,8 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
             },
         )
         // v1 project context menu at the pointer
-        // (New thread / Rename / Move to space… /
-        // Remove project).
+        // (New thread / Resume session / Rename… /
+        // Move to space… / Remove project).
         .on_secondary_press_local(
             move |s: &mut State, e: rune::PointerEvent, _tx: &mut rune::Tx| {
                 rest::open_project_menu(s, pi, e.window_x, e.window_y);
