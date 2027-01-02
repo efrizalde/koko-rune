@@ -13301,11 +13301,15 @@ fn sidebar(s: &State, t: Tokens) -> El {
     // header (ref ink centres 239/263/287).
     let trailing = row().key("section-trailing").items_center();
     // v1 mark-all-read holds its slot dimmed at zero,
-    // tooltip naming the scope either way.
+    // tooltip naming the scope either way, and is
+    // `disabled` there (rows.tsx `SectionLabel` +
+    // kit IconButton: aria-disabled, tabIndex -1, no
+    // click/key activation, no hover wash). Enabled it
+    // is a keyboard stop like every kit IconButton.
     let mark_all = rest::mark_all_read_count(s);
     let trailing = trailing
-        .child(
-            icon_button(
+        .child({
+            let button = icon_button(
                 "mark-all-read",
                 &CHECKS,
                 t,
@@ -13323,8 +13327,14 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 "No unread threads on this machine"
             })
             .opacity(if mark_all > 0 { 1.0 } else { 0.55 })
-            .on_press(|s: &mut State| rest::mark_all_read(s)),
-        )
+            .disabled(mark_all == 0);
+            let button = if mark_all > 0 {
+                button.on_press(|s: &mut State| rest::mark_all_read(s))
+            } else {
+                button.hover(Color::TRANSPARENT)
+            };
+            kit_keyboard_stop(button, t, mark_all > 0, false)
+        })
         // v1 names these buttons ("Filter threads" /
         // "Add project") and drops the tooltip while its
         // own menu is open.
@@ -37806,6 +37816,72 @@ mod tests {
         rt.frame(1.0);
         assert!(rt.find("section-space").is_some(), "space name returns");
         assert!(rt.find("section-filter-summary").is_none());
+    }
+
+    #[test]
+    fn mark_all_read_disabled_at_zero_like_v1() {
+        // v1 rows.tsx SectionLabel: mark-all is
+        // `disabled={markAllCount === 0}` — slot held,
+        // aria-disabled, tabIndex -1, no activation;
+        // enabled it is a kit IconButton keyboard stop
+        // (Enter/Space activate).
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
+        for th in state
+            .projects
+            .iter_mut()
+            .flat_map(|p| &mut p.threads)
+            .chain(&mut state.recents)
+        {
+            th.unread = false;
+        }
+        // Only an out-of-scope (snoozed) unread: count 0.
+        state.projects[0].threads[0].unread = true;
+        state.projects[0].threads[0].snoozed = true;
+        assert_eq!(rest::mark_all_read_count(&state), 0);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        let (x, y) = rt.find("mark-all-read").expect("slot held at zero");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+        assert!(rt.state.projects[0].threads[0].unread, "snoozed kept");
+        // The disabled press took no focus: an in-scope
+        // unread arriving now is not cleared by Return.
+        rt.state.projects[0].threads[1].unread = true;
+        rt.frame(1.0);
+        let key = |key: rune::Key| rune::KeyEvent {
+            key,
+            mods: rune::Mods::default(),
+        };
+        rt.key(key(rune::Key::Enter));
+        rt.frame(1.5);
+        assert!(
+            rt.state.projects[0].threads[1].unread,
+            "disabled press left no focus to activate"
+        );
+        // Enabled: pointer press clears and focuses, so
+        // Return re-activates on the next unread.
+        let (x, y) = rt.find("mark-all-read").expect("button present");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(2.0);
+        assert!(!rt.state.projects[0].threads[1].unread, "press clears");
+        assert!(rt.state.projects[0].threads[0].unread, "snoozed kept");
+        rt.state.projects[0].threads[1].unread = true;
+        rt.frame(2.5);
+        rt.key(key(rune::Key::Enter));
+        rt.frame(3.0);
+        assert!(
+            !rt.state.projects[0].threads[1].unread,
+            "Return activates the focused stop"
+        );
     }
 
     #[test]
