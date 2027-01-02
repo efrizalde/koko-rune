@@ -544,6 +544,100 @@ pub fn handoff_seed(transcript: &str) -> String {
     .join("\n")
 }
 
+// ---------------------------------------------------------------- move
+
+/// One machine the move sheet offers (v1
+/// `ForkInstance` as `forkTargets` leaves it): another
+/// machine that has the thread's project. The sheet
+/// asks only for this machine — no agent, model or
+/// hand-off note (v1 `3f970aa`); the daemon writes the
+/// hand-off and keeps the thread's agent and model
+/// where the target can run them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveTarget {
+    /// Target machine id.
+    pub machine_id: String,
+    /// Target machine display name.
+    pub machine_name: String,
+    /// The project id on that machine.
+    pub project_id: String,
+    /// Reachable now; an offline target still lists
+    /// (the move waits in the outbox, v1).
+    pub online: bool,
+}
+
+/// The machines a thread can move to (v1
+/// `forkTargetsOf` + `forkTargets`): every other
+/// machine with a copy of the thread's project, a
+/// paused one left out, online first then by name.
+/// Empty with one machine, so the menu row stays out
+/// of a single-machine app. `instances` is the listed
+/// project's copies, `machines` is
+/// `(id, name, online, paused)` per network member,
+/// `owner` the thread's machine (`None` = local,
+/// named by `local`).
+pub fn move_targets(
+    instances: &[crate::merged::ProjectInstance],
+    machines: &[(String, String, bool, bool)],
+    owner: Option<&str>,
+    local: Option<&str>,
+) -> Vec<MoveTarget> {
+    if machines.len() <= 1 {
+        return Vec::new();
+    }
+    let owner = owner.or(local);
+    let Some(owner) = owner else {
+        return Vec::new();
+    };
+    let mut targets: Vec<MoveTarget> = instances
+        .iter()
+        .filter(|instance| instance.machine_id != owner)
+        .filter_map(|instance| {
+            let machine = machines.iter().find(|(id, ..)| id == &instance.machine_id);
+            if machine.is_some_and(|(.., paused)| *paused) {
+                return None;
+            }
+            Some(MoveTarget {
+                machine_id: instance.machine_id.clone(),
+                machine_name: machine
+                    .map_or_else(|| instance.machine_id.clone(), |(_, name, ..)| name.clone()),
+                project_id: instance.project_id.clone(),
+                online: machine.is_some_and(|(_, _, online, _)| *online),
+            })
+        })
+        .collect();
+    targets.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| a.machine_name.cmp(&b.machine_name))
+    });
+    targets
+}
+
+/// What the sheet says once the move is queued (v1
+/// `moveQueuedText`, verbatim): it goes when the turn
+/// ends and the machine is up.
+pub fn move_queued_text(target_name: &str, online: bool) -> String {
+    if online {
+        format!("Moving to {target_name} when this turn ends…")
+    } else {
+        format!("Moving to {target_name} when it is back online.")
+    }
+}
+
+/// The queued move's second line. v1's read-only /
+/// outbox words, plus the cancel rule the daemon now
+/// enforces (`fcbf048`): a new message cancels a move
+/// still waiting, so the copy must not promise the
+/// move survives sending.
+pub fn move_queued_description(online: bool) -> &'static str {
+    if online {
+        "This thread becomes read-only with a link once it arrives. Sending a new message before it moves cancels the move."
+    } else {
+        "It waits in the outbox; nothing is locked meanwhile. Sending a new message before it moves cancels the move."
+    }
+}
+
 /// Plain-text transcript for a migrate/handoff seed (v1
 /// `transcriptText` over the folded turns).
 pub fn transcript_text(turns: &[crate::transcript::Turn]) -> String {
@@ -5894,6 +5988,28 @@ pub enum Call {
         /// (v1 `model?.id`, omitted when absent).
         model: Option<String>,
     },
+    /// Move to another machine: one
+    /// `threads.move_to_machine` call naming only the
+    /// thread, machine and project (v1 `moveParams`
+    /// after `3f970aa` — no note, agent or model; the
+    /// daemon writes the hand-off itself).
+    MoveThread {
+        /// Thread to move.
+        thread_id: String,
+        /// Machine owning the thread; `None` = local
+        /// daemon. The call routes there (v1
+        /// `callThread(..., machineId)`).
+        machine: Option<String>,
+        /// Target machine id.
+        target_machine: String,
+        /// Target machine display name (queued copy
+        /// fallback when the answer names none).
+        target_name: String,
+        /// The project id on the target machine.
+        project_id: String,
+        /// Target reachable when picked (queued copy).
+        online: bool,
+    },
     /// `providers.accounts.list {}` for the account
     /// sheet's finish values (colours/default/duplicates),
     /// on `machine` (`None` = this computer).
@@ -6119,6 +6235,7 @@ impl Call {
             | Self::ExportThread { machine, .. }
             | Self::Migrate { machine, .. }
             | Self::HandOff { machine, .. }
+            | Self::MoveThread { machine, .. }
             | Self::WtMerge { machine, .. } => machine.as_deref(),
             Self::MachineInfo { machine }
             | Self::MachineProviders { machine }
@@ -6345,6 +6462,19 @@ impl Call {
             Self::Migrate { thread_id, .. } | Self::HandOff { thread_id, .. } => {
                 ("threads.get", json!({ "thread_id": thread_id }))
             }
+            Self::MoveThread {
+                thread_id,
+                target_machine,
+                project_id,
+                ..
+            } => (
+                "threads.move_to_machine",
+                json!({
+                    "thread_id": thread_id,
+                    "machine": target_machine,
+                    "project": project_id,
+                }),
+            ),
             Self::AccountList { .. } => ("providers.accounts.list", json!({})),
             Self::MachineInfo { .. } => ("daemon.info", json!({})),
             Self::MachineProviders { .. } => ("providers.list", json!({})),
@@ -6818,6 +6948,17 @@ pub struct Features {
     pub handoff_busy: Option<String>,
     /// Hand-off error line.
     pub handoff_error: Option<String>,
+    /// Move sheet open (v1 `move` dialog kind).
+    pub move_open: bool,
+    /// Thread the move sheet targets.
+    pub move_thread: Option<String>,
+    /// Picked target machine id; `None` = the first
+    /// target (v1 `forkSheetDefaults`).
+    pub move_target: Option<String>,
+    /// A move call is in flight (sheet refuses close).
+    pub move_busy: bool,
+    /// Move error line.
+    pub move_error: Option<String>,
     /// Thread a settled migrate/hand-off created; main
     /// selects it (v1 `selectThread(created.id)`).
     pub created_thread: Option<String>,
@@ -7045,6 +7186,11 @@ impl Default for Features {
             handoff_thread: None,
             handoff_busy: None,
             handoff_error: None,
+            move_open: false,
+            move_thread: None,
+            move_target: None,
+            move_busy: false,
+            move_error: None,
             created_thread: None,
             queued: Vec::new(),
             queued_thread: String::new(),
@@ -7348,6 +7494,18 @@ impl Features {
         self.handoff_open = true;
         self.handoff_thread = Some(thread_id);
         self.handoff_error = None;
+    }
+
+    /// Opens the move sheet on one thread (v1
+    /// `showDialog({kind: 'move', threadId})`). Machine
+    /// only: no note is fetched or asked for, and no
+    /// agent/model pick exists to reset.
+    pub fn open_move(&mut self, thread_id: String) {
+        self.move_open = true;
+        self.move_thread = Some(thread_id);
+        self.move_target = None;
+        self.move_busy = false;
+        self.move_error = None;
     }
 
     /// Opens the export dialog for a thread and queues
@@ -10050,6 +10208,36 @@ impl Features {
                 None
             }
             (
+                Call::MoveThread {
+                    target_name,
+                    online,
+                    ..
+                },
+                Ok(value),
+            ) => {
+                self.move_busy = false;
+                self.move_open = false;
+                self.move_error = None;
+                // The daemon's name for the target wins
+                // (v1 `result.target_name`); the copy
+                // carries the cancel rule either way.
+                let name = value
+                    .get("target_name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or(target_name);
+                Some(crate::notify::Announce::plain(format!(
+                    "{} {}",
+                    move_queued_text(name, *online),
+                    move_queued_description(*online)
+                )))
+            }
+            (Call::MoveThread { .. }, Err(reason)) => {
+                self.move_busy = false;
+                self.move_error = Some(format!("Couldn't move the thread. {reason}"));
+                None
+            }
+            (
                 Call::AccountList {
                     machine,
                     at_defaults,
@@ -11089,6 +11277,104 @@ mod tests {
         let long = migration_path_label(&format!("/{}", "x".repeat(80)));
         assert_eq!(long.chars().count(), 48);
         assert!(long.contains('…'));
+    }
+
+    #[test]
+    fn move_sheet_is_machine_only_and_copy_names_the_cancel() {
+        use crate::merged::ProjectInstance;
+        let copy = |machine: &str, project: &str| ProjectInstance {
+            machine_id: machine.into(),
+            project_id: project.into(),
+        };
+        let instances = vec![
+            copy("m-home", "p-home"),
+            copy("m-zed", "p-zed"),
+            copy("m-aye", "p-aye"),
+            copy("m-paused", "p-paused"),
+        ];
+        let machines = vec![
+            ("m-home".into(), "Home".into(), true, false),
+            ("m-zed".into(), "Zed".into(), false, false),
+            ("m-aye".into(), "Aye".into(), true, false),
+            ("m-paused".into(), "Paused".into(), true, true),
+        ];
+        // Owner and paused machines stay out; online
+        // first, then name (v1 `forkTargets`).
+        let targets = move_targets(&instances, &machines, None, Some("m-home"));
+        assert_eq!(
+            targets
+                .iter()
+                .map(|target| target.machine_id.as_str())
+                .collect::<Vec<_>>(),
+            ["m-aye", "m-zed"]
+        );
+        assert_eq!(targets[0].project_id, "p-aye");
+        assert!(targets[0].online && !targets[1].online);
+        // One machine: no targets, no menu row.
+        assert!(move_targets(&instances, &machines[..1], None, Some("m-home")).is_empty());
+        // The call names only thread, machine, project:
+        // no note/agent/model rides along (`3f970aa`).
+        let call = Call::MoveThread {
+            thread_id: "t1".into(),
+            machine: None,
+            target_machine: "m-aye".into(),
+            target_name: "Aye".into(),
+            project_id: "p-aye".into(),
+            online: true,
+        };
+        let (method, params) = call.rpc();
+        assert_eq!(method, "threads.move_to_machine");
+        assert_eq!(
+            params,
+            json!({"thread_id": "t1", "machine": "m-aye", "project": "p-aye"})
+        );
+        // Queued copy: v1 words plus the cancel rule,
+        // online and offline alike.
+        assert_eq!(
+            move_queued_text("Aye", true),
+            "Moving to Aye when this turn ends…"
+        );
+        assert_eq!(
+            move_queued_text("Zed", false),
+            "Moving to Zed when it is back online."
+        );
+        for online in [true, false] {
+            assert!(
+                move_queued_description(online)
+                    .contains("Sending a new message before it moves cancels the move."),
+                "{online}"
+            );
+        }
+        // Settle closes the sheet and announces with
+        // the daemon's target name; a refusal keeps the
+        // sheet open with the error named.
+        let mut f = Features::default();
+        f.open_move("t1".into());
+        f.move_busy = true;
+        let note = f
+            .apply(
+                &call,
+                Ok(json!({"target_name": "Aye box"})),
+                &NotifyPrefs::default(),
+            )
+            .expect("queued move announces");
+        assert!(!f.move_open && !f.move_busy);
+        assert!(
+            note.notice
+                .starts_with("Moving to Aye box when this turn ends…")
+        );
+        assert!(note.notice.contains("cancels the move."));
+        f.open_move("t1".into());
+        f.move_busy = true;
+        assert!(
+            f.apply(&call, Err("no route".into()), &NotifyPrefs::default())
+                .is_none()
+        );
+        assert!(f.move_open && !f.move_busy);
+        assert_eq!(
+            f.move_error.as_deref(),
+            Some("Couldn't move the thread. no route")
+        );
     }
 
     #[test]
