@@ -285,6 +285,202 @@ pub fn prompt_link_href(text: &str, repo: Option<&str>) -> String {
     href
 }
 
+/// Strict `decodeURIComponent`: a bad escape or invalid
+/// UTF-8 refuses the segment; `+` stays a plus.
+fn percent_decode_strict(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = (*bytes.get(i + 1)? as char).to_digit(16)?;
+            let lo = (*bytes.get(i + 2)? as char).to_digit(16)?;
+            #[expect(clippy::cast_possible_truncation, reason = "two hex digits fit a byte")]
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// v1's anchored scheme shape: `[a-z][a-z0-9+.-]*`.
+fn is_url_scheme(scheme: &str) -> bool {
+    scheme
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// The origin a prompt link names, as `host/owner/repo`
+/// (v1 `promptLinkRepoRemote`), or `None` for a plain
+/// project name or path. Vendor web URLs, clone forms and
+/// bare `host/owner/repo` all normalize to the origin a
+/// project carries; GitLab keeps subgroups up to `/-/`,
+/// other hosts keep their whole path. Userinfo, ports,
+/// queries and fragments never survive, so a credential
+/// riding in the link is neither matched nor shown.
+pub fn prompt_link_repo_remote(value: &str) -> Option<String> {
+    let mut text = value.trim();
+    if text.starts_with('<') && text.ends_with('>') && text.len() > 1 {
+        text = text[1..text.len() - 1].trim();
+    }
+    let drive = text.as_bytes().get(1) == Some(&b':')
+        && text.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+    if text.is_empty() || text.contains(char::is_whitespace) || text.contains('\\') || drive {
+        return None;
+    }
+    let (host, path) = if let Some((scheme, rest)) = text
+        .split_once("://")
+        .filter(|(scheme, _)| is_url_scheme(scheme))
+    {
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "https" | "http" | "ssh" | "git"
+        ) {
+            return None;
+        }
+        let (authority, path) = match rest.find('/') {
+            Some(at) => (&rest[..at], &rest[at..]),
+            None => (rest, ""),
+        };
+        let host = authority.rsplit('@').next().unwrap_or_default();
+        (host.to_owned(), path.to_owned())
+    } else if let Some((user, rest)) = text.split_once('@').filter(|(user, rest)| {
+        !user.is_empty() && !user.contains('/') && rest.contains(':') && !rest.starts_with('/')
+    }) {
+        let _ = user;
+        let (host, path) = rest.split_once(':')?;
+        if host.contains('/') {
+            return None;
+        }
+        (host.to_owned(), path.to_owned())
+    } else {
+        let (host, path) = text.split_once('/')?;
+        // A plain `owner/repo` or folder path has no
+        // dotted host segment.
+        if !host.contains('.') {
+            return None;
+        }
+        (host.to_owned(), path.to_owned())
+    };
+    // A query or fragment on a bare or scp-like value is
+    // not part of the origin.
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let mut host = host
+        .to_lowercase()
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    if let Some(stripped) = host.strip_prefix("www.") {
+        host = stripped.to_owned();
+    }
+    host = match host.as_str() {
+        "ssh.github.com" => "github.com".to_owned(),
+        "altssh.gitlab.com" => "gitlab.com".to_owned(),
+        _ => host,
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-'))
+    {
+        return None;
+    }
+    let mut segments: Vec<String> = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| percent_decode_strict(segment).map(|s| s.to_lowercase()))
+        .collect::<Option<Vec<_>>>()?;
+    if matches!(
+        host.as_str(),
+        "github.com" | "bitbucket.org" | "codeberg.org"
+    ) {
+        segments.truncate(2);
+    } else if host == "gitlab.com"
+        && let Some(marker) = segments.iter().position(|segment| segment == "-")
+    {
+        segments.truncate(marker);
+    }
+    if segments.len() < 2 {
+        return None;
+    }
+    if let Some(last) = segments.last_mut()
+        && let Some(stripped) = last.strip_suffix(".git")
+    {
+        *last = stripped.to_owned();
+    }
+    // A separator that only appears after decoding (%2F,
+    // %3F) was one segment in the link, so joining it
+    // would name a different origin. Refuse it instead.
+    if segments.iter().any(|segment| {
+        segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.chars().any(|c| {
+                (c as u32) <= 0x1f || c == '\u{7f}' || matches!(c, '@' | '/' | '\\' | '?' | '#')
+            })
+    }) {
+        return None;
+    }
+    Some(format!("{host}/{}", segments.join("/")))
+}
+
+/// How a named repo reads in a refusal (v1
+/// `promptLinkRepoLabel`): its origin, never a credential.
+pub fn prompt_link_repo_label(value: &str) -> String {
+    if let Some(remote) = prompt_link_repo_remote(value) {
+        return remote;
+    }
+    let text = value.split(['?', '#']).next().unwrap_or_default();
+    if let Some((scheme, rest)) = text
+        .split_once("://")
+        .filter(|(scheme, _)| is_url_scheme(scheme))
+        && let Some((_, after)) = rest.split_once('@')
+        && !rest[..rest.len() - after.len() - 1].contains('/')
+    {
+        return format!("{scheme}://{after}");
+    }
+    match text.split_once('@') {
+        Some((user, after)) if !user.is_empty() && !user.contains('/') => after.to_owned(),
+        _ => text.to_owned(),
+    }
+}
+
+/// The project a prompt link names (v1
+/// `findPromptLinkProject`), by index into `projects`
+/// of `(id, name, path, remotes)`. A vendor URL matches
+/// only the project whose origin it is, group members
+/// included, and never falls back to a same-named
+/// project from another owner or host. A plain name or
+/// path matches by id, name, or path.
+pub fn prompt_link_project_index<'a>(
+    projects: impl IntoIterator<Item = (&'a str, &'a str, &'a str, &'a [String])>,
+    repo: &str,
+) -> Option<usize> {
+    let projects: Vec<_> = projects.into_iter().collect();
+    if let Some(remote) = prompt_link_repo_remote(repo) {
+        return projects.iter().position(|(_, _, _, remotes)| {
+            remotes.iter().any(|known| known.to_lowercase() == remote)
+        });
+    }
+    let wanted = repo.to_lowercase();
+    projects.iter().position(|(id, name, path, _)| {
+        id.to_lowercase() == wanted
+            || name.to_lowercase() == wanted
+            || path.to_lowercase() == wanted
+            || path.to_lowercase().ends_with(&format!("/{wanted}"))
+    })
+}
+
 // ---------------------------------------------------------------- migrate
 
 /// Middle-truncates a project path to `max` chars (v1
@@ -10710,6 +10906,107 @@ mod tests {
         );
         let link = parse_prompt_link(&href).expect("parses");
         assert_eq!(link.model.as_deref(), Some("m".repeat(127).as_str()));
+    }
+
+    #[test]
+    fn prompt_link_vendor_urls_resolve_to_their_origin() {
+        // v1 prompt-links.test.mjs at 4dcaca7.
+        for (value, want) in [
+            (
+                "https://github.com/Efrizalde/Koko",
+                "github.com/efrizalde/koko",
+            ),
+            (
+                "https://github.com/efrizalde/koko/pull/45",
+                "github.com/efrizalde/koko",
+            ),
+            (
+                "https://www.github.com/efrizalde/koko/tree/main/apps",
+                "github.com/efrizalde/koko",
+            ),
+            (
+                "git@github.com:efrizalde/koko.git",
+                "github.com/efrizalde/koko",
+            ),
+            (
+                "ssh://git@ssh.github.com:443/efrizalde/koko.git",
+                "github.com/efrizalde/koko",
+            ),
+            ("github.com/efrizalde/koko", "github.com/efrizalde/koko"),
+            (
+                "https://bitbucket.org/team/api/pull-requests/7",
+                "bitbucket.org/team/api",
+            ),
+            (
+                "https://codeberg.org/team/api/src/branch/main",
+                "codeberg.org/team/api",
+            ),
+            (
+                "https://gitlab.com/team/sub/app/-/merge_requests/3",
+                "gitlab.com/team/sub/app",
+            ),
+            ("git@gitlab.com:team/sub/app.git", "gitlab.com/team/sub/app"),
+            (
+                "https://code.example.org:8443/team/sub/app.git",
+                "code.example.org/team/sub/app",
+            ),
+            (
+                "https://user:secret@github.com/efrizalde/koko",
+                "github.com/efrizalde/koko",
+            ),
+            (
+                "github.com/efrizalde/koko?token=secret",
+                "github.com/efrizalde/koko",
+            ),
+            (
+                "git@github.com:efrizalde/koko.git#secret",
+                "github.com/efrizalde/koko",
+            ),
+        ] {
+            assert_eq!(
+                prompt_link_repo_remote(value).as_deref(),
+                Some(want),
+                "{value}"
+            );
+        }
+        // Plain names and paths are not origins.
+        for value in [
+            "koko",
+            "efrizalde/koko",
+            "/Users/efri/dev/koko",
+            "dev/koko",
+            "https://github.com/efrizalde",
+            "ftp://github.com/efrizalde/koko",
+        ] {
+            assert_eq!(prompt_link_repo_remote(value), None, "{value}");
+        }
+        // A credential in the link is never shown.
+        assert_eq!(
+            prompt_link_repo_label("https://user:secret@github.com/efrizalde/koko/pull/45"),
+            "github.com/efrizalde/koko"
+        );
+        assert!(!prompt_link_repo_label("https://user:secret@example.com/").contains("secret"));
+        assert_eq!(
+            prompt_link_repo_label("github.com/efrizalde?token=secret"),
+            "github.com/efrizalde"
+        );
+        // A vendor URL matches only its origin project,
+        // group members included; plain names as before.
+        let koko_remotes = ["github.com/efrizalde/koko".to_owned()];
+        let group_remotes = ["gitlab.com/team/sub/app".to_owned()];
+        let plain_remotes: [String; 0] = [];
+        let projects = [
+            ("p1", "koko", "/Users/efri/dev/koko", &koko_remotes[..]),
+            ("p2", "group", "/Users/efri/dev/group", &group_remotes[..]),
+            ("p3", "plain", "/Users/efri/dev/plain", &plain_remotes[..]),
+        ];
+        let find = |repo: &str| prompt_link_project_index(projects, repo);
+        assert_eq!(find("https://github.com/efrizalde/koko/pull/45"), Some(0));
+        assert_eq!(find("https://gitlab.com/team/sub/app/-/issues/1"), Some(1));
+        assert_eq!(find("https://github.com/someone-else/koko"), None);
+        assert_eq!(find("https://evil.example/efrizalde/koko"), None);
+        assert_eq!(find("Koko"), Some(0));
+        assert_eq!(find("dev/plain"), Some(2));
     }
 
     #[test]
