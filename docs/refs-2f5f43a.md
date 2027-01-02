@@ -52,3 +52,10 @@ Owed after this stage, in order: refs recapture landing
 re-measure against the new refs, r95 port lanes for the
 P1 delta surfaces in `docs/v1-11d3987-delta.md`, zip
 refresh from green CI naming build + bundled kokod.
+
+Refs workflows green on main `bf1b5e1`: dock
+53300327496, r2 53300327490, r4 53300327454, r5
+53300327422, sidebar 53300327527, v052 53300327533.
+60 frames + 7 manifests landed under
+`parity/*/reference-2f5f43a/`; 10/60 byte-identical to
+`reference-4dcaca7`, 50 changed.

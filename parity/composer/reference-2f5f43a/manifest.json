@@ -1,0 +1,33 @@
+{
+  "v1_repo": "efrizalde/koko",
+  "v1_rev": "2f5f43af026a686b237b88588921f6031112b4f2",
+  "surface": "composer",
+  "size": [
+    1280,
+    820
+  ],
+  "seed": "fakedaemon composer profile, Free-chat draft, stored Codex/GPT-6.1-Sol/Low choices",
+  "material": "solid",
+  "files": {
+    "draft-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 123735
+    },
+    "draft-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 125194
+    },
+    "model-picker-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 190938
+    },
+    "model-picker-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 190309
+    }
+  }
+}
