@@ -37748,7 +37748,11 @@ mod tests {
         assert!(rt.find("thread-find-bar").is_some());
         assert!(rt.find("thread-find-result-2").is_some());
         click(&mut rt, "thread-find-next");
-        assert_eq!(rt.state.rest.find_index, 1);
+        assert_eq!(
+            rt.state.rest.find_index,
+            Some(0),
+            "next from no active hit lands on the first"
+        );
         click(&mut rt, "thread-find-close");
         assert!(!rt.state.rest.find_open);
         // Machine menu -> Settings > Machines pane -> rename

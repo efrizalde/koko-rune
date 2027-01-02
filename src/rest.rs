@@ -2087,7 +2087,10 @@ pub struct Rest {
     pub find_query_focused: bool,
     pub find_from_focused: bool,
     pub find_to_focused: bool,
-    pub find_index: usize,
+    /// Active hit within the held page; `None` is v1
+    /// `index: -1` (no active match: before a settle,
+    /// and on the first page a failed jump leaves).
+    pub find_index: Option<usize>,
     /// Whole-history hits from `threads.find` (live only).
     find: Load<FindPage>,
     /// Criteria `find` belongs to / is loading:
@@ -2658,7 +2661,7 @@ impl Default for Rest {
             find_query_focused: false,
             find_from_focused: false,
             find_to_focused: false,
-            find_index: 0,
+            find_index: None,
             find: Load::Idle,
             find_key: None,
             find_thread: String::new(),
@@ -2950,7 +2953,7 @@ impl Rest {
             self.find_thread = thread_id.to_owned();
             self.find_key = None;
             self.find = Load::Idle;
-            self.find_index = 0;
+            self.find_index = None;
             self.find_hits_offset = 0;
             self.find_render_cap = FIND_RENDER_PAGE;
             self.find_paging = false;
@@ -3149,7 +3152,7 @@ impl Rest {
         self.find_to_focused = false;
         self.find_from_day.clear();
         self.find_to_day.clear();
-        self.find_index = 0;
+        self.find_index = None;
         self.find = Load::Idle;
         self.find_key = None;
         self.find_render_cap = FIND_RENDER_PAGE;
@@ -3197,7 +3200,7 @@ impl Rest {
             String::new(),
             String::new(),
         ));
-        self.find_index = 0;
+        self.find_index = None;
         self.find_hits_offset = 0;
         self.find_render_cap = FIND_RENDER_PAGE;
         self.find_paging = false;
@@ -3519,7 +3522,7 @@ impl Rest {
                 // `cleared`), in-flight answers go stale.
                 self.find = Load::Idle;
                 self.find_key = None;
-                self.find_index = 0;
+                self.find_index = None;
                 self.find_hits_offset = 0;
                 self.find_paging = false;
                 self.find_searched.clear();
@@ -3743,7 +3746,7 @@ impl Rest {
                     // active (v1 `replace`).
                     self.find_replace = false;
                     self.find_hits_offset = 0;
-                    self.find_index = 0;
+                    self.find_index = (!page.hits.is_empty()).then_some(0);
                     self.find_searched.clone_from(query);
                     self.find = Load::Ready(page);
                     self.publish_find_target();
@@ -3755,7 +3758,7 @@ impl Rest {
                     // report the tail default applies.
                     self.find_hits_offset = 0;
                     let reading = self.reading_seq(thread_id);
-                    self.find_index = first_index_from(&page.hits, reading).unwrap_or(0);
+                    self.find_index = first_index_from(&page.hits, reading);
                     self.find_searched.clone_from(query);
                     self.find = Load::Ready(page);
                     self.publish_find_target();
@@ -3779,9 +3782,13 @@ impl Rest {
                         // full); clamp to the hits actually
                         // prepended on a short page.
                         self.find_index = if self.find_select_prev && take > 0 {
-                            take - 1
+                            Some(take - 1)
                         } else {
-                            self.find_index + take
+                            // v1 `index + take`, with -1
+                            // staying before the first hit.
+                            self.find_index
+                                .map(|index| index + take)
+                                .or_else(|| take.checked_sub(1))
                         };
                     }
                     self.find_hits_offset = *offset;
@@ -3795,7 +3802,7 @@ impl Rest {
                     // Append the next page; the total the
                     // daemon just counted wins (v1 paging).
                     if self.find_select_next && !page.hits.is_empty() {
-                        self.find_index = current.hits.len();
+                        self.find_index = Some(current.hits.len());
                     }
                     let landed = self.find_select_next;
                     self.find_select_next = false;
@@ -3856,7 +3863,7 @@ impl Rest {
         if let Some(index) = resolve_search_hit(&page.hits, jump.matched_seq, &jump.matched_item_id)
         {
             self.find_hits_offset = offset;
-            self.find_index = index;
+            self.find_index = Some(index);
             self.find_searched.clone_from(&jump.query);
             self.find = Load::Ready(page);
             self.publish_find_target();
@@ -3959,7 +3966,7 @@ impl Rest {
         };
         self.find_searched.clone_from(&jump.query);
         self.find_hits_offset = 0;
-        self.find_index = 0;
+        self.find_index = None;
         self.find_target = None;
         self.find_reveal = false;
         match (jump.first, reason) {
@@ -3975,15 +3982,16 @@ impl Rest {
     fn publish_find_target(&mut self) {
         self.find_generation += 1;
         let generation = self.find_generation;
+        let index = self.find_index;
         self.find_target = self
             .find
             .data()
-            .and_then(|page| target_of(&page.hits, self.find_index, generation));
+            .and_then(|page| index.and_then(|index| target_of(&page.hits, index, generation)));
     }
 
     /// Pick a result row (v1 `selectFind`): index + target.
     pub fn select_find(&mut self, index: usize) {
-        self.find_index = index;
+        self.find_index = Some(index);
         self.publish_find_target();
     }
 
@@ -4009,7 +4017,7 @@ impl Rest {
             return Some(crate::transcript::FindMark {
                 query: self.find_query.text.clone(),
                 target: None,
-                local_index: Some(self.find_index),
+                local_index: self.find_index,
             });
         }
         None
@@ -4040,15 +4048,14 @@ impl Rest {
                     return false;
                 }
                 self.find_index = step_index(
-                    Some(self.find_index),
+                    self.find_index,
                     local_hits,
                     if backwards {
                         FindStep::Prev
                     } else {
                         FindStep::Next
                     },
-                )
-                .unwrap_or(0);
+                );
                 self.find_target = None;
                 return true;
             }
@@ -4068,15 +4075,14 @@ impl Rest {
         let Some(page) = self.find.data() else {
             if local_hits > 0 {
                 self.find_index = step_index(
-                    Some(self.find_index),
+                    self.find_index,
                     local_hits,
                     if backwards {
                         FindStep::Prev
                     } else {
                         FindStep::Next
                     },
-                )
-                .unwrap_or(0);
+                );
                 self.find_target = None;
                 return true;
             }
@@ -4088,16 +4094,24 @@ impl Rest {
         if hits == 0 {
             return false;
         }
-        if !backwards && self.find_index >= hits - 1 && truncated && !self.find_paging {
+        if !backwards
+            && self.find_index.is_some_and(|index| index >= hits - 1)
+            && truncated
+            && !self.find_paging
+        {
             let offset = self.find_hits_offset + u64::try_from(hits).unwrap_or(u64::MAX);
             self.find_select_next = true;
             self.queue_find(offset);
-            self.find_index = hits - 1;
+            self.find_index = Some(hits - 1);
             return false;
         }
         // Before a jump window, the previous hit comes in
         // with its page (v1 `selectPrev`).
-        if backwards && self.find_index == 0 && self.find_hits_offset > 0 && !self.find_paging {
+        if backwards
+            && matches!(self.find_index, None | Some(0))
+            && self.find_hits_offset > 0
+            && !self.find_paging
+        {
             self.find_select_prev = true;
             self.queue_find_page(
                 self.find_hits_offset.saturating_sub(FIND_LIMIT),
@@ -4108,7 +4122,7 @@ impl Rest {
         // Wrapping forward from a jump window's end goes
         // to the first match overall (v1 `replace`).
         if !backwards
-            && self.find_index >= hits - 1
+            && self.find_index.is_some_and(|index| index >= hits - 1)
             && !truncated
             && self.find_hits_offset > 0
             && !self.find_paging
@@ -4117,15 +4131,14 @@ impl Rest {
             return false;
         }
         self.find_index = step_index(
-            Some(self.find_index),
+            self.find_index,
             hits,
             if backwards {
                 FindStep::Prev
             } else {
                 FindStep::Next
             },
-        )
-        .unwrap_or(0);
+        );
         self.publish_find_target();
         true
     }
@@ -5035,6 +5048,9 @@ impl Rest {
             String::new(),
         ));
         self.find_searched = "compare-and-swap".to_owned();
+        // The seeded page is a settled one: its first
+        // hit is active, as the ref paints it.
+        self.find_index = Some(0);
         self.publish_find_target();
     }
 
@@ -10041,7 +10057,7 @@ fn reveal_find(s: &mut State, tx: &mut rune::Tx) {
         None => crate::transcript::scroll_to_active(
             tx,
             s.rest.transcript_viewport_h,
-            crate::transcript::FindReveal::Local(s.rest.find_index),
+            crate::transcript::FindReveal::Local(s.rest.find_index.unwrap_or(0)),
         ),
     }
 }
@@ -12100,7 +12116,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
     } else {
         format!(
             "{} of {}",
-            s.rest.find_index.min(rows.len() - 1) + 1,
+            s.rest.find_index.unwrap_or(0).min(rows.len() - 1) + 1,
             rows.len()
         )
     };
@@ -12390,7 +12406,10 @@ fn find_bar(s: &State, t: Tokens) -> El {
     if !rows.is_empty() {
         let mut results = col().key("thread-find-results").max_h(320.0).pr(2.0);
         for (i, hit) in rows.iter().take(shown).enumerate() {
-            let active = i == s.rest.find_index.min(rows.len() - 1);
+            let active = s
+                .rest
+                .find_index
+                .is_some_and(|index| i == index.min(rows.len() - 1));
             // v1 result row: role button, tabIndex 0,
             // Enter/Space jump like a click.
             results = results.child(crate::kit_keyboard_stop(
@@ -23327,13 +23346,13 @@ mod tests {
                 total: Some(2),
             })),
         );
-        assert_eq!(rest.find_index, 1, "tail-default first jump");
+        assert_eq!(rest.find_index, Some(1), "tail-default first jump");
         // Typing a new query then Enter inside the
         // debounce: search the new criteria now, index
         // and target stay on the old page until settle.
         rest.find_query = TextEdit::new("other");
         assert!(!rest.step_find(Step::Next, 0), "no reveal owed");
-        assert_eq!(rest.find_index, 1, "stale page not stepped");
+        assert_eq!(rest.find_index, Some(1), "stale page not stepped");
         let pending = rest.take_pending();
         assert_eq!(
             pending,
@@ -23350,7 +23369,7 @@ mod tests {
         // for its settle instead of walking the old page.
         assert!(!rest.step_find(Step::Next, 0));
         assert!(rest.take_pending().is_empty(), "no duplicate search");
-        assert_eq!(rest.find_index, 1);
+        assert_eq!(rest.find_index, Some(1));
         // A failed search keeps its page held for the
         // count (its rows no longer paint), but a
         // step retries the search (v1 status failed).
@@ -23358,7 +23377,7 @@ mod tests {
         assert!(rest.find.error().is_some());
         assert!(!rest.step_find(Step::Next, 0));
         assert_eq!(rest.take_pending().len(), 1, "failed search retries");
-        assert_eq!(rest.find_index, 1, "failed page not stepped");
+        assert_eq!(rest.find_index, Some(1), "failed page not stepped");
         // No criteria: nothing steps, nothing queues.
         let _ = rest.take_pending();
         rest.find_query = TextEdit::default();
@@ -23489,7 +23508,11 @@ mod tests {
                 total: Some(4),
             })),
         );
-        assert_eq!(rest.find_index, 2, "first hit at/after reading seq 20");
+        assert_eq!(
+            rest.find_index,
+            Some(2),
+            "first hit at/after reading seq 20"
+        );
         assert_eq!(rest.find_target.as_ref().map(|t| t.seq), Some(25));
         // A report for another thread resets the set:
         // its stale seqs never aim this thread's jump.
@@ -23536,7 +23559,7 @@ mod tests {
         // Settle lands on the tail-default first jump
         // (last hit) and publishes its exact target; the
         // wash reads the searched query, not the field.
-        assert_eq!(rest.find_index, 1);
+        assert_eq!(rest.find_index, Some(1));
         assert!(
             rest.find_reveal_pending(),
             "first settle owes the transcript a scroll (v1 useFindJump)"
@@ -23569,7 +23592,7 @@ mod tests {
                 total: Some(3),
             })),
         );
-        assert_eq!(rest.find_index, 2, "lands on first new hit");
+        assert_eq!(rest.find_index, Some(2), "lands on first new hit");
         assert_eq!(rest.find.data().unwrap().hits.len(), 3);
         assert_eq!(
             rest.find_target.as_ref().map(|t| t.seq),
@@ -23584,7 +23607,7 @@ mod tests {
         assert!(picked.generation > target.generation);
         // Stepping wraps and re-targets.
         rest.step_find(Step::Prev, 0);
-        assert_eq!(rest.find_index, 2);
+        assert_eq!(rest.find_index, Some(2));
         assert_eq!(rest.find_target.as_ref().map(|t| t.seq), Some(3));
         // Invalid day text never commits; a real day does.
         rest.find_from = TextEdit::new("2026-13-40");
@@ -23686,6 +23709,14 @@ mod tests {
         assert_eq!(rest.find.data().unwrap().hits.len(), 2);
         assert_eq!(rest.find_hits_offset, 0);
         assert!(rest.find_target.is_none());
+        // No active match on that first page (v1
+        // `index: -1`): no row paints active, and the
+        // next step lands on the first hit, not the
+        // second.
+        assert_eq!(rest.find_index, None);
+        assert!(rest.step_find(Step::Next, 0));
+        assert_eq!(rest.find_index, Some(0));
+        assert_eq!(rest.find_target.as_ref().map(|t| t.seq), Some(1));
         // Binary search: matched seq between pages.
         let mut rest = Rest::default();
         rest.jump_to_search_hit("t9", jump(450));
@@ -23716,7 +23747,7 @@ mod tests {
             ),
         );
         assert_eq!(rest.find_hits_offset, 250);
-        assert_eq!(rest.find_index, 0);
+        assert_eq!(rest.find_index, Some(0));
         assert_eq!(rest.find_target.as_ref().map(|t| t.seq), Some(450));
         // Stepping prev from the window start loads the page
         // before it and lands on its last new hit.
@@ -23738,7 +23769,7 @@ mod tests {
         );
         assert_eq!(rest.find_hits_offset, 0);
         assert_eq!(rest.find.data().unwrap().hits.len(), 4);
-        assert_eq!(rest.find_index, 1, "last prepended hit active");
+        assert_eq!(rest.find_index, Some(1), "last prepended hit active");
         // Uncounting daemon walks forward, bounded.
         let mut rest = Rest::default();
         rest.jump_to_search_hit("t9", jump(50));
@@ -29936,7 +29967,7 @@ mod tests {
         // a focused terminal keeps the key (v1
         // `findPane`), find index untouched there.
         s.rest.find_open = true;
-        s.rest.find_index = 2;
+        s.rest.find_index = Some(2);
         let back = KeyEvent {
             key: Key::Command('g'),
             mods: rune::Mods {
@@ -29947,7 +29978,7 @@ mod tests {
         };
         s.rest.term_focused = true;
         assert!(!key(&mut s, &back, &mut tx), "terminal keeps ⇧⌘G");
-        assert_eq!(s.rest.find_index, 2);
+        assert_eq!(s.rest.find_index, Some(2));
         s.rest.term_focused = false;
         assert!(key(&mut s, &back, &mut tx), "pane steps back");
     }

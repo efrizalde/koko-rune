@@ -66,8 +66,12 @@ pub struct FindCount<'a> {
     pub truncated: bool,
     /// Every match; `None` when the daemon did not count.
     pub total: Option<u64>,
-    /// The hit the bar points at, within the held page.
-    pub index: usize,
+    /// The hit the bar points at, within the held page;
+    /// `None` is v1 `index: -1` (no active match, as on
+    /// the first page a failed jump leaves — the count
+    /// still reads from the first hit, v1
+    /// `Math.max(0, index)`).
+    pub index: Option<usize>,
 }
 
 /// The bar's count (v1 `findCount`): "3 of 41" against
@@ -105,7 +109,7 @@ pub fn find_count(count: &FindCount<'_>) -> String {
     );
     format!(
         "{} of {of}",
-        count.hits_offset + u64::try_from(count.index).unwrap_or(u64::MAX) + 1
+        count.hits_offset + u64::try_from(count.index.unwrap_or(0)).unwrap_or(u64::MAX) + 1
     )
 }
 
@@ -1114,9 +1118,18 @@ mod tests {
             hits_offset: 0,
             truncated: true,
             total: Some(1234),
-            index: 0,
+            index: Some(0),
         };
         assert_eq!(find_count(&base), "1 of 1234");
+        // No active match (v1 `index: -1`, the failed
+        // jump's first page) still counts from the first.
+        assert_eq!(
+            find_count(&FindCount {
+                index: None,
+                ..base
+            }),
+            "1 of 1234"
+        );
         assert_eq!(
             find_count(&FindCount {
                 total: None,
