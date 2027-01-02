@@ -6221,6 +6221,14 @@ pub struct Terminals {
     /// shell). Listed-dead tabs never queue here: v1
     /// only the notification arms the timer.
     exit_closes: Vec<(String, u64)>,
+    /// Suggested commands inserted at a prompt without
+    /// running, per terminal (v1 `suggestion.ts`
+    /// registry): the bar names it until the line is
+    /// edited, run, pasted over, picked over from
+    /// history, or the terminal exits. Keyed by id,
+    /// not held on the session: the insert arrives
+    /// from outside the pane, before its tab lists.
+    suggestions: Vec<(String, String)>,
 }
 
 /// One sustained-output episode (v1 attention
@@ -6904,6 +6912,54 @@ impl Terminals {
             .is_some_and(|s| s.bracketed_paste)
     }
 
+    /// Remember a suggested command now sitting
+    /// un-run at `terminal_id`'s prompt, replacing any
+    /// earlier suggestion there (v1
+    /// `noteInsertedSuggestion`). Nothing is sent;
+    /// the insert path types the line itself.
+    pub fn note_inserted_suggestion(&mut self, terminal_id: &str, text: &str) {
+        if let Some(slot) = self
+            .suggestions
+            .iter_mut()
+            .find(|(id, _)| id == terminal_id)
+        {
+            slot.1 = text.to_owned();
+        } else {
+            self.suggestions
+                .push((terminal_id.to_owned(), text.to_owned()));
+        }
+    }
+
+    /// The un-run suggestion at `terminal_id`'s
+    /// prompt, if one is still marked (v1
+    /// `suggestionFor`).
+    #[must_use]
+    pub fn suggestion_for(&self, terminal_id: &str) -> Option<&str> {
+        self.suggestions
+            .iter()
+            .find(|(id, _)| id == terminal_id)
+            .map(|(_, text)| text.as_str())
+    }
+
+    /// Drop the marker: the line was edited, run,
+    /// pasted over, or the terminal exited (v1
+    /// `clearSuggestion`).
+    pub fn clear_suggestion(&mut self, terminal_id: &str) {
+        self.suggestions.retain(|(id, _)| id != terminal_id);
+    }
+
+    /// The active terminal's marked suggestion while
+    /// it still runs: what the bar paints (v1
+    /// `suggestion && exit === null`).
+    #[must_use]
+    pub fn active_suggestion(&self) -> Option<&str> {
+        let session = self.active_session()?;
+        if !session.info.alive {
+            return None;
+        }
+        self.suggestion_for(&session.info.id)
+    }
+
     /// One pointer event against the active session,
     /// encoded when the program enabled mouse tracking
     /// (v1 `terminalMouse`); the pane's drag/hover/wheel
@@ -7128,6 +7184,14 @@ impl Terminals {
             return false;
         };
         // Typing restarts the cursor solid (v1).
+        // Editing or running the line ends the
+        // suggestion marker; moving the caret keeps
+        // it (v1 `keyEndsSuggestion`).
+        if key_ends_suggestion(event)
+            && let Some(active) = self.active.clone()
+        {
+            self.clear_suggestion(&active);
+        }
         if let Some(session) = self.active_session_mut() {
             session.restart_blink();
             // Plain Up/Down recalls history at a shell
@@ -7165,6 +7229,7 @@ impl Terminals {
         self.unseen.retain(|(seen, _)| *seen != active);
         self.episodes.retain(|(seen, _)| *seen != active);
         self.exit_closes.retain(|(seen, _)| *seen != active);
+        self.suggestions.retain(|(seen, _)| *seen != active);
         self.active = self.sessions.last().map(|s| s.info.id.clone());
         if !active.is_empty() && !self.seeded {
             self.outbox.push(Out::Close {
@@ -7191,6 +7256,7 @@ impl Terminals {
         self.unseen.retain(|(seen, _)| *seen != id);
         self.episodes.retain(|(seen, _)| *seen != id);
         self.exit_closes.retain(|(seen, _)| *seen != id);
+        self.suggestions.retain(|(seen, _)| *seen != id);
         if was_active {
             self.active = self.sessions.last().map(|s| s.info.id.clone());
             if let Some(at) = self
@@ -7281,6 +7347,11 @@ impl Terminals {
         let Some(entry) = self.history.get(index) else {
             return false;
         };
+        // Picking over the line ends any suggestion
+        // marker standing on it (v1 `pickHistory`).
+        if let Some(active) = self.active.clone() {
+            self.clear_suggestion(&active);
+        }
         let text = match run {
             HistoryPick::Insert => entry
                 .command
@@ -7599,6 +7670,9 @@ impl Terminals {
                 if let Some(session) = self.sessions.iter_mut().find(|s| s.info.id == terminal_id) {
                     session.exited(exit_code);
                 }
+                // The suggestion died with its terminal
+                // (v1 exited handler `clearSuggestion`).
+                self.clear_suggestion(&terminal_id);
                 // A tab whose program ended closes itself
                 // after 600 ms (v1 Screen `closing`); the
                 // embedded login terminal keeps its tab,
@@ -7779,6 +7853,27 @@ pub enum CursorKeys {
 /// Ctrl+Shift+- (v1 reads `_` -> `\x1f`) send nothing here;
 /// the composed characters themselves (Ctrl+@, Ctrl+_)
 /// still encode.
+/// Whether a key press that sends input to the
+/// shell edits or runs the line, ending the
+/// suggestion marker (v1 `keyEndsSuggestion`):
+/// caret-only keys and Ctrl-A/Ctrl-E keep it,
+/// everything else that reaches the shell ends it.
+fn key_ends_suggestion(event: &rune::KeyEvent) -> bool {
+    use rune::Key;
+    if matches!(
+        event.key,
+        Key::Left | Key::Right | Key::Home | Key::End | Key::PageUp | Key::PageDown
+    ) {
+        return false;
+    }
+    // Ctrl-A and Ctrl-E only move to the start or
+    // end of the line.
+    if event.mods.ctrl && !event.mods.alt && matches!(event.key, Key::Command('a' | 'e')) {
+        return false;
+    }
+    true
+}
+
 pub fn key_bytes(event: &rune::KeyEvent, cursor: CursorKeys) -> Option<Vec<u8>> {
     use rune::Key;
     let m = event.mods;
@@ -11287,5 +11382,82 @@ mod tests {
         let ticket = term.paste_ticket();
         term.set_window_visible(false);
         assert!(term.paste_fresh(ticket), "steady hidden keeps");
+    }
+
+    #[test]
+    fn suggested_command_bar_marker_matches_v1() {
+        // v1 suggestion.test.ts + Terminal.tsx: the
+        // marker notes, replaces, and clears per
+        // terminal; caret keys keep it, editing keys
+        // end it; a history pick and the exit clear
+        // it too.
+        let mut term = Terminals::default();
+        term.apply(In::Listed(Ok(vec![info("term-1"), info("term-2")])));
+        term.outbox.clear();
+        term.note_inserted_suggestion("term-1", "git status");
+        term.note_inserted_suggestion("term-2", "ls -la");
+        assert_eq!(term.suggestion_for("term-1"), Some("git status"));
+        term.note_inserted_suggestion("term-1", "git diff");
+        assert_eq!(term.suggestion_for("term-1"), Some("git diff"));
+        assert_eq!(term.active_suggestion(), Some("git diff"));
+        // Caret movement and Ctrl-A/E keep the marker.
+        for key in [
+            rune::Key::Left,
+            rune::Key::Right,
+            rune::Key::Home,
+            rune::Key::End,
+            rune::Key::PageUp,
+            rune::Key::PageDown,
+        ] {
+            assert!(term.send_key(&ev(key, rune::Mods::default())));
+            assert_eq!(term.active_suggestion(), Some("git diff"));
+        }
+        for ch in ['a', 'e'] {
+            assert!(term.send_key(&ev(rune::Key::Command(ch), mods(4))));
+            assert_eq!(term.active_suggestion(), Some("git diff"));
+        }
+        // Typing ends it; the other terminal's stands.
+        assert!(term.send_key(&ev(rune::Key::Text("x".into()), rune::Mods::default())));
+        assert_eq!(term.suggestion_for("term-1"), None);
+        assert_eq!(term.suggestion_for("term-2"), Some("ls -la"));
+        // Enter, Backspace, Tab, Up and Ctrl-C end it
+        // too (each re-noted first).
+        for event in [
+            ev(rune::Key::Enter, rune::Mods::default()),
+            ev(rune::Key::Backspace, rune::Mods::default()),
+            ev(rune::Key::Tab, rune::Mods::default()),
+            ev(rune::Key::Up, rune::Mods::default()),
+            ev(rune::Key::Command('c'), mods(4)),
+        ] {
+            term.note_inserted_suggestion("term-1", "pwd");
+            assert!(term.send_key(&event));
+            assert_eq!(term.suggestion_for("term-1"), None);
+        }
+        // A history pick clears the active marker.
+        term.history = vec![HistoryEntry {
+            terminal_id: "term-1".into(),
+            command: "ls".into(),
+            display_command: "ls".into(),
+            exit_code: Some(0),
+            project_name: None,
+            cwd: String::new(),
+            secret_like: false,
+            started_at: String::new(),
+            finished: true,
+        }];
+        term.note_inserted_suggestion("term-1", "pwd");
+        assert!(term.pick_history(0, HistoryPick::Insert));
+        assert_eq!(term.suggestion_for("term-1"), None);
+        // The exit clears it, and the bar never paints
+        // for a dead terminal.
+        term.note_inserted_suggestion("term-1", "pwd");
+        term.apply(In::Exited {
+            terminal_id: "term-1".into(),
+            exit_code: Some(0),
+        });
+        assert_eq!(term.suggestion_for("term-1"), None);
+        term.note_inserted_suggestion("term-1", "pwd");
+        assert_eq!(term.active_suggestion(), None, "dead: no bar");
+        assert_eq!(term.suggestion_for("term-2"), Some("ls -la"));
     }
 }

@@ -4824,6 +4824,9 @@ impl Rest {
                         crate::terminal::Paste::Plain
                     };
                     let bytes = crate::terminal::paste_bytes(&text, mode);
+                    // Pasting over the line ends any
+                    // suggestion marker (v1 `pasteFrom`).
+                    self.term.clear_suggestion(terminal_id);
                     self.term.send_raw_to(terminal_id, &bytes);
                     self.term_paste_ticket = None;
                 } else {
@@ -13899,6 +13902,9 @@ fn paste_term(s: &mut State, tx: &mut rune::Tx) {
             crate::terminal::Paste::Plain
         };
         let bytes = crate::terminal::paste_bytes(content.text(), mode);
+        // Pasting over the line ends any suggestion
+        // marker (v1 `paste`).
+        s.rest.term.clear_suggestion(&terminal_id);
         s.rest.term.send_raw_to(&terminal_id, &bytes);
     });
 }
@@ -15460,6 +15466,33 @@ pub fn terminal_view(s: &State, t: Tokens, reduced_motion: bool) -> El {
         };
         pane = pane
             .child(panel.child(label(&footer, 10.0, 400.0, t.dim(0.45))))
+            .child(el().h(1.0).fill(t.wash(0.08)));
+    }
+    if term.active_suggestion().is_some() {
+        // Suggested-command bar (v1
+        // `terminal-suggestion`): a command inserted
+        // at the prompt, not run, stands marked until
+        // the line is edited or run.
+        pane = pane
+            .child(
+                row()
+                    .key("terminal-suggestion")
+                    .items_center()
+                    .gap(6.0)
+                    .px(8.0)
+                    .py(6.0)
+                    .child(
+                        label(
+                            "Suggested command at the prompt, not run. Edit it, or press Enter to run it.",
+                            12.0,
+                            400.0,
+                            t.text,
+                        )
+                        .grow(1.0)
+                        .shrink()
+                        .wrap(),
+                    ),
+            )
             .child(el().h(1.0).fill(t.wash(0.08)));
     }
     if let Some(hold) = &s.rest.term_secret_hold {
