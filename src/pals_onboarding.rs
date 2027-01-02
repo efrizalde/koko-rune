@@ -443,6 +443,62 @@ fn starter_card(s: &State, choice: &Choice, active: On, t: Tokens) -> El {
     card
 }
 
+/// v1 kit `Button` busy paint for Finish
+/// (`busy={busy}`): the label stays, a 12px spinner
+/// leads it, and the button never reacts. At rest
+/// it is the plain primary button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FinishPaint {
+    spinner: bool,
+    enabled: bool,
+}
+
+fn finish_paint(busy: bool) -> FinishPaint {
+    FinishPaint {
+        spinner: busy,
+        enabled: !busy,
+    }
+}
+
+fn finish_button(s: &State, display_name: &str, busy: bool, t: Tokens) -> El {
+    let words = format!("Finish & meet {display_name}");
+    let paint = finish_paint(busy);
+    if paint.enabled {
+        return button(
+            "onboarding-finish",
+            &words,
+            On::Yes,
+            On::Yes,
+            t,
+            |s: &mut State| s.pals_ui.submit_onboarding(On::No),
+        );
+    }
+    // Busy: disabled primary fill/label (the shared
+    // button's off paint), spinner in the kit
+    // accent, label kept.
+    let mut el = row()
+        .key("onboarding-finish")
+        .role("button")
+        .label(words.clone())
+        .disabled(true)
+        .h(30.0)
+        .items_center()
+        .gap(6.0)
+        .px(12.0)
+        .radius(8.0)
+        .fill(t.wash(0.035));
+    if paint.spinner {
+        el = el.child(
+            crate::spinner(s, t, 12.0)
+                .key("onboarding-finish-busy")
+                .role("status")
+                .label("Loading".to_owned())
+                .color(t.accent()),
+        );
+    }
+    el.child(label(&words, 13.0, 500.0, t.dim(0.45)))
+}
+
 fn toggle_line(
     key: &str,
     title: &str,
@@ -813,14 +869,7 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
             },
         )
     } else {
-        button(
-            "onboarding-finish",
-            &format!("Finish & meet {display_name}"),
-            On::Yes,
-            (!busy).into(),
-            t,
-            |s: &mut State| s.pals_ui.submit_onboarding(On::No),
-        )
+        finish_button(s, &display_name, busy, t)
     });
     body = body.child(footer.child(right));
 
@@ -859,5 +908,25 @@ mod tests {
         assert!(!starter_key_picks(&Key::Escape));
         assert!(!starter_key_picks(&Key::Tab));
         assert!(!starter_key_picks(&Key::Text("r".into())));
+    }
+
+    #[test]
+    fn finish_busy_leads_with_spinner_and_never_reacts() {
+        // v1 kit Button busy={busy}: label kept, 12px
+        // spinner leads, off; at rest plain primary.
+        assert_eq!(
+            finish_paint(true),
+            FinishPaint {
+                spinner: true,
+                enabled: false,
+            }
+        );
+        assert_eq!(
+            finish_paint(false),
+            FinishPaint {
+                spinner: false,
+                enabled: true,
+            }
+        );
     }
 }
