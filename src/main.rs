@@ -38284,6 +38284,10 @@ mod tests {
         // summary pair (v1 `SectionLabel`); the keyed
         // spacer/trailing hold their identity either way.
         rt.state.projects_ui.filter = projects::Filter::Pinned;
+        // Mutated outside a handler: mark it, or the
+        // frame keeps the unfiltered painted tree
+        // (Rune re-runs the view only on a change).
+        rt.invalidate();
         // Settle the swap's entrance before looking.
         rt.frame(0.5);
         rt.frame(0.5);
@@ -38304,6 +38308,7 @@ mod tests {
         assert!(rt.find("section-trailing").is_some());
         // Clearing brings the space name back.
         rt.state.projects_ui.clear_filters();
+        rt.invalidate();
         rt.frame(1.0);
         rt.frame(0.5);
         assert!(rt.find("section-space").is_some(), "space name returns");
@@ -38444,6 +38449,10 @@ mod tests {
         );
         rt.state.projects_ui.menu = projects::Menu::None;
         rt.state.projects_ui.view = projects::View::Activity;
+        // Mutated outside a handler: mark it, or the
+        // frame keeps the Projects painted tree
+        // (Rune re-runs the view only on a change).
+        rt.invalidate();
         rt.frame(1.8);
         press(&mut rt, "activity-new-thread");
         assert!(rt.state.new_chat, "press enters a new chat");
