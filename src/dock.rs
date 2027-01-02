@@ -530,6 +530,7 @@ enum Retry {
     PullDetail,
     IssueDetail,
     PullTimeline,
+    PullGuide,
     Artifacts,
     Notes,
     ContentSearch,
@@ -1795,6 +1796,20 @@ pub struct Dock {
     issue_detail: Load<IssueDetail>,
     /// `github.pr.page` timeline for the open pull request.
     pr_timeline: Load<PrTimeline>,
+    /// Shown detail section (v1 `PrSection` tabs:
+    /// Summary / Guide / Changes / Timeline), restored
+    /// per pull request from `pulls.views`.
+    pr_section: PrSection,
+    /// `github.pr.guide.get` read for the open pull
+    /// request (v1 Guide tab); empty guide is a result.
+    pr_guide: Load<crate::protocol::PrGuideResult>,
+    /// Head the guide was last read for (v1 Guide effect
+    /// key): one read per head, Retry aside.
+    pr_guide_head: Option<String>,
+    /// File a Guide step asked Changes to open (v1
+    /// `guideFile`, saved as the view's `file`); cleared
+    /// when a tab other than Changes is picked.
+    pr_guide_file: Option<String>,
     /// Timeline filter chip (v1 `TimelineFilter`);
     /// restored per PR from `pulls.views` (v1
     /// viewState.ts), All when never saved.
@@ -2100,6 +2115,10 @@ impl Default for Dock {
             pr_detail: Load::Idle,
             issue_detail: Load::Idle,
             pr_timeline: Load::Idle,
+            pr_section: PrSection::Summary,
+            pr_guide: Load::Idle,
+            pr_guide_head: None,
+            pr_guide_file: None,
             pr_timeline_filter: TimelineFilter::All,
             pr_timeline_inline: true,
             pr_timeline_pages_wanted: 1,
@@ -4118,6 +4137,10 @@ impl Dock {
         self.pr_detail = Load::Idle;
         self.issue_detail = Load::Idle;
         self.pr_timeline = Load::Idle;
+        self.pr_section = PrSection::Summary;
+        self.pr_guide = Load::Idle;
+        self.pr_guide_head = None;
+        self.pr_guide_file = None;
         self.pr_timeline_filter = TimelineFilter::All;
         self.pr_timeline_inline = true;
         self.pr_timeline_pages_wanted = 1;
@@ -4828,6 +4851,8 @@ impl Dock {
         self.pr_detail = Load::Idle;
         self.issue_detail = Load::Idle;
         self.pr_timeline = Load::Idle;
+        self.pr_guide = Load::Idle;
+        self.pr_guide_head = None;
         self.pr_timeline_expanded.clear();
         self.pr_checks_expanded = false;
         self.pr_head_copied = false;
@@ -4923,6 +4948,70 @@ impl Dock {
         };
         self.pr_timeline.begin();
         self.queue(fetch);
+    }
+
+    /// Tab pick (v1 PrDetail `go`): the section saves
+    /// per pull request; picking anything but Changes
+    /// drops the Guide step's file; Guide reads its
+    /// guide once per head.
+    fn set_pr_section(&mut self, section: PrSection) {
+        if section != PrSection::Changes {
+            self.pr_guide_file = None;
+        }
+        self.pr_section = section;
+        self.save_pr_view_field("section", section.value().into());
+        if section == PrSection::Guide {
+            self.queue_pr_guide(false);
+        }
+    }
+
+    /// Guide step press (v1 Guide `onOpenFile`): the
+    /// file saves into the view and Changes opens on
+    /// it.
+    fn open_pr_guide_file(&mut self, path: String) {
+        self.pr_guide_file = Some(path.clone());
+        self.save_pr_view_field("file", path.into());
+        self.pr_section = PrSection::Changes;
+        self.save_pr_view_field("section", PrSection::Changes.value().into());
+    }
+
+    /// Read the stored guide (v1 Guide effect): once
+    /// per head while the Guide tab shows, against the
+    /// loaded detail head so a stale guide says so.
+    /// `force` is the error state's Retry (v1 `reads`
+    /// bump), the one re-read of the same head. A read
+    /// clears the shown result first, as v1 resets on
+    /// every effect run.
+    fn queue_pr_guide(&mut self, force: bool) {
+        if self.seeded || self.project_id.is_empty() || self.pr_section != PrSection::Guide {
+            return;
+        }
+        let Some(detail) = &self.links_detail else {
+            return;
+        };
+        if detail.issue {
+            return;
+        }
+        let Some(head_sha) = self
+            .pr_detail
+            .data()
+            .map(|fetched| fetched.head_sha.clone())
+            .filter(|head| !head.is_empty())
+        else {
+            return;
+        };
+        if !force && self.pr_guide_head.as_deref() == Some(head_sha.as_str()) {
+            return;
+        }
+        let (number, repo) = (detail.number, detail.repo.clone());
+        self.pr_guide_head = Some(head_sha.clone());
+        self.pr_guide = Load::Loading(None);
+        self.queue(DockFetch::PullGuide {
+            project_id: self.project_id.clone(),
+            number,
+            repo,
+            head_sha,
+        });
     }
 
     /// Remembered-timeline key (v1 `useTimeline` key):
@@ -5302,6 +5391,10 @@ impl Dock {
         self.pr_detail = Load::Idle;
         self.issue_detail = Load::Idle;
         self.pr_timeline = Load::Idle;
+        self.pr_section = PrSection::Summary;
+        self.pr_guide = Load::Idle;
+        self.pr_guide_head = None;
+        self.pr_guide_file = None;
         self.pr_timeline_filter = TimelineFilter::All;
         self.pr_timeline_inline = true;
         self.pr_timeline_pages_wanted = 1;
@@ -5390,6 +5483,8 @@ impl Dock {
     /// reads All, as in v1 Timeline. Issues save no
     /// view.
     fn restore_pr_view(&mut self, detail: &LinkDetail) {
+        self.pr_section = PrSection::Summary;
+        self.pr_guide_file = None;
         self.pr_timeline_filter = TimelineFilter::All;
         self.pr_timeline_inline = true;
         self.pr_timeline_pages_wanted = 1;
@@ -5414,6 +5509,10 @@ impl Dock {
             return;
         };
         let view = pr_view_normalized(Some(view));
+        if let Some(section) = view.get("section").and_then(|v| v.as_str()) {
+            self.pr_section = PrSection::from_value(section);
+        }
+        self.pr_guide_file = view.get("file").and_then(|v| v.as_str()).map(str::to_owned);
         if let Some(filter) = view.get("filter").and_then(|v| v.as_str()) {
             self.pr_timeline_filter = TimelineFilter::ALL
                 .into_iter()
@@ -6361,6 +6460,10 @@ impl Dock {
                 let head_sha = detail.head_sha.clone();
                 self.pr_detail = Load::Ready(*detail);
                 self.queue_pr_reports(&head_sha);
+                // A restored/open Guide tab reads once
+                // this head is known; a moved head
+                // re-reads, the same head never does.
+                self.queue_pr_guide(false);
             }
             (
                 DockFetch::PullDetail {
@@ -6444,6 +6547,40 @@ impl Dock {
                     .is_some_and(|open| !open.issue && open.number == *number) =>
             {
                 self.pr_timeline.fail(reason);
+            }
+            (
+                DockFetch::PullGuide {
+                    project_id,
+                    number,
+                    head_sha,
+                    ..
+                },
+                Ok(DockData::PullGuide(result)),
+            ) if *project_id == self.project_id
+                && self.pr_guide_head.as_deref() == Some(head_sha.as_str())
+                && self
+                    .links_detail
+                    .as_ref()
+                    .is_some_and(|open| !open.issue && open.number == *number) =>
+            {
+                self.pr_guide = Load::Ready(result);
+            }
+            (
+                DockFetch::PullGuide {
+                    project_id,
+                    number,
+                    head_sha,
+                    ..
+                },
+                Err(reason),
+            ) if *project_id == self.project_id
+                && self.pr_guide_head.as_deref() == Some(head_sha.as_str())
+                && self
+                    .links_detail
+                    .as_ref()
+                    .is_some_and(|open| !open.issue && open.number == *number) =>
+            {
+                self.pr_guide.fail(reason);
             }
             (DockFetch::PullComment { .. }, Ok(DockData::PullComment)) => {
                 // v1 PR arm resolves with the pending
@@ -8409,6 +8546,7 @@ impl Dock {
             Retry::Links => self.queue_links(Refresh::Force),
             Retry::LinksMore => self.queue_links_more(),
             Retry::PullDetail => self.queue_pr_detail(),
+            Retry::PullGuide => self.queue_pr_guide(true),
             Retry::IssueDetail => self.queue_issue_detail(),
             Retry::PullTimeline => {
                 if self.pr_timeline.data().is_some() {
@@ -19198,6 +19336,42 @@ fn pr_report_file(
     body
 }
 
+/// Detail section tabs (v1 `PrSection`, PrDetail.tsx
+/// tab row at `2f5f43a`): Summary / Guide / Changes /
+/// Timeline, in that order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PrSection {
+    #[default]
+    Summary,
+    Guide,
+    Changes,
+    Timeline,
+}
+
+impl PrSection {
+    const ALL: [(Self, &'static str, &'static str); 4] = [
+        (Self::Summary, "summary", "Summary"),
+        (Self::Guide, "guide", "Guide"),
+        (Self::Changes, "changes", "Changes"),
+        (Self::Timeline, "timeline", "Timeline"),
+    ];
+
+    fn value(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(section, ..)| *section == self)
+            .map(|(_, value, _)| *value)
+            .unwrap_or("summary")
+    }
+
+    fn from_value(value: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|(_, held, _)| *held == value)
+            .map_or(Self::Summary, |(section, ..)| section)
+    }
+}
+
 /// Timeline filter (v1 `TimelineFilter` /
 /// `TIMELINE_FILTERS`, pulls/timeline/model.ts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -19265,7 +19439,7 @@ fn pr_view_normalized(
     };
     let section = get("section")
         .and_then(Value::as_str)
-        .filter(|section| matches!(*section, "summary" | "changes" | "timeline"))
+        .filter(|section| matches!(*section, "summary" | "guide" | "changes" | "timeline"))
         .unwrap_or("summary");
     let file = get("file")
         .and_then(Value::as_str)
@@ -20050,6 +20224,198 @@ fn pr_checks_section(dock: &Dock, fetched: &PrDetail, t: Tokens) -> El {
     section
 }
 
+/// Warning ink (v1 `t.warning`): the pending-check
+/// amber, shared by the Guide stale line and its
+/// Look closely marks.
+fn warning_ink(t: Tokens) -> Color {
+    check_bucket_color(CheckBucket::Pending, t)
+}
+
+/// One Guide step row (v1 Guide `stepRow`): number,
+/// title with its Look closely mark, body, mono path
+/// anchor; a step naming a path opens that file in
+/// Changes on press.
+fn pr_guide_step_row(step: &crate::protocol::PrGuideStep, index: usize, t: Tokens) -> El {
+    let anchor = crate::protocol::guide_step_anchor(step);
+    let mut head = row()
+        .gap(8.0)
+        .flex_wrap()
+        .child(label(&step.title, 14.0, 500.0, t.text));
+    if step.look_closely {
+        head = head.child(label("Look closely", 12.0, 400.0, warning_ink(t)));
+    }
+    let mut text = col()
+        .gap(2.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .child(head)
+        .child(label(&step.body, 13.5, 400.0, t.dim(0.72)).wrap());
+    if !anchor.is_empty() {
+        text = text.child(
+            label(&anchor, 12.0, 400.0, t.dim(0.62))
+                .font(font(12.0, 400.0).mono().lh(17.0))
+                .truncate(),
+        );
+    }
+    let mut row_el = row()
+        .key(format!("dock-link-guide-step-{index}"))
+        .label(crate::protocol::guide_step_label(index, step))
+        .gap(12.0)
+        .py(10.0)
+        .px(8.0)
+        .radius(8.0)
+        .child(label(&(index + 1).to_string(), 13.0, 400.0, t.dim(0.62)).w(22.0))
+        .child(text);
+    if let Some(path) = &step.path {
+        let path = path.clone();
+        row_el = row_el
+            .role("button")
+            .hover(t.wash(0.06))
+            .on_press(move |s: &mut State| s.dock.open_pr_guide_file(path.clone()));
+    }
+    row_el
+}
+
+/// Guide tab (v1 `pulls/guide/Guide.tsx` at `2f5f43a`,
+/// dock-sized): summary, the stale-head warning when
+/// the guide was written for another head, numbered
+/// story steps, then Mechanical changes. Empty offers
+/// no write action (writing is a later slice in v1);
+/// a failed read names itself with Retry.
+fn pr_guide_section(dock: &Dock, fetched: Option<&PrDetail>, t: Tokens) -> El {
+    let mut section = col().key("dock-link-guide").gap(8.0);
+    if fetched.is_none() {
+        // v1 mounts Guide only with the detail in hand;
+        // until its head lands there is nothing to read
+        // against, and a failed detail says so here too.
+        if let Some(reason) = dock.pr_detail.error() {
+            return section.child(error_line(
+                "dock-link-guide-detail-problem",
+                "load the pull request",
+                reason,
+                Retry::PullDetail,
+                t,
+            ));
+        }
+        return section.child(label("Loading guide\u{2026}", 12.0, 400.0, t.dim(0.62)));
+    }
+    if let Some(reason) = dock.pr_guide.error() {
+        return section
+            .child(
+                label(
+                    &format!("The guide could not be read. {reason}"),
+                    14.0,
+                    400.0,
+                    t.red,
+                )
+                .wrap(),
+            )
+            .child(row().child(button(
+                "dock-link-guide-retry",
+                "Retry",
+                t,
+                ButtonKind::Ghost,
+                |s: &mut State| s.dock.retry(Retry::PullGuide),
+            )));
+    }
+    let Some(result) = dock.pr_guide.data() else {
+        return section.child(label("Loading guide\u{2026}", 12.0, 400.0, t.dim(0.62)));
+    };
+    let Some(guide) = &result.guide else {
+        return section.child(label(
+            "No guide for this pull request yet.",
+            14.0,
+            400.0,
+            t.dim(0.72),
+        ));
+    };
+    section = section.child(label(&guide.summary, 14.0, 400.0, t.text).wrap());
+    if result.stale
+        && let Some(fetched) = fetched
+    {
+        section = section.child(
+            label(
+                &crate::protocol::guide_stale_line(&guide.head_sha, &fetched.head_sha),
+                13.0,
+                400.0,
+                warning_ink(t),
+            )
+            .wrap(),
+        );
+    }
+    let (story, mechanical) = crate::protocol::guide_groups(guide);
+    let mut steps = col().mt(6.0);
+    for (index, step) in story.iter().enumerate() {
+        steps = steps.child(pr_guide_step_row(step, index, t));
+    }
+    section = section.child(steps);
+    if !mechanical.is_empty() {
+        section = section.child(label("Mechanical changes", 14.0, 600.0, t.text).mt(14.0));
+        let mut steps = col();
+        for (index, step) in mechanical.iter().enumerate() {
+            steps = steps.child(pr_guide_step_row(step, story.len() + index, t));
+        }
+        section = section.child(steps);
+    }
+    section
+}
+
+/// Changes tab, dock-sized: the file a Guide step
+/// asked to open leads, then the change size the
+/// detail read. The per-file diff list itself is
+/// still owed (docs/pulls-r93.md), so nothing here
+/// stands in for it.
+fn pr_changes_section(
+    dock: &Dock,
+    detail: &LinkDetail,
+    fetched: Option<&PrDetail>,
+    t: Tokens,
+) -> El {
+    let mut section = col().key("dock-link-changes").gap(8.0);
+    if let Some(path) = &dock.pr_guide_file {
+        section = section.child(
+            label(path, 12.0, 400.0, t.text)
+                .key("dock-link-changes-file")
+                .font(font(12.0, 400.0).mono().lh(17.0))
+                .truncate(),
+        );
+    }
+    let files = fetched.and_then(|fetched| fetched.changed_files);
+    if let Some(files) = files {
+        section = section.child(label(
+            &if files == 1 {
+                "1 file changed".to_owned()
+            } else {
+                format!("{files} files changed")
+            },
+            13.0,
+            400.0,
+            t.dim(0.72),
+        ));
+    }
+    if let (Some(additions), Some(deletions)) = (detail.additions, detail.deletions) {
+        section = section.child(
+            row()
+                .gap(6.0)
+                .child(label(&format!("+{additions}"), 12.0, 400.0, t.green))
+                .child(label(&format!("\u{2212}{deletions}"), 12.0, 400.0, t.red)),
+        );
+    }
+    if files.is_none() && dock.pr_guide_file.is_none() {
+        section = section.child(label(
+            if dock.pr_detail.loading() {
+                "Loading changes\u{2026}"
+            } else {
+                "No changes to show."
+            },
+            12.0,
+            400.0,
+            t.dim(0.62),
+        ));
+    }
+    section
+}
+
 /// PR/issue detail (row press): back to the list, the
 /// row snapshot at once, then `github.pr.detail` state /
 /// body / checks and the `github.pr.page` timeline for
@@ -20433,6 +20799,27 @@ fn link_detail_pane(
         ));
     }
     body = body.child(actions);
+    if !detail.issue && !dock.seeded {
+        // Section tabs (v1 PrDetail tab row): Summary /
+        // Guide / Changes / Timeline; the chosen one
+        // reads selected, the rest ghost.
+        let mut tabs = row().key("dock-link-pr-tabs").gap(6.0).flex_wrap();
+        for (section, value, text) in PrSection::ALL {
+            let chosen = dock.pr_section == section;
+            tabs = tabs.child(button(
+                &format!("dock-link-pr-tab-{value}"),
+                text,
+                t,
+                if chosen {
+                    ButtonKind::Secondary
+                } else {
+                    ButtonKind::Ghost
+                },
+                move |s: &mut State| s.dock.set_pr_section(section),
+            ));
+        }
+        body = body.child(tabs);
+    }
     if detail.issue && !dock.seeded {
         // v1 `Reading` + comment rows: the description
         // (placeholder when empty), then comments as
@@ -20521,7 +20908,7 @@ fn link_detail_pane(
             }
         }
     }
-    if !detail.issue && !dock.seeded {
+    if !detail.issue && !dock.seeded && dock.pr_section == PrSection::Summary {
         if let Some(reason) = dock.pr_detail.error() {
             body = body.child(error_line(
                 "dock-link-detail-problem",
@@ -20721,6 +21108,14 @@ fn link_detail_pane(
                 body = body.child(pr_checks_section(dock, fetched, t));
             }
         }
+    }
+    if !detail.issue && !dock.seeded && dock.pr_section == PrSection::Guide {
+        body = body.child(pr_guide_section(dock, fetched, t));
+    }
+    if !detail.issue && !dock.seeded && dock.pr_section == PrSection::Changes {
+        body = body.child(pr_changes_section(dock, detail, fetched, t));
+    }
+    if !detail.issue && !dock.seeded && dock.pr_section == PrSection::Timeline {
         // Timeline (v1 Timeline tab, dock-sized): events
         // oldest first, Load more at the cursor.
         body = body.child(label("Timeline", 13.0, 500.0, t.text));
@@ -23913,6 +24308,128 @@ mod tests {
         );
         dock.close_link_detail();
         assert!(dock.pr_reports.is_none());
+    }
+
+    #[test]
+    fn pr_guide_tab_reads_once_per_head_and_retries() {
+        // v1 Guide.tsx + PrDetail go() at 2f5f43a: the
+        // Guide tab reads github.pr.guide.get once per
+        // head (restored section included), Retry is the
+        // one re-read, a moved head re-reads, a step
+        // press opens its file in Changes, and picking
+        // another tab drops that file.
+        use crate::protocol::{PrGuideResult, PrReviewGuide};
+        let mut dock = live_dock();
+        dock.take_pending();
+        let detail = LinkDetail {
+            issue: false,
+            number: 7,
+            title: "Retry".into(),
+            url: String::new(),
+            repo: Some("member".into()),
+            author: String::new(),
+            head: String::new(),
+            base: String::new(),
+            reason: String::new(),
+            additions: None,
+            deletions: None,
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            milestone: String::new(),
+            linked: Vec::new(),
+            state: String::new(),
+            state_reason: String::new(),
+        };
+        dock.open_link_detail(detail.clone());
+        dock.take_pending();
+        assert_eq!(dock.pr_section, PrSection::Summary);
+        // Guide before the detail head lands: no read yet.
+        dock.set_pr_section(PrSection::Guide);
+        assert!(dock.take_pending().is_empty());
+        let detail_fetch = DockFetch::PullDetail {
+            project_id: "p1".into(),
+            number: 7,
+            repo: Some("member".into()),
+        };
+        let landed = |dock: &mut Dock, head: &str| {
+            dock.apply(
+                &detail_fetch,
+                Ok(DockData::PullDetail(Box::new(PrDetail {
+                    state: "OPEN".into(),
+                    head_sha: head.into(),
+                    ..PrDetail::default()
+                }))),
+            );
+        };
+        landed(&mut dock, "abc123");
+        let guide_fetch = DockFetch::PullGuide {
+            project_id: "p1".into(),
+            number: 7,
+            repo: Some("member".into()),
+            head_sha: "abc123".into(),
+        };
+        let pending = dock.take_pending();
+        assert!(
+            pending.contains(&guide_fetch),
+            "guide read queued: {pending:?}"
+        );
+        // Same head again, and tabbing away and back:
+        // never re-read.
+        landed(&mut dock, "abc123");
+        dock.set_pr_section(PrSection::Summary);
+        dock.set_pr_section(PrSection::Guide);
+        assert!(
+            !dock.take_pending().contains(&guide_fetch),
+            "once per head"
+        );
+        // A failed read holds its error; Retry re-reads
+        // the same head once.
+        dock.apply(&guide_fetch, Err("signed out".into()));
+        assert_eq!(dock.pr_guide.error(), Some("signed out"));
+        dock.retry(Retry::PullGuide);
+        assert_eq!(dock.take_pending(), vec![guide_fetch.clone()]);
+        assert!(dock.pr_guide.error().is_none() && dock.pr_guide.loading());
+        // Empty guide is a result, not an error.
+        dock.apply(
+            &guide_fetch,
+            Ok(DockData::PullGuide(PrGuideResult::default())),
+        );
+        assert_eq!(dock.pr_guide.data(), Some(&PrGuideResult::default()));
+        // A moved head re-reads while Guide shows; an
+        // answer for the old head is dropped.
+        landed(&mut dock, "def456");
+        let moved_fetch = DockFetch::PullGuide {
+            head_sha: "def456".into(),
+            ..guide_fetch.clone()
+        };
+        assert!(dock.take_pending().contains(&moved_fetch));
+        dock.apply(
+            &guide_fetch,
+            Ok(DockData::PullGuide(PrGuideResult {
+                guide: Some(PrReviewGuide {
+                    head_sha: "abc123".into(),
+                    summary: "old".into(),
+                    steps: Vec::new(),
+                    written_at: String::new(),
+                }),
+                stale: true,
+            })),
+        );
+        assert!(dock.pr_guide.loading(), "stale-head answer dropped");
+        // Step press: Changes opens on the file, both
+        // saved; another tab drops the file.
+        dock.open_pr_guide_file("src/retry.rs".into());
+        assert_eq!(dock.pr_section, PrSection::Changes);
+        assert_eq!(dock.pr_guide_file.as_deref(), Some("src/retry.rs"));
+        dock.set_pr_section(PrSection::Timeline);
+        assert!(dock.pr_guide_file.is_none());
+        // Section survives close/open through the view.
+        dock.set_pr_section(PrSection::Guide);
+        dock.close_link_detail();
+        assert_eq!(dock.pr_section, PrSection::Summary);
+        assert!(dock.pr_guide_head.is_none());
+        dock.open_link_detail(detail);
+        assert_eq!(dock.pr_section, PrSection::Guide);
     }
 
     #[test]

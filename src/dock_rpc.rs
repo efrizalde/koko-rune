@@ -390,6 +390,21 @@ pub enum DockFetch {
         /// Previous page's `next_cursor`; `None` = first.
         cursor: Option<String>,
     },
+    /// The stored review guide for the open pull
+    /// request (`github.pr.guide.get {project_id,
+    /// number, repo?, current_head_sha}`, v1 Guide tab
+    /// at `2f5f43a`): read once per head, only while
+    /// the Guide tab shows.
+    PullGuide {
+        /// Owning project.
+        project_id: String,
+        /// Pull-request number.
+        number: u64,
+        /// Group member path, when the row named one.
+        repo: Option<String>,
+        /// Head the guide is read against (stale check).
+        head_sha: String,
+    },
     /// Published check reports for the open pull
     /// request's head (`github.actions.artifacts
     /// {project_id, repo?, head_sha, artifact_id?}`, v1
@@ -2223,6 +2238,9 @@ pub enum DockData {
     IssueDetail(Box<IssueDetail>),
     /// One timeline page (`github.pr.page` timeline).
     PullTimeline(PrTimeline),
+    /// The stored review guide (`github.pr.guide.get`;
+    /// no guide is a result, not an error).
+    PullGuide(crate::protocol::PrGuideResult),
     /// Timeline comment posted (`github.pr.action`
     /// comment; v1 keeps the optimistic row as-is).
     PullComment,

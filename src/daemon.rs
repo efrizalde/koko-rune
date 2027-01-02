@@ -7532,6 +7532,24 @@ impl Client<'_> {
                     DockData::PullTimeline(crate::dock_rpc::parse_pr_timeline(&result))
                 })
             }
+            DockFetch::PullGuide {
+                project_id,
+                number,
+                repo,
+                head_sha,
+            } => {
+                // v1 Guide: repo omitted when absent,
+                // never null; the current head always
+                // rides so the answer can mark stale.
+                let params = crate::protocol::pr_guide_get_params(
+                    project_id,
+                    *number,
+                    repo.as_deref(),
+                    Some(head_sha),
+                );
+                self.call_rpc("github.pr.guide.get", params)?
+                    .map(|result| DockData::PullGuide(crate::protocol::parse_pr_guide(&result)))
+            }
             DockFetch::PullReports {
                 project_id,
                 repo,
