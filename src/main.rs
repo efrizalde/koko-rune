@@ -11446,7 +11446,8 @@ fn thread_row(
     // The pending words ride the cue label after the
     // title (v1 threadRowCue); the glyph alone stays
     // trailing.
-    let trailing = match projects::status_glyph(th, signals) {
+    let glyph = projects::status_glyph(th, signals);
+    let trailing = match glyph {
         Some(projects::StatusGlyph::Pending) => icon(&HOURGLASS, 13.0).color(amber),
         Some(projects::StatusGlyph::Working) => {
             icon(&WORKING_RING, 14.0).color(hue(if t.dark { 0x006A_A7F4 } else { 0x0027_6ED2 }))
@@ -11767,8 +11768,13 @@ fn thread_row(
             t,
         ))
     } else {
-        // v1 resting glyph box: 15 wide, glyph centred.
-        row_.child(el().size(15.0, 28.0).center().child(trailing))
+        // v1 resting glyph box: 15 wide, glyph centred;
+        // idle rows reserve no slot (trailingPad 8).
+        row_.child(
+            el().size(if glyph.is_some() { 15.0 } else { 0.0 }, 28.0)
+                .center()
+                .child(trailing),
+        )
     }
 }
 
