@@ -13882,14 +13882,7 @@ fn tree_row(
 
 /// A tree state row: Loading… / Couldn't read / Empty folder
 /// (v1 Explorer row kinds).
-fn tree_state_row(
-    dir: &str,
-    depth: usize,
-    text: &str,
-    retry: On,
-    focused: On,
-    t: Tokens,
-) -> El {
+fn tree_state_row(dir: &str, depth: usize, text: &str, retry: On, focused: On, t: Tokens) -> El {
     let retry = retry == On::Yes;
     let owned = dir.to_owned();
     let mut row_ = row()
