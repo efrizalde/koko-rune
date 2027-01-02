@@ -589,6 +589,63 @@ impl FileBuffer {
         self.edit.text != self.base
     }
 
+    /// Show text that came from disk (v1 FileEditor
+    /// `replace`): one recorded edit of the changed span
+    /// (common prefix/suffix, v1 `textEdit`), so the
+    /// caret and selection stay where they were —
+    /// shifted when the change was before them, clamped
+    /// to the span start when it was inside it — and
+    /// undo brings the previous text back. Replacing
+    /// the whole field instead threw the caret to the
+    /// end on every external change a clean buffer
+    /// followed, and on a conflict Reload.
+    fn show_disk_text(&mut self, next: &str) {
+        let before = &self.edit.text;
+        if before == next {
+            return;
+        }
+        let mut start = before
+            .bytes()
+            .zip(next.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        while !before.is_char_boundary(start) || !next.is_char_boundary(start) {
+            start -= 1;
+        }
+        let (mut end, mut tail) = (before.len(), next.len());
+        while end > start && tail > start && before.as_bytes()[end - 1] == next.as_bytes()[tail - 1]
+        {
+            end -= 1;
+            tail -= 1;
+        }
+        while !before.is_char_boundary(end) || !next.is_char_boundary(tail) {
+            end += 1;
+            tail += 1;
+        }
+        let shift = |at: usize| {
+            let at = at.min(before.len());
+            let moved = if at <= start {
+                at
+            } else {
+                at.saturating_add(tail - start)
+                    .saturating_sub(end - start)
+                    .max(start)
+            }
+            .min(next.len());
+            // A caret inside the changed span can land
+            // mid-character in the new text; step back
+            // to its boundary.
+            (0..=moved)
+                .rev()
+                .find(|at| next.is_char_boundary(*at))
+                .unwrap_or(0)
+        };
+        let (anchor, focus) = (shift(self.edit.anchor), shift(self.edit.focus));
+        self.edit.replace_text_recorded(next.to_owned());
+        self.edit.anchor = anchor;
+        self.edit.focus = focus;
+    }
+
     /// Empty buffer, only as the field's edit target when
     /// no read has landed (the field paints only with a
     /// buffer, so this is unreachable in practice).
@@ -7821,7 +7878,7 @@ impl Dock {
             buffer.conflict = None;
         } else if !buffer.dirty() || data.content == buffer.edit.text {
             buffer.base.clone_from(&data.content);
-            buffer.edit = TextEdit::new(&data.content);
+            buffer.show_disk_text(&data.content);
             buffer.version.clone_from(&data.version);
             buffer.encoding.clone_from(&data.encoding);
             buffer.conflict = None;
@@ -7910,7 +7967,7 @@ impl Dock {
             return;
         };
         buffer.base.clone_from(&conflict.content);
-        buffer.edit = TextEdit::new(&conflict.content);
+        buffer.show_disk_text(&conflict.content);
         buffer.version = conflict.version;
         buffer.encoding = conflict.encoding;
         buffer.convert = None;
@@ -25170,6 +25227,65 @@ mod tests {
         let buffer = dock.buffer.as_ref().unwrap();
         assert_eq!(buffer.edit.text, "theirs2\n");
         assert_eq!(buffer.version.as_deref(), Some("v4"));
+        assert!(!buffer.dirty());
+    }
+
+    #[test]
+    fn disk_text_landing_keeps_caret_and_undo() {
+        // v1 FileEditor `replace` at 4dcaca7: text from
+        // disk lands as one edit of the changed span, so
+        // the caret/selection stay (shifted past a
+        // change before them) and undo restores the
+        // previous text. A clean buffer following an
+        // external change and a conflict Reload both
+        // show disk text this way.
+        let mut dock = live_dock();
+        open_live_file(&mut dock, "src/lib.rs", "one\ntwo\nthree\n", "v1");
+        let buffer = dock.buffer.as_mut().unwrap();
+        buffer.edit.anchor = 4;
+        buffer.edit.focus = 7;
+        let fetch = DockFetch::File {
+            project_id: "p1".into(),
+            path: "src/lib.rs".into(),
+            encoding: None,
+        };
+        dock.apply(
+            &fetch,
+            Ok(DockData::File(file_data("zero\none\ntwo\nthree\n", "v2"))),
+        );
+        let buffer = dock.buffer.as_mut().unwrap();
+        assert_eq!(buffer.edit.text, "zero\none\ntwo\nthree\n");
+        assert_eq!(
+            (buffer.edit.anchor, buffer.edit.focus),
+            (9, 12),
+            "selection shifts past the inserted line"
+        );
+        assert!(!buffer.dirty());
+        buffer.edit.undo();
+        assert_eq!(buffer.edit.text, "one\ntwo\nthree\n", "undo undoes it");
+        buffer.edit.redo();
+        assert_eq!(buffer.edit.text, "zero\none\ntwo\nthree\n");
+
+        // Reload discarding edits: carets inside and
+        // after the changed span shift by its length
+        // delta (v1 `shift`), never before its start.
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine\ntwo\nthree\n");
+        dock.apply(
+            &fetch,
+            Ok(DockData::File(file_data("theirs\ntwo\nthree\n", "v3"))),
+        );
+        assert!(dock.buffer.as_ref().unwrap().conflict.is_some());
+        let buffer = dock.buffer.as_mut().unwrap();
+        buffer.edit.anchor = 2;
+        buffer.edit.focus = 8;
+        dock.reload_file();
+        let buffer = dock.buffer.as_ref().unwrap();
+        assert_eq!(buffer.edit.text, "theirs\ntwo\nthree\n");
+        assert_eq!(
+            (buffer.edit.anchor, buffer.edit.focus),
+            (4, 10),
+            "inside and after both shift by the delta"
+        );
         assert!(!buffer.dirty());
     }
 
