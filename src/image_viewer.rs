@@ -35,6 +35,12 @@ pub struct Fetch {
     pub path: String,
     /// Stored asset id; empty for a thread file.
     pub asset: String,
+    /// An explicit user Retry: bypasses the media
+    /// negative cache (v1 explicit action, #479). The
+    /// open itself is the mount read Rune has (no
+    /// inline thumbnail surface), so a remembered
+    /// permanent miss serves it.
+    pub explicit: bool,
 }
 
 /// What the open viewer shows.
@@ -92,6 +98,7 @@ impl Viewer {
                     machine,
                     path: read.path.clone(),
                     asset: id.clone(),
+                    explicit: false,
                 }),
                 Phase::Loading,
             ),
@@ -101,6 +108,7 @@ impl Viewer {
                     machine,
                     path: read.path.clone(),
                     asset: String::new(),
+                    explicit: false,
                 }),
                 Phase::Loading,
             ),
@@ -152,7 +160,9 @@ impl Viewer {
     /// Retry press (v1 card Retry): reload the same
     /// fetch; inline pictures have nothing to retry.
     pub fn retry(&mut self) -> Option<Fetch> {
-        let fetch = self.fetch.clone()?;
+        let fetch = self.fetch.as_mut()?;
+        fetch.explicit = true;
+        let fetch = fetch.clone();
         self.phase = Phase::Loading;
         Some(fetch)
     }

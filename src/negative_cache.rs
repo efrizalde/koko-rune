@@ -67,10 +67,6 @@ pub struct NegativeProbe {
 /// The permanent-miss class of an HTTP status (404/410 gone,
 /// 403 denied; 401 is a token still refreshing), or `None`
 /// when it is transient and must keep retrying.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "v1 model port; surface wiring owed")
-)]
 pub fn permanent_miss_kind_status(status: u16) -> Option<PermanentMissKind> {
     match status {
         404 | 410 => Some(PermanentMissKind::NotFound),
@@ -149,10 +145,6 @@ pub fn directory_miss_key(device: &str, path: &str) -> String {
 
 /// The cache key of a media probe, scoped to the account
 /// (the cache itself) and the device.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "v1 model port; surface wiring owed")
-)]
 pub fn media_miss_key(device: &str, id: &str) -> String {
     format!("media:{device}:{id}")
 }
@@ -182,7 +174,7 @@ pub struct NegativeCache {
     generation: u64,
     ttl_ms: u64,
     max_entries: usize,
-    now_ms: Box<dyn Fn() -> u64>,
+    now_ms: Box<dyn Fn() -> u64 + Send>,
 }
 
 impl Default for NegativeCache {
@@ -205,7 +197,11 @@ impl NegativeCache {
 
     /// A cache with an injected clock (tests; v1 constructor
     /// injection).
-    pub fn with_clock(ttl_ms: u64, max_entries: usize, now_ms: impl Fn() -> u64 + 'static) -> Self {
+    pub fn with_clock(
+        ttl_ms: u64,
+        max_entries: usize,
+        now_ms: impl Fn() -> u64 + Send + 'static,
+    ) -> Self {
         Self {
             entries: Vec::new(),
             account: None,
@@ -467,12 +463,33 @@ impl<T: Clone> GitStatusMisses<T> {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
 
-    fn cache(now: &Rc<Cell<u64>>, max: usize) -> NegativeCache {
-        let clock = Rc::clone(now);
+    /// The injected clock, shared with the cache's
+    /// `Send` closure (the daemon's fetch threads settle
+    /// into the same cache).
+    #[derive(Clone)]
+    struct Clock(Arc<AtomicU64>);
+
+    impl Clock {
+        fn new(at: u64) -> Self {
+            Self(Arc::new(AtomicU64::new(at)))
+        }
+
+        fn get(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+
+        fn set(&self, at: u64) {
+            self.0.store(at, Ordering::Relaxed);
+        }
+    }
+
+    fn cache(now: &Clock, max: usize) -> NegativeCache {
+        let clock = now.clone();
         NegativeCache::with_clock(60_000, max, move || clock.get())
     }
 
@@ -531,7 +548,7 @@ mod tests {
 
     #[test]
     fn a_miss_is_served_for_one_window_and_hits_never_extend_it() {
-        let now = Rc::new(Cell::new(1_000));
+        let now = Clock::new(1_000);
         let mut misses = cache(&now, 3);
         let key = directory_miss_key("mac", "/work/gone");
         assert_eq!(misses.lookup("acct", &key, false), None);
@@ -559,7 +576,7 @@ mod tests {
 
     #[test]
     fn an_explicit_user_action_bypasses_without_disturbing() {
-        let now = Rc::new(Cell::new(0));
+        let now = Clock::new(0);
         let mut misses = cache(&now, 3);
         let key = media_miss_key("mac", "asset-1");
         let probe = misses.begin("acct");
@@ -575,7 +592,7 @@ mod tests {
 
     #[test]
     fn switching_accounts_clears_and_late_replies_cannot_refill() {
-        let now = Rc::new(Cell::new(0));
+        let now = Clock::new(0);
         let mut misses = cache(&now, 3);
         let key = directory_miss_key("mac", "/work/gone");
         let late = misses.begin("acct-a");
@@ -593,7 +610,7 @@ mod tests {
 
     #[test]
     fn entries_are_bounded_oldest_first_and_scoped_by_device() {
-        let now = Rc::new(Cell::new(0));
+        let now = Clock::new(0);
         let mut misses = cache(&now, 2);
         let probe = misses.begin("acct");
         misses.record(
@@ -671,7 +688,7 @@ mod tests {
 
     #[test]
     fn a_deleted_working_folder_is_served_for_the_window_then_asked_again() {
-        let now = Rc::new(Cell::new(1_000));
+        let now = Clock::new(1_000);
         let mut cache = cache(&now, 3);
         let mut misses = GitStatusMisses::<Status>::new();
         let key = git_status_miss_key("local", "thread-1", None);
@@ -721,7 +738,7 @@ mod tests {
 
     #[test]
     fn a_group_with_no_live_member_is_served_with_its_member_rows() {
-        let now = Rc::new(Cell::new(1_000));
+        let now = Clock::new(1_000);
         let mut cache = cache(&now, 3);
         let mut misses = GitStatusMisses::<Status>::new();
         let key = git_status_miss_key("local", "group-1", None);
@@ -751,7 +768,7 @@ mod tests {
 
     #[test]
     fn a_plain_folder_a_failure_and_another_account_are_never_served() {
-        let now = Rc::new(Cell::new(1_000));
+        let now = Clock::new(1_000);
         let mut cache = cache(&now, 3);
         let mut misses = GitStatusMisses::<Status>::new();
         let key = git_status_miss_key("machine-a", "thread-1", Some("root-2"));
@@ -812,7 +829,7 @@ mod tests {
 
     #[test]
     fn a_denied_branch_read_is_remembered_per_project_for_one_window() {
-        let now = Rc::new(Cell::new(1_000));
+        let now = Clock::new(1_000);
         let mut misses = cache(&now, 3);
         let key = branch_miss_key("project-1");
         assert_ne!(key, branch_miss_key("project-2"));
@@ -835,7 +852,7 @@ mod tests {
     // suite CI runs): the denied-read window.
     #[test]
     fn a_denied_git_status_read_is_remembered_for_the_window_then_asked_again() {
-        let now = Rc::new(Cell::new(1_000));
+        let now = Clock::new(1_000);
         let mut cache = cache(&now, 3);
         let mut misses = GitStatusMisses::<Status>::new();
         let key = git_status_miss_key("machine-a", "thread-1", None);
@@ -916,7 +933,7 @@ mod tests {
 
     #[test]
     fn a_transient_explicit_answer_ends_the_remembered_denial() {
-        let now = Rc::new(Cell::new(1_000));
+        let now = Clock::new(1_000);
         let mut cache = cache(&now, 3);
         let mut misses = GitStatusMisses::<Status>::new();
         let key = git_status_miss_key("local", "thread-1", None);
@@ -959,7 +976,7 @@ mod tests {
 
     #[test]
     fn a_late_reply_from_a_previous_account_cannot_clear_a_miss() {
-        let now = Rc::new(Cell::new(0));
+        let now = Clock::new(0);
         let mut cache = cache(&now, 3);
         let mut misses = GitStatusMisses::<Status>::new();
         let key = git_status_miss_key("local", "thread-1", None);
