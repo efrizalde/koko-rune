@@ -63,10 +63,17 @@ impl Failure {
     }
 
     /// Card body: v1 `describe(error, {action: 'start
-    /// Koko'})` internal-problem words; the technical
-    /// text stays behind Show details.
+    /// Koko'})` words. A daemon that was not found gets
+    /// v1's install-and-reconnect line (the 4dcaca7
+    /// startup-failed ref); any other failure gets the
+    /// internal-problem words. The technical text stays
+    /// behind Show details either way.
     pub fn body(&self) -> &'static str {
-        "Try again. If it keeps happening, copy the details and report them."
+        if self.error.contains("not found") || self.error.contains("no bundled kokod") {
+            "Kokod not found next to the app or on PATH. Install the daemon, then reconnect."
+        } else {
+            "Try again. If it keeps happening, copy the details and report them."
+        }
     }
 
     /// Older-started line, without v1's download offer
@@ -76,14 +83,16 @@ impl Failure {
             .map(|older| format!("Koko {older} started on this computer."))
     }
 
-    /// Seeded snap scene: a failed 0.5.2 start after
-    /// 0.5.1 started here.
+    /// Seeded snap scene: the v1 ref capture's failure —
+    /// a no-daemon launch on an empty data dir, so the
+    /// current version, kokod not found, and no
+    /// last-started record (reference-4dcaca7).
     pub fn seeded() -> Self {
         Self {
-            version: "0.5.2".into(),
-            error: "bundled kokod exited early (exit status: 1); see daemon.log".into(),
+            version: crate::whats_new::APP_VERSION.into(),
+            error: "Kokod not found next to the app or on PATH.".into(),
             at_ms: 0,
-            last_started: Some("0.5.1".into()),
+            last_started: None,
         }
     }
 
@@ -345,6 +354,28 @@ mod tests {
         };
         assert_eq!(none.older_line(), None);
         assert!(none.spoken().starts_with("Koko 0.5.2 couldn"));
+    }
+
+    #[test]
+    fn body_names_a_missing_daemon_and_seed_matches_ref() {
+        let seeded = Failure::seeded();
+        assert_eq!(
+            seeded.title(),
+            format!(
+                "Koko {} couldn\u{2019}t start",
+                crate::whats_new::APP_VERSION
+            )
+        );
+        assert_eq!(
+            seeded.body(),
+            "Kokod not found next to the app or on PATH. Install the daemon, then reconnect."
+        );
+        assert_eq!(seeded.older_line(), None);
+        let crashed = Failure {
+            error: "bundled kokod exited early".into(),
+            ..seeded
+        };
+        assert!(crashed.body().starts_with("Try again."));
     }
 
     #[test]
