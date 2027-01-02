@@ -813,6 +813,9 @@ mod tests {
         let mut conflicting = sig("OPEN");
         conflicting.conflict = true;
         conflicting.merge_state = "DIRTY".to_owned();
+        // Same comment count as the unknown read above,
+        // so only mergeability differs between them.
+        conflicting.comments = Some(2);
         let mut unknown_state = unknown.clone();
         unknown_state.merge_state = "UNKNOWN".to_owned();
         let carried = with_known_merge_state(Some(&conflicting), unknown_state);

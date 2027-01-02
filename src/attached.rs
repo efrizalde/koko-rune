@@ -3,7 +3,7 @@
 //! the lossless-edit guard, and how the @ list titles
 //! an attachment.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The identity of an attached file (v1 `fileKey`):
 /// its absolute path with `.`/`..` and doubled or
@@ -12,8 +12,32 @@ use std::path::{Path, PathBuf};
 /// reads it), and symlinks followed when it exists.
 #[must_use]
 pub fn file_key(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path)
-        .unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+    std::fs::canonicalize(path).unwrap_or_else(|_| {
+        // `path::absolute` keeps `..` verbatim, so a
+        // path that does not exist yet (a deleted or
+        // not-yet-written file) resolves lexically:
+        // `.` drops, `..` pops the previous segment,
+        // never the root.
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut resolved = PathBuf::new();
+        for component in absolute.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if matches!(
+                        resolved.components().next_back(),
+                        Some(Component::Normal(_))
+                    ) {
+                        resolved.pop();
+                    } else if !resolved.has_root() {
+                        resolved.push(component);
+                    }
+                }
+                other => resolved.push(other),
+            }
+        }
+        resolved
+    })
 }
 
 /// The files to add (v1 `newFiles`): paths not already
