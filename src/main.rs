@@ -929,6 +929,10 @@ fn thread_status_label(th: &Thread, signals: projects::Signals) -> Option<&'stat
     clippy::too_many_arguments,
     reason = "v1 aria-label parts; a struct would only rename them"
 )]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 fn thread_row_label(
     title: &str,
     compare: Option<&str>,
