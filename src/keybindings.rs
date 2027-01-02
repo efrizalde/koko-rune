@@ -631,19 +631,32 @@ pub fn builtin_collision(chord: &Chord) -> Option<&'static str> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Bindings {
     custom: BTreeMap<&'static str, Option<Chord>>,
+    /// Saved entries this table cannot act on, kept
+    /// for the next save: usable bindings for
+    /// commands this build does not know yet (v1
+    /// `sanitizeBindings` keeps them so a newer
+    /// default never overwrites a customization)
+    /// and unusable entries verbatim (v1
+    /// `droppedRaw`, so the typo the warning names
+    /// is still in the file to fix). Binding or
+    /// resetting that command, or resetting all, is
+    /// what removes one.
+    kept: BTreeMap<String, serde_json::Value>,
     /// Saved entries that did not parse, by id; the
     /// pane names them, defaults stay in use (v1
-    /// `droppedBindings`). Dismissed per session.
+    /// `droppedBindings`). Dismissed per session;
+    /// dismissing hides the warning, the entry
+    /// itself stays in `kept`.
     pub dropped: Vec<String>,
 }
 
 impl Bindings {
     /// Fold the persisted `koko.keybindings` value:
-    /// usable entries keep, typos drop by name,
-    /// unknown ids are ignored here (they belong to
-    /// a newer build's table; saving rewrites only
-    /// this table's entries, as v1 keeps the rest of
-    /// the file's siblings untouched).
+    /// usable entries for this table keep, typos
+    /// drop by name, and everything else is held in
+    /// `kept` so saving another binding never
+    /// erases it (v1 `sanitizeBindings` +
+    /// `droppedRaw`).
     pub fn from_json(value: Option<&serde_json::Value>) -> Self {
         let mut out = Self::default();
         let Some(value) = value else { return out };
@@ -652,20 +665,37 @@ impl Bindings {
             return out;
         };
         for (id, entry) in obj {
-            let Some(command) = COMMANDS.iter().find(|c| c.id == id) else {
-                continue;
-            };
+            let command = COMMANDS.iter().find(|c| c.id == id);
             match entry {
-                serde_json::Value::Null => {
-                    out.custom.insert(command.id, None);
-                }
-                serde_json::Value::String(text) => match parse_chord(text) {
-                    Some(chord) => {
-                        out.custom.insert(command.id, Some(chord));
+                serde_json::Value::Null => match command {
+                    Some(command) => {
+                        out.custom.insert(command.id, None);
                     }
-                    None => out.dropped.push(id.clone()),
+                    None => {
+                        out.kept.insert(id.clone(), serde_json::Value::Null);
+                    }
                 },
-                _ => out.dropped.push(id.clone()),
+                serde_json::Value::String(text) => match parse_chord(text) {
+                    Some(chord) => match command {
+                        Some(command) => {
+                            out.custom.insert(command.id, Some(chord));
+                        }
+                        // Kept in stored spelling, as v1
+                        // `sanitizeBindings` formats it.
+                        None => {
+                            out.kept
+                                .insert(id.clone(), serde_json::Value::String(chord.format()));
+                        }
+                    },
+                    None => {
+                        out.dropped.push(id.clone());
+                        out.kept.insert(id.clone(), entry.clone());
+                    }
+                },
+                _ => {
+                    out.dropped.push(id.clone());
+                    out.kept.insert(id.clone(), entry.clone());
+                }
             }
         }
         out
@@ -674,6 +704,12 @@ impl Bindings {
     /// The persisted shape: id to chord string/null.
     pub fn to_json(&self) -> serde_json::Value {
         let mut obj = serde_json::Map::new();
+        // Kept entries first, this table's bindings
+        // over them (v1 `persistBindings` spreads
+        // `droppedRaw` under `bindings`).
+        for (id, entry) in &self.kept {
+            obj.insert(id.clone(), entry.clone());
+        }
         for (id, chord) in &self.custom {
             obj.insert(
                 (*id).to_owned(),
@@ -709,13 +745,14 @@ impl Bindings {
     /// Any customization (or dropped entry) at all:
     /// the Reset-all gate (v1 `anyCustom`).
     pub fn any_custom(&self) -> bool {
-        !self.custom.is_empty() || !self.dropped.is_empty()
+        !self.custom.is_empty() || !self.kept.is_empty()
     }
 
     /// Bind, or with `None` explicitly unbind (v1
     /// `setCommandBinding`).
     pub fn set(&mut self, id: &'static str, chord: Option<Chord>) {
         self.custom.insert(id, chord);
+        self.kept.remove(id);
         self.dropped.retain(|dropped| dropped != id);
     }
 
@@ -723,6 +760,7 @@ impl Bindings {
     /// (v1 `resetCommandBinding`).
     pub fn reset(&mut self, id: &str) {
         self.custom.remove(id);
+        self.kept.remove(id);
         self.dropped.retain(|dropped| dropped != id);
     }
 
@@ -730,6 +768,7 @@ impl Bindings {
     /// `resetAllBindings`).
     pub fn reset_all(&mut self) {
         self.custom.clear();
+        self.kept.clear();
         self.dropped.clear();
     }
 
@@ -939,7 +978,7 @@ mod tests {
             "new-chat": "alt+n",
             "open-search": null,
             "snooze-thread": "mod++",
-            "future-command": "mod+q",
+            "future-command": "shift+mod+q",
         });
         let bindings = Bindings::from_json(Some(&saved));
         assert_eq!(bindings.dropped, vec!["snooze-thread".to_owned()]);
@@ -953,8 +992,26 @@ mod tests {
             ),
             None
         );
-        let again = Bindings::from_json(Some(&bindings.to_json()));
+        // r91: saving keeps what this table cannot
+        // act on (v1 `sanitizeBindings` +
+        // `droppedRaw`): the future command's binding
+        // in stored spelling and the typo verbatim,
+        // so neither a newer customization nor the
+        // entry the warning names is erased.
+        let saved_json = bindings.to_json();
+        assert_eq!(saved_json["future-command"], "mod+shift+q");
+        assert_eq!(saved_json["snooze-thread"], "mod++");
+        let again = Bindings::from_json(Some(&saved_json));
         assert_eq!(again.custom, bindings.custom);
-        assert!(again.dropped.is_empty());
+        assert_eq!(again.dropped, vec!["snooze-thread".to_owned()]);
+        // Binding the typo's command removes its kept
+        // entry; resetting all removes the rest.
+        let mut fixed = again;
+        fixed.set("snooze-thread", parse_chord("alt+z"));
+        assert_eq!(fixed.to_json()["snooze-thread"], "alt+z");
+        assert!(fixed.dropped.is_empty());
+        fixed.reset_all();
+        assert_eq!(fixed.to_json(), serde_json::json!({}));
+        assert!(!fixed.any_custom());
     }
 }
