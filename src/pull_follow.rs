@@ -154,7 +154,7 @@ pub fn signature_of(detail: &Value) -> Option<(String, String, Signature)> {
     let state = str_field(pr, "state").to_ascii_uppercase();
     let merge_unknown = state == "OPEN"
         && (merge_state == "UNKNOWN"
-            || (str_field(pr, "mergeable").to_ascii_uppercase() == "UNKNOWN"
+            || (str_field(pr, "mergeable").eq_ignore_ascii_case("UNKNOWN")
                 && merge_state.is_empty()));
     Some((
         str_field(pr, "title").to_owned(),
