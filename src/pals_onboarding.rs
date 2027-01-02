@@ -453,16 +453,22 @@ struct FinishPaint {
     enabled: bool,
 }
 
-fn finish_paint(busy: bool) -> FinishPaint {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinishState {
+    Busy,
+    Ready,
+}
+
+fn finish_paint(state: FinishState) -> FinishPaint {
     FinishPaint {
-        spinner: busy,
-        enabled: !busy,
+        spinner: state == FinishState::Busy,
+        enabled: state == FinishState::Ready,
     }
 }
 
-fn finish_button(s: &State, display_name: &str, busy: bool, t: Tokens) -> El {
+fn finish_button(s: &State, display_name: &str, state: FinishState, t: Tokens) -> El {
     let words = format!("Finish & meet {display_name}");
-    let paint = finish_paint(busy);
+    let paint = finish_paint(state);
     if paint.enabled {
         return button(
             "onboarding-finish",
@@ -869,7 +875,16 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
             },
         )
     } else {
-        finish_button(s, &display_name, busy, t)
+        finish_button(
+            s,
+            &display_name,
+            if busy {
+                FinishState::Busy
+            } else {
+                FinishState::Ready
+            },
+            t,
+        )
     });
     body = body.child(footer.child(right));
 
@@ -915,14 +930,14 @@ mod tests {
         // v1 kit Button busy={busy}: label kept, 12px
         // spinner leads, off; at rest plain primary.
         assert_eq!(
-            finish_paint(true),
+            finish_paint(FinishState::Busy),
             FinishPaint {
                 spinner: true,
                 enabled: false,
             }
         );
         assert_eq!(
-            finish_paint(false),
+            finish_paint(FinishState::Ready),
             FinishPaint {
                 spinner: false,
                 enabled: true,
