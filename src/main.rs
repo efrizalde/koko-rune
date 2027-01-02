@@ -1251,6 +1251,12 @@ struct Project {
     /// `daemon::ProjectRow`; client-side federation data,
     /// not a wire field (docs/machines-rpc.md).
     checkout_machines: Option<Vec<String>>,
+    /// Every machine's own copy of this project (v1
+    /// `LogicalProject.instances`, from
+    /// `merged::MergedLists::instances`); the move
+    /// sheet's targets read it. Empty for seed rows
+    /// and before the merge lands.
+    instances: Vec<merged::ProjectInstance>,
     /// Space this project belongs to (wire `space_id`);
     /// `None` for seed/free-chat rows and daemons without
     /// spaces. The space filter reads it (v1 `inSpace`).
@@ -7387,6 +7393,7 @@ impl Default for State {
                     members: 0,
                     member_missing: false,
                     checkout_machines: Some(Vec::new()),
+                    instances: Vec::new(),
                     space_id: None,
                     remotes: Vec::new(),
                 })
@@ -9772,7 +9779,7 @@ impl State {
             .iter()
             .find(|space| space.is_default)
             .map(|space| space.id.clone());
-        let (project_rows, remote_threads, remote_children, remote_signals) =
+        let (project_rows, remote_threads, remote_children, remote_signals, project_instances) =
             match self.local_machine() {
                 Some(local) => {
                     let merged = merged::merge_lists(
@@ -9786,9 +9793,16 @@ impl State {
                         merged.threads,
                         merged.children,
                         merged.signals,
+                        merged.instances,
                     )
                 }
-                None => (lists.projects.clone(), Vec::new(), Vec::new(), Vec::new()),
+                None => (
+                    lists.projects.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
             };
         // Live signals replace whole on each list read
         // (v1 nav `activity`/`pending`): local summaries
@@ -9891,6 +9905,10 @@ impl State {
                     members: p.members,
                     member_missing: p.member_missing,
                     checkout_machines: p.checkout_machines.clone(),
+                    instances: project_instances
+                        .iter()
+                        .find(|(id, _)| id == &p.id)
+                        .map_or_else(Vec::new, |(_, copies)| copies.clone()),
                     space_id: p.space_id.clone(),
                     remotes: p
                         .repo
@@ -19717,6 +19735,249 @@ fn handoff_overlay(s: &State, t: Tokens) -> Option<El> {
     )
 }
 
+/// Machines a thread row can move to (v1
+/// `forkTargetsOf`): other machines with a copy of
+/// its project; a subagent thread offers none, and a
+/// free-chat row lists under no project copies.
+pub(crate) fn move_targets_for(s: &State, th: &Thread) -> Vec<features::MoveTarget> {
+    if th.id.is_empty() || th.subagent {
+        return Vec::new();
+    }
+    let Some(project) = s
+        .projects
+        .iter()
+        .find(|p| p.threads.iter().any(|row| row.id == th.id))
+    else {
+        return Vec::new();
+    };
+    let machines: Vec<(String, String, bool, bool)> = s
+        .rest
+        .machines
+        .iter()
+        .map(|m| (m.id.clone(), m.name.clone(), m.online, m.paused))
+        .collect();
+    features::move_targets(
+        &project.instances,
+        &machines,
+        th.machine_id.as_deref(),
+        s.local_machine(),
+    )
+}
+
+/// Move sheet (v1 `ForkSheet` move mode at `2f5f43a`):
+/// machine list only — no agent, model or hand-off
+/// note field, and nothing waits on a generated note.
+/// One Move to action; the daemon writes the hand-off
+/// and keeps the thread's agent and model where the
+/// target can run them. The hint names the cancel
+/// rule: a new message cancels a waiting move.
+fn move_overlay(s: &State, t: Tokens) -> Option<El> {
+    let f = &s.features;
+    if !f.move_open {
+        return None;
+    }
+    let thread_id = f.move_thread.clone()?;
+    let thread_row = s
+        .projects
+        .iter()
+        .flat_map(|p| p.threads.iter())
+        .chain(s.recents.iter())
+        .find(|th| th.id == thread_id && !th.id.is_empty());
+    let targets = thread_row.map_or_else(Vec::new, |th| move_targets_for(s, th));
+    let picked = f
+        .move_target
+        .as_deref()
+        .and_then(|id| targets.iter().find(|target| target.machine_id == id))
+        .or_else(|| targets.first());
+    let mut body = col()
+        .key("move-sheet")
+        .w(560.0)
+        .gap(12.0)
+        .padding(20.0)
+        .radius(14.0)
+        .fill(t.content)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.18))
+        .child(
+            row()
+                .items_center()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(2.0)
+                        .child(label("Continue on another machine", 15.0, 600.0, t.text))
+                        .child(
+                            label(
+                                "Moves the thread and its uncommitted work. This one becomes read-only.",
+                                13.0,
+                                400.0,
+                                t.dim(0.62),
+                            )
+                            .font(font(13.0, 400.0).lh(18.0))
+                            .wrap(),
+                        ),
+                )
+                .child(
+                    el().key("move-close")
+                        .role("button")
+                        .label("Close")
+                        .size(28.0, 28.0)
+                        .radius(7.0)
+                        .center()
+                        .hover(t.wash(0.06))
+                        .on_press(|s: &mut State| {
+                            if !s.features.move_busy {
+                                s.features.move_open = false;
+                            }
+                        })
+                        .child(label("×", 16.0, 400.0, t.dim(0.62))),
+                ),
+        );
+    if targets.is_empty() {
+        body = body.child(label(
+            "No other machine is in your network yet.",
+            13.0,
+            400.0,
+            t.dim(0.62),
+        ));
+    } else {
+        body = body.child(label("Machine", 13.0, 500.0, t.text));
+        for target in &targets {
+            let selected = picked.is_some_and(|pick| pick.machine_id == target.machine_id);
+            let machine_id = target.machine_id.clone();
+            body = body.child(
+                row()
+                    .key(format!("move-machine-{}", target.machine_id))
+                    .role("radio")
+                    .label(target.machine_name.clone())
+                    .a11y_selected(selected)
+                    .items_center()
+                    .gap(10.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .radius(10.0)
+                    .border(1.0, if selected { t.text } else { t.wash(0.10) })
+                    .hover(t.wash(0.05))
+                    .on_press(move |s: &mut State| {
+                        if !s.features.move_busy {
+                            s.features.move_target = Some(machine_id.clone());
+                        }
+                    })
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .child(label(&target.machine_name, 14.0, 400.0, t.text).truncate())
+                            .child(if target.online {
+                                el().size(0.0, 0.0)
+                            } else {
+                                label(
+                                    "Offline — the move waits in the outbox",
+                                    13.0,
+                                    400.0,
+                                    t.dim(0.62),
+                                )
+                            }),
+                    )
+                    .child(if selected {
+                        label("✓", 13.0, 600.0, t.text)
+                    } else {
+                        el().size(0.0, 0.0)
+                    }),
+            );
+        }
+    }
+    body = body.child(
+        label(
+            "Sending a new message while the move is waiting cancels it and keeps the thread here.",
+            13.0,
+            400.0,
+            t.dim(0.62),
+        )
+        .font(font(13.0, 400.0).lh(18.0))
+        .wrap(),
+    );
+    if let Some(error) = &f.move_error {
+        body = body.child(label(error, 13.0, 400.0, t.red).wrap());
+    }
+    let confirm = picked.map_or_else(
+        || "Move there".to_owned(),
+        |target| format!("Move to {}", target.machine_name),
+    );
+    body = body.child(
+        row()
+            .items_center()
+            .justify_end()
+            .gap(8.0)
+            .child(dialog_button(
+                "move-cancel",
+                "Cancel",
+                DialogButton::Secondary,
+                (!f.move_busy).into(),
+                t,
+                |s: &mut State| s.features.move_open = false,
+            ))
+            .child(dialog_button(
+                "move-confirm",
+                &confirm,
+                DialogButton::Primary,
+                (picked.is_some() && !f.move_busy).into(),
+                t,
+                |s: &mut State| {
+                    if s.features.move_busy {
+                        return;
+                    }
+                    let Some(thread_id) = s.features.move_thread.clone() else {
+                        return;
+                    };
+                    let Some(row) = s
+                        .projects
+                        .iter()
+                        .flat_map(|p| p.threads.iter())
+                        .chain(s.recents.iter())
+                        .find(|th| th.id == thread_id && !th.id.is_empty())
+                        .cloned()
+                    else {
+                        return;
+                    };
+                    let targets = move_targets_for(s, &row);
+                    let Some(target) = s
+                        .features
+                        .move_target
+                        .as_deref()
+                        .and_then(|id| targets.iter().find(|target| target.machine_id == id))
+                        .or_else(|| targets.first())
+                        .cloned()
+                    else {
+                        return;
+                    };
+                    s.features.move_busy = true;
+                    s.features.move_error = None;
+                    s.features.outbox.push(features::Call::MoveThread {
+                        thread_id,
+                        machine: row.machine_id.clone(),
+                        target_machine: target.machine_id,
+                        target_name: target.machine_name,
+                        project_id: target.project_id,
+                        online: target.online,
+                    });
+                },
+            )),
+    );
+    Some(
+        col()
+            .key("move-overlay")
+            .w_full()
+            .h_full()
+            .center()
+            .items_center()
+            .fill(Color::BLACK.alpha(0.32))
+            .child(body)
+            .absolute(0.0, 0.0),
+    )
+}
+
 /// Worktree-merge eligibility (v1 TitleBar
 /// `mergeSupported` + worktree + not subagent): the
 /// selected thread runs in a worktree on this computer
@@ -25620,6 +25881,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s.thread_details.close();
                 return true;
             }
+            // Move sheet: Escape closes it, never while
+            // the move call is in flight (v1 `dismiss`).
+            if ev.key == Key::Escape && s.features.move_open && !s.features.move_busy {
+                s.features.move_open = false;
+                return true;
+            }
             if ev.key == Key::Escape && s.features.report.is_some() {
                 s.features.close_report();
                 return true;
@@ -25862,6 +26129,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(overlay);
     }
     if let Some(overlay) = handoff_overlay(s, t) {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = move_overlay(s, t) {
         root = root.child(overlay);
     }
     if let Some(menu) = thread_actions_menu(s, t) {
@@ -34916,6 +35186,7 @@ mod tests {
             members: 0,
             member_missing: false,
             checkout_machines: Some(Vec::new()),
+            instances: Vec::new(),
             space_id: None,
             remotes: Vec::new(),
         });

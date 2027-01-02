@@ -309,6 +309,11 @@ static HANDOFF: Icon = glyph(
     // passing each other sideways.
     r#"<path d="M4 8h13M13 4l4 4-4 4M20 16H7M11 12l-4 4 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
+static CONTINUE_MACHINE: Icon = glyph(
+    "continue-machine",
+    // v1 `laptop-phone-sync`: laptops in sync.
+    r#"<rect x="3" y="5" width="12" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M1.5 17.5h15M17.5 8.5a4 4 0 0 1 3 3.8M20.5 15.5a4 4 0 0 1-3-3.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
 static MAIL: Icon = glyph(
     "mark-unread",
     r#"<rect x="3" y="5.5" width="18" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="m4 7 8 6 8-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -21540,6 +21545,18 @@ fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
                         &MIGRATE,
                     ));
                 }
+                // v1 Continue on another machine…,
+                // after Migrate (fork row still owed):
+                // only while another machine has the
+                // thread's project, so a single-machine
+                // app never paints it (`forkTargetsOf`).
+                if !crate::move_targets_for(s, th).is_empty() {
+                    rows.push(menu_row(
+                        "thread-menu-move-machine",
+                        "Continue on another machine…",
+                        &CONTINUE_MACHINE,
+                    ));
+                }
             }
             rows.push(SidebarMenuRow {
                 destructive: true,
@@ -22141,6 +22158,12 @@ fn pick_sidebar_menu(s: &mut State, tx: &mut rune::Tx, at: usize) {
                     if let Some(th) = s.thread_at(idx) {
                         let thread_id = th.id.clone();
                         s.features.open_migrate(Some(thread_id));
+                    }
+                }
+                "thread-menu-move-machine" => {
+                    if let Some(th) = s.thread_at(idx) {
+                        let thread_id = th.id.clone();
+                        s.features.open_move(thread_id);
                     }
                 }
                 // v1 menu Archive is direct (no confirm);

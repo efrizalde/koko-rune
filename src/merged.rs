@@ -85,6 +85,23 @@ pub struct MergedLists {
     /// the caller folds them under the local read's
     /// (v1 `withRemote`: a local id wins).
     pub signals: Vec<(String, crate::projects::Signals)>,
+    /// Per listed project id, every machine's own copy
+    /// (v1 `LogicalProject.instances`): the move sheet
+    /// names the target machine's project id, which
+    /// `checkout_machines` alone cannot. Free chat has
+    /// no entry.
+    pub instances: Vec<(String, Vec<ProjectInstance>)>,
+}
+
+/// One machine's copy of a listed project, owned
+/// (v1 fork/move `ForkInstance` minus name/online,
+/// which the machine list carries).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectInstance {
+    /// Machine holding this copy.
+    pub machine_id: String,
+    /// That machine's own project id.
+    pub project_id: String,
 }
 
 /// One machine's copy of a logical project.
@@ -321,11 +338,20 @@ pub fn merge_lists(
     // machines for each listed row.
     let mut shown: HashMap<&str, String> = HashMap::new();
     let mut checkouts: HashMap<String, Vec<String>> = HashMap::new();
+    let mut instances: Vec<(String, Vec<ProjectInstance>)> = Vec::new();
     for group in &logical {
         let machines: Vec<String> = group
             .instances
             .iter()
             .map(|instance| instance.machine_id.to_owned())
+            .collect();
+        let copies: Vec<ProjectInstance> = group
+            .instances
+            .iter()
+            .map(|instance| ProjectInstance {
+                machine_id: instance.machine_id.to_owned(),
+                project_id: instance.project.id.clone(),
+            })
             .collect();
         let here = group.instances.iter().find(|instance| {
             instance.machine_id == local_machine && local_ids.contains(instance.project.id.as_str())
@@ -333,6 +359,7 @@ pub fn merge_lists(
         if let Some(here) = here {
             shown.insert(&group.key, here.project.id.clone());
             checkouts.insert(here.project.id.clone(), machines);
+            instances.push((here.project.id.clone(), copies));
             continue;
         }
         // Free chat is every machine's; a remote one is
@@ -352,6 +379,7 @@ pub fn merge_lists(
         }
         shown.insert(&group.key, primary.id.clone());
         checkouts.insert(primary.id.clone(), machines);
+        instances.push((primary.id.clone(), copies));
         projects.push(row);
     }
     for project in &mut projects {
@@ -473,6 +501,7 @@ pub fn merge_lists(
             .iter()
             .flat_map(|remote| remote.signals.iter().cloned())
             .collect(),
+        instances,
     }
 }
 
@@ -946,6 +975,24 @@ mod tests {
         assert_eq!(
             lists.projects[0].checkout_machines,
             Some(vec!["mac".to_owned(), "vps".to_owned()])
+        );
+        // Each machine's own project id rides along
+        // (the move sheet names the target's).
+        assert_eq!(
+            lists.instances,
+            [(
+                "p-mac".to_owned(),
+                vec![
+                    ProjectInstance {
+                        machine_id: "mac".to_owned(),
+                        project_id: "p-mac".to_owned(),
+                    },
+                    ProjectInstance {
+                        machine_id: "vps".to_owned(),
+                        project_id: "p-vps".to_owned(),
+                    },
+                ],
+            )]
         );
         assert_eq!(lists.threads.len(), 1);
         let row = &lists.threads[0];
