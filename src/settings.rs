@@ -7336,6 +7336,9 @@ pub enum SelectMenu {
     ScheduleMissed,
     /// Schedule editor > More options > Permissions.
     SchedulePermission,
+    /// Schedule editor > Project (dynamic options,
+    /// v1 `ProjectPickChip`).
+    ScheduleProject,
     /// Projects > Project picker (dynamic options).
     #[cfg_attr(
         not(test),
@@ -7434,6 +7437,7 @@ impl SelectMenu {
             | Self::RoleAgent
             | Self::RoleModel
             | Self::RoleEffort
+            | Self::ScheduleProject
             | Self::RotationBudget
             | Self::AskDeadlineMax => 0,
         }
@@ -7462,6 +7466,7 @@ impl SelectMenu {
                 | Self::RoleAgent
                 | Self::RoleModel
                 | Self::RoleEffort
+                | Self::ScheduleProject
                 | Self::RotationBudget
                 | Self::AskDeadlineMax
         )
@@ -7484,6 +7489,7 @@ impl SelectMenu {
             Self::ScheduleDelivery => "schedule-delivery",
             Self::ScheduleMissed => "schedule-missed",
             Self::SchedulePermission => "schedule-permission",
+            Self::ScheduleProject => "schedule-project",
             _ => "",
         }
     }
@@ -7865,6 +7871,19 @@ impl Settings {
                     && let Some(editor) = &mut self.schedule_editor
                 {
                     editor.draft[key] = serde_json::json!(choices[index].0);
+                    editor.error = None;
+                }
+            }
+            SelectMenu::ScheduleProject => {
+                // Draft form state only (v1
+                // ProjectPickChip onPick -> patch); a
+                // locked shared schedule refuses, as
+                // schedule_patch did.
+                let value = self.select_options[index].0.clone();
+                if !self.schedule_locked()
+                    && let Some(editor) = &mut self.schedule_editor
+                {
+                    editor.draft["project_id"] = serde_json::json!(value);
                     editor.error = None;
                 }
             }
@@ -14786,6 +14805,7 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
             | SelectMenu::ScheduleDelivery
             | SelectMenu::ScheduleMissed
             | SelectMenu::SchedulePermission
+            | SelectMenu::ScheduleProject
     ) {
         return None;
     }
@@ -31236,12 +31256,128 @@ fn schedule_permission_picker(s: &State, t: Tokens, selected: usize) -> El {
     anchor
 }
 
+/// Schedule Project picker (v1 `ProjectPickChip` in
+/// ScheduleEditor's runs-with card, over PickerMenu
+/// side top, align start, sideOffset 8, minWidth 224):
+/// the trigger opens the "Run in" menu above it, each
+/// project a folder glyph beside its name, check on
+/// the draft's project; an outside press closes
+/// without picking and returns focus to the trigger.
+/// Options snapshot at the press (dynamic select), so
+/// type-ahead and keyboard picks read the same list
+/// the menu paints.
+fn schedule_project_picker(
+    s: &State,
+    t: Tokens,
+    projects: &[(String, String)],
+    current: &str,
+    label_text: &str,
+) -> El {
+    let st = &s.settings;
+    let options = projects.to_vec();
+    let selected = projects
+        .iter()
+        .position(|(id, _)| id == current)
+        .unwrap_or(0);
+    let mut anchor = el()
+        .key("schedule-project-anchor")
+        .h(28.0)
+        .child(select("schedule-project", label_text, t, move |s: &mut State| {
+            s.settings.toggle_dynamic_select_menu_sized(
+                SelectMenu::ScheduleProject,
+                options.clone(),
+                selected,
+                String::new(),
+                0.0,
+                224.0,
+                0.0,
+                "schedule-project",
+            );
+        }));
+    if st.select_menu != Some(SelectMenu::ScheduleProject) {
+        return anchor;
+    }
+    let mut popup = col()
+        .key("schedule-project-menu")
+        .w(224.0)
+        .padding(4.0)
+        .radius(10.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+        .child(
+            row()
+                .px(8.0)
+                .py(6.0)
+                .child(label("Run in", 12.0, 400.0, t.dim(0.45))),
+        );
+    for (i, (id, name)) in st.select_options.iter().enumerate() {
+        let checked = id == current;
+        popup = popup.child(
+            row()
+                .key(format!("schedule-project-{id}"))
+                .role("menuitem")
+                .label(name.clone())
+                .a11y_selected(checked)
+                .min_h(26.0)
+                .items_center()
+                .gap(8.0)
+                .px(8.0)
+                .py(1.0)
+                .radius(8.0)
+                .hover(t.wash(0.05))
+                .fill(if i == st.select_active {
+                    t.wash(0.05)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
+                    if hovered {
+                        s.settings.select_active = i;
+                    }
+                })
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.settings.select_active = i;
+                    pick_select_in(s, i);
+                    let trigger = s.settings.select_trigger.clone();
+                    if !trigger.is_empty() {
+                        tx.focus(trigger, true);
+                    }
+                })
+                .child(icon(&FOLDER, 18.0).color(t.text.alpha(0.8)))
+                .child(label(name, 13.0, 400.0, t.text).truncate().grow(1.0))
+                .child(if checked {
+                    icon(&CHECK, 14.0).color(t.text)
+                } else {
+                    el().size(14.0, 14.0)
+                }),
+        );
+    }
+    // Side top, 8 above the trigger: 4+4 padding, the
+    // 28 label row, 26 a project row.
+    #[expect(clippy::cast_precision_loss, reason = "project count is small")]
+    let y = -(44.0 + st.select_options.len() as f32 * 26.0);
+    anchor = anchor
+        .child(
+            el().key("schedule-project-scrim")
+                .size(4000.0, 4000.0)
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.settings.select_menu = None;
+                    tx.focus("schedule-project", true);
+                })
+                .absolute(-2000.0, -2000.0),
+        )
+        .child(popup.absolute(0.0, y));
+    anchor
+}
+
 /// The schedule editor page (v1 ScheduleEditor.tsx):
 /// name, summary, banners, prompt card, When card,
 /// runs-with card, More options, save row, past runs.
-/// The runs-with pickers still cycle on press (their
-/// popovers are owed); the More-options MenuChips and
-/// Permissions picker open their detailed menus.
+/// The Project picker and the More-options MenuChips
+/// and Permissions picker open their menus; the other
+/// runs-with pickers still cycle on press (their
+/// popovers are owed).
 /// Values and wire shapes are v1's.
 fn schedule_editor_view(s: &State, t: Tokens) -> El {
     let st = &s.settings;
@@ -32113,33 +32249,15 @@ fn schedule_editor_view(s: &State, t: Tokens) -> El {
         ))
         .child(schedule_card_row(
             "Project",
-            select(
-                "schedule-project",
+            schedule_project_picker(
+                s,
+                t,
+                &projects,
+                &project_id,
                 if project_name.is_empty() {
                     "Choose a project"
                 } else {
                     &project_name
-                },
-                t,
-                move |s: &mut State| {
-                    if projects.is_empty() {
-                        return;
-                    }
-                    let current = s
-                        .settings
-                        .schedule_editor
-                        .as_ref()
-                        .map(|editor| text(&editor.draft, "project_id"))
-                        .unwrap_or_default();
-                    let index = projects
-                        .iter()
-                        .position(|(id, _)| *id == current)
-                        .map_or(0, |index| (index + 1) % projects.len());
-                    schedule_patch(
-                        s,
-                        "project_id",
-                        serde_json::json!(projects[index].0.clone()),
-                    );
                 },
             ),
             On::Yes,
@@ -37018,6 +37136,80 @@ mod tests {
         // Re-pressing the trigger closes without a pick.
         st.toggle_select_menu(SelectMenu::ScheduleThread);
         st.toggle_select_menu(SelectMenu::ScheduleThread);
+        assert_eq!(st.select_menu, None);
+    }
+
+
+    #[test]
+    fn schedule_project_picker_picks_instead_of_cycling() {
+        let mut st = Settings {
+            schedule_editor: Some(ScheduleEditor {
+                id: None,
+                draft: serde_json::json!({ "project_id": "beta" }),
+                saved: None,
+                preset: "weekdays".to_owned(),
+                more_open: false,
+                saving: false,
+                error: None,
+                preview: None,
+                confirming_delete: false,
+                time_picker_open: false,
+            }),
+            ..Settings::default()
+        };
+        let options = vec![
+            ("alpha".to_owned(), "Alpha".to_owned()),
+            ("beta".to_owned(), "Beta".to_owned()),
+            ("gamma".to_owned(), "Gamma".to_owned()),
+        ];
+        // Opens on the draft's project (index 1), labels
+        // served for type-ahead; picking Gamma writes
+        // the draft directly (no cycle lap through
+        // Alpha, no daemon patch) and closes.
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::ScheduleProject,
+            options.clone(),
+            1,
+            String::new(),
+            0.0,
+            224.0,
+            0.0,
+            "schedule-project",
+        );
+        assert_eq!(st.select_menu, Some(SelectMenu::ScheduleProject));
+        assert_eq!(st.select_active, 1);
+        assert_eq!(st.select_labels(), vec!["Alpha", "Beta", "Gamma"]);
+        st.pick_select(2);
+        assert_eq!(st.select_menu, None);
+        assert_eq!(
+            st.schedule_editor
+                .as_ref()
+                .and_then(|editor| editor.draft.get("project_id"))
+                .and_then(serde_json::Value::as_str),
+            Some("gamma")
+        );
+        assert!(st.patches.is_empty());
+        // Re-pressing the trigger closes without a pick.
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::ScheduleProject,
+            options,
+            2,
+            String::new(),
+            0.0,
+            224.0,
+            0.0,
+            "schedule-project",
+        );
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::ScheduleProject,
+            Vec::new(),
+            0,
+            String::new(),
+            0.0,
+            224.0,
+            0.0,
+            "schedule-project",
+        );
         assert_eq!(st.select_menu, None);
     }
 

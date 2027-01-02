@@ -10778,6 +10778,7 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
                         | crate::settings::SelectMenu::ScheduleDelivery
                         | crate::settings::SelectMenu::ScheduleMissed
                         | crate::settings::SelectMenu::SchedulePermission
+                        | crate::settings::SelectMenu::ScheduleProject
                 )
             )))
         && s.settings.select_menu.is_some()
