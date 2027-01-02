@@ -21656,7 +21656,9 @@ fn checklist_ring(done: u64, total: u64, t: Tokens) -> El {
     let step = if total == 0 {
         0
     } else {
-        ((done.min(total) as f64 / total as f64) * 200.0).round() as u16
+        let done = u32::try_from(done.min(total)).unwrap_or(u32::MAX);
+        let total = u32::try_from(total).unwrap_or(u32::MAX);
+        ((f64::from(done) / f64::from(total)) * 200.0).round() as u16
     };
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = match cache.lock() {
