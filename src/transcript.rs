@@ -1253,19 +1253,32 @@ fn parse_blocks(md: &str) -> Vec<Block> {
         let line = lines[i];
         let trimmed = line.trim();
         i += 1;
-        if let Some(lang) = trimmed.strip_prefix("```") {
+        if let Some((marker, len, info)) = fence_open(line) {
+            // v1 fence (FENCE_RE / FENCE_LINE): 3+
+            // backticks or tildes, up to 3 leading
+            // spaces; the closer is the same marker at
+            // least as long, alone on its line, so a
+            // ```` fence can hold ``` examples and a
+            // ```rust line inside the body stays code.
+            // Body lines shed up to the opener's indent.
             flush(&mut para, &mut blocks);
+            let indent = line.bytes().take_while(|b| *b == b' ').count();
             let mut body = Vec::new();
             while i < lines.len() {
                 let next = lines[i];
                 i += 1;
-                if next.trim_start().starts_with("```") {
+                if let Some((close, close_len, rest)) = fence_marker(next)
+                    && close == marker
+                    && close_len >= len
+                    && rest.trim().is_empty()
+                {
                     break;
                 }
-                body.push(next);
+                let shed = next.bytes().take_while(|b| *b == b' ').count().min(indent);
+                body.push(&next[shed..]);
             }
             blocks.push(Block::Code {
-                lang: lang.trim().to_owned(),
+                lang: info.trim().to_owned(),
                 body: body.join("\n"),
             });
         } else if let Some((tag, index, tag_end)) = mid_line_html_open(line) {
@@ -1669,6 +1682,15 @@ fn fence_marker(line: &str) -> Option<(u8, usize, &str)> {
     }
     let len = rest.bytes().take_while(|b| *b == marker).count();
     (len >= 3).then_some((marker, len, &rest[len..]))
+}
+
+/// A fence opener: a marker line whose info string
+/// may not hold a backtick on a backtick fence (that
+/// is an inline code span, v1 `FENCE_LINE`); tilde
+/// info may hold backticks.
+fn fence_open(line: &str) -> Option<(u8, usize, &str)> {
+    let (marker, len, info) = fence_marker(line)?;
+    (!(marker == b'`' && info.contains('`'))).then_some((marker, len, info))
 }
 
 /// Summary + body of a details block (v1
@@ -11250,6 +11272,41 @@ mod tests {
         assert!(matches!(blocks[2], Block::List { start: None, ref items } if items.len() == 2));
         assert!(matches!(blocks[4], Block::Table { ref rows, .. } if rows.len() == 2));
         assert!(matches!(blocks[5], Block::Code { ref lang, .. } if lang == "rust"));
+    }
+
+    #[test]
+    fn fences_lift_like_v1() {
+        // Tilde fences lift like backtick ones (they
+        // used to paint as joined prose).
+        let blocks = parse_blocks("~~~rust\nfn main() {}\n~~~");
+        assert!(matches!(
+            blocks[..],
+            [Block::Code { ref lang, ref body }]
+                if lang == "rust" && body == "fn main() {}"
+        ));
+        // A longer opener holds shorter fence lines,
+        // and an info-carrying line never closes.
+        let blocks = parse_blocks("````md\n```rust\nx\n```\n````\n\nafter");
+        assert!(matches!(
+            blocks[..],
+            [Block::Code { ref lang, ref body }, Block::Para(ref tail)]
+                if lang == "md" && body == "```rust\nx\n```" && tail == "after"
+        ));
+        // Backtick in the info string is inline code,
+        // not a fence swallowing the rest.
+        let blocks = parse_blocks("```code``` inline\n\nnext");
+        assert!(matches!(blocks[..], [Block::Para(_), Block::Para(_)]));
+        // Tilde info may hold backticks; the body sheds
+        // the opener's indent; unclosed runs to the end.
+        let blocks = parse_blocks("  ~~~a `b`\n  x\n   y");
+        assert!(matches!(
+            blocks[..],
+            [Block::Code { ref lang, ref body }]
+                if lang == "a `b`" && body == "x\n y"
+        ));
+        // Four leading spaces is no fence opener.
+        let blocks = parse_blocks("    ```rust\nx");
+        assert!(matches!(blocks[..], [Block::Para(_)]));
     }
 
     #[test]
