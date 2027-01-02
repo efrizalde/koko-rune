@@ -11941,14 +11941,20 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 .collect();
             match projects::collapsed_glyph(&rows) {
                 Some(glyph) => projects::status_glyph_el(glyph, t),
-                None => el().size(0.0, 0.0),
+                // Absent glyph: cancel both 4px row gaps
+                // or the name truncates 8px early (ref
+                // Gamma header ink ends x220, was x212).
+                None => el().size(0.0, 0.0).ml(-8.0),
             }
         } else {
-            el().size(0.0, 0.0)
+            el().size(0.0, 0.0).ml(-8.0)
         })
         // Trailing cluster: 24px buttons at 24px pitch
         // (62b5248 ref ink centres 24 apart); the header
-        // row's 4px gap is folder-to-name only.
+        // row's 4px gap is folder-to-name only. Icon ink
+        // dim(0.56): pack's dim(0.72) cores at 71 light /
+        // 192 dark vs the 2f5f43a ref's 103-106 / 152-156
+        // (same for the section-row filter/add icons).
         .child(
             row()
                 .items_center()
@@ -11962,19 +11968,14 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                         &ANTENNA,
                         14.0,
                         t,
-                        t.pack(0x00F8_9FBE),
+                        t.dim(0.56),
                     )
                 })
                 .child(
-                    icon_button(
-                        &format!("project-{pi}-new"),
-                        &CHAT_PLUS,
-                        t,
-                        t.pack(0x006C_B4EE),
-                    )
-                    .role("button")
-                    .label(format!("New thread in {}", p.name))
-                    .on_press(move |s: &mut State| rest::new_thread_in_project(s, pi)),
+                    icon_button(&format!("project-{pi}-new"), &CHAT_PLUS, t, t.dim(0.56))
+                        .role("button")
+                        .label(format!("New thread in {}", p.name))
+                        .on_press(move |s: &mut State| rest::new_thread_in_project(s, pi)),
                 )
                 .child(
                     // v1 disclosure button: expanded state
@@ -11985,7 +11986,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                         if open { &CHEV_D } else { &CHEV_R },
                         14.0,
                         t,
-                        t.dim(0.55),
+                        t.dim(0.48),
                     )
                     .role("button")
                     .expanded(open)
@@ -13469,7 +13470,6 @@ fn sidebar(s: &State, t: Tokens) -> El {
             } else {
                 "No unread threads on this machine"
             })
-            .opacity(if mark_all > 0 { 1.0 } else { 0.55 })
             .disabled(mark_all == 0);
             let button = if mark_all > 0 {
                 button.on_press(|s: &mut State| rest::mark_all_read(s))
@@ -13496,7 +13496,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 if ui.dimensions() || (ui.view == projects::View::Projects && ui.hide_empty) {
                     t.accent_fg()
                 } else {
-                    t.pack(0x006E_B6F0)
+                    t.dim(0.56)
                 },
                 |s: &mut State| {
                     s.projects_ui.menu = if s.projects_ui.menu == projects::Menu::Filter {
@@ -13529,7 +13529,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 if ui.menu == projects::Menu::Add {
                     t.accent_fg()
                 } else {
-                    t.pack(0x00FE_C844)
+                    t.dim(0.56)
                 },
                 |s: &mut State| {
                     s.projects_ui.menu = if s.projects_ui.menu == projects::Menu::Add {
@@ -13560,7 +13560,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 "activity-new-thread",
                 &CHAT_PLUS,
                 t,
-                t.pack(0x006C_B4EE),
+                t.dim(0.56),
                 |s: &mut State| {
                     s.record_nav();
                     enter_new_chat(s);
