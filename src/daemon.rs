@@ -4016,6 +4016,10 @@ impl Misses {
 /// `assetSource`/`AttachmentImage`: the failed state
 /// without re-fetching), or `None` to probe. An explicit
 /// Retry bypasses, as v1's explicit actions do.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1 explicit-action flag, as in NegativeCache::lookup"
+)]
 fn remembered_media_status(
     cache: &Mutex<NegativeCache>,
     account: &str,
