@@ -15311,7 +15311,11 @@ fn queued_tray(s: &State, t: Tokens) -> El {
         .w_full()
         .mb(6.0)
         .radius(12.0)
-        .fill(t.composer)
+        // v1 StackedPanel fill is the popover surface
+        // (#F2F1EC / #2E2E2E in the 4dcaca7 ref), not
+        // the composer editor's white / #2A2A2A: the
+        // whole card sat past Δ8 in light.
+        .fill(t.popover)
         .border(1.0, t.wash(0.08));
     if let Some(error) = &f.queue_error {
         card = card.child(
@@ -29259,7 +29263,13 @@ fn seed_rail_usage(s: &mut State, mode: Mode) {
 /// fakedaemon answers v1 (xtask seed_v052).
 fn seed_worktree_groups(s: &mut State) {
     s.projects_ui.group_by_worktree = true;
-    for th in &mut s.projects[0].threads[1..] {
+    // Alpha's full-profile order is Investigate, Add,
+    // Fix, Approval, Streaming, Transcript; only Add
+    // + Fix sit in the retry worktree (the ref paints
+    // Approval/Streaming/Transcript on the main
+    // checkout above the cluster). Stamping [1..]
+    // pulled those three into the cluster too.
+    for th in &mut s.projects[0].threads[1..3] {
         th.worktree_branch = Some("koko/retry-backoff".to_owned());
         th.worktree_path = Some("/seed/worktrees/retry-backoff".to_owned());
     }
@@ -29311,15 +29321,9 @@ fn seed_queued_tray(s: &mut State, mode: Mode) {
 /// (tid 4 + 5) below Crash.
 fn seed_projects_worktrees(s: &mut State, mode: Mode) {
     seed_transcript(s, mode, transcript::Slice::Tail);
-    s.projects_ui.group_by_worktree = true;
-    for th in &mut s.projects[0].threads[1..3] {
-        th.worktree_branch = Some("koko/retry-backoff".to_owned());
-        th.worktree_path = Some("/seed/worktrees/retry-backoff".to_owned());
-    }
-    for th in &mut s.projects[1].threads[..2] {
-        th.worktree_branch = Some("koko/offline-queue".to_owned());
-        th.worktree_path = Some("/seed/worktrees/offline-queue".to_owned());
-    }
+    // Same sidebar as the queued-tray frame (the refs
+    // are byte-identical): one seeding, no drift.
+    seed_worktree_groups(s);
     // The capture frame is the queued-tray screen too
     // (byte-identical refs): same three follow-ups as
     // `seed_queued_tray`, third paused, on the selected
@@ -37647,6 +37651,56 @@ mod tests {
             "running thread hides the tray"
         );
         assert!(branch_notice_open(&rt.state).is_none());
+    }
+
+    #[test]
+    fn queued_tray_seed_clusters_only_the_worktree_rows() {
+        // v052 ref (reference-4dcaca7 queued-tray, byte-
+        // identical to projects-worktrees): Alpha's
+        // retry cluster holds Add + Fix below the main-
+        // checkout Investigate/Approval/Streaming/
+        // Transcript rows; Beta's offline cluster holds
+        // Turn + Offline below Crash. Stamping every
+        // Alpha row past the first pulled the main rows
+        // into the cluster and dragged the frame.
+        let mut state = State::default();
+        seed_queued_tray(&mut state, Mode::Light);
+        let clustered = |project: usize| {
+            state.projects[project]
+                .threads
+                .iter()
+                .filter(|th| th.worktree_branch.is_some())
+                .map(|th| th.title.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            clustered(0),
+            [
+                "Add retry backoff to the payment webhook handler and cover it with tests",
+                "Fix the flaky checkout test"
+            ]
+        );
+        assert_eq!(
+            clustered(1),
+            [
+                "Turn that will fail without a provider",
+                "Offline queue for uploads"
+            ]
+        );
+        // The projects-worktrees frame is the same
+        // screen: its seed clusters the same rows.
+        let mut projects = State::default();
+        seed_projects_worktrees(&mut projects, Mode::Light);
+        for project in 0..2 {
+            let titles = |s: &State| {
+                s.projects[project]
+                    .threads
+                    .iter()
+                    .map(|th| (th.title.clone(), th.worktree_branch.clone()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(titles(&state), titles(&projects));
+        }
     }
 
     #[test]

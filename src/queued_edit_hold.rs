@@ -133,7 +133,10 @@ impl QueuedEditHolds {
     /// Whether a hold is wanted for this row.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "v1 model port; surface wiring owed")
+        expect(
+            dead_code,
+            reason = "test probe; surface wiring landed (features hold/release/tick, quit flush)"
+        )
     )]
     pub fn has(&self, thread_id: &str, id: &str) -> bool {
         self.holds
