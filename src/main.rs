@@ -13872,6 +13872,53 @@ fn unavailable(t: Tokens, reason: &str) -> El {
         .child(reconnect_button(t))
 }
 
+/// Startup card button (v1 `StartupFailed` actions):
+/// ghost Quit / Copy diagnostics at 68% ink, Try again
+/// on the rail-selection tint with accent ink — not the
+/// solid dialog primary. 28 high, 12 padding (ref
+/// Try again 80x28 at the card's bottom right).
+fn startup_button(
+    key: &str,
+    text: &str,
+    kind: DialogButton,
+    enabled: settings::On,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let primary = kind == DialogButton::Primary;
+    let enabled = enabled == settings::On::Yes;
+    let mut button = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .h(28.0)
+        .items_center()
+        .px(12.0)
+        .radius(8.0)
+        .child(label(
+            text,
+            13.0,
+            500.0,
+            if !enabled {
+                t.dim(0.45)
+            } else if primary {
+                t.accent_fg()
+            } else {
+                t.dim(0.68)
+            },
+        ));
+    if primary {
+        button = button.fill(t.rail_selected);
+    }
+    if enabled {
+        if !primary {
+            button = button.hover(t.wash(0.05));
+        }
+        button = button.on_press(on_press);
+    }
+    button
+}
+
 /// Startup-failed card (v1 `Connection.tsx`
 /// `StartupFailed`, 480 wide): plain words, the
 /// older-started line, technical text behind Show
@@ -13884,13 +13931,15 @@ fn startup_failed(s: &State, t: Tokens, failure: &startup_recovery::Failure) -> 
         .role("status")
         .label(failure.spoken())
         .w(480.0)
-        .gap(10.0)
+        .gap(12.0)
         .px(20.0)
         .py(18.0)
         .radius(12.0)
-        .fill(t.composer)
-        .border(1.0, t.wash(0.10))
-        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+        // Popover surface, not composer white: the
+        // 4dcaca7 ref card is #f2f1ec / #2e2e2e with a
+        // hairline edge and no shadow.
+        .fill(t.popover)
+        .border(1.0, t.wash(if t.dark { 0.16 } else { 0.07 }))
         .child(label(&failure.title(), 15.0, 600.0, t.text))
         .child(
             label(failure.body(), 13.0, 400.0, t.dim(0.62))
@@ -13906,14 +13955,17 @@ fn startup_failed(s: &State, t: Tokens, failure: &startup_recovery::Failure) -> 
     }
     card = card.child(
         row().child(
-            el().key("startup-details")
+            row()
+                .key("startup-details")
                 .role("button")
                 .label(if s.startup_details {
                     "Hide details"
                 } else {
                     "Show details"
                 })
-                .px(8.0)
+                .h(20.0)
+                .items_center()
+                .gap(4.0)
                 .radius(6.0)
                 .hover(t.wash(0.05))
                 .on_press(|s: &mut State| s.startup_details = !s.startup_details)
@@ -13926,7 +13978,11 @@ fn startup_failed(s: &State, t: Tokens, failure: &startup_recovery::Failure) -> 
                     12.5,
                     500.0,
                     t.dim(0.62),
-                )),
+                ))
+                .child(
+                    icon(if s.startup_details { &CHEV_U } else { &CHEV_D }, 12.0)
+                        .color(t.dim(0.62)),
+                ),
         ),
     );
     if s.startup_details {
@@ -13950,8 +14006,8 @@ fn startup_failed(s: &State, t: Tokens, failure: &startup_recovery::Failure) -> 
             .items_center()
             .justify_end()
             .gap(8.0)
-            .pt(4.0)
-            .child(dialog_button(
+            .pt(3.0)
+            .child(startup_button(
                 "startup-quit",
                 "Quit",
                 DialogButton::Secondary,
@@ -13962,7 +14018,7 @@ fn startup_failed(s: &State, t: Tokens, failure: &startup_recovery::Failure) -> 
                 // exiting skips no guard cleanup.
                 |_: &mut State| std::process::exit(0),
             ))
-            .child(dialog_button(
+            .child(startup_button(
                 "startup-copy",
                 if s.startup_copied {
                     "Copied"
@@ -13980,7 +14036,7 @@ fn startup_failed(s: &State, t: Tokens, failure: &startup_recovery::Failure) -> 
                     }
                 },
             ))
-            .child(dialog_button(
+            .child(startup_button(
                 "startup-retry",
                 if retrying {
                     "Trying again\u{2026}"
@@ -14004,8 +14060,10 @@ fn startup_failed(s: &State, t: Tokens, failure: &startup_recovery::Failure) -> 
         .items_center()
         .center()
         .px(24.0)
-        .child(icon(&MARK, 40.0).color(CLAUDE))
-        .child(el().h(16.0))
+        // Twin-K brand mark at 80% ink (ref glyph
+        // 25x26 in a 48 box), not the Claude asterisk.
+        .child(icon(&LOGO, 48.0).color(t.dim(0.80)))
+        .child(el().h(12.0))
         .child(card)
 }
 
@@ -30057,7 +30115,6 @@ fn main() {
                     reason: "bundled kokod exited early".into(),
                 };
                 s.startup_failure = Some(startup_recovery::Failure::seeded());
-                s.startup_details = true;
             }),
             ("pal-chat", |s: &mut State| {
                 s.mode = Mode::Light;
