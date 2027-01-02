@@ -6766,10 +6766,15 @@ fn pick_effort(s: &mut State, effort: &str) -> bool {
 /// the page/dialog/palette/terminal legs are the
 /// dispatcher's) and while another target change
 /// applies (`target_busy`, v1 `changingModel`).
-/// Rapid-press accumulation onto a pending target
-/// and picker refusals are not modelled yet.
+/// Rapid presses while an effort-key switch
+/// applies accumulate onto the pending target
+/// (v1 `effortPending` / `applyEffortPending`):
+/// each press steps from the queued value and
+/// the settle sends it, so no press is lost
+/// before the daemon answers. Picker refusals
+/// are not modelled yet.
 pub(crate) fn step_effort_key(s: &mut State, direction: i8) -> bool {
-    if s.target_busy
+    if (s.target_busy && !s.effort_applying)
         || s.picker_open
         || s.perm_open
         || s.interaction_open
@@ -6796,14 +6801,33 @@ pub(crate) fn step_effort_key(s: &mut State, direction: i8) -> bool {
         Some(choice) if !choice.efforts.is_empty() => choice.efforts.clone(),
         _ => EFFORTS.iter().map(|e| e.to_lowercase()).collect(),
     };
-    let value = s
-        .effort
-        .as_deref()
-        .or_else(|| chosen.and_then(|choice| choice.default_effort.as_deref()));
+    // Step from the queued target when one is
+    // pending (v1 `effortPending ?? range.value`),
+    // else the effort in force; while a switch
+    // applies with nothing queued yet, the chip
+    // already carries the in-flight step.
+    let value = if s.target_busy {
+        s.effort_pending.as_deref()
+    } else {
+        None
+    }
+    .or(s.effort.as_deref())
+    .or_else(|| chosen.and_then(|choice| choice.default_effort.as_deref()));
     let Some(next) = effort_step::step_effort(&steps, &[], value, direction) else {
         return false;
     };
-    pick_effort(s, &next)
+    if s.target_busy {
+        // The in-flight switch settles first; its
+        // settle sends this queued step (or drops
+        // it on error / a thread move).
+        s.effort_pending = Some(next);
+        return true;
+    }
+    let took = pick_effort(s, &next);
+    if took && s.target_busy {
+        s.effort_applying = true;
+    }
+    took
 }
 
 /// Permission menu row.
@@ -7195,6 +7219,16 @@ struct State {
     target_prev: Option<Pick>,
     /// Thread the in-flight switch belongs to.
     target_thread: String,
+    /// The in-flight switch is an effort-key step
+    /// (v1 `effortApplying`): rapid presses queue
+    /// onto `effort_pending` instead of passing
+    /// through like they do for a picker change.
+    effort_applying: bool,
+    /// Latest effort a rapid press queued while
+    /// the in-flight effort switch applies (v1
+    /// `effortPending`); sent on its settle,
+    /// dropped on error or a thread move.
+    effort_pending: Option<String>,
     picker_open: bool,
     /// Agent whose catalog the picker pane shows.
     picker_agent: usize,
@@ -7424,6 +7458,8 @@ impl Default for State {
             target_busy: false,
             target_prev: None,
             target_thread: String::new(),
+            effort_applying: false,
+            effort_pending: None,
             picker_open: false,
             picker_agent: 1,
             picker_search: TextEdit::default(),
@@ -8267,11 +8303,31 @@ impl State {
                     let prev = self.target_prev.take();
                     let mine = thread_id == self.target_thread;
                     self.target_thread.clear();
+                    // A rapid press queued its step
+                    // behind this switch (v1
+                    // `effortPending`): it lands only
+                    // on a clean settle still in the
+                    // thread it named; an error or a
+                    // thread move drops it instead of
+                    // landing on a stale range.
+                    let pending = if self.effort_applying {
+                        self.effort_pending.take()
+                    } else {
+                        None
+                    };
+                    self.effort_applying = false;
+                    self.effort_pending = None;
                     match result {
                         Ok(target) => {
                             if mine && thread_id == current_thread_id(self) {
                                 adopt_target(self, &target);
                                 self.send_error = None;
+                                if let Some(want) = pending {
+                                    let took = pick_effort(self, &want);
+                                    if took && self.target_busy {
+                                        self.effort_applying = true;
+                                    }
+                                }
                             }
                         }
                         Err(reason) => {
@@ -34087,6 +34143,102 @@ mod tests {
         s.picker_open = true;
         assert!(!step_effort_key(&mut s, 1));
         assert_eq!(s.effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn effort_key_rapid_presses_accumulate_while_applying() {
+        // v1 `effortPending`: presses while an
+        // effort switch applies step from the
+        // queued target and land on its settle;
+        // a picker-side change still passes
+        // through, and an error drops the queue.
+        let mut s = State {
+            open_thread: "t1".to_owned(),
+            effort: Some("low".to_owned()),
+            draft: TextEdit::new("hi"),
+            ..State::default()
+        };
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        let settle = |s: &mut State, effort: &str| {
+            s.apply(daemon::Event::TargetState {
+                thread_id: "t1".to_owned(),
+                from_set: true,
+                result: Ok(daemon::TargetState {
+                    provider_kind: "claude-code".to_owned(),
+                    provider_instance: "default".to_owned(),
+                    model: None,
+                    effort: Some(effort.to_owned()),
+                    effective_permission_mode: None,
+                    pending_permission_mode: None,
+                }),
+            });
+        };
+        // First press applies at once; the next
+        // two queue onto it, stepping each time.
+        assert!(step_effort_key(&mut s, 1));
+        assert_eq!(s.effort.as_deref(), Some("medium"));
+        assert!(s.target_busy && s.effort_applying);
+        let daemon::Command::SetTarget(req) = commands_rx.try_recv().unwrap() else {
+            unreachable!("expected target.set command");
+        };
+        assert_eq!(req.effort.as_deref(), Some("medium"));
+        assert!(step_effort_key(&mut s, 1));
+        assert_eq!(s.effort_pending.as_deref(), Some("high"));
+        assert!(step_effort_key(&mut s, 1));
+        assert_eq!(s.effort_pending.as_deref(), Some("xhigh"));
+        assert!(step_effort_key(&mut s, -1), "queue steps back too");
+        assert_eq!(s.effort_pending.as_deref(), Some("high"));
+        assert_eq!(s.effort.as_deref(), Some("medium"), "chip waits");
+        assert!(commands_rx.try_recv().is_err(), "one switch in flight");
+        // The settle adopts, then sends the queue.
+        settle(&mut s, "medium");
+        assert_eq!(s.effort.as_deref(), Some("high"));
+        assert!(s.target_busy && s.effort_applying);
+        assert_eq!(s.effort_pending, None);
+        let daemon::Command::SetTarget(req) = commands_rx.try_recv().unwrap() else {
+            unreachable!("expected queued target.set command");
+        };
+        assert_eq!(req.effort.as_deref(), Some("high"));
+        // Queue one more, then the switch fails:
+        // rollback to the adopted pick, queue gone.
+        assert!(step_effort_key(&mut s, 1));
+        assert_eq!(s.effort_pending.as_deref(), Some("xhigh"));
+        s.apply(daemon::Event::TargetState {
+            thread_id: "t1".to_owned(),
+            from_set: true,
+            result: Err("thread is busy".to_owned()),
+        });
+        assert!(!s.target_busy && !s.effort_applying);
+        assert_eq!(s.effort_pending, None);
+        assert_eq!(s.effort.as_deref(), Some("medium"), "pick rolled back");
+        assert!(commands_rx.try_recv().is_err(), "queue dropped on error");
+        // A non-effort change applying passes the
+        // press through (v1 `changingModel` leg).
+        assert!(pick_permission(&mut s, 1));
+        let _ = commands_rx.try_recv().unwrap();
+        assert!(s.target_busy && !s.effort_applying);
+        assert!(!step_effort_key(&mut s, 1));
+        assert_eq!(s.effort_pending, None);
+        s.apply(daemon::Event::PermissionSettled {
+            thread_id: "t1".to_owned(),
+            result: Ok(()),
+        });
+        // A thread move drops the queued step
+        // instead of landing it on the new range.
+        assert!(step_effort_key(&mut s, 1));
+        let _ = commands_rx.try_recv().unwrap();
+        assert!(step_effort_key(&mut s, 1));
+        assert!(s.effort_pending.is_some());
+        s.open_thread = "t2".to_owned();
+        settle(&mut s, "high");
+        assert!(!s.target_busy && !s.effort_applying);
+        assert_eq!(s.effort_pending, None);
+        assert!(commands_rx.try_recv().is_err(), "queue dropped on move");
     }
 
     #[test]
