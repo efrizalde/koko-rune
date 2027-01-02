@@ -28783,6 +28783,51 @@ fn read_preview(preview: &str) -> OptionPreview {
     }
 }
 
+/// A request well's fill + rim (v1 Card.tsx
+/// `useCardTokens` `wellFill` / `wellRim`, shared by
+/// `Well` and Question.tsx `PreviewWell`): on
+/// whole-window glass the well is black at 16% inside
+/// the frost rim (white 10% dark, ink 10% light);
+/// solid and sidebar-only keep the `codeSurface` wash
+/// (ink 4% light / 2.6% dark) inside `borderLight`.
+/// Glass is v1 `effectiveWindowState` scope `window`:
+/// a window-scope backdrop forces it, a sidebar-scope
+/// backdrop forces sidebar, else the variant material
+/// decides (translucent past sidebar-only). The card
+/// around the well still paints solid popover here;
+/// its frostStacked glass fill is still owed.
+fn request_well_paint(st: &Settings, t: Tokens) -> (Color, Color) {
+    let material = st.window_material[usize::from(!t.dark)];
+    let variant = if t.dark {
+        crate::theme::Variant::Dark
+    } else {
+        crate::theme::Variant::Light
+    };
+    let bg = st.backgrounds.get(variant);
+    let material_glass = material.translucent && !material.sidebar_only();
+    let glass = if bg.active() {
+        match bg.scope {
+            crate::background::Scope::Window => true,
+            crate::background::Scope::Sidebar => false,
+            crate::background::Scope::Draft => material_glass,
+        }
+    } else {
+        material_glass
+    };
+    if glass {
+        (
+            Color::BLACK.alpha(0.16),
+            if t.dark {
+                Color::WHITE.alpha(0.1)
+            } else {
+                hue(0x000D_0D0D).alpha(0.1)
+            },
+        )
+    } else {
+        (t.wash(if t.dark { 0.026 } else { 0.04 }), t.border_light())
+    }
+}
+
 /// The cursor row's preview well (v1 Question.tsx
 /// `PreviewWell`): radius 8 on the well fill, pad
 /// 10/12 (40 right for code, under its language
@@ -28796,7 +28841,14 @@ fn read_preview(preview: &str) -> OptionPreview {
     clippy::fn_params_excessive_bools,
     reason = "v1-shaped flag parameters; an enum would only rename them"
 )]
-fn option_preview_well(preview: &str, pane: bool, expanded: bool, front_id: &str, t: Tokens) -> El {
+fn option_preview_well(
+    preview: &str,
+    pane: bool,
+    expanded: bool,
+    front_id: &str,
+    t: Tokens,
+    paint: (Color, Color),
+) -> El {
     let read = read_preview(preview);
     let total = read.lines.len();
     let clamped = !pane && !expanded && total > 6;
@@ -28873,8 +28925,8 @@ fn option_preview_well(preview: &str, pane: bool, expanded: bool, front_id: &str
     let well = col()
         .key("question-preview")
         .radius(8.0)
-        .fill(t.wash(if t.dark { 0.026 } else { 0.04 }))
-        .border(1.0, t.border_light())
+        .fill(paint.0)
+        .border(1.0, paint.1)
         .pl(10.0)
         .pr(if code { 40.0 } else { 12.0 })
         .py(8.0)
@@ -29195,6 +29247,7 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 ),
         );
     }
+    let well_paint = request_well_paint(st, t);
     // Sheets peeking above the card while more wait (max 2).
     let sliver = |width: f32, alpha: f32| {
         el().w(width)
@@ -29599,8 +29652,10 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             // drag at r81 (92.94 vs 95.49 light). The
             // alpha wash over the card lands on the
             // ref well (#343433 dark / #eae9e4 light).
-            .fill(t.wash(if t.dark { 0.026 } else { 0.04 }))
-            .border(1.0, t.border_light())
+            // Whole-window glass swaps both paints
+            // (`request_well_paint`).
+            .fill(well_paint.0)
+            .border(1.0, well_paint.1)
             .child(well_text);
         if let Some(total) = well_total {
             // ExpandLink (v1 Card.tsx): chevron, label,
@@ -30286,6 +30341,7 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 preview_expanded,
                 &front.id,
                 t,
+                well_paint,
             ));
         }
     }
@@ -30310,12 +30366,14 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                 .and_then(|at| front.option_previews.get(at))
                 .filter(|preview| !preview.is_empty())
             {
-                Some(preview) => option_preview_well(preview, true, preview_expanded, &front.id, t),
+                Some(preview) => {
+                    option_preview_well(preview, true, preview_expanded, &front.id, t, well_paint)
+                }
                 None => col()
                     .key("question-preview")
                     .radius(8.0)
-                    .fill(t.wash(if t.dark { 0.026 } else { 0.04 }))
-                    .border(1.0, t.border_light())
+                    .fill(well_paint.0)
+                    .border(1.0, well_paint.1)
                     .px(12.0)
                     .grow(1.05)
                     .shrink()
@@ -33991,6 +34049,69 @@ mod tests {
         seeded.patch("appearance", "dark");
         assert_eq!(seeded.patches, vec!["appearance=dark".to_owned()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_well_paints_glass_like_v1() {
+        // Solid (seeded) and sidebar-only keep the
+        // codeSurface wash in borderLight; whole-window
+        // glass is black 16% in the frost rim.
+        let mut st = Settings::default();
+        let dark = Tokens::of(Mode::Dark);
+        let light = Tokens::of(Mode::Light);
+        assert_eq!(
+            request_well_paint(&st, dark),
+            (dark.wash(0.026), dark.border_light())
+        );
+        assert_eq!(
+            request_well_paint(&st, light),
+            (light.wash(0.04), light.border_light())
+        );
+        // Sidebar-only translucent is not glass (v1
+        // scope `sidebar`): content opacity 100.
+        st.window_material[0].translucent = true;
+        assert_eq!(
+            request_well_paint(&st, dark),
+            (dark.wash(0.026), dark.border_light())
+        );
+        // Whole-window material is glass, per variant:
+        // the light well stays solid until its own
+        // material goes window-scope.
+        st.window_material[0].content_opacity = 90;
+        assert_eq!(
+            request_well_paint(&st, dark),
+            (Color::BLACK.alpha(0.16), Color::WHITE.alpha(0.1))
+        );
+        assert_eq!(
+            request_well_paint(&st, light),
+            (light.wash(0.04), light.border_light())
+        );
+        st.window_material[1].translucent = true;
+        st.window_material[1].content_opacity = 90;
+        assert_eq!(
+            request_well_paint(&st, light),
+            (Color::BLACK.alpha(0.16), hue(0x000D_0D0D).alpha(0.1))
+        );
+        // A window-scope backdrop forces glass over a
+        // solid material; a sidebar-scope backdrop
+        // forces it off over window material (v1
+        // `effectiveWindowState`).
+        st.window_material = [VariantMaterial::SEEDED; 2];
+        let bg = st.backgrounds.get_mut(crate::theme::Variant::Dark);
+        bg.kind = crate::background::Kind::Gradient;
+        bg.scope = crate::background::Scope::Window;
+        assert_eq!(
+            request_well_paint(&st, dark),
+            (Color::BLACK.alpha(0.16), Color::WHITE.alpha(0.1))
+        );
+        st.window_material[0].translucent = true;
+        st.window_material[0].content_opacity = 90;
+        st.backgrounds.get_mut(crate::theme::Variant::Dark).scope =
+            crate::background::Scope::Sidebar;
+        assert_eq!(
+            request_well_paint(&st, dark),
+            (dark.wash(0.026), dark.border_light())
+        );
     }
 
     #[test]
