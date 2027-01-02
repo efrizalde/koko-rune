@@ -20,8 +20,8 @@
 use std::collections::HashMap;
 
 use rune::{
-    Color, El, Icon, Key, KeyEvent, LiveRegion, Mods, ScrollSpec, Span, TextEdit, col, el, icon,
-    rich, row, text_input,
+    Color, El, Icon, Key, KeyEvent, LineCap, LiveRegion, Mods, ScrollSpec, Shape, Span, TextEdit,
+    canvas, col, el, icon, rich, row, text_input,
 };
 
 use crate::diff_comments::{self, DiffComment, LineKind, Side};
@@ -10617,18 +10617,131 @@ fn files_header(
     clippy::too_many_arguments,
     reason = "row paint inputs; a params struct would only rename them"
 )]
+/// One row's commit-graph geometry (v1 `commitHistory.ts`
+/// at 2f5f43a): the daemon lays lanes out over the
+/// unfiltered walk, the row only draws what it knows.
+struct GraphRow<'a> {
+    /// Graph column width shared by every row; 0 drops
+    /// the column (v1 flat-list fallback past 12 lanes).
+    width: f32,
+    lane: usize,
+    through: &'a [usize],
+    incoming: &'a [usize],
+    outgoing: &'a [usize],
+}
+
+/// v1 `graphWidth`: one width for every row keeps
+/// subjects aligned; past 12 lanes a dock-width graph
+/// misleads more than it helps, so it drops to 0.
+fn graph_width<'a>(lane_counts: impl IntoIterator<Item = &'a usize>) -> f32 {
+    let widest = lane_counts.into_iter().copied().max().unwrap_or(1).max(1);
+    if widest > 12 {
+        0.0
+    } else {
+        #[expect(clippy::cast_precision_loss, reason = "widest is capped at 12 lanes")]
+        let width = widest as f32 * 14.0;
+        width
+    }
+}
+
+/// v1 `graphSvg` path data: through lanes run the full
+/// height, incoming lanes curve into the node, outgoing
+/// lanes curve away toward the parents.
+fn graph_paths(graph: &GraphRow<'_>) -> String {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "lane indexes are small layout counts"
+    )]
+    let lane_x = |lane: usize| lane as f32 * 14.0 + 7.0;
+    let (x, mid, height) = (lane_x(graph.lane), 22.0, 44.0);
+    let mut paths = String::new();
+    for through in graph.through {
+        paths.push_str(&format!("M{} 0V{height}", lane_x(*through)));
+    }
+    for incoming in graph.incoming {
+        if *incoming == graph.lane {
+            paths.push_str(&format!("M{x} 0V{mid}"));
+        } else {
+            let from = lane_x(*incoming);
+            paths.push_str(&format!(
+                "M{from} 0C{from} {mid} {x} {} {x} {mid}",
+                mid / 2.0
+            ));
+        }
+    }
+    for outgoing in graph.outgoing {
+        if *outgoing == graph.lane {
+            paths.push_str(&format!("M{x} {mid}V{height}"));
+        } else {
+            let to = lane_x(*outgoing);
+            paths.push_str(&format!(
+                "M{x} {mid}C{x} {} {to} {mid} {to} {height}",
+                mid + mid / 2.0
+            ));
+        }
+    }
+    paths
+}
+
+/// v1 `historySpoken`: browsing the current branch stays
+/// silent; a query or the All scope speaks the loaded
+/// count and whether more pages remain, and a pending
+/// walk never speaks the previous count.
+fn history_spoken(
+    query: &str,
+    debounced: &str,
+    all_branches: bool,
+    count: usize,
+    has_more: bool,
+    pending: bool,
+    failed: bool,
+) -> String {
+    if failed {
+        return String::new();
+    }
+    let query = query.trim();
+    if query.is_empty() && !all_branches {
+        return String::new();
+    }
+    if query != debounced || pending {
+        return "Searching history.".to_owned();
+    }
+    if count == 0 {
+        return if query.is_empty() {
+            "No commits yet.".to_owned()
+        } else {
+            format!("No commits match \u{201c}{query}\u{201d}.")
+        };
+    }
+    let noun = if count == 1 { "commit" } else { "commits" };
+    if has_more {
+        if query.is_empty() {
+            format!("Showing {count} {noun}. More available.")
+        } else {
+            format!("Showing {count} {noun} matching \u{201c}{query}\u{201d}. More available.")
+        }
+    } else if query.is_empty() {
+        format!("{count} {noun}.")
+    } else {
+        let verb = if count == 1 { "matches" } else { "match" };
+        format!("{count} {noun} {verb} \u{201c}{query}\u{201d}.")
+    }
+}
+
 fn commit_row(
     hash: &str,
     subject: &str,
+    author: &str,
     meta: &str,
     refs: &[String],
     head: On,
     selected: On,
-    first: On,
+    graph: &GraphRow<'_>,
     t: Tokens,
     on_press: impl Fn(&mut State) + 'static,
+    on_move: impl Fn(&mut State, i32) -> Option<String> + 'static,
 ) -> El {
-    let (head, selected, first) = (head == On::Yes, selected == On::Yes, first == On::Yes);
+    let (head, selected) = (head == On::Yes, selected == On::Yes);
     // v1 HEAD green: olive on light, lime on dark; the graph
     // node and its line share it.
     let head_c = if t.dark {
@@ -10727,34 +10840,107 @@ fn commit_row(
     } else {
         node_color
     };
-    let lane = col()
-        .w(14.0)
-        .h(44.0)
-        .items_center()
-        .child(el().w(1.4).h(18.0).fill(if first {
-            Color::TRANSPARENT
+    // A plain single-lane row keeps the ref-tuned paint
+    // above; a branching row paints v1's graph paths
+    // (through lanes, merge/branch curves) on a canvas
+    // at the shared column width. Width 0 (past 12
+    // lanes) drops the column, as v1 does.
+    let plain = graph.width == 14.0
+        && graph.lane == 0
+        && graph.through.is_empty()
+        && graph.incoming.iter().all(|lane| *lane == 0)
+        && graph.outgoing.iter().all(|lane| *lane == 0);
+    let lane = if graph.width == 0.0 {
+        el().w(0.0).h(44.0)
+    } else if plain {
+        col()
+            .w(14.0)
+            .h(44.0)
+            .items_center()
+            .child(el().w(1.4).h(18.0).fill(if graph.incoming.contains(&0) {
+                lane_color
+            } else {
+                Color::TRANSPARENT
+            }))
+            .child(
+                el().size(8.0, 8.0)
+                    .radius(4.0)
+                    .fill(if head { node_color } else { Color::TRANSPARENT })
+                    // Ring 1.9: ref node columns carry 6 ink
+                    // rows at the flanks, 1.6 carried 4.
+                    .border(1.9, node_color)
+                    // The lane line runs through the hollow
+                    // node in the refs (full-height ink at
+                    // x752-753); segments alone left the
+                    // interior blank.
+                    .child(el().w(1.4).h(8.0).fill(node_color).absolute(3.3, 0.0)),
+            )
+            .child(el().w(1.4).h(18.0).fill(if graph.outgoing.contains(&0) {
+                lane_color
+            } else {
+                Color::TRANSPARENT
+            }))
+    } else {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "lane indexes are small layout counts"
+        )]
+        let x = graph.lane as f32 * 14.0 + 7.0;
+        // v1 node: HEAD filled r4, every other a ring
+        // r3.2 stroke 1.6, one monochrome ink per row.
+        let node = if head {
+            format!(
+                "M{} 22A4 4 0 1 1 {} 22A4 4 0 1 1 {} 22Z",
+                x - 4.0,
+                x + 4.0,
+                x - 4.0
+            )
         } else {
-            lane_color
-        }))
-        .child(
-            el().size(8.0, 8.0)
-                .radius(4.0)
-                .fill(if head { node_color } else { Color::TRANSPARENT })
-                // Ring 1.9: ref node columns carry 6 ink
-                // rows at the flanks, 1.6 carried 4.
-                .border(1.9, node_color)
-                // The lane line runs through the hollow
-                // node in the refs (full-height ink at
-                // x752-753); segments alone left the
-                // interior blank.
-                .child(el().w(1.4).h(8.0).fill(node_color).absolute(3.3, 0.0)),
-        )
-        .child(el().w(1.4).h(18.0).fill(lane_color));
+            format!(
+                "M{} 22A3.2 3.2 0 1 1 {} 22A3.2 3.2 0 1 1 {} 22Z",
+                x - 3.2,
+                x + 3.2,
+                x - 3.2
+            )
+        };
+        let mut shape = Shape::new().view_box(graph.width, 44.0);
+        let paths = graph_paths(graph);
+        if !paths.is_empty() {
+            shape = shape.stroke_svg(&paths, 1.4, LineCap::Butt, lane_color);
+        }
+        shape = if head {
+            shape.fill_svg(&node, node_color)
+        } else {
+            shape.stroke_svg(&node, 1.6, LineCap::Butt, node_color)
+        };
+        canvas(shape).size(graph.width, 44.0).shrink()
+    };
+    // v1 row label: subject, author, short hash, HEAD.
+    let aria = format!(
+        "{subject}, {author}, {}{}",
+        &hash[..hash.len().min(7)],
+        if head { ", HEAD" } else { "" }
+    );
     row()
-        .key(format!("history-commit-{}", &hash[..hash.len().min(7)]))
+        .key(format!("history-commit-{hash}"))
         .role("button")
-        .label(subject.to_owned())
+        .label(aria)
         .a11y_selected(selected)
+        .focusable(true)
+        // v1 row keys: Down/Up move the selection (and
+        // focus) to the neighbouring commit; Enter/Space
+        // select through the native button press.
+        .on_key_preview(move |s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
+            let delta = match ev.key {
+                Key::Down => 1,
+                Key::Up => -1,
+                _ => return false,
+            };
+            if let Some(key) = on_move(s, delta) {
+                tx.focus(key, true);
+            }
+            true
+        })
         .h(44.0)
         .items_center()
         .gap(6.0)
@@ -10774,7 +10960,13 @@ fn commit_row(
         })
         .hover(t.wash(0.08))
         .on_press(on_press)
-        .child(lane)
+        // No graph column past 12 lanes: no child, so
+        // the row gap cannot leave a phantom indent.
+        .child(if graph.width == 0.0 {
+            el().w(0.0).h(0.0).absolute(0.0, 0.0)
+        } else {
+            lane
+        })
         .child(
             col()
                 .grow(1.0)
@@ -10835,6 +11027,31 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
         .pt(4.0)
         .gap(3.0)
         .child(header);
+    // v1 `history-announcer`: the spoken count waits for
+    // the walk on screen (debounced query + scope), so a
+    // fresh keystroke speaks "Searching history." instead
+    // of the previous walk's count. Zero-size absolute,
+    // seeded geometry untouched.
+    let debounced = dock
+        .history_key
+        .as_ref()
+        .map_or_else(String::new, |(_, query, _)| query.clone());
+    let pending = dock
+        .history_key
+        .as_ref()
+        .is_some_and(|(thread, _, all)| thread != &dock.thread_id || *all != dock.history_all);
+    pane = pane.child(announcer(
+        "history-announcer",
+        history_spoken(
+            &dock.history_search.text,
+            &debounced,
+            dock.history_all,
+            dock.history.data().map_or(0, Vec::len),
+            dock.history_has_more,
+            pending,
+            dock.history.error().is_some(),
+        ),
+    ));
     if dock.seeded {
         let mut list = col()
             .key("history-list")
@@ -10844,16 +11061,35 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
             .scroll(ScrollSpec::default());
         for (i, commit) in COMMITS.iter().enumerate() {
             let refs: Vec<String> = commit.refs.iter().map(|r| (*r).to_owned()).collect();
+            // Seeded walk is linear: lane 0, in from above
+            // except the newest, out toward the parent
+            // except the root.
+            let incoming: &[usize] = if i == 0 { &[] } else { &[0] };
+            let outgoing: &[usize] = if commit.parent.is_some() { &[0] } else { &[] };
             list = list.child(commit_row(
                 commit.hash,
                 commit.subject,
+                "Grope",
                 &format!("Grope \u{b7} {} \u{b7} {}", commit.date, &commit.hash[..7]),
                 &refs,
                 commit.head.into(),
                 (i == dock.commit).into(),
-                (i == 0).into(),
+                &GraphRow {
+                    width: 14.0,
+                    lane: 0,
+                    through: &[],
+                    incoming,
+                    outgoing,
+                },
                 t,
                 move |s: &mut State| s.dock.commit = i,
+                move |s: &mut State, delta: i32| {
+                    let next = i32::try_from(i).unwrap_or(0) + delta;
+                    let next = usize::try_from(next).ok()?;
+                    let target = COMMITS.get(next)?;
+                    s.dock.commit = next;
+                    Some(format!("history-commit-{}", target.hash))
+                },
             ));
         }
         let selected = &COMMITS[dock.commit.min(COMMITS.len() - 1)];
@@ -10902,29 +11138,61 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
     let commits = dock.history.data().map_or(&[][..], Vec::as_slice);
     if commits.is_empty() {
         let query = dock.history_search.text.trim();
-        let text = if dock.history.loading() {
-            "Loading history\u{2026}".to_owned()
-        } else if !query.is_empty() {
-            format!("No commits match \u{201c}{query}\u{201d}.")
+        // v1: a wait is `Working` (three sparkles beside
+        // the label, no dots); the empty line is
+        // textSecondary at 0.7 opacity.
+        let body = if dock.history.loading() {
+            static SPARKLE: Icon = glyph(
+                "history-sparkle",
+                r#"<path d="M6 0C6.9 4.2 7.8 5.1 12 6C7.8 6.9 6.9 7.8 6 12C5.1 7.8 4.2 6.9 0 6C4.2 5.1 5.1 4.2 6 0Z" transform="scale(2)" fill="currentColor"/>"#,
+            );
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(2.0)
+                        .w(31.0)
+                        .child(icon(&SPARKLE, 8.0).color(t.accent()))
+                        .child(icon(&SPARKLE, 11.0).color(t.accent()))
+                        .child(icon(&SPARKLE, 8.0).color(t.accent())),
+                )
+                .child(label("Loading history", 12.0, 400.0, t.dim(0.62)))
         } else {
-            "No commits yet.".to_owned()
+            let text = if query.is_empty() {
+                "No commits yet.".to_owned()
+            } else {
+                format!("No commits match \u{201c}{query}\u{201d}.")
+            };
+            row().child(label(&text, 12.0, 400.0, t.dim(0.45)))
         };
-        return pane.child(row().key("history-empty").h(220.0).center().child(label(
-            &text,
-            12.0,
-            400.0,
-            t.dim(0.62),
-        )));
+        return pane.child(row().key("history-empty").h(220.0).center().child(body));
     }
     let days = today_days();
+    let width = graph_width(commits.iter().map(|commit| &commit.lane_count));
     let mut list = col()
         .key("history-list")
         .mt(1.0)
         .w_full()
         .h(220.0)
-        .scroll(ScrollSpec::default());
+        .scroll(ScrollSpec::default())
+        // v1 pages append as the reader scrolls: within
+        // five rows of the end, load the next page (the
+        // footer below is a label, not a button).
+        .on_scroll_offset_state(|s: &mut State, pos: rune::ScrollPos, _tx: &mut rune::Tx| {
+            if s.dock.history_has_more
+                && !s.dock.history.loading()
+                && pos.max[1] - pos.offset[1] <= 5.0 * 44.0
+            {
+                let offset = s.dock.history.data().map_or(0, Vec::len);
+                s.dock
+                    .queue_history(u64::try_from(offset).unwrap_or(0), Refresh::Cached);
+            }
+        });
     for (i, commit) in commits.iter().enumerate() {
         let hash = commit.hash.clone();
+        let hashes: Vec<String> = commits.iter().map(|row| row.hash.clone()).collect();
         let meta = [
             commit.author.clone(),
             commit_date(&commit.date, days),
@@ -10937,31 +11205,41 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
         list = list.child(commit_row(
             &commit.hash,
             &commit.subject,
+            &commit.author,
             &meta,
             &commit.refs,
             commit.is_head.into(),
             (dock.commit_hash.as_deref() == Some(commit.hash.as_str())).into(),
-            (i == 0).into(),
+            &GraphRow {
+                width,
+                lane: commit.lane,
+                through: &commit.through,
+                incoming: &commit.incoming,
+                outgoing: &commit.outgoing,
+            },
             t,
             move |s: &mut State| s.dock.pick_commit(hash.clone()),
+            move |s: &mut State, delta: i32| {
+                let next = i32::try_from(i).unwrap_or(0) + delta;
+                let target = hashes.get(usize::try_from(next).ok()?)?;
+                s.dock.pick_commit(target.clone());
+                Some(format!("history-commit-{target}"))
+            },
         ));
     }
     if dock.history_has_more {
-        list = list.child(row().key("history-more").h(28.0).center().child(button(
-            "history-older",
-            if dock.history.loading() {
-                "Loading\u{2026}"
-            } else {
-                "Load older commits"
-            },
-            t,
-            ButtonKind::Ghost,
-            |s: &mut State| {
-                let offset = s.dock.history.data().map_or(0, Vec::len);
-                s.dock
-                    .queue_history(u64::try_from(offset).unwrap_or(0), Refresh::Cached);
-            },
-        )));
+        // v1 `history-more`: a quiet label while older
+        // commits remain, `Working` while the page loads.
+        let footer = if dock.history.loading() {
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(icon(&SPINNER, 11.0).color(t.accent()))
+                .child(label("Loading older commits", 11.0, 400.0, t.dim(0.62)))
+        } else {
+            row().child(label("Scroll for older commits", 11.0, 400.0, t.dim(0.45)))
+        };
+        list = list.child(row().key("history-more").h(28.0).center().child(footer));
     }
     pane = pane.child(list);
     if let Some(selected) = commits
@@ -26114,6 +26392,75 @@ mod tests {
     }
 
     #[test]
+    fn history_graph_and_spoken_match_v1() {
+        // Width: widest lane_count, one column for all
+        // rows; past 12 lanes the graph drops entirely.
+        assert_eq!(graph_width([&1, &3, &2]), 42.0);
+        assert_eq!(graph_width([&12]), 168.0);
+        assert_eq!(graph_width([&13]), 0.0);
+        assert_eq!(graph_width([] as [&usize; 0]), 14.0);
+        // Merge row: a lane curves in from the right, a
+        // through lane passes, the node lane leaves down.
+        let merge = GraphRow {
+            width: 42.0,
+            lane: 0,
+            through: &[2],
+            incoming: &[0, 1],
+            outgoing: &[0],
+        };
+        assert_eq!(
+            graph_paths(&merge),
+            "M35 0V44M7 0V22M21 0C21 22 7 11 7 22M7 22V44"
+        );
+        // Branch row: the node lane forks toward a parent
+        // on lane 1; a root with no outgoing draws nothing
+        // below the node.
+        let fork = GraphRow {
+            width: 28.0,
+            lane: 0,
+            through: &[],
+            incoming: &[0],
+            outgoing: &[0, 1],
+        };
+        assert_eq!(graph_paths(&fork), "M7 0V22M7 22V44M7 22C7 33 21 22 21 44");
+        let root = GraphRow {
+            width: 14.0,
+            lane: 0,
+            through: &[],
+            incoming: &[0],
+            outgoing: &[],
+        };
+        assert_eq!(graph_paths(&root), "M7 0V22");
+        // Spoken: current-branch browsing is silent, a
+        // pending walk never speaks the old count.
+        assert_eq!(history_spoken("", "", false, 9, true, false, false), "");
+        assert_eq!(
+            history_spoken("retry", "", false, 9, true, false, false),
+            "Searching history."
+        );
+        assert_eq!(
+            history_spoken("", "", true, 9, true, true, false),
+            "Searching history."
+        );
+        assert_eq!(
+            history_spoken("retry", "retry", false, 1, false, false, false),
+            "1 commit matches \u{201c}retry\u{201d}."
+        );
+        assert_eq!(
+            history_spoken("", "", true, 100, true, false, false),
+            "Showing 100 commits. More available."
+        );
+        assert_eq!(
+            history_spoken("nope", "nope", false, 0, false, false, false),
+            "No commits match \u{201c}nope\u{201d}."
+        );
+        assert_eq!(
+            history_spoken("retry", "retry", false, 3, false, false, true),
+            ""
+        );
+    }
+
+    #[test]
     fn commit_source_waits_for_history_then_diffs_head() {
         use crate::dock_rpc::{CommitRow, DockData};
 
@@ -26137,6 +26484,11 @@ mod tests {
                     refs: vec!["main".into()],
                     is_head: true,
                     message: String::new(),
+                    lane: 0,
+                    lane_count: 1,
+                    through: Vec::new(),
+                    incoming: Vec::new(),
+                    outgoing: vec![0],
                 }],
                 has_more: false,
             }),
