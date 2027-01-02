@@ -25,6 +25,7 @@ use std::net::TcpStream;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -40,8 +41,9 @@ use crate::machines_rpc::{
     MachineAction, MachineOutcome, NetworkStatus, parse_network_changed, parse_outcome,
 };
 use crate::negative_cache::{
-    GitStatusMisses, NegativeCache, PermanentMissKind, branch_miss_key, directory_miss_key,
-    git_status_miss_key, permanent_miss_kind_problem,
+    GitStatusMisses, NegativeCache, NegativeProbe, PermanentMissKind, branch_miss_key,
+    directory_miss_key, git_status_miss_key, media_miss_key, permanent_miss_kind_problem,
+    permanent_miss_kind_status,
 };
 use crate::rest::{
     PaletteCall, PaletteOutcome, SecretTarget, Space, Task, TaskBatchSettle, TaskCall, TaskFailure,
@@ -3993,8 +3995,71 @@ fn lagged_named(params: &Value) -> Option<&str> {
 /// the serve loop so the window survives reconnects.
 #[derive(Default)]
 struct Misses {
-    cache: NegativeCache,
+    /// Shared with the media fetch threads, which settle
+    /// their permanent misses into the same cache the
+    /// serve loop reads (v1 `sharedNegativeCache`).
+    cache: Arc<Mutex<NegativeCache>>,
     git: GitStatusMisses<GitRow>,
+}
+
+impl Misses {
+    /// The shared cache, poison-tolerant: a panicked
+    /// fetch thread must not wedge every later read.
+    fn locked(&self) -> MutexGuard<'_, NegativeCache> {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The status a remembered media miss serves (v1
+/// `assetSource`/`AttachmentImage`: the failed state
+/// without re-fetching), or `None` to probe. An explicit
+/// Retry bypasses, as v1's explicit actions do.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1 explicit-action flag, as in NegativeCache::lookup"
+)]
+fn remembered_media_status(
+    cache: &Mutex<NegativeCache>,
+    account: &str,
+    key: &str,
+    explicit: bool,
+) -> Option<u16> {
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache
+        .lookup(account, key, explicit)
+        .map(|entry| match entry.kind {
+            PermanentMissKind::NotFound => 404,
+            PermanentMissKind::Permission => 403,
+        })
+}
+
+/// Folds one media fetch into the shared cache (v1
+/// `assetSource` settle): success forgets the miss, a
+/// confirmed permanent status records it under the probe
+/// captured before the request, a transient failure
+/// (401/5xx/transport) records nothing.
+fn settle_media_miss(
+    cache: &Mutex<NegativeCache>,
+    account: &str,
+    probe: &NegativeProbe,
+    key: &str,
+    result: &Result<Vec<u8>, u16>,
+) {
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match result {
+        Ok(_) => cache.forget(account, key),
+        Err(status) => {
+            if let Some(kind) = permanent_miss_kind_status(*status) {
+                cache.record(probe, key, kind);
+            }
+        }
+    }
 }
 
 /// The negative-cache account scope for one endpoint (v1
@@ -6129,6 +6194,33 @@ impl Client<'_> {
                 }
             }
             Command::ImageFetch(fetch) => {
+                // A stored asset's permanent miss is
+                // remembered for the shared window (#479,
+                // v1 `assetSource`/`AttachmentImage`):
+                // reopening serves the failed status
+                // without re-fetching (or minting a relay
+                // grant); an explicit Retry bypasses. A
+                // thread-file fetch has no media key in
+                // v1 and always probes.
+                let media = (!fetch.asset.is_empty()).then(|| {
+                    media_miss_key(fetch.machine.as_deref().unwrap_or("local"), &fetch.asset)
+                });
+                if let Some(key) = &media
+                    && let Some(status) = remembered_media_status(
+                        &self.misses.cache,
+                        &self.account,
+                        key,
+                        fetch.explicit,
+                    )
+                {
+                    return self.post(Event::ImageFetched {
+                        fetch,
+                        result: Err(status),
+                    });
+                }
+                let probe = media
+                    .as_ref()
+                    .map(|_| self.misses.locked().begin(&self.account));
                 // Same relay-grant + own-thread shape
                 // as the export fetch: a slow image
                 // must not stall the WS event loop.
@@ -6154,8 +6246,13 @@ impl Client<'_> {
                         let endpoint = self.endpoint.clone();
                         let events = self.events.clone();
                         let waker = self.waker.clone();
+                        let cache = Arc::clone(&self.misses.cache);
+                        let account = self.account.clone();
                         std::thread::spawn(move || {
                             let result = fetch_image(&endpoint, &fetch, grant.as_deref());
+                            if let (Some(key), Some(probe)) = (&media, &probe) {
+                                settle_media_miss(&cache, &account, probe, key, &result);
+                            }
                             let _ = emit(&events, &waker, Event::ImageFetched { fetch, result });
                         });
                         Ok(())
@@ -6800,16 +6897,16 @@ impl Client<'_> {
                 let key = branch_miss_key(project_id);
                 if self
                     .misses
-                    .cache
+                    .locked()
                     .lookup(&self.account, &key, false)
                     .is_some()
                 {
                     Ok(Ok(json!({ "current": Value::Null })))
                 } else {
-                    let probe = self.misses.cache.begin(&self.account);
+                    let probe = self.misses.locked().begin(&self.account);
                     match self.call_rpc_full("git.branches", json!({ "project_id": project_id })) {
                         Ok(Ok(value)) => {
-                            self.misses.cache.forget(&self.account, &key);
+                            self.misses.locked().forget(&self.account, &key);
                             Ok(Ok(json!({
                                 "current": value
                                     .get("current")
@@ -6822,7 +6919,7 @@ impl Client<'_> {
                                 error.problem.as_ref().map(|problem| problem.kind.as_str()),
                             ) {
                                 Some(kind) => {
-                                    self.misses.cache.record(&probe, &key, kind);
+                                    self.misses.locked().record(&probe, &key, kind);
                                     Ok(Ok(json!({ "current": Value::Null })))
                                 }
                                 None => Ok(Err(error.message)),
@@ -7023,14 +7120,14 @@ impl Client<'_> {
                 // the thread), so the key scopes by thread.
                 let key = git_status_miss_key("local", thread_id, None);
                 let git = match self.misses.git.remembered(
-                    &mut self.misses.cache,
+                    &mut self.misses.locked(),
                     &self.account,
                     &key,
                     *explicit,
                 ) {
                     Some(remembered) => remembered,
                     None => {
-                        let probe = self.misses.cache.begin(&self.account);
+                        let probe = self.misses.locked().begin(&self.account);
                         let answer = self
                             .call_rpc_full("git.status", json!({ "thread_id": thread_id }))?
                             .map(|result| parse_git(&result))
@@ -7041,7 +7138,7 @@ impl Client<'_> {
                                 (error.message, kind)
                             });
                         self.misses.git.settle(
-                            &mut self.misses.cache,
+                            &mut self.misses.locked(),
                             &probe,
                             &self.account,
                             &key,
@@ -7203,27 +7300,27 @@ impl Client<'_> {
                 // fetch carries no thread/root kind, so the
                 // key root is the project.
                 let key = directory_miss_key("local", &format!("{project_id}/{path}"));
-                if let Some(entry) = self.misses.cache.lookup(&self.account, &key, *explicit) {
+                if let Some(entry) = self.misses.locked().lookup(&self.account, &key, *explicit) {
                     Err(match entry.kind {
                         PermanentMissKind::Permission => "Permission denied",
                         PermanentMissKind::NotFound => "No such directory",
                     }
                     .to_owned())
                 } else {
-                    let probe = self.misses.cache.begin(&self.account);
+                    let probe = self.misses.locked().begin(&self.account);
                     match self.call_rpc_full(
                         "files.list",
                         json!({ "project_id": project_id, "path": path }),
                     )? {
                         Ok(result) => {
-                            self.misses.cache.forget(&self.account, &key);
+                            self.misses.locked().forget(&self.account, &key);
                             Ok(DockData::Tree(parse_tree(&result)))
                         }
                         Err(error) => {
                             if let Some(kind) = permanent_miss_kind_problem(
                                 error.problem.as_ref().map(|problem| problem.kind.as_str()),
                             ) {
-                                self.misses.cache.record(&probe, &key, kind);
+                                self.misses.locked().record(&probe, &key, kind);
                             }
                             Err(error.message)
                         }
@@ -7243,7 +7340,7 @@ impl Client<'_> {
                 if !explicit
                     && self
                         .misses
-                        .cache
+                        .locked()
                         .lookup(&self.account, &root_key, false)
                         .is_some()
                 {
@@ -10567,6 +10664,7 @@ mod tests {
             machine: None,
             path: "/w/my shot.png".into(),
             asset: String::new(),
+            explicit: false,
         };
         assert_eq!(fetch_image(&endpoint, &file, None).unwrap(), b"PNG");
         let asset = crate::image_viewer::Fetch {
@@ -10606,6 +10704,39 @@ mod tests {
             .unwrap(),
             b"JPG"
         );
+    }
+
+    #[test]
+    fn media_miss_serves_reopen_and_retry_bypasses() {
+        // v1 `assetSource` (#479): a confirmed 404/403
+        // asset fetch is remembered and served on the
+        // next non-explicit read; Retry (explicit)
+        // probes; success forgets; a transient 401
+        // records nothing.
+        let cache = Mutex::new(NegativeCache::new());
+        let key = media_miss_key("local", "asset-1");
+        assert_eq!(remembered_media_status(&cache, "acct", &key, false), None);
+        let probe = cache.lock().unwrap().begin("acct");
+        settle_media_miss(&cache, "acct", &probe, &key, &Err(404));
+        assert_eq!(
+            remembered_media_status(&cache, "acct", &key, false),
+            Some(404)
+        );
+        assert_eq!(remembered_media_status(&cache, "acct", &key, true), None);
+        // Another account never sees the miss.
+        assert_eq!(remembered_media_status(&cache, "other", &key, false), None);
+        let probe = cache.lock().unwrap().begin("other");
+        settle_media_miss(&cache, "other", &probe, &key, &Err(401));
+        assert_eq!(remembered_media_status(&cache, "other", &key, false), None);
+        let probe = cache.lock().unwrap().begin("other");
+        settle_media_miss(&cache, "other", &probe, &key, &Err(403));
+        assert_eq!(
+            remembered_media_status(&cache, "other", &key, false),
+            Some(403)
+        );
+        let probe = cache.lock().unwrap().begin("other");
+        settle_media_miss(&cache, "other", &probe, &key, &Ok(vec![1]));
+        assert_eq!(remembered_media_status(&cache, "other", &key, false), None);
     }
 
     #[test]
