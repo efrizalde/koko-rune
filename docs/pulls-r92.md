@@ -58,9 +58,21 @@ fetch lands (as r87's pill).
 
 ## Verification
 
-Recorded in the lane report; parity vs `4dcaca7`
-refs not measured in this lane (seeded scenes paint
-no live issues).
+`cargo fmt --check` clean; `ohmyrust audit` 0 errors
+(248 pre-existing warnings). Branch CI run
+53239099464: linux `cargo fmt --check` and
+`cargo clippy --workspace --all-targets --
+-D warnings` passed; `cargo test --workspace` failed
+— the same step also failed on base main `8d5cb0b`
+(run 53236086799), so that failure predates this
+slice (failing test not named; job logs unavailable
+while the windows job ran). Targeted local
+`CARGO_BUILD_JOBS=2 cargo test --bin koko-rune --
+pr_detail_parse_and_issues_paging` was stopped at
+32m still compiling dependencies on the shared box
+— no local pass claimed. Parity vs `4dcaca7` refs
+not measured in this lane (seeded scenes paint no
+live issues).
 
 ## Owed still
 
