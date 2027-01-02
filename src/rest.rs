@@ -6966,25 +6966,11 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
         // neither can entries whose thread is gone
         // (`isNavEntryValid`), so a stack of only those
         // paints no row.
-        let current = s.nav_entry();
-        if matches!(action, PaletteAction::GoBack)
-            && !s.settings.open
-            && !s
-                .rest
-                .nav_back
-                .iter()
-                .any(|entry| entry != &current && nav_entry_valid(s, entry))
-        {
+        let (can_back, can_forward) = nav_availability(s);
+        if matches!(action, PaletteAction::GoBack) && !can_back {
             continue;
         }
-        if matches!(action, PaletteAction::GoForward)
-            && (s.settings.open
-                || !s
-                    .rest
-                    .nav_forward
-                    .iter()
-                    .any(|entry| entry != &current && nav_entry_valid(s, entry)))
-        {
+        if matches!(action, PaletteAction::GoForward) && !can_forward {
             continue;
         }
         // v1 page gating (`Palette.tsx` 4dcaca7): Notes
@@ -8824,6 +8810,29 @@ fn nav_entry_valid(s: &State, entry: &NavEntry) -> bool {
     !loaded
         || s.toast_children.contains_key(id)
         || (0..s.thread_count()).any(|idx| s.thread_at(idx).is_some_and(|th| th.id == id))
+}
+
+/// Which history arrows have somewhere to go (v1
+/// `availability`, `nav/history.ts`): Back while
+/// Settings is open (it closes it) or the back stack
+/// can move; Forward only outside Settings with a
+/// movable forward stack. A stack can move when some
+/// entry is valid and names another surface (v1
+/// `canMoveNavHistory`/`findNavTarget`) — a stack of
+/// only current-surface or deleted-thread entries
+/// cannot, however non-empty. Palette Go back/Go
+/// forward rows and the titlebar arrows share this.
+pub(crate) fn nav_availability(s: &State) -> (bool, bool) {
+    let current = s.nav_entry();
+    let can_move = |stack: &[NavEntry]| {
+        stack
+            .iter()
+            .any(|entry| entry != &current && nav_entry_valid(s, entry))
+    };
+    (
+        s.settings.open || can_move(&s.rest.nav_back),
+        !s.settings.open && can_move(&s.rest.nav_forward),
+    )
 }
 
 /// Apply one history entry (back/forward share
@@ -24610,6 +24619,46 @@ mod tests {
             palette_hover(Some((10.0, 52.0)), (30.0, 60.0), 4, 4),
             (Some((30.0, 60.0)), None)
         );
+    }
+
+    #[test]
+    fn nav_availability_dims_arrows_with_nowhere_to_go() {
+        // v1 `availability` (nav/history.ts): an arrow
+        // is lit only when its stack can move to a
+        // valid entry naming another surface; Back
+        // also stays lit in Settings (it closes it),
+        // Forward never does.
+        let mut s = State::default();
+        assert_eq!(nav_availability(&s), (false, false), "empty stacks");
+        // A non-empty stack naming only the current
+        // surface cannot move either way.
+        s.rest.nav_back.push(s.nav_entry());
+        s.rest.nav_forward.push(s.nav_entry());
+        assert_eq!(nav_availability(&s), (false, false), "current only");
+        // A movable entry lights its arrow.
+        let mut elsewhere = s.nav_entry();
+        elsewhere.selected += 1;
+        s.rest.nav_back.push(elsewhere.clone());
+        assert_eq!(nav_availability(&s), (true, false));
+        s.rest.nav_forward.push(elsewhere);
+        assert_eq!(nav_availability(&s), (true, true));
+        // Settings: Back lit (closes it) even with no
+        // movable back entry, Forward dark despite a
+        // movable forward stack.
+        s.rest.nav_back.clear();
+        s.settings.open = true;
+        assert_eq!(nav_availability(&s), (true, false), "in Settings");
+        // Once the lists load, a stack naming only a
+        // deleted thread cannot move.
+        s.settings.open = false;
+        s.conn = crate::daemon::Conn::Connected;
+        let mut gone = s.nav_entry();
+        gone.selected += 1;
+        gone.thread_id = Some("gone-thread".to_owned());
+        s.rest.nav_back.push(gone.clone());
+        s.rest.nav_forward.clear();
+        s.rest.nav_forward.push(gone);
+        assert_eq!(nav_availability(&s), (false, false), "gone thread only");
     }
 
     #[test]
