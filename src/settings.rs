@@ -11891,7 +11891,14 @@ impl Settings {
             return changed;
         }
         let key = section_header_key(title);
-        tx.scroll_into_view_in("settings-scroll", key.clone());
+        // v1 `revealHeader`: the header scrolls to the
+        // TOP of the page (controls.tsx Section: "it
+        // lands at the top"), not merely into view —
+        // a minimal reveal leaves a header that was
+        // already on screen mid-pane (the r93
+        // settings-storage frame: Worktrees at y~505
+        // vs the ref's top landing, 77.77 dark).
+        tx.scroll_key_to(key.clone(), 0.0);
         if self.landing_tint && !reduced_motion && self.lit_title != Some(title) {
             self.lit_title = Some(title);
             // LANDING_HOLD_MS 700 + 0.4s fade-out.
@@ -11902,7 +11909,11 @@ impl Settings {
         // Focus after ~80ms (v1) so it cannot pull the
         // scroll short of the top; 5 polls at 60fps.
         if !self.landing_focused && self.landing_tries <= 25 {
-            tx.focus(key, true);
+            // v1 `focusElement` on the tabIndex -1
+            // header paints no ring (the ref landed
+            // frame shows none); ring=true drew blue
+            // rules across the header row.
+            tx.focus(key, false);
             self.landing_focused = true;
         }
         if self.landing_tries == 0 {
@@ -39225,6 +39236,19 @@ mod tests {
             section_header_key("Terminal command history"),
             "settings-section-terminal-command-history"
         );
+        // Polling drains the 30 reveal tries and
+        // focuses the header once, ~5 polls in (v1
+        // revealHeader retries + 80ms focus beat);
+        // the reveal itself is scroll-to-top, pinned
+        // by the seeded settings-storage snap.
+        st.open = true;
+        let mut tx = rune::Tx::default();
+        for poll in 0..30 {
+            assert!(st.tick_landing(0.0, false, &mut tx));
+            assert_eq!(st.landing_focused, poll >= 4);
+        }
+        assert_eq!(st.landing_title, None);
+        st.aim_landing("storage-worktrees", false);
         st.clear_landing();
         assert_eq!(st.landing_title, None);
         // Unknown ids aim at nothing.
