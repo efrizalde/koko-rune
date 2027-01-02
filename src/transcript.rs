@@ -5759,6 +5759,18 @@ enum FindScroll {
     RevealRow,
 }
 
+/// Which read of the active mark is deciding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FindPhase {
+    /// First read, target row known.
+    First,
+    /// First read, no row known (the seeded local
+    /// fold): the mark places unconditionally.
+    Local,
+    /// Read after the row reveal.
+    Revealed,
+}
+
 /// Decide a find jump's scroll from the active mark's
 /// post-layout bounds (`None`: unmounted/elided, or no
 /// mark paints at all — Markdown hid the match, its
@@ -5766,33 +5778,30 @@ enum FindScroll {
 /// mark already in view holds still and anything else
 /// reveals the row first, as v1 does (`scrollToItem`
 /// to the row top, then place from the marked
-/// element's bounds); with no row known (the seeded
-/// local fold) the mark places unconditionally, as
-/// before. After the reveal, a mark that reports
-/// places third-down even if the reveal put it in
-/// view (v1 places on its first attempt regardless),
-/// and one that still does not report stays at the
-/// row top — v1's "a block with no text to mark stays
-/// at the top of the viewport".
-fn find_scroll(
-    mark: Option<(f32, f32)>,
-    viewport_h: f32,
-    row_known: bool,
-    revealed: bool,
-) -> FindScroll {
-    if revealed {
-        return if mark.is_some() {
-            FindScroll::Place
-        } else {
-            FindScroll::Stay
-        };
-    }
-    if mark.is_some_and(|(top, bottom)| find_already_in_view(top, bottom, viewport_h)) {
-        FindScroll::Stay
-    } else if row_known {
-        FindScroll::RevealRow
-    } else {
-        FindScroll::Place
+/// element's bounds). After the reveal, a mark that
+/// reports places third-down even if the reveal put
+/// it in view (v1 places on its first attempt
+/// regardless), and one that still does not report
+/// stays at the row top — v1's "a block with no text
+/// to mark stays at the top of the viewport".
+fn find_scroll(mark: Option<(f32, f32)>, viewport_h: f32, phase: FindPhase) -> FindScroll {
+    match phase {
+        FindPhase::Revealed => {
+            if mark.is_some() {
+                FindScroll::Place
+            } else {
+                FindScroll::Stay
+            }
+        }
+        FindPhase::First | FindPhase::Local => {
+            if mark.is_some_and(|(top, bottom)| find_already_in_view(top, bottom, viewport_h)) {
+                FindScroll::Stay
+            } else if phase == FindPhase::First {
+                FindScroll::RevealRow
+            } else {
+                FindScroll::Place
+            }
+        }
     }
 }
 
@@ -5845,7 +5854,12 @@ pub fn scroll_to_active(
                 .first()
                 .and_then(Option::as_ref)
                 .map(|highlight| (highlight.top(), highlight.bottom()));
-            match find_scroll(mark, height, row.is_some(), false) {
+            let phase = if row.is_some() {
+                FindPhase::First
+            } else {
+                FindPhase::Local
+            };
+            match find_scroll(mark, height, phase) {
                 FindScroll::Stay => tx.live_only(),
                 FindScroll::Place => {
                     tx.scroll_key_center_at(FIND_ACTIVE_KEY, find_placement_center_y(height));
@@ -5871,7 +5885,7 @@ pub fn scroll_to_active(
                                 .first()
                                 .and_then(Option::as_ref)
                                 .map(|highlight| (highlight.top(), highlight.bottom()));
-                            match find_scroll(mark, height, true, true) {
+                            match find_scroll(mark, height, FindPhase::Revealed) {
                                 FindScroll::Place => tx.scroll_key_center_at(
                                     FIND_ACTIVE_KEY,
                                     find_placement_center_y(height),
@@ -12644,20 +12658,29 @@ mod tests {
         // (Markdown hid it, still loading) stays at the
         // row top instead of scrolling nothing.
         assert_eq!(
-            find_scroll(Some((100.0, 124.0)), 600.0, true, false),
+            find_scroll(Some((100.0, 124.0)), 600.0, FindPhase::First),
             FindScroll::Stay
         );
         assert_eq!(
-            find_scroll(Some((700.0, 724.0)), 600.0, true, false),
+            find_scroll(Some((700.0, 724.0)), 600.0, FindPhase::First),
             FindScroll::RevealRow
         );
-        assert_eq!(find_scroll(None, 600.0, true, false), FindScroll::RevealRow);
-        assert_eq!(find_scroll(None, 600.0, false, false), FindScroll::Place);
         assert_eq!(
-            find_scroll(Some((100.0, 124.0)), 600.0, true, true),
+            find_scroll(None, 600.0, FindPhase::First),
+            FindScroll::RevealRow
+        );
+        assert_eq!(
+            find_scroll(None, 600.0, FindPhase::Local),
             FindScroll::Place
         );
-        assert_eq!(find_scroll(None, 600.0, true, true), FindScroll::Stay);
+        assert_eq!(
+            find_scroll(Some((100.0, 124.0)), 600.0, FindPhase::Revealed),
+            FindScroll::Place
+        );
+        assert_eq!(
+            find_scroll(None, 600.0, FindPhase::Revealed),
+            FindScroll::Stay
+        );
         // Older page only when the row is missing and older
         // than everything loaded.
         assert!(needs_older_page(
