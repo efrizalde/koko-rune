@@ -4352,41 +4352,40 @@ pub(crate) fn open_thread_by_id(s: &mut State, thread_id: &str) {
     // a project draft parks with its project.
     if s.new_chat {
         stash_new_chat_draft(s);
-    }
-    let held = !s.secret_queue.is_empty();
-    if held {
-        s.secret_queue.clear();
-        s.secret_form = None;
-    }
-    let leaving = current_thread_id(s);
-    let text = std::mem::take(&mut s.draft.text);
-    let text = if held { String::new() } else { text };
-    if s.new_chat {
-        // Parked above; nothing else holds the words.
-    } else if let Some(pal) = s
-        .pals_ui
-        .pals
-        .iter_mut()
-        .find(|pal| pal.owns_thread(&leaving))
-    {
-        pal.draft = text;
-        stash_draft_attachments(s, &drafts::thread_key(&leaving));
-    } else if s.thread_at(s.selected).is_some_and(|th| th.id == leaving) {
-        if let Some(th) = s.thread_at_mut(s.selected) {
-            th.draft = text;
+    } else {
+        let held = !s.secret_queue.is_empty();
+        if held {
+            s.secret_queue.clear();
+            s.secret_form = None;
         }
-        stash_draft_attachments(s, &drafts::thread_key(&leaving));
-    } else if !leaving.is_empty() {
-        let attachments = stored_attachments(s);
-        let edit = drafts::queued_edit_for(&s.stored_drafts, &drafts::thread_key(&leaving));
-        drafts::keep(
-            &mut s.stored_drafts,
-            &drafts::thread_key(&leaving),
-            &text,
-            &attachments,
-            edit.as_ref(),
-        );
-        stash_draft_attachments(s, &drafts::thread_key(&leaving));
+        let leaving = current_thread_id(s);
+        let text = std::mem::take(&mut s.draft.text);
+        let text = if held { String::new() } else { text };
+        if let Some(pal) = s
+            .pals_ui
+            .pals
+            .iter_mut()
+            .find(|pal| pal.owns_thread(&leaving))
+        {
+            pal.draft = text;
+            stash_draft_attachments(s, &drafts::thread_key(&leaving));
+        } else if s.thread_at(s.selected).is_some_and(|th| th.id == leaving) {
+            if let Some(th) = s.thread_at_mut(s.selected) {
+                th.draft = text;
+            }
+            stash_draft_attachments(s, &drafts::thread_key(&leaving));
+        } else if !leaving.is_empty() {
+            let attachments = stored_attachments(s);
+            let edit = drafts::queued_edit_for(&s.stored_drafts, &drafts::thread_key(&leaving));
+            drafts::keep(
+                &mut s.stored_drafts,
+                &drafts::thread_key(&leaving),
+                &text,
+                &attachments,
+                edit.as_ref(),
+            );
+            stash_draft_attachments(s, &drafts::thread_key(&leaving));
+        }
     }
     let key = drafts::thread_key(thread_id);
     s.draft = TextEdit::new(
