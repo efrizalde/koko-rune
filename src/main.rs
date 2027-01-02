@@ -10327,6 +10327,20 @@ fn notes_tab_strip(s: &State, t: Tokens) -> El {
 fn titlebar(s: &State, t: Tokens) -> El {
     // v1 order: sidebar toggle, app menu (88 wide, logo + 17/700
     // wordmark + chevron), back/forward arrows (disabled: dimmed).
+    // An arrow dims when it has nowhere to go (v1
+    // `useNavigationAvailability` + `ChromeIcon`
+    // `disabled`): not stack emptiness — a stack of
+    // only current-surface or deleted-thread entries
+    // cannot move, and Forward stands down in
+    // Settings while Back (which closes it) stays lit.
+    let (can_back, can_forward) = rest::nav_availability(s);
+    let arrow = |can: bool| {
+        if can {
+            t.chrome()
+        } else {
+            t.dim(if t.dark { 0.13 } else { 0.16 })
+        }
+    };
     let left = row()
         .key("titlebar-left")
         .w(308.0)
@@ -10361,7 +10375,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 .child(icon(&CHEV_D, 12.0).color(t.chrome())),
         )
         .child(
-            chrome_button("tb-back", &ARROW_L, t, t.chrome())
+            chrome_button("tb-back", &ARROW_L, t, arrow(can_back))
                 .role("button")
                 .label("Go back")
                 .on_press(|s: &mut State| {
@@ -10369,21 +10383,12 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 }),
         )
         .child(
-            chrome_button(
-                "tb-forward",
-                &ARROW_R,
-                t,
-                if s.rest.nav_forward.is_empty() {
-                    t.dim(if t.dark { 0.13 } else { 0.16 })
-                } else {
-                    t.chrome()
-                },
-            )
-            .role("button")
-            .label("Go forward")
-            .on_press(|s: &mut State| {
-                rest::go_forward(s);
-            }),
+            chrome_button("tb-forward", &ARROW_R, t, arrow(can_forward))
+                .role("button")
+                .label("Go forward")
+                .on_press(|s: &mut State| {
+                    rest::go_forward(s);
+                }),
         );
     let divider = el()
         .key("titlebar-divider")
