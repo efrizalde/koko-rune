@@ -11335,8 +11335,21 @@ fn thread_row(
         .on_hover_change(move |s: &mut State, hovered: bool, tx: &mut Tx| {
             if hovered {
                 s.projects_ui.hover_thread = Some(idx);
-            } else if s.projects_ui.hover_thread == Some(idx) {
-                s.projects_ui.hover_thread = None;
+            } else {
+                if s.projects_ui.hover_thread == Some(idx) {
+                    s.projects_ui.hover_thread = None;
+                }
+                // Leaving the row breaks the double-press
+                // chain: v1 `clickCount` resets when a
+                // click lands elsewhere, so returning to
+                // the row inside the window is a fresh
+                // select, never a rename.
+                if s.projects_ui
+                    .last_row_press
+                    .is_some_and(|(at, _)| at == idx)
+                {
+                    s.projects_ui.last_row_press = None;
+                }
             }
             if thread_cue::peek_hover(s, idx, None, peek_eligible, hovered, thread_cue::now_ms()) {
                 tx.request_poll();
@@ -37319,6 +37332,10 @@ mod tests {
         );
         click(&mut rt, "thread-6");
         assert_eq!(rt.state.selected, 6, "back to the Gamma thread");
+        assert!(
+            rt.state.rest.rename_thread.is_none(),
+            "returning via the header is no double press"
+        );
         click(&mut rt, "project-2-open");
         assert!(rt.state.projects[2].collapsed, "Gamma chevron press lands");
         assert!(rt.find("thread-6").is_none(), "collapsed rows hide");

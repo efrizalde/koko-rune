@@ -4231,8 +4231,19 @@ fn activity_row(
             move |s: &mut State, hovered: bool, tx: &mut rune::Tx| {
                 if hovered {
                     s.projects_ui.hover_thread = Some(idx);
-                } else if s.projects_ui.hover_thread == Some(idx) {
-                    s.projects_ui.hover_thread = None;
+                } else {
+                    if s.projects_ui.hover_thread == Some(idx) {
+                        s.projects_ui.hover_thread = None;
+                    }
+                    // Leaving the row breaks the
+                    // double-press chain (v1 `clickCount`
+                    // resets on a click elsewhere).
+                    if s.projects_ui
+                        .last_row_press
+                        .is_some_and(|(at, _)| at == idx)
+                    {
+                        s.projects_ui.last_row_press = None;
+                    }
                 }
                 if crate::thread_cue::peek_hover(
                     s,
