@@ -46,9 +46,12 @@ pub static FOLDERS_FILLED: Icon = glyph(
     r##"<path d="M3 7 A2 2 0 0 1 5 5 H9 L11 7 H19 A2 2 0 0 1 21 9 V18 A2 2 0 0 1 19 20 H5 A2 2 0 0 1 3 18 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.5 13.5 L11 16 L15.5 11" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"##,
 );
 
+/// v1 folder-add: folder outline with a circled plus
+/// overlapping its bottom-right corner (2f5f43a ref),
+/// not a centred plus inside the folder.
 pub static FOLDER_PLUS: Icon = glyph(
     "folder-plus",
-    r##"<path d="M3 7 A2 2 0 0 1 5 5 H9 L11 7 H19 A2 2 0 0 1 21 9 V18 A2 2 0 0 1 19 20 H5 A2 2 0 0 1 3 18 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 10.5 V16.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M9 13.5 H15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"##,
+    r##"<path d="M3 7 A2 2 0 0 1 5 5 H9 L11 7 H19 A2 2 0 0 1 21 9 V13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 20 H5 A2 2 0 0 1 3 18 V7" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><circle cx="17" cy="17" r="4.5" fill="none" stroke="currentColor" stroke-width="1.75"/><path d="M17 14.8 V19.2 M14.8 17 H19.2" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"##,
 );
 
 fn menu_panel(key: &str, w: f32, t: Tokens) -> El {
