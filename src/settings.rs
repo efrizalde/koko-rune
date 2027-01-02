@@ -29146,6 +29146,13 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
                         .key("request-collapsed-bar")
                         .role("button")
                         .label(format!("{}. Show the request", front.title))
+                        // v1 CollapsedRequestBar: `tabIndex={0}`
+                        // + `autoFocus` (the hide press focuses
+                        // it as it shows) + Enter/Space expand;
+                        // the whole bar is one keyboard button.
+                        .focusable(true)
+                        .tab_always(true)
+                        .press_on_return()
                         .h(32.0)
                         .mx(4.0)
                         .my(4.0)
@@ -29283,12 +29290,20 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
             .key("request-hide")
             .role("button")
             .label("Hide while I read")
+            // v1 HideRequestControl is an IconButton: a
+            // Tab stop Enter/Space can press, and hiding
+            // hands focus to the bar that replaces the
+            // card (its `autoFocus`), never to nowhere.
+            .focusable(true)
+            .tab_always(true)
+            .press_on_return()
             .size(24.0, 24.0)
             .center()
             .radius(6.0)
             .hover(t.wash(0.045))
-            .on_press(|s: &mut State| {
+            .on_press(|s: &mut State, tx: &mut rune::Tx| {
                 s.settings.requests_open = false;
+                tx.focus_when_shown("request-collapsed-bar", false);
             })
             .child(icon(&CHEV_D, 16.0).color(t.dim(0.68))),
     );

@@ -38099,6 +38099,29 @@ mod tests {
         assert!(!rt.state.settings.requests_open);
         assert!(rt.find("request-card").is_none());
         assert!(rt.find("transcript-scroll").is_some());
+        // v1 CollapsedRequestBar autoFocus + Enter/Space:
+        // hiding hands focus to the bar, so Return expands
+        // without the pointer, and Space does too.
+        let key = |key: rune::Key| rune::KeyEvent {
+            key,
+            mods: rune::Mods::default(),
+        };
+        rt.key(key(rune::Key::Enter));
+        rt.frame(2.0 / 60.0);
+        assert!(rt.state.settings.requests_open, "Return expands");
+        let (x, y) = rt.find("request-hide").expect("hide control");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(3.0 / 60.0);
+        assert!(!rt.state.settings.requests_open);
+        rt.key(key(rune::Key::Text(" ".to_owned())));
+        rt.frame(4.0 / 60.0);
+        assert!(rt.state.settings.requests_open, "Space expands");
+        let (x, y) = rt.find("request-hide").expect("hide control");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(5.0 / 60.0);
+        assert!(!rt.state.settings.requests_open);
         let (x, y) = rt.find("request-collapsed-bar").expect("collapsed bar");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
