@@ -14730,6 +14730,19 @@ fn highlight(line: &str, t: Tokens, lang: CodeLang) -> Vec<Span> {
         .filter_map(|marker| line.find(marker))
         .min()
         .and_then(|at| line[at..].find('(').map(|open| at + open));
+    // The signature's closing paren bounds the parameter
+    // rule, so `-> Result<Ack, Error>` types stay plain.
+    let sig_close = sig_open.and_then(|open| {
+        let mut depth = 0usize;
+        line[open..].char_indices().find_map(|(at, ch)| {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            (depth == 0).then_some(open + at)
+        })
+    });
     let mut prev_word = "";
     let mut i = 0;
     while i < chars.len() {
@@ -14775,6 +14788,7 @@ fn highlight(line: &str, t: Tokens, lang: CodeLang) -> Vec<Span> {
             } else if constants.contains(&word) {
                 Some(blue)
             } else if (sig_open.is_some_and(|open| pos > open)
+                && sig_close.is_none_or(|close| pos < close)
                 && (colon || before.ends_with('(') || before.ends_with(',')))
                 || (colon && before.ends_with('('))
             {
