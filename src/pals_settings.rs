@@ -1925,8 +1925,7 @@ fn model_page(s: &State, drawer: &Drawer, t: Tokens) -> El {
                     kind: crate::agent_kind(
                         s,
                         s.pals_settings.as_ref().map_or(0, |d| d.model_agent),
-                    )
-                    .to_owned(),
+                    ),
                     instance: crate::agent_instance(
                         s,
                         s.pals_settings.as_ref().map_or(0, |d| d.model_agent),

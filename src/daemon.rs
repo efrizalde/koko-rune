@@ -14218,6 +14218,7 @@ mod tests {
                 thread_id: "t1".into(),
                 machine: None,
                 kind: "claude-code".into(),
+                instance: "default".into(),
                 model: Some("opus".into()),
             },
         )
