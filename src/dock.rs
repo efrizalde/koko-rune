@@ -24378,10 +24378,7 @@ mod tests {
         landed(&mut dock, "abc123");
         dock.set_pr_section(PrSection::Summary);
         dock.set_pr_section(PrSection::Guide);
-        assert!(
-            !dock.take_pending().contains(&guide_fetch),
-            "once per head"
-        );
+        assert!(!dock.take_pending().contains(&guide_fetch), "once per head");
         // A failed read holds its error; Retry re-reads
         // the same head once.
         dock.apply(&guide_fetch, Err("signed out".into()));
