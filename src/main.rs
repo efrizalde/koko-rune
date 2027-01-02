@@ -4348,7 +4348,11 @@ pub(crate) fn open_thread_by_id(s: &mut State, thread_id: &str) {
         return;
     }
     // Stash the leaving draft under its own key, never
-    // the selected row's (the child is not that row).
+    // the selected row's (the child is not that row);
+    // a project draft parks with its project.
+    if s.new_chat {
+        stash_new_chat_draft(s);
+    }
     let held = !s.secret_queue.is_empty();
     if held {
         s.secret_queue.clear();
@@ -4358,8 +4362,7 @@ pub(crate) fn open_thread_by_id(s: &mut State, thread_id: &str) {
     let text = std::mem::take(&mut s.draft.text);
     let text = if held { String::new() } else { text };
     if s.new_chat {
-        s.free_draft = text;
-        stash_draft_attachments(s, drafts::FREE_KEY);
+        // Parked above; nothing else holds the words.
     } else if let Some(pal) = s
         .pals_ui
         .pals
@@ -14208,7 +14211,7 @@ fn save_quote_comment(s: &mut State) {
 /// threads speaks on return, in that draft only.
 fn paste_spoken_identity(s: &State) -> String {
     if s.new_chat {
-        drafts::FREE_KEY.to_owned()
+        new_chat_draft_key(s)
     } else {
         drafts::thread_key(&current_thread_id(s))
     }
@@ -14559,12 +14562,10 @@ fn settle_parked_upload(
 /// copy a return reads, and the only one a
 /// delegated child has).
 fn restore_into_parked_draft(s: &mut State, identity: &str, text: &str) {
-    if identity == drafts::FREE_KEY {
-        if s.new_chat {
-            s.draft.insert(text);
-        } else {
-            s.free_draft.push_str(text);
-        }
+    if s.new_chat && identity == new_chat_draft_key(s) {
+        s.draft.insert(text);
+    } else if identity == drafts::FREE_KEY {
+        s.free_draft.push_str(text);
     } else if let Some(thread_id) = identity.strip_prefix("thread:") {
         for th in s
             .projects
