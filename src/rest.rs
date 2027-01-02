@@ -10653,6 +10653,26 @@ fn typeahead_char(ev: &KeyEvent) -> Option<char> {
     }
 }
 
+/// One palette highlight step (v1 `Palette.tsx` `move`):
+/// steps from the clamped active row
+/// (`Math.min(highlight, flat.length - 1)`, the row paint
+/// and Enter already use), not the raw highlight, so a
+/// list that shrank under the highlight (daemon rows
+/// landing, a thread going) wraps from the row shown.
+/// `step` is +1 (Down/Ctrl+N) or -1 (Up/Ctrl+P); an
+/// empty list leaves the highlight where it is.
+fn palette_move(highlight: usize, len: usize, step: i32) -> usize {
+    if len == 0 {
+        return highlight;
+    }
+    let active = highlight.min(len - 1);
+    if step < 0 {
+        (active + len - 1) % len
+    } else {
+        (active + 1) % len
+    }
+}
+
 /// Root keyboard entry (Rune `on_key_preview`, capture
 /// phase so chords work while a field has focus): ⌘K
 /// toggles the palette, ⌘F opens find on the open thread,
@@ -11024,16 +11044,12 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         match &ev.key {
             Key::Down => {
                 let len = palette_items(s).len();
-                if len > 0 {
-                    s.rest.palette_highlight = (s.rest.palette_highlight + 1) % len;
-                }
+                s.rest.palette_highlight = palette_move(s.rest.palette_highlight, len, 1);
                 true
             }
             Key::Up => {
                 let len = palette_items(s).len();
-                if len > 0 {
-                    s.rest.palette_highlight = (s.rest.palette_highlight + len - 1) % len;
-                }
+                s.rest.palette_highlight = palette_move(s.rest.palette_highlight, len, -1);
                 true
             }
             Key::Tab if ev.mods.ctrl && !ev.mods.alt => {
@@ -11060,11 +11076,11 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
                 // Emacs Ctrl+N/P move the highlight (v1).
                 let len = palette_items(s).len();
                 if len > 0 && text == "n" {
-                    s.rest.palette_highlight = (s.rest.palette_highlight + 1) % len;
+                    s.rest.palette_highlight = palette_move(s.rest.palette_highlight, len, 1);
                     return true;
                 }
                 if len > 0 && text == "p" {
-                    s.rest.palette_highlight = (s.rest.palette_highlight + len - 1) % len;
+                    s.rest.palette_highlight = palette_move(s.rest.palette_highlight, len, -1);
                     return true;
                 }
                 false
@@ -24380,6 +24396,21 @@ mod tests {
             },
         };
         assert!(key(&mut s, &alt_enter, &mut tx));
+    }
+
+    #[test]
+    fn palette_move_steps_from_clamped_active_row() {
+        // v1 `move` steps from `active`, the clamped row
+        // paint/Enter use: a highlight left past the end
+        // by a shrinking list wraps from the last row
+        // shown, never from the stale index.
+        assert_eq!(palette_move(0, 3, 1), 1);
+        assert_eq!(palette_move(2, 3, 1), 0);
+        assert_eq!(palette_move(0, 3, -1), 2);
+        assert_eq!(palette_move(10, 3, 1), 0);
+        assert_eq!(palette_move(10, 3, -1), 1);
+        assert_eq!(palette_move(10, 0, 1), 10);
+        assert_eq!(palette_move(10, 0, -1), 10);
     }
 
     #[test]
