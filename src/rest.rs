@@ -17053,7 +17053,7 @@ fn submit_task_run(s: &mut State, i: usize) {
 fn task_provider_pick(s: &State) -> Option<(String, String)> {
     if s.catalog.is_empty() {
         Some((
-            crate::agent_kind(s, s.agent).to_owned(),
+            crate::agent_kind(s, s.agent),
             s.instance
                 .clone()
                 .unwrap_or_else(|| crate::agent_instance(s, s.agent)),

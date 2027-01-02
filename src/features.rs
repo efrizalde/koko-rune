@@ -5883,8 +5883,13 @@ pub enum Call {
         /// row seeds from its own daemon and the new
         /// thread lands in its project there.
         machine: Option<String>,
-        /// Picked agent kind (never the thread's own).
+        /// Picked agent kind (never the thread's own,
+        /// except another ACP agent).
         kind: String,
+        /// Picked account instance: an ACP agent pins
+        /// itself; others hand off on `default` (v1
+        /// `handOff` provider instance).
+        instance: String,
         /// Picked agent's default model, when it lists one
         /// (v1 `model?.id`, omitted when absent).
         model: Option<String>,
@@ -6519,10 +6524,16 @@ impl Call {
     /// `threads.create` params for a hand-off (v1
     /// `handOff` shape: the original's project and
     /// permission off its `threads.get` row, the picked
-    /// agent on its default instance, its default model
+    /// agent on its picked instance, its default model
     /// when listed; no title/effort carry over).
     pub fn handoff_create_params(&self, thread: &Value, seed: &str) -> Value {
-        let Self::HandOff { kind, model, .. } = self else {
+        let Self::HandOff {
+            kind,
+            instance,
+            model,
+            ..
+        } = self
+        else {
             return Value::Null;
         };
         let word = |path: &str| {
@@ -6533,7 +6544,7 @@ impl Call {
         };
         let mut params = json!({
             "project_id": word("/project_id").unwrap_or_default(),
-            "provider": { "kind": kind, "instance": "default" },
+            "provider": { "kind": kind, "instance": instance },
             "message": { "parts": [{ "type": "text", "text": seed }] },
         });
         if let Some(obj) = params.as_object_mut() {
@@ -11027,6 +11038,7 @@ mod tests {
             thread_id: "t1".into(),
             machine: Some("m-studio".into()),
             kind: "claude-code".into(),
+            instance: "default".into(),
             model: Some("opus".into()),
         };
         // A remote hand-off names its machine, so the
@@ -11045,6 +11057,20 @@ mod tests {
         );
         assert_eq!(params["permission_mode"], json!("auto"));
         assert_eq!(params["model"], json!("opus"));
+        // An ACP hand-off pins the picked agent instance.
+        let acp = Call::HandOff {
+            thread_id: "t1".into(),
+            machine: None,
+            kind: "acp".into(),
+            instance: "goose".into(),
+            model: None,
+        };
+        let params = acp.handoff_create_params(&json!({"project_id": "p1"}), &seed);
+        assert_eq!(
+            params["provider"],
+            json!({"kind": "acp", "instance": "goose"})
+        );
+        assert!(params.get("model").is_none());
         assert!(params.get("title").is_none() && params.get("effort").is_none());
         // A remote migrate names its machine too, so
         // get/create/archive sequence there and the

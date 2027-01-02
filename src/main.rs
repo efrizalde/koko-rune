@@ -1497,45 +1497,184 @@ fn interaction_glyph(mode: usize) -> &'static Icon {
     }
 }
 
-/// Rail length: live catalog when it answered, else seeded.
-pub(crate) fn agent_count(s: &State) -> usize {
+/// One model-selector rail entry (v1 `pickerTabs` over
+/// `selectableProviders`, koko 2f5f43a): one row per agent
+/// account. Each configured ACP agent is its own entry
+/// (kind `acp`, its instance pinned); the migrated Cursor
+/// entry lists only where still needed. `catalog` indexes
+/// `State::catalog` for the model list (`None` = seeded).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PickerEntry {
+    pub(crate) catalog: Option<usize>,
+    pub(crate) kind: String,
+    pub(crate) instance: String,
+    pub(crate) name: String,
+    pub(crate) available: bool,
+    /// Short rail reason under the name (v1 `ModelRail`:
+    /// "Signed out" / "Needs API key"); pressing the row
+    /// opens its configure surface instead of browsing.
+    pub(crate) reason: Option<&'static str>,
+    /// The agent isn't set up (unavailable): pressing the
+    /// row opens Settings instead of browsing (v1
+    /// `notSetUp`).
+    pub(crate) not_set_up: bool,
+}
+
+/// Rail entries in paint order: seeded rail until the live
+/// catalog answers; live, available agents first then
+/// unavailable, each group in catalog order (v1
+/// `pickerTabs` `ordered`). Cursor hides once Grok Build
+/// is listed and usable in its place, unless the current
+/// agent is Cursor itself (v1 `selectableProviders`
+/// keep). An ACP row with no configured agent lists
+/// nothing (v1: no ACP accounts, no tab).
+fn picker_entries_keep(s: &State, keep: Option<&str>) -> Vec<PickerEntry> {
     if s.catalog.is_empty() {
-        AGENTS.len()
-    } else {
-        s.catalog.len()
+        return AGENTS
+            .iter()
+            .zip(AGENT_KINDS.iter())
+            .map(|(name, kind)| PickerEntry {
+                catalog: None,
+                kind: (*kind).to_owned(),
+                instance: "default".to_owned(),
+                name: (*name).to_owned(),
+                available: true,
+                reason: None,
+                not_set_up: false,
+            })
+            .collect();
     }
+    let mut entries: Vec<PickerEntry> = Vec::new();
+    let ordered = s
+        .catalog
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.available)
+        .chain(
+            s.catalog
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| !row.available),
+        );
+    for (at, row) in ordered {
+        if row.kind == "acp" {
+            // Configured agents: the row's instances name
+            // them; accounts only name/status each one, so
+            // the count holds still when the accounts read
+            // lands. Accounts stand in when the row names
+            // no instance beyond the CLI account.
+            let mut instances: Vec<String> = row
+                .instances
+                .iter()
+                .filter(|instance| instance.as_str() != "default")
+                .cloned()
+                .collect();
+            if instances.is_empty() {
+                instances = s
+                    .features
+                    .composer_accounts
+                    .iter()
+                    .filter(|account| {
+                        account.kind == "acp"
+                            && account.instance.as_deref().is_some_and(|i| i != "default")
+                    })
+                    .filter_map(|account| account.instance.clone())
+                    .collect();
+            }
+            for instance in instances {
+                let account = s.features.composer_accounts.iter().find(|account| {
+                    account.kind == "acp" && account.instance.as_deref() == Some(&instance)
+                });
+                let name = account
+                    .map(|account| account.name.trim().to_owned())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| instance.clone());
+                let reason = account
+                    .filter(|account| {
+                        matches!(account.status.as_str(), "signed_out" | "needs_sign_in")
+                    })
+                    .map(|_| "Signed out");
+                entries.push(PickerEntry {
+                    catalog: Some(at),
+                    kind: row.kind.clone(),
+                    instance,
+                    name,
+                    available: row.available,
+                    reason,
+                    not_set_up: !row.available,
+                });
+            }
+            continue;
+        }
+        let name = row.display_name.trim();
+        entries.push(PickerEntry {
+            catalog: Some(at),
+            kind: row.kind.clone(),
+            instance: row
+                .instances
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "default".to_owned()),
+            // A blank catalog name never titles a row.
+            name: if name.is_empty() {
+                row.kind.clone()
+            } else {
+                name.to_owned()
+            },
+            available: row.available,
+            reason: None,
+            not_set_up: !row.available,
+        });
+    }
+    // Migrated Cursor (v1 `selectableProviders`): with a
+    // Grok Build row listed, Cursor's own entry stays
+    // only where it is still needed — Cursor working and
+    // Grok Build not — or while the current agent is
+    // Cursor, so a legacy thread keeps its tab.
+    let grok = s.catalog.iter().find(|row| row.kind == "grok-build");
+    if let Some(grok) = grok
+        && keep != Some("cursor")
+    {
+        let grok_available = grok.available;
+        entries.retain(|entry| entry.kind != "cursor" || (entry.available && !grok_available));
+    }
+    entries
+}
+
+/// Rail entries keeping the current agent's tab (v1
+/// `selectableProviders(providers, provider.kind)`).
+pub(crate) fn picker_entries(s: &State) -> Vec<PickerEntry> {
+    picker_entries_keep(s, Some(&s.current_kind))
+}
+
+/// Rail length: live entries when the catalog answered,
+/// else the seeded rail.
+pub(crate) fn agent_count(s: &State) -> usize {
+    picker_entries(s).len()
 }
 
 /// Rail display name for an agent index.
-pub(crate) fn agent_name(s: &State, agent: usize) -> &str {
-    if s.catalog.is_empty() {
-        AGENTS.get(agent).copied().unwrap_or("Agent")
-    } else {
-        s.catalog
-            .get(agent)
-            .map_or("Agent", |row| row.display_name.as_str())
-    }
+pub(crate) fn agent_name(s: &State, agent: usize) -> String {
+    picker_entries(s)
+        .get(agent)
+        .map_or_else(|| "Agent".to_owned(), |entry| entry.name.clone())
 }
 
 /// Harness kind for an agent index (send target).
-pub(crate) fn agent_kind(s: &State, agent: usize) -> &str {
-    if s.catalog.is_empty() {
-        AGENT_KINDS.get(agent).copied().unwrap_or("claude-code")
-    } else {
-        s.catalog
-            .get(agent)
-            .map_or("claude-code", |row| row.kind.as_str())
-    }
+pub(crate) fn agent_kind(s: &State, agent: usize) -> String {
+    picker_entries(s)
+        .get(agent)
+        .map_or_else(|| "claude-code".to_owned(), |entry| entry.kind.clone())
 }
 
-/// Account instance for an agent: first configured, else the
-/// CLI account (`default`, v1 `ProviderInstance`).
+/// Account instance for an agent entry: an ACP entry pins
+/// its own agent; others take the first configured
+/// instance, else the CLI account (`default`, v1
+/// `ProviderInstance`).
 pub(crate) fn agent_instance(s: &State, agent: usize) -> String {
-    s.catalog
+    picker_entries(s)
         .get(agent)
-        .and_then(|row| row.instances.first())
-        .cloned()
-        .unwrap_or_else(|| "default".to_owned())
+        .map_or_else(|| "default".to_owned(), |entry| entry.instance.clone())
 }
 
 /// Full account name for the model-chip hover tip
@@ -1574,7 +1713,11 @@ fn account_tip_tick(s: &mut State) {
         .instance
         .clone()
         .unwrap_or_else(|| agent_instance(s, s.agent));
-    if instance == "default" {
+    // The picker rail and hand-off name each ACP agent
+    // from the accounts read (v1 loads `props.accounts`
+    // with the composer), so opening either fetches it
+    // even on the CLI account.
+    if instance == "default" && !s.picker_open && !s.features.handoff_open {
         return;
     }
     s.features.composer_accounts_requested = true;
@@ -1595,13 +1738,19 @@ pub(crate) struct ModelChoice {
 /// Models for an agent: live catalog rows, else the seeded
 /// Codex reference catalog (other seeded agents: none).
 pub(crate) fn models_for(s: &State, agent: usize) -> Vec<ModelChoice> {
-    if let Some(row) = s.catalog.get(agent) {
+    let catalog_at = picker_entries(s).get(agent).and_then(|entry| entry.catalog);
+    if let Some(row) = catalog_at.and_then(|at| s.catalog.get(at)) {
         return row
             .models
             .iter()
             .map(|m| ModelChoice {
                 id: m.id.clone(),
-                name: m.display_name.clone(),
+                // A blank catalog name never titles a row.
+                name: if m.display_name.trim().is_empty() {
+                    m.id.clone()
+                } else {
+                    m.display_name.trim().to_owned()
+                },
                 desc: m.description.clone(),
                 efforts: if m.efforts.is_empty() {
                     row.supported_efforts.clone()
@@ -2195,7 +2344,7 @@ fn composer_delivery(
         daemon::Delivery::Send
     } else if current_pal(s).is_none()
         && (steer_once == Some(DeliveryPick::Steer) || s.delivery_steer)
-        && features::can_steer(agent_kind(s, s.agent))
+        && features::can_steer(&agent_kind(s, s.agent))
     {
         daemon::Delivery::Steer
     } else {
@@ -2214,7 +2363,7 @@ fn composer_would_queue(s: &State) -> bool {
         && !(current_pal(s).is_none()
             && s.delivery_thread == thread_id
             && s.delivery_steer
-            && features::can_steer(agent_kind(s, s.agent)))
+            && features::can_steer(&agent_kind(s, s.agent)))
 }
 
 /// Pick Queue/Steer from the delivery menu (v1
@@ -2728,7 +2877,7 @@ fn skill_context(s: &State) -> SkillContext {
         project_id = s.draft_project.clone();
     }
     let project_id = project_id.unwrap_or_else(|| daemon::FREE_CHAT_PROJECT_ID.to_owned());
-    let provider = provider.unwrap_or_else(|| agent_kind(s, s.agent).to_owned());
+    let provider = provider.unwrap_or_else(|| agent_kind(s, s.agent));
     let instance = s
         .instance
         .clone()
@@ -3998,7 +4147,7 @@ fn send_with(s: &mut State, steer_once: Option<DeliveryPick>) {
             .is_empty()
             .then(|| s.draft_project.clone())
             .flatten(),
-        provider_kind: agent_kind(s, s.agent).to_owned(),
+        provider_kind: agent_kind(s, s.agent),
         provider_instance: s
             .instance
             .clone()
@@ -4920,6 +5069,7 @@ fn open_prompt_link(s: &mut State, link: features::PromptLink) {
         && let Some(i) = AGENT_KINDS.iter().position(|k| k == provider)
     {
         s.agent = i;
+        s.current_kind.clone_from(provider);
         if let Some(model) = &link.model {
             s.model_id = Some(model.clone());
             s.model = Some(features::uncatalogued_name(model));
@@ -6638,6 +6788,7 @@ fn secret_catch_tray(s: &State, t: Tokens) -> El {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Pick {
     agent: usize,
+    current_kind: String,
     instance: Option<String>,
     model: Option<String>,
     model_id: Option<String>,
@@ -6649,6 +6800,7 @@ struct Pick {
 fn snapshot(s: &State) -> Pick {
     Pick {
         agent: s.agent,
+        current_kind: s.current_kind.clone(),
         instance: s.instance.clone(),
         model: s.model.clone(),
         model_id: s.model_id.clone(),
@@ -6660,6 +6812,7 @@ fn snapshot(s: &State) -> Pick {
 
 fn restore(s: &mut State, pick: Pick) {
     s.agent = pick.agent;
+    s.current_kind = pick.current_kind;
     s.instance = pick.instance;
     s.model = pick.model;
     s.model_id = pick.model_id;
@@ -6700,7 +6853,7 @@ fn commit_pick(s: &mut State, prev: Pick, kind: PickKind) -> bool {
     } else {
         daemon::Command::SetTarget(Box::new(daemon::TargetRequest {
             thread_id: thread_id.clone(),
-            provider_kind: agent_kind(s, s.agent).to_owned(),
+            provider_kind: agent_kind(s, s.agent),
             provider_instance: s
                 .instance
                 .clone()
@@ -6738,6 +6891,7 @@ fn pick_model(s: &mut State, agent: usize, choice: Option<&ModelChoice>) -> bool
         return false;
     }
     let prev = snapshot(s);
+    s.current_kind = agent_kind(s, agent);
     s.agent = agent;
     s.instance = Some(agent_instance(s, agent));
     match choice {
@@ -6898,7 +7052,19 @@ fn pick_interaction(s: &mut State, interaction: usize) -> bool {
 /// the catalog, pending permission over effective (the
 /// picked mode, applying when the running turn settles).
 fn adopt_target(s: &mut State, target: &daemon::TargetState) {
-    if let Some(agent) = (0..agent_count(s)).find(|&i| agent_kind(s, i) == target.provider_kind) {
+    s.current_kind.clone_from(&target.provider_kind);
+    let entries = picker_entries(s);
+    let agent = entries
+        .iter()
+        .position(|entry| {
+            entry.kind == target.provider_kind && entry.instance == target.provider_instance
+        })
+        .or_else(|| {
+            entries
+                .iter()
+                .position(|entry| entry.kind == target.provider_kind)
+        });
+    if let Some(agent) = agent {
         s.agent = agent;
     }
     if !target.provider_instance.is_empty() {
@@ -7221,6 +7387,11 @@ struct State {
     send_error: Option<String>,
     /// Index into the rail; v1 fresh-install default is Claude Code.
     agent: usize,
+    /// Harness kind behind `agent`, tracked beside the
+    /// index so the migrated-Cursor keep rule (v1
+    /// `selectableProviders` keep) survives the rail
+    /// reshaping under it.
+    current_kind: String,
     /// Picked model display name; None = agent default.
     model: Option<String>,
     /// Picked model selector for `threads.create`.
@@ -7474,6 +7645,7 @@ impl Default for State {
             send_quote_ids: Vec::new(),
             send_error: None,
             agent: 1,
+            current_kind: "claude-code".to_owned(),
             model: None,
             model_id: None,
             effort: None,
@@ -8139,9 +8311,10 @@ impl State {
             }
             daemon::Event::Providers(rows) => {
                 // Keep the picked agent across the seeded→live
-                // swap by harness kind.
-                let kind = agent_kind(self, self.agent).to_owned();
-                let picker_kind = agent_kind(self, self.picker_agent).to_owned();
+                // swap by (kind, instance), so an ACP agent
+                // stays itself when the rail expands.
+                let picked = picker_entries(self).get(self.agent).cloned();
+                let viewed = picker_entries(self).get(self.picker_agent).cloned();
                 let was_favorites = self.picker_agent >= agent_count(self);
                 self.catalog = rows;
                 if self
@@ -8151,18 +8324,30 @@ impl State {
                 {
                     self.send_error = None;
                 }
-                let index_of = |kind: &str, fallback: usize| {
-                    self.catalog
-                        .iter()
-                        .position(|row| row.kind == kind)
-                        .unwrap_or_else(|| fallback.min(self.catalog.len().saturating_sub(1)))
-                };
                 if !self.catalog.is_empty() {
-                    self.agent = index_of(&kind, self.agent);
+                    let entries = picker_entries(self);
+                    let index_of = |held: &Option<PickerEntry>, fallback: usize| {
+                        held.as_ref()
+                            .and_then(|held| {
+                                entries
+                                    .iter()
+                                    .position(|entry| {
+                                        entry.kind == held.kind && entry.instance == held.instance
+                                    })
+                                    .or_else(|| {
+                                        entries.iter().position(|entry| entry.kind == held.kind)
+                                    })
+                            })
+                            .unwrap_or_else(|| fallback.min(entries.len().saturating_sub(1)))
+                    };
+                    self.agent = index_of(&picked, self.agent);
+                    if let Some(entry) = entries.get(self.agent) {
+                        self.current_kind.clone_from(&entry.kind);
+                    }
                     self.picker_agent = if was_favorites {
-                        self.catalog.len()
+                        entries.len()
                     } else {
-                        index_of(&picker_kind, self.picker_agent)
+                        index_of(&viewed, self.picker_agent)
                     };
                 }
             }
@@ -14149,8 +14334,16 @@ fn chip(
         })
 }
 
-fn agent_mark(agent: usize, t: Tokens) -> El {
-    agent_mark_sized(agent, t, 13.0)
+/// Provider mark by harness kind (live rail entries are
+/// not seeded-order indexes; an ACP agent with no
+/// registry icon keeps the bot mark).
+fn agent_mark_kind(kind: &str, t: Tokens) -> El {
+    let mark = if kind == "claude-code" {
+        icon(&MARK, 13.0).color(CLAUDE)
+    } else {
+        settings::provider_mark(kind, 14.0, t)
+    };
+    el().size(14.0, 14.0).center().child(mark)
 }
 
 /// Provider mark at a given size (rail rings paint 11px,
@@ -15254,7 +15447,7 @@ fn queued_tray(s: &State, t: Tokens) -> El {
         && (s.pals_ui.running_threads.contains(&thread_id)
             || s.pals_ui.waiting_threads.contains(&thread_id));
     let steerable =
-        (running || pal_running) && !joins && features::can_steer(agent_kind(s, s.agent));
+        (running || pal_running) && !joins && features::can_steer(&agent_kind(s, s.agent));
     // Pal always-send: rows join the running turn on
     // their own; a line only when one has to wait (v1
     // ComposerTray `note`, gated on pals.queue.join.v1).
@@ -15287,7 +15480,7 @@ fn queued_tray(s: &State, t: Tokens) -> El {
                         .map(|provider| provider.kind.clone())
                 })
                 .filter(|kind| !kind.is_empty())
-                .unwrap_or_else(|| agent_kind(s, s.agent).to_owned());
+                .unwrap_or_else(|| agent_kind(s, s.agent));
             let version = s
                 .catalog
                 .iter()
@@ -16439,7 +16632,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     // no steering support there is nothing to pick,
     // so the icon alone queues the follow-up.
     let delivery_pill = if pal.is_none() && composer_running(s) {
-        let can_steer = features::can_steer(agent_kind(s, s.agent));
+        let can_steer = features::can_steer(&agent_kind(s, s.agent));
         let steering = can_steer && s.delivery_thread == current_thread_id(s) && s.delivery_steer;
         let word = if s.send_busy {
             "Sending\u{2026}"
@@ -16802,7 +16995,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         .child(el().size(13.0, 13.0).radius(6.5).border(1.5, t.dim(0.25)))
         .child(el().w(4.0))
         .child(tab_permission);
-    let model_label = s.model.as_deref().unwrap_or_else(|| agent_name(s, s.agent));
+    let model_label = s.model.clone().unwrap_or_else(|| agent_name(s, s.agent));
     // v1 `accountTip`: hover names the account the
     // coloured dot stands for; the accessible label
     // joins account / model / effort. The tip is
@@ -16835,11 +17028,11 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             s.perm_open = false;
             s.interaction_open = false;
         })
-        .child(agent_mark(s.agent, t))
+        .child(agent_mark_kind(&agent_kind(s, s.agent), t))
         .child(if narrow {
             el().size(0.0, 0.0)
         } else {
-            label(model_label, 14.0, 400.0, t.dim(0.9))
+            label(&model_label, 14.0, 400.0, t.dim(0.9))
                 .shrink()
                 .truncate()
         });
@@ -17243,18 +17436,48 @@ fn model_picker(s: &State, t: Tokens) -> El {
                 .child(label("Favorites", 13.0, 500.0, t.dim(0.60))),
         )
         .child(el().h(1.0).mx(6.0).mt(5.0).mb(4.0).fill(t.wash(0.07)));
-    for i in 0..agent_count(s) {
-        let name = agent_name(s, i);
+    for (i, entry) in picker_entries(s).into_iter().enumerate() {
         let selected = !favorites && i == s.picker_agent;
+        // A row that isn't ready says so before it is
+        // clicked (v1 ModelRail): signed-out reason under
+        // the name at 44px, dimmed unless selected;
+        // pressing it opens its configure surface.
+        let reason = entry.reason.filter(|_| !entry.not_set_up);
+        let configure = entry.not_set_up || entry.reason.is_some();
+        let kind = entry.kind.clone();
+        let aria = match reason {
+            Some(reason) => format!("{}, {}", entry.name, reason.to_lowercase()),
+            None if entry.not_set_up => format!("{}, unavailable", entry.name),
+            None => entry.name.clone(),
+        };
+        let mut name_col = col().grow(1.0).shrink().child(
+            label(
+                &entry.name,
+                13.0,
+                500.0,
+                if selected && t.dark {
+                    t.accent_fg()
+                } else if selected {
+                    hue(0x002B_6CB0)
+                } else {
+                    t.dim(0.60)
+                },
+            )
+            .truncate(),
+        );
+        if let Some(reason) = reason {
+            name_col = name_col.child(label(reason, 11.0, 400.0, t.dim(0.55)).truncate());
+        }
         rail = rail.child(
             row()
                 .key(format!("picker-agent-{i}"))
                 .role("button")
-                .label(name.to_owned())
-                .h(30.0)
+                .label(aria)
+                .h(if reason.is_some() { 44.0 } else { 30.0 })
                 .items_center()
                 .gap(8.0)
                 .pl(9.0)
+                .pr(8.0)
                 .radius(6.0)
                 .fill(if selected {
                     t.rail_selected
@@ -17262,20 +17485,26 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     Color::TRANSPARENT
                 })
                 .hover(t.wash(0.05))
-                .on_press(move |s: &mut State| s.picker_agent = i)
-                .child(agent_mark(i, t))
-                .child(label(
-                    name,
-                    13.0,
-                    500.0,
-                    if selected && t.dark {
-                        t.accent_fg()
-                    } else if selected {
-                        hue(0x002B_6CB0)
+                .opacity(if configure && !selected { 0.55 } else { 1.0 })
+                .on_press(move |s: &mut State| {
+                    if configure {
+                        // ACP agents configure keys or
+                        // terminal sign-ins in Settings ->
+                        // agents / acp-agents (v1); another
+                        // agent opens its setup there.
+                        s.picker_open = false;
+                        if kind == "acp" {
+                            s.settings.open_section("acp-agents");
+                        } else {
+                            s.settings.open = true;
+                            s.settings.tab = settings::AGENTS_TAB;
+                        }
                     } else {
-                        t.dim(0.60)
-                    },
-                )),
+                        s.picker_agent = i;
+                    }
+                })
+                .child(agent_mark_kind(&entry.kind, t))
+                .child(name_col),
         );
     }
     rail = rail
@@ -17292,6 +17521,10 @@ fn model_picker(s: &State, t: Tokens) -> El {
                 .pl(9.0)
                 .radius(6.0)
                 .hover(t.wash(0.05))
+                .on_press(|s: &mut State| {
+                    s.picker_open = false;
+                    s.features.open_account_sheet(None, None, false, None);
+                })
                 .child(icon(&PLUS, 14.0).color(t.pack(0x00F8_9FBE)))
                 .child(label("Add Provider", 13.0, 500.0, t.dim(0.70))),
         );
@@ -17320,27 +17553,39 @@ fn model_picker(s: &State, t: Tokens) -> El {
         // v1 picker: no separate Agent-default row — the
         // catalog default model carries a Default chip and
         // the selected fill (62b5248 model-picker refs).
-        // The row only paints when the agent has no models
-        // to pick from, so the default stays reachable.
+        // Browsing another agent whose catalog is empty
+        // still offers its default (v1 `Use <agent>` /
+        // "Agent default model"); picking it pins the
+        // account, an ACP agent included.
         let choices = models_for(s, viewed);
-        if choices.is_empty() {
+        let viewed_entry = picker_entries(s).get(viewed).cloned();
+        if choices.is_empty()
+            && viewed != s.agent
+            && viewed_entry.as_ref().is_some_and(|entry| entry.available)
+        {
+            let title = format!(
+                "Use {}",
+                viewed_entry.map_or_else(|| "Agent".to_owned(), |entry| entry.name)
+            );
             list = list.child(
                 row()
                     .key("picker-model-default")
                     .role("button")
-                    .label("Agent default")
+                    .label(title.clone())
                     .h(28.0)
                     .items_center()
-                    .pl(11.0)
+                    .gap(6.0)
+                    .pl(8.0)
+                    .pr(6.0)
                     .radius(6.0)
-                    .fill(t.popover_field)
                     .hover(t.wash(0.06))
                     .on_press(move |s: &mut State| {
                         if pick_model(s, viewed, None) {
                             s.picker_open = false;
                         }
                     })
-                    .child(label("Agent default", 13.5, 400.0, t.dim(0.9))),
+                    .child(label(&title, 14.0, 400.0, t.text).truncate())
+                    .child(label("Agent default model", 13.0, 400.0, t.dim(0.5))),
             );
         }
         let mut shown = 0;
@@ -19577,20 +19822,27 @@ fn handoff_overlay(s: &State, t: Tokens) -> Option<El> {
         .chain(s.recents.iter())
         .find(|th| th.id == thread_id && !th.id.is_empty());
     let kind = thread_row.map_or_else(String::new, |th| th.provider_kind.clone());
+    let instance = thread_row.map_or_else(String::new, |th| th.provider_instance.clone());
     let machine = thread_row.and_then(|th| th.machine_id.clone());
-    // v1 selectableProviders: Cursor's entry only where
-    // still needed (no Grok Build, or Cursor works and
-    // Grok Build does not).
-    let grok = s.catalog.iter().find(|p| p.kind == "grok-build");
-    let choices: Vec<&daemon::ProviderRow> = s
-        .catalog
-        .iter()
-        .filter(|p| {
-            p.available
-                && p.kind != kind
-                && (p.kind != "cursor" || grok.is_none_or(|g| !g.available))
-        })
-        .collect();
+    // v1 Handoff over selectableProviders(providers)
+    // with the thread's kind kept: each ACP agent lists
+    // individually (only the thread's own agent is out),
+    // other agents list once, the thread's own kind out.
+    let choices: Vec<PickerEntry> = if s.catalog.is_empty() {
+        Vec::new()
+    } else {
+        picker_entries_keep(s, Some(&kind))
+            .into_iter()
+            .filter(|entry| {
+                entry.available
+                    && if entry.kind == "acp" {
+                        !(kind == "acp" && entry.instance == instance)
+                    } else {
+                        entry.kind != kind
+                    }
+            })
+            .collect()
+    };
     let mut body = col()
         .key("handoff-dialog")
         .w(448.0)
@@ -19638,24 +19890,54 @@ fn handoff_overlay(s: &State, t: Tokens) -> Option<El> {
             t.dim(0.62),
         ));
     }
-    for provider in choices {
-        let model = provider
-            .models
-            .iter()
-            .find(|m| m.is_default)
-            .or_else(|| provider.models.first());
-        let (kind, model_id) = (provider.kind.clone(), model.map(|m| m.id.clone()));
+    for entry in choices {
+        // An ACP hand-off pins the agent and carries no
+        // model (v1); others carry their default model.
+        let model = if entry.kind == "acp" {
+            None
+        } else {
+            entry
+                .catalog
+                .and_then(|at| s.catalog.get(at))
+                .and_then(|row| {
+                    row.models
+                        .iter()
+                        .find(|m| m.is_default)
+                        .or_else(|| row.models.first())
+                })
+                .map(|m| {
+                    (
+                        m.id.clone(),
+                        if m.display_name.trim().is_empty() {
+                            m.id.clone()
+                        } else {
+                            m.display_name.trim().to_owned()
+                        },
+                    )
+                })
+        };
+        let (kind, instance, model_id) = (
+            entry.kind.clone(),
+            // Only an ACP agent pins its instance; other
+            // agents hand off on the CLI account (v1).
+            if entry.kind == "acp" {
+                entry.instance.clone()
+            } else {
+                "default".to_owned()
+            },
+            model.as_ref().map(|(id, _)| id.clone()),
+        );
         let machine = machine.clone();
-        let busy = f.handoff_busy.as_deref() == Some(provider.kind.as_str());
+        let busy_key = format!("{}:{}", entry.kind, entry.instance);
+        let busy = f.handoff_busy.as_deref() == Some(busy_key.as_str());
         let mut choice = row()
-            .key(format!("handoff-{}", provider.kind))
+            .key(format!("handoff-{busy_key}"))
             .role("button")
-            .label(match model {
-                Some(model) => format!(
-                    "Hand off to {}, {}",
-                    provider.display_name, model.display_name
-                ),
-                None => format!("Hand off to {}", provider.display_name),
+            .label(match &model {
+                Some((_, model_name)) => {
+                    format!("Hand off to {}, {}", entry.name, model_name)
+                }
+                None => format!("Hand off to {}", entry.name),
             })
             .items_center()
             .gap(10.0)
@@ -19670,28 +19952,29 @@ fn handoff_overlay(s: &State, t: Tokens) -> Option<El> {
                 let Some(thread_id) = s.features.handoff_thread.clone() else {
                     return;
                 };
-                s.features.handoff_busy = Some(kind.clone());
+                s.features.handoff_busy = Some(format!("{kind}:{instance}"));
                 s.features.handoff_error = None;
                 s.features.outbox.push(features::Call::HandOff {
                     thread_id,
                     machine: machine.clone(),
                     kind: kind.clone(),
+                    instance: instance.clone(),
                     model: model_id.clone(),
                 });
             })
             .child(
                 el().size(16.0, 16.0)
                     .center()
-                    .child(settings::provider_mark(&provider.kind, 17.0, t)),
+                    .child(settings::provider_mark(&entry.kind, 17.0, t)),
             )
             .child(
                 col()
                     .grow(1.0)
                     .shrink()
-                    .child(label(&provider.display_name, 14.0, 400.0, t.text).truncate())
-                    .child(match model {
-                        Some(model) => {
-                            label(&model.display_name, 13.0, 400.0, t.dim(0.62)).truncate()
+                    .child(label(&entry.name, 14.0, 400.0, t.text).truncate())
+                    .child(match &model {
+                        Some((_, model_name)) => {
+                            label(model_name, 13.0, 400.0, t.dim(0.62)).truncate()
                         }
                         None => el().size(0.0, 0.0),
                     }),
@@ -32503,7 +32786,7 @@ mod tests {
         assert_eq!(account_tip(&s), None, "accounts not read yet");
         s.features.composer_accounts = vec![features::LimitAccount {
             key: None,
-            kind: agent_kind(&s, s.agent).to_owned(),
+            kind: agent_kind(&s, s.agent),
             instance: Some("work".to_owned()),
             name: "Work account".to_owned(),
             plan: None,
@@ -32754,6 +33037,88 @@ mod tests {
         assert_eq!(choices[0].id, "gpt-x");
         assert_eq!(agent_instance(&s, 0), "work");
         assert_eq!(agent_instance(&s, 1), "default");
+    }
+
+    #[test]
+    fn picker_entries_acp_agents_and_migrated_cursor() {
+        // v1 2f5f43a pickerTabs/selectableProviders: each
+        // ACP agent its own entry, migrated Cursor hidden
+        // beside a working Grok Build, signed-out reason
+        // on the entry, blank names never title a row.
+        let row =
+            |kind: &str, name: &str, available: bool, instances: &[&str]| daemon::ProviderRow {
+                kind: kind.to_owned(),
+                display_name: name.to_owned(),
+                available,
+                unavailable_reason: None,
+                version: None,
+                binary_path: None,
+                supported_efforts: Vec::new(),
+                models: Vec::new(),
+                instances: instances.iter().map(|i| (*i).to_owned()).collect(),
+            };
+        let account = |instance: &str, name: &str, status: &str| features::LimitAccount {
+            key: None,
+            kind: "acp".to_owned(),
+            instance: Some(instance.to_owned()),
+            name: name.to_owned(),
+            plan: None,
+            color: None,
+            email: None,
+            is_default: false,
+            status: status.to_owned(),
+            managed: false,
+            broker_account: None,
+            broker_state: None,
+            projects: 0,
+        };
+        let mut s = State::default();
+        s.features.composer_accounts = vec![
+            account("goose", "Goose", "signed_in"),
+            account("gemini", "  ", "signed_out"),
+        ];
+        s.apply(daemon::Event::Providers(vec![
+            row("cursor", "Cursor", true, &["default"]),
+            row("grok-build", "Grok Build", true, &["default"]),
+            row("acp", "ACP agent", true, &["default", "goose", "gemini"]),
+            row("claude-code", "   ", true, &["default"]),
+        ]));
+        let entries = picker_entries(&s);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Grok Build", "Goose", "gemini", "claude-code"],
+            "Cursor hidden, ACP split, blank names fall back"
+        );
+        assert_eq!(entries[1].instance, "goose");
+        assert_eq!(entries[2].reason, Some("Signed out"));
+        assert_eq!(entries[1].reason, None);
+        // Picking the empty-catalog ACP entry (the
+        // "Use Goose" row) pins that agent's instance.
+        assert!(models_for(&s, 1).is_empty());
+        assert!(pick_model(&mut s, 1, None));
+        assert_eq!(s.current_kind, "acp");
+        assert_eq!(s.instance.as_deref(), Some("goose"));
+        // A legacy Cursor thread keeps its tab.
+        s.current_kind = "cursor".to_owned();
+        assert!(
+            picker_entries(&s).iter().any(|e| e.kind == "cursor"),
+            "keep=cursor lists Cursor"
+        );
+        // Cursor still lists where Grok Build cannot run.
+        s.current_kind = "claude-code".to_owned();
+        s.catalog[1].available = false;
+        assert!(
+            picker_entries(&s).iter().any(|e| e.kind == "cursor"),
+            "Cursor working, Grok Build not"
+        );
+        // No configured ACP agent: no ACP entry at all.
+        s.catalog[2].instances = vec!["default".to_owned()];
+        s.features.composer_accounts.clear();
+        assert!(
+            !picker_entries(&s).iter().any(|e| e.kind == "acp"),
+            "unconfigured ACP lists nothing"
+        );
     }
 
     #[test]

@@ -4640,7 +4640,7 @@ fn working_header(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
         // No parseable stamp: v1 `lastActivityAt` falls back
         // to now, so the notice never fires on unknown time.
         if last > 0 {
-            silence_notice(now_ms - last, agent_name(crate::agent_kind(s, s.agent)))
+            silence_notice(now_ms - last, agent_name(&crate::agent_kind(s, s.agent)))
         } else {
             None
         }
