@@ -1642,6 +1642,13 @@ pub struct Session {
     /// caret line before the key and when it was pressed.
     pending_recall: Option<(f64, CaretLine)>,
     recall_due: Option<f64>,
+    /// This write outage already notified (v1
+    /// `writeNotice.ts`): typing into a dead
+    /// connection fails on every keystroke, so only
+    /// the first failure names itself; a successful
+    /// write (or the connection listing live again)
+    /// re-arms it for the next outage.
+    write_notified: bool,
 }
 
 /// The logical line the caret sits in (v1 `CaretLine`):
@@ -2291,6 +2298,7 @@ impl Session {
             announce_due: None,
             pending_recall: None,
             recall_due: None,
+            write_notified: false,
         }
     }
 
@@ -6288,6 +6296,7 @@ impl Terminals {
             announce_due: None,
             pending_recall: None,
             recall_due: None,
+            write_notified: false,
         }];
         self.active = Some(String::new());
     }
@@ -6430,10 +6439,18 @@ impl Terminals {
     /// uninitialized and solid until focus lands.
     pub fn select(&mut self, index: usize) {
         if let Some(session) = self.sessions.get(index) {
+            // The screen remounts per tab in v1, so a
+            // switch starts a fresh write-notice budget
+            // (`createWriteNotice` per mount); picking
+            // the tab already shown remounts nothing.
+            let switched = self.active.as_deref() != Some(session.info.id.as_str());
             self.active = Some(session.info.id.clone());
             let id = session.info.id.clone();
             self.unseen.retain(|(seen, _)| *seen != id);
             if let Some(session) = self.sessions.get_mut(index) {
+                if switched {
+                    session.write_notified = false;
+                }
                 session.grid.cursor_initialized = false;
                 session.restart_blink();
                 session.reset_announcer();
@@ -7366,6 +7383,12 @@ impl Terminals {
                 for index in 0..self.sessions.len() {
                     self.ensure_subscribed(index);
                 }
+                // The connection listed live again: v1
+                // `writeNotice.recovered()` on reconnect,
+                // so the next write outage notifies.
+                for session in &mut self.sessions {
+                    session.write_notified = false;
+                }
                 None
             }
             In::Listed(Err(reason)) => {
@@ -7436,14 +7459,38 @@ impl Terminals {
                 None
             }
             In::InputSettled {
-                restore, result, ..
+                terminal_id,
+                restore,
+                result,
             } => match result {
                 Ok(()) => {
+                    // A write landed: the outage is over
+                    // and the notice re-arms (v1
+                    // `notice.recovered()` per write).
+                    if let Some(session) =
+                        self.sessions.iter_mut().find(|s| s.info.id == terminal_id)
+                    {
+                        session.write_notified = false;
+                    }
                     self.error = None;
                     None
                 }
                 Err(reason) => {
-                    self.error = Some(format!("Terminal input failed: {reason}"));
+                    // One notice per outage per terminal
+                    // (v1 `writeNotice.ts`): repeats keep
+                    // the first failure standing instead
+                    // of restacking it per keystroke. A
+                    // terminal already gone stays silent,
+                    // as v1's closed stream suppresses
+                    // `onError`; the typed line still
+                    // restores either way.
+                    if let Some(session) =
+                        self.sessions.iter_mut().find(|s| s.info.id == terminal_id)
+                        && !session.write_notified
+                    {
+                        session.write_notified = true;
+                        self.error = Some(format!("Terminal input failed: {reason}"));
+                    }
                     restore
                 }
             },
@@ -9491,6 +9538,80 @@ mod tests {
         assert_eq!(session.selected_text(), "\\");
         session.select_cell(0, 11, true, false, 2, false);
         assert_eq!(session.selected_text(), "grope");
+    }
+
+    #[test]
+    fn write_notice_once_per_outage_matches_v1() {
+        // v1 writeNotice.test.ts: one notice per
+        // outage, re-armed by recovery; a fresh notice
+        // per terminal, and switching tabs (the screen
+        // remounts) starts a new budget.
+        let mut term = Terminals::default();
+        term.apply(In::Listed(Ok(vec![info("term-1"), info("term-2")])));
+        term.outbox.clear();
+        let fail = |term: &mut Terminals, id: &str, reason: &str| {
+            term.apply(In::InputSettled {
+                terminal_id: id.into(),
+                restore: Some("ls".into()),
+                result: Err(reason.into()),
+            })
+        };
+        assert_eq!(fail(&mut term, "term-1", "down").as_deref(), Some("ls"));
+        assert_eq!(term.error.as_deref(), Some("Terminal input failed: down"));
+        // Repeats stay quiet and keep the first failure
+        // standing; the typed line still restores.
+        assert_eq!(
+            fail(&mut term, "term-1", "still down").as_deref(),
+            Some("ls")
+        );
+        assert_eq!(term.error.as_deref(), Some("Terminal input failed: down"));
+        // Another terminal has its own budget.
+        fail(&mut term, "term-2", "other down");
+        assert_eq!(
+            term.error.as_deref(),
+            Some("Terminal input failed: other down")
+        );
+        // A successful write recovers: the next outage
+        // on that terminal notifies again.
+        term.apply(In::InputSettled {
+            terminal_id: "term-1".into(),
+            restore: None,
+            result: Ok(()),
+        });
+        assert_eq!(term.error, None);
+        fail(&mut term, "term-1", "down again");
+        assert_eq!(
+            term.error.as_deref(),
+            Some("Terminal input failed: down again")
+        );
+        // Picking the shown tab remounts nothing;
+        // switching away and back starts fresh.
+        term.select(0);
+        fail(&mut term, "term-1", "quiet");
+        assert_eq!(
+            term.error.as_deref(),
+            Some("Terminal input failed: down again")
+        );
+        term.select(1);
+        term.select(0);
+        fail(&mut term, "term-1", "after switch");
+        assert_eq!(
+            term.error.as_deref(),
+            Some("Terminal input failed: after switch")
+        );
+        // The connection listing live again re-arms
+        // every terminal (v1 reconnect `recovered()`).
+        term.apply(In::Listed(Ok(vec![info("term-1"), info("term-2")])));
+        assert_eq!(term.error, None);
+        fail(&mut term, "term-1", "post reconnect");
+        assert_eq!(
+            term.error.as_deref(),
+            Some("Terminal input failed: post reconnect")
+        );
+        // A terminal already gone stays silent.
+        term.error = None;
+        fail(&mut term, "term-gone", "gone");
+        assert_eq!(term.error, None);
     }
 
     #[test]
