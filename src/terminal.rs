@@ -7347,20 +7347,15 @@ impl Terminals {
         let Some(entry) = self.history.get(index) else {
             return false;
         };
+        let command = entry.command.clone();
         // Picking over the line ends any suggestion
         // marker standing on it (v1 `pickHistory`).
         if let Some(active) = self.active.clone() {
             self.clear_suggestion(&active);
         }
         let text = match run {
-            HistoryPick::Insert => entry
-                .command
-                .replace("\r\n", " ")
-                .replace(['\r', '\n'], " "),
-            HistoryPick::Run => format!(
-                "{}\r",
-                entry.command.replace("\r\n", "\r").replace('\n', "\r")
-            ),
+            HistoryPick::Insert => command.replace("\r\n", " ").replace(['\r', '\n'], " "),
+            HistoryPick::Run => format!("{}\r", command.replace("\r\n", "\r").replace('\n', "\r")),
         };
         self.send_raw(text.as_bytes())
     }
