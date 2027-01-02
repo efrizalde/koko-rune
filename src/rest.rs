@@ -8482,8 +8482,7 @@ fn apply_space_view(s: &mut State, view: SpaceView) {
         }
         SpaceView::Draft(project_id) => {
             let was_draft = s.new_chat;
-            crate::enter_new_chat(s);
-            s.draft_project = project_id;
+            crate::enter_project_new_chat(s, project_id);
             if !was_draft {
                 s.transcript.clear();
             }
@@ -21861,8 +21860,7 @@ pub fn new_thread_in_project(s: &mut State, pi: usize) {
     s.rest.page = Page::Home;
     s.settings.open = false;
     s.settings.schedules_open = false;
-    crate::enter_new_chat(s);
-    s.draft_project = (!project_id.is_empty()).then_some(project_id);
+    crate::enter_project_new_chat(s, (!project_id.is_empty()).then_some(project_id));
     s.pals_ui.close_group();
     s.interaction = s.draft_interaction;
     s.transcript.clear();
