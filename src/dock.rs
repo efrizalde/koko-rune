@@ -8062,7 +8062,7 @@ impl Dock {
                 })
                 .map(|(path, name, depth, is_dir)| TreeEntry {
                     path: (*path).to_owned(),
-                    name: if query.is_empty() { name } else { path }.to_owned(),
+                    name: if query.is_empty() { *name } else { *path }.to_owned(),
                     depth: *depth,
                     kind: if *is_dir {
                         TreeKind::Dir
@@ -24817,7 +24817,7 @@ mod tests {
             }]
         );
         assert!(dock.note_saving);
-        dock.tree_press("src".into(), On::Yes);
+        dock.tree_press("src".into(), On::Yes, 1);
         assert_eq!(
             dock.take_pending(),
             vec![DockFetch::Tree {
@@ -24827,7 +24827,7 @@ mod tests {
             }],
             "expanding a folder lists it"
         );
-        dock.tree_press("src/lib.rs".into(), On::No);
+        dock.tree_press("src/lib.rs".into(), On::No, 2);
         assert_eq!(dock.active, Some(Tab::File));
         assert_eq!(
             dock.take_pending(),
