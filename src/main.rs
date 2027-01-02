@@ -13418,7 +13418,12 @@ fn sidebar(s: &State, t: Tokens) -> El {
         })
         // v1 names these buttons ("Filter threads" /
         // "Add project") and drops the tooltip while its
-        // own menu is open.
+        // own menu is open. Each is one keyboard stop:
+        // v1's `Menu` trigger wrapper is tabIndex 0 with
+        // Enter/Space opening it (nav/overlay.tsx; the
+        // inner IconButton has no onClick, so kit gives
+        // it tabIndex -1), and Activity's New thread is
+        // a direct kit IconButton stop.
         .child({
             let button = press_button(
                 "filter",
@@ -13447,11 +13452,12 @@ fn sidebar(s: &State, t: Tokens) -> El {
                     Color::TRANSPARENT
                 },
             );
-            if ui.menu == projects::Menu::Filter {
+            let button = if ui.menu == projects::Menu::Filter {
                 button
             } else {
                 button.help("Filter threads")
-            }
+            };
+            kit_keyboard_stop(button, t, true, false)
         })
         .child({
             let button = press_button(
@@ -13477,16 +13483,17 @@ fn sidebar(s: &State, t: Tokens) -> El {
             } else {
                 Color::TRANSPARENT
             });
-            if ui.menu == projects::Menu::Add {
+            let button = if ui.menu == projects::Menu::Add {
                 button
             } else {
                 button.help("Add project")
-            }
+            };
+            kit_keyboard_stop(button, t, true, false)
         });
     // v1 SectionLabel trailing order: mark-all, filter,
     // add project, then Activity's New thread last.
     let trailing = if ui.view == projects::View::Activity {
-        trailing.child(
+        trailing.child(kit_keyboard_stop(
             press_button(
                 "activity-new-thread",
                 &CHAT_PLUS,
@@ -13501,7 +13508,10 @@ fn sidebar(s: &State, t: Tokens) -> El {
             )
             .label("New thread")
             .help("New thread"),
-        )
+            t,
+            true,
+            false,
+        ))
     } else {
         trailing
     };
@@ -38249,6 +38259,71 @@ mod tests {
         rt.frame(0.1);
         assert!(!rt.state.projects[0].threads[1].unread, "press clears");
         assert!(rt.state.projects[0].threads[0].unread, "snoozed kept");
+    }
+
+    #[test]
+    fn section_trailing_buttons_are_keyboard_stops_like_v1() {
+        // v1 rows.tsx SectionLabel: filter and add-project
+        // are `Menu` triggers (nav/overlay.tsx wrapper
+        // tabIndex 0, Enter/Space open) and Activity's
+        // New thread is a kit IconButton stop (tabIndex
+        // 0, Enter/Space activate). A pointer press
+        // focuses each; resetting its effect by hand and
+        // pressing the key re-applies it with no pointer.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let state = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        let key = |key: rune::Key| rune::KeyEvent {
+            key,
+            mods: rune::Mods::default(),
+        };
+        let mut tick = 0.0;
+        let mut press = |rt: &mut Runtime<State>, name: &str| {
+            tick += 0.5;
+            let (x, y) = rt.find(name).expect("trailing button present");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(tick);
+        };
+        rt.frame(0.0);
+        press(&mut rt, "filter");
+        assert_eq!(rt.state.projects_ui.menu, projects::Menu::Filter);
+        rt.state.projects_ui.menu = projects::Menu::None;
+        rt.frame(0.6);
+        rt.key(key(rune::Key::Enter));
+        rt.frame(0.7);
+        assert_eq!(
+            rt.state.projects_ui.menu,
+            projects::Menu::Filter,
+            "Return reopens the filter menu from its stop"
+        );
+        press(&mut rt, "add-project");
+        assert_eq!(rt.state.projects_ui.menu, projects::Menu::Add);
+        rt.state.projects_ui.menu = projects::Menu::None;
+        rt.frame(1.6);
+        rt.key(key(rune::Key::Text(" ".to_owned())));
+        rt.frame(1.7);
+        assert_eq!(
+            rt.state.projects_ui.menu,
+            projects::Menu::Add,
+            "Space reopens the add menu from its stop"
+        );
+        rt.state.projects_ui.menu = projects::Menu::None;
+        rt.state.projects_ui.view = projects::View::Activity;
+        rt.frame(1.8);
+        press(&mut rt, "activity-new-thread");
+        assert!(rt.state.new_chat, "press enters a new chat");
+        rt.state.new_chat = false;
+        rt.frame(2.4);
+        rt.key(key(rune::Key::Enter));
+        rt.frame(2.5);
+        assert!(rt.state.new_chat, "Return re-enters from its stop");
     }
 
     #[test]
