@@ -807,6 +807,19 @@ pub struct CommitRow {
     pub is_head: bool,
     /// Full message (detail body line), when reported.
     pub message: String,
+    /// Graph lane the daemon laid this row out on
+    /// (v1 `lane`, default 0).
+    pub lane: usize,
+    /// Lanes the walk needs at this row (v1
+    /// `lane_count`, default 1); the widest row sets
+    /// the graph column, past 12 it drops entirely.
+    pub lane_count: usize,
+    /// Lanes passing straight through this row.
+    pub through: Vec<usize>,
+    /// Lanes arriving from above into this row's node.
+    pub incoming: Vec<usize>,
+    /// Lanes leaving this row's node toward its parents.
+    pub outgoing: Vec<usize>,
 }
 
 /// One Explorer entry (`files.list` `FileEntry`).
@@ -2391,6 +2404,26 @@ fn u64_field(value: &Value, key: &str) -> u64 {
 
 fn bool_field(value: &Value, key: &str) -> bool {
     value.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn usize_field(value: &Value, key: &str) -> Option<usize> {
+    value
+        .get(key)
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+}
+
+fn usize_list(value: &Value, key: &str) -> Vec<usize> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(Value::as_u64)
+                .filter_map(|n| usize::try_from(n).ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn str_list(value: &Value, key: &str) -> Vec<String> {
@@ -4099,6 +4132,11 @@ pub fn parse_history(result: &Value) -> (Vec<CommitRow>, bool) {
                     refs: str_list(row, "refs"),
                     is_head: bool_field(row, "is_head"),
                     message: str_field(row, "message").to_owned(),
+                    lane: usize_field(row, "lane").unwrap_or(0),
+                    lane_count: usize_field(row, "lane_count").unwrap_or(1),
+                    through: usize_list(row, "through"),
+                    incoming: usize_list(row, "incoming"),
+                    outgoing: usize_list(row, "outgoing"),
                 })
                 .collect()
         })
@@ -5681,11 +5719,23 @@ mod tests {
             "commits": [{"hash": "a41f9c2e", "author": "Grope",
                 "date": "2026-12-09T08:42:00Z", "subject": "Retry",
                 "refs": ["main"], "is_head": true,
-                "parents": ["9f31c2a"]}],
+                "parents": ["9f31c2a"], "lane": 1, "lane_count": 3,
+                "through": [2], "incoming": [0, 1], "outgoing": [1]},
+                {"hash": "9f31c2a", "subject": "Parent"}],
             "has_more": true,
         }));
         assert!(has_more);
         assert_eq!(commits[0].parents, ["9f31c2a"]);
+        assert_eq!(commits[0].lane, 1);
+        assert_eq!(commits[0].lane_count, 3);
+        assert_eq!(commits[0].through, [2]);
+        assert_eq!(commits[0].incoming, [0, 1]);
+        assert_eq!(commits[0].outgoing, [1]);
+        // A daemon that reports no lanes reads as the
+        // single-lane walk v1 defaults to.
+        assert_eq!(commits[1].lane, 0);
+        assert_eq!(commits[1].lane_count, 1);
+        assert!(commits[1].through.is_empty());
         // 2026-12-23 is epoch day 20810.
         assert_eq!(commit_date(&commits[0].date, 20_810), "Dec 9");
         assert_eq!(commit_date("2025-01-02T00:00:00Z", 20_810), "Jan 2, 2025");
