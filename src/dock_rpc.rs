@@ -363,6 +363,17 @@ pub enum DockFetch {
         /// Group member path, when the row named one.
         repo: Option<String>,
     },
+    /// One issue's detail (`github.issue.detail
+    /// {project_id, number, repo?}`, v1 `useIssue`):
+    /// row press in PRs & issues.
+    IssueDetail {
+        /// Owning project.
+        project_id: String,
+        /// Issue number.
+        number: u64,
+        /// Group member path, when the row named one.
+        repo: Option<String>,
+    },
     /// One timeline page (`github.pr.page
     /// {project_id, number, kind: "timeline", page,
     /// cursor?, repo?}`, v1 `useTimeline`): row press in
@@ -1000,6 +1011,63 @@ pub struct IssueRow {
     pub milestone: String,
     /// PR numbers that close it.
     pub linked: Vec<u64>,
+}
+
+/// One issue comment (v1 `IssueComment`): painted as a
+/// timeline comment row, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IssueComment {
+    /// GitHub node id (the row key).
+    pub id: String,
+    /// Author login; empty when the account is gone.
+    pub author: String,
+    /// Comment text (Markdown).
+    pub body: String,
+    /// RFC 3339 creation time (v1 `created_at`).
+    pub created_at: String,
+    /// Web URL.
+    pub url: String,
+}
+
+/// A pull request that closes an issue (v1
+/// `IssueLinkedPull`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IssueLinkedPull {
+    /// Pull-request number.
+    pub number: u64,
+    /// Title.
+    pub title: String,
+    /// Web URL.
+    pub url: String,
+    /// OPEN | MERGED | CLOSED.
+    pub state: String,
+}
+
+/// `github.issue.detail` answer (v1 `IssueDetailResult`):
+/// the issue record, its description, the first comments
+/// (at most 100, oldest first) with the full count, and
+/// the titled pull requests that close it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueDetail {
+    /// The issue record, fresher than the list row.
+    pub issue: IssueRow,
+    /// Description body; empty paints v1's placeholder.
+    pub body: String,
+    /// First comments, oldest first.
+    pub comments: Vec<IssueComment>,
+    /// All comments; past `comments` the rest read on
+    /// GitHub (v1 `unread`).
+    pub comment_count: u64,
+    /// Titled closing pull requests, when reported.
+    pub pull_requests: Vec<IssueLinkedPull>,
+}
+
+impl IssueDetail {
+    /// Comments past the fetched page (v1 `unread`).
+    pub fn unread(&self) -> u64 {
+        self.comment_count
+            .saturating_sub(self.comments.len() as u64)
+    }
 }
 
 /// PRs/issues payload; per-repo failures ride along (v1 shows
@@ -2151,6 +2219,8 @@ pub enum DockData {
     Links(LinksData),
     /// One pull request's detail (`github.pr.detail`).
     PullDetail(Box<PrDetail>),
+    /// One issue's detail (`github.issue.detail`).
+    IssueDetail(Box<IssueDetail>),
     /// One timeline page (`github.pr.page` timeline).
     PullTimeline(PrTimeline),
     /// Timeline comment posted (`github.pr.action`
@@ -4523,37 +4593,36 @@ fn parse_assignees(rows: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// One issue record (v1 `Issue`), shared by the list
+/// rows and the detail answer; `None` without a number.
+fn parse_issue_row(row: &Value) -> Option<IssueRow> {
+    let number = row.get("number").and_then(Value::as_u64)?;
+    let linked = row
+        .get("linked_pull_requests")
+        .and_then(Value::as_array)
+        .map(|rows| rows.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    Some(IssueRow {
+        number,
+        title: str_field(row, "title").to_owned(),
+        url: str_field(row, "url").to_owned(),
+        repo: opt_str(row, "repo"),
+        author: str_field(row, "author").to_owned(),
+        state: str_field(row, "state").to_owned(),
+        state_reason: str_field(row, "state_reason").to_owned(),
+        labels: parse_labels(row.get("labels")),
+        assignees: parse_assignees(row.get("assignees")),
+        milestone: str_field(row, "milestone").to_owned(),
+        linked,
+    })
+}
+
 /// Parses `github.issue.list`.
 pub fn parse_issues(result: &Value) -> LinksData {
     let issues = result
         .get("issues")
         .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| {
-                    let number = row.get("number").and_then(Value::as_u64)?;
-                    let labels = parse_labels(row.get("labels"));
-                    let linked = row
-                        .get("linked_pull_requests")
-                        .and_then(Value::as_array)
-                        .map(|rows| rows.iter().filter_map(Value::as_u64).collect())
-                        .unwrap_or_default();
-                    Some(IssueRow {
-                        number,
-                        title: str_field(row, "title").to_owned(),
-                        url: str_field(row, "url").to_owned(),
-                        repo: opt_str(row, "repo"),
-                        author: str_field(row, "author").to_owned(),
-                        state: str_field(row, "state").to_owned(),
-                        state_reason: str_field(row, "state_reason").to_owned(),
-                        labels,
-                        assignees: parse_assignees(row.get("assignees")),
-                        milestone: str_field(row, "milestone").to_owned(),
-                        linked,
-                    })
-                })
-                .collect()
-        })
+        .map(|rows| rows.iter().filter_map(parse_issue_row).collect())
         .unwrap_or_default();
     LinksData {
         issues,
@@ -4561,6 +4630,71 @@ pub fn parse_issues(result: &Value) -> LinksData {
         has_more: bool_field(result, "has_more"),
         ..LinksData::default()
     }
+}
+
+/// Two GitHub web URLs in the same repository (v1
+/// `githubPull(url)?.remote === githubRepo(issue.url)`):
+/// host/owner/repo, case-folded; anything unparseable
+/// reads as another repository.
+pub fn same_github_repo(a: &str, b: &str) -> bool {
+    fn remote(url: &str) -> Option<String> {
+        let rest = url.split("://").nth(1)?;
+        let mut parts = rest.split('/').filter(|part| !part.is_empty());
+        let host = parts.next()?;
+        let owner = parts.next()?;
+        let repo = parts.next()?.trim_end_matches(".git");
+        (!repo.is_empty()).then(|| format!("{host}/{owner}/{repo}").to_ascii_lowercase())
+    }
+    matches!((remote(a), remote(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// Parses `github.issue.detail`; `None` when the answer
+/// carries no issue record (not a detail shape). A
+/// missing `comment_count` reads as the fetched count,
+/// so no phantom "rest" row paints.
+pub fn parse_issue_detail(result: &Value) -> Option<IssueDetail> {
+    let issue = parse_issue_row(result.get("issue")?)?;
+    let comments: Vec<IssueComment> = result
+        .get("comments")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|comment| IssueComment {
+                    id: str_field(comment, "id").to_owned(),
+                    author: str_field(comment, "author").to_owned(),
+                    body: str_field(comment, "body").to_owned(),
+                    created_at: str_field(comment, "created_at").to_owned(),
+                    url: str_field(comment, "url").to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let pull_requests = result
+        .get("pull_requests")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|pull| {
+                    Some(IssueLinkedPull {
+                        number: pull.get("number").and_then(Value::as_u64)?,
+                        title: str_field(pull, "title").to_owned(),
+                        url: str_field(pull, "url").to_owned(),
+                        state: str_field(pull, "state").to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(IssueDetail {
+        comment_count: result
+            .get("comment_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(comments.len() as u64),
+        issue,
+        body: str_field(result, "body").to_owned(),
+        comments,
+        pull_requests,
+    })
 }
 
 /// v1 `reviewerRows` (`pulls/detail/model.ts`): one
@@ -5820,6 +5954,46 @@ mod tests {
             })
         );
         assert!(parse_pr_detail(&json!({"checks": []})).is_none());
+        // v1 `IssueDetailResult`: record, body, first
+        // comments, full count, titled closing pulls.
+        let issue = parse_issue_detail(&json!({
+            "issue": {"number": 7, "title": "Crash", "state": "OPEN",
+                "url": "https://github.com/o/r/issues/7",
+                "author": "ana", "assignees": [{"login": "bo"}],
+                "milestone": "v1", "linked_pull_requests": [9]},
+            "body": "Steps.",
+            "comments": [{"id": "c1", "author": "cy", "body": "Me too",
+                "created_at": "2026-12-20T00:00:00Z",
+                "url": "https://github.com/o/r/issues/7#c1"}],
+            "comment_count": 3,
+            "pull_requests": [{"number": 9, "title": "Fix",
+                "url": "https://github.com/O/R/pull/9", "state": "MERGED"},
+                {"title": "numberless"}]
+        }))
+        .expect("issue detail shape");
+        assert_eq!(issue.issue.assignees, ["bo"]);
+        assert_eq!(issue.body, "Steps.");
+        assert_eq!(issue.comments[0].author, "cy");
+        assert_eq!(issue.unread(), 2);
+        assert_eq!(issue.pull_requests.len(), 1);
+        assert!(same_github_repo(
+            &issue.pull_requests[0].url,
+            &issue.issue.url
+        ));
+        assert!(!same_github_repo(
+            "https://github.com/o/other/pull/9",
+            &issue.issue.url
+        ));
+        assert!(!same_github_repo("not a url", &issue.issue.url));
+        // No record, no detail; a missing count reads as
+        // the fetched comments, never phantom unread.
+        assert!(parse_issue_detail(&json!({"body": "x"})).is_none());
+        let bare = parse_issue_detail(&json!({
+            "issue": {"number": 1},
+            "comments": [{"id": "c1"}]
+        }))
+        .expect("bare issue detail");
+        assert_eq!(bare.unread(), 0);
         // Issues pages append deduped by repo+number;
         // has_more/failures ride the newest page.
         let page = |numbers: &[u64], has_more: bool| {

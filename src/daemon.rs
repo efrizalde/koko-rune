@@ -7378,6 +7378,27 @@ impl Client<'_> {
                             .ok_or_else(|| "the daemon returned no pull request".to_owned())
                     })
             }
+            DockFetch::IssueDetail {
+                project_id,
+                number,
+                repo,
+            } => {
+                // v1 `useIssue`: repo omitted for a plain
+                // project, never null.
+                let mut params = json!({
+                    "project_id": project_id,
+                    "number": number,
+                });
+                if let Some(repo) = repo {
+                    params["repo"] = json!(repo);
+                }
+                self.call_rpc("github.issue.detail", params)?
+                    .and_then(|result| {
+                        crate::dock_rpc::parse_issue_detail(&result)
+                            .map(|detail| DockData::IssueDetail(Box::new(detail)))
+                            .ok_or_else(|| "the daemon returned no issue".to_owned())
+                    })
+            }
             DockFetch::PullTimeline {
                 project_id,
                 number,
