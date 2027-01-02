@@ -40,6 +40,11 @@ same dimmed slot either way.
 
 ## Remaining
 
+- Focus retention across the disable: v1's
+  aria-disabled element keeps focus when the sweep
+  clears the last unread, Rune's `El::disabled`
+  drops it, so Return after a later unread needs
+  a fresh focus here.
 - Summary pop animation (v1 `usePopOnChange` +
   `popAnimation` on the summary label),
   filter/add-project/activity-new-thread keyboard
