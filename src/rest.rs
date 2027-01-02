@@ -1378,6 +1378,10 @@ pub struct Machine {
     /// Reachable share of the last week (v1
     /// `MachineCard.online_ratio_7d`).
     pub online_ratio_7d: Option<f64>,
+    /// Saved SSH route to this member (v1
+    /// EditorAction gate); `None` on a discovery hint
+    /// alone and on seeded rows.
+    pub ssh_route: Option<crate::machines_rpc::SshRoute>,
 }
 
 /// Modal dialog kinds (v1 `dialogs/Dialogs.tsx` subset).
@@ -4318,6 +4322,7 @@ impl Rest {
                 update: row.update,
                 update_progress: row.update_progress,
                 online_ratio_7d: row.online_ratio_7d,
+                ssh_route: row.ssh_route,
             })
             .collect();
         self.assign_machine_glyphs();
@@ -5022,6 +5027,7 @@ impl Rest {
                 update: None,
                 update_progress: false,
                 online_ratio_7d: None,
+                ssh_route: None,
             },
             Machine {
                 id: "seed-studio".to_owned(),
@@ -5035,6 +5041,7 @@ impl Rest {
                 update: None,
                 update_progress: false,
                 online_ratio_7d: None,
+                ssh_route: None,
             },
         ];
         self.machines_loaded = true;
@@ -25958,6 +25965,7 @@ mod tests {
                 update: None,
                 update_progress: false,
                 online_ratio_7d: None,
+                ssh_route: None,
             }],
             found: Vec::new(),
             tailscale_note: None,
@@ -26076,6 +26084,7 @@ mod tests {
                     update: None,
                     update_progress: false,
                     online_ratio_7d: None,
+                    ssh_route: None,
                 }],
                 found: Vec::new(),
                 tailscale_note: None,
@@ -26313,6 +26322,7 @@ mod tests {
             update: None,
             update_progress: false,
             online_ratio_7d: None,
+            ssh_route: None,
         };
         let mut rest = Rest {
             machines: vec![
@@ -26380,6 +26390,7 @@ mod tests {
                     update: None,
                     update_progress: false,
                     online_ratio_7d: None,
+                    ssh_route: None,
                 }],
                 found: Vec::new(),
                 tailscale_note: None,
@@ -26431,6 +26442,7 @@ mod tests {
             update: None,
             update_progress: progress,
             online_ratio_7d: None,
+            ssh_route: None,
         };
         let mut rest = Rest {
             update_error: Some("old refusal".into()),
@@ -26556,6 +26568,7 @@ mod tests {
             update: None,
             update_progress: true,
             online_ratio_7d: None,
+            ssh_route: None,
         }];
         assert!(rest.queue_machine(MachineAction::UpdateAll));
         let mut reloaded = Rest::default();
@@ -26582,6 +26595,7 @@ mod tests {
             update: None,
             update_progress: false,
             online_ratio_7d: None,
+            ssh_route: None,
         };
         let mut rest = Rest {
             machines: vec![
@@ -26653,6 +26667,7 @@ mod tests {
             update: None,
             update_progress: false,
             online_ratio_7d: None,
+            ssh_route: None,
         };
         let status = |machines: Vec<MachineRow>| NetworkStatus {
             enabled: true,
@@ -30202,6 +30217,7 @@ mod tests {
             update: None,
             update_progress: false,
             online_ratio_7d: None,
+            ssh_route: None,
         };
         let mut s = State::default();
         let mut tx = rune::Tx::default();

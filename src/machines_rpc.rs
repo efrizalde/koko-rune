@@ -21,6 +21,38 @@ use serde_json::{Value, json};
 
 use crate::settings::On;
 
+/// A saved SSH route to a member (v1 `environment/
+/// EditorAction.tsx` at 2f5f43a): the user/host a
+/// person saved for reaching that machine over SSH.
+/// A discovery hint never becomes one — it names no
+/// user/host to open a folder with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshRoute {
+    /// SSH user.
+    pub user: String,
+    /// SSH host (hostname, IPv4, or bracketless IPv6).
+    pub host: String,
+    /// SSH port, when the route spells one.
+    pub port: Option<u16>,
+}
+
+impl SshRoute {
+    /// `user@host[:port]` for an editor's remote
+    /// authority; an IPv6 host brackets so the port
+    /// stays unambiguous.
+    pub fn authority(&self) -> String {
+        let host = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        match self.port {
+            Some(port) => format!("{}@{host}:{port}", self.user),
+            None => format!("{}@{host}", self.user),
+        }
+    }
+}
+
 /// One network member (`network.status` `members[]` subset).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MachineRow {
@@ -57,6 +89,11 @@ pub struct MachineRow {
     /// `MachineCard.online_ratio_7d`): the always-on
     /// lender fallback when the daemon gives no verdict.
     pub online_ratio_7d: Option<f64>,
+    /// Saved SSH route to this member, when one names
+    /// a user and host; `None` for a discovery hint
+    /// alone (v1 EditorAction offers the remote folder
+    /// only off a saved route).
+    pub ssh_route: Option<SshRoute>,
 }
 
 /// One machine found on the tailnet, not yet a member
@@ -835,6 +872,75 @@ pub fn parse_ssh_target(input: &str) -> Result<SshTarget, String> {
     })
 }
 
+/// One route object as a saved SSH route, or `None`:
+/// both user and host must be named and well-formed
+/// (the `parse_ssh_target` part rules), a spelled
+/// port must be 1..=65535, and a discovery-marked
+/// entry never counts however it is shaped.
+fn ssh_route_of(route: &Value) -> Option<SshRoute> {
+    if !route.is_object() {
+        return None;
+    }
+    let marked_discovery = ["kind", "type", "source", "origin"]
+        .iter()
+        .any(|key| str_field(route, key).eq_ignore_ascii_case("discovery"))
+        || route.get("discovery").and_then(Value::as_bool) == Some(true)
+        || route.get("saved").and_then(Value::as_bool) == Some(false);
+    if marked_discovery {
+        return None;
+    }
+    let user = str_field(route, "user").trim();
+    let host = str_field(route, "host").trim();
+    if !ssh_part_ok(user) {
+        return None;
+    }
+    let host = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if !ssh_part_ok(host) && host.parse::<std::net::Ipv6Addr>().is_err() {
+        return None;
+    }
+    let port = match route.get("port") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|port| u16::try_from(port).ok())
+                .filter(|port| *port >= 1)?,
+        ),
+    };
+    Some(SshRoute {
+        user: user.to_owned(),
+        host: host.to_owned(),
+        port,
+    })
+}
+
+/// A member's saved SSH route (v1 EditorAction gate):
+/// an `ssh_route`/`ssh` object naming user+host, or
+/// the first `routes[]` entry of kind `ssh` that
+/// does. A discovery hint (a hint line, a found
+/// machine, a route naming neither) yields `None`,
+/// so the remote folder is never offered off one.
+pub fn saved_ssh_route(member: &Value) -> Option<SshRoute> {
+    for key in ["ssh_route", "ssh"] {
+        if let Some(route) = member.get(key).and_then(ssh_route_of) {
+            return Some(route);
+        }
+    }
+    member
+        .get("routes")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|route| {
+            ["kind", "type"]
+                .iter()
+                .any(|key| str_field(route, key).eq_ignore_ascii_case("ssh"))
+        })
+        .find_map(ssh_route_of)
+}
+
 /// Why an ssh run failed, in words (v1 `explain` in
 /// environments/ssh.ts, word for word): a port that never
 /// connected and a handshake that stalled after connecting
@@ -1326,6 +1432,7 @@ pub fn parse_status(result: &Value) -> Result<NetworkStatus, String> {
                     .get("online_ratio_7d")
                     .and_then(Value::as_f64)
                     .filter(|ratio| ratio.is_finite()),
+                ssh_route: saved_ssh_route(member),
                 id,
             })
         })
@@ -2576,6 +2683,64 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(settled, MachineOutcome::OutboxSettled(_)));
+    }
+
+    #[test]
+    fn saved_ssh_route_needs_user_and_host_not_a_hint() {
+        // A saved route naming user+host (object or
+        // routes[] ssh entry) is the only offer gate.
+        assert_eq!(
+            saved_ssh_route(&json!({
+                "ssh_route": {"user": "ada", "host": "dev-box", "port": 2222}
+            })),
+            Some(SshRoute {
+                user: "ada".into(),
+                host: "dev-box".into(),
+                port: Some(2222),
+            })
+        );
+        assert_eq!(
+            saved_ssh_route(&json!({
+                "routes": [
+                    {"kind": "discovery", "hint": "dev-box.local"},
+                    {"kind": "ssh", "user": "ada", "host": "[2001:db8::1]"}
+                ]
+            }))
+            .map(|route| route.authority()),
+            Some("ada@[2001:db8::1]".to_owned())
+        );
+        // A discovery hint alone, a route missing its
+        // user, a discovery-marked entry naming both,
+        // and a spelled-out bad port all offer nothing.
+        for member in [
+            json!({"routes": [{"kind": "discovery", "hint": "ada@dev-box"}]}),
+            json!({"ssh_route": {"host": "dev-box"}}),
+            json!({"ssh_route": {"user": "ada"}}),
+            json!({"routes": [{"kind": "ssh", "source": "discovery",
+                                "user": "ada", "host": "dev-box"}]}),
+            json!({"ssh_route": {"user": "ada", "host": "dev-box", "port": 70000}}),
+            json!({"name": "dev-box", "ts_name": "dev-box.tail.ts.net"}),
+        ] {
+            assert_eq!(saved_ssh_route(&member), None, "{member}");
+        }
+        // The route rides the parsed member row.
+        let status = parse_status(&json!({
+            "enabled": true,
+            "members": [
+                {"machine_id": "m-self", "is_self": true, "status": "online"},
+                {"machine_id": "m-dev", "status": "online",
+                 "ssh_route": {"user": "ada", "host": "dev-box"}}
+            ]
+        }))
+        .expect("status");
+        assert_eq!(status.machines[0].ssh_route, None);
+        assert_eq!(
+            status.machines[1]
+                .ssh_route
+                .as_ref()
+                .map(SshRoute::authority),
+            Some("ada@dev-box".to_owned())
+        );
     }
 
     #[test]

@@ -11,10 +11,16 @@
 //! Escape close, the card shell (radius 12, padding 6,
 //! borderLight rim, popover fill — v1's opaque fallback
 //! for the lightened `frostStacked` glass tint, #2440),
-//! and the environment/checkout rows plus branch,
-//! repository, pull-request and changes rows when the
-//! dock already holds that git read. Still owed: the
-//! remaining v1 sections (editor, scripts, servers,
+//! the environment/checkout rows, the editor action
+//! (v1 `environment/EditorAction.tsx` at 2f5f43a: the
+//! thread's folder in the preferred editor, the same
+//! editor choices as the local folder action, another
+//! machine's folder over SSH only when a saved route
+//! names its user/host — a discovery hint never
+//! offers it — failures on the notice pill), plus
+//! branch, repository, pull-request and changes rows
+//! when the dock already holds that git read. Still
+//! owed: the remaining v1 sections (scripts, servers,
 //! automation, tasks, linked, lineage, side chat,
 //! context/usage/machine-load telemetry, thread note,
 //! pinned messages), section reorder/hide settings,
@@ -25,7 +31,7 @@ use std::collections::HashSet;
 
 use rune::{Color, El, col, el, icon, row};
 
-use crate::{BRANCH, FOLDER, LAPTOP, State, Tokens, X, label};
+use crate::{BRANCH, CHECK, CHEV_D, FOLDER, LAPTOP, State, Tokens, X, label};
 
 /// Card width (v1 `Math.min(288, dock.width - 24)`).
 pub const WIDTH: f32 = 288.0;
@@ -44,6 +50,10 @@ pub struct Panel {
     /// Unreadable file left untouched: remembered state
     /// stays session-only (v1 persist posture).
     blocked: bool,
+    /// Editor choices expanded under the editor row
+    /// (v1 EditorAction menu); session-only, closes
+    /// with the card and on a thread switch.
+    editor_menu: bool,
 }
 
 impl Panel {
@@ -58,6 +68,16 @@ impl Panel {
         self.open_thread.is_some()
     }
 
+    /// Editor choices expanded (v1 EditorAction menu).
+    pub fn editor_menu_open(&self) -> bool {
+        self.editor_menu
+    }
+
+    /// Editor row chevron: expand/collapse the choices.
+    pub fn toggle_editor_menu(&mut self) {
+        self.editor_menu = !self.editor_menu;
+    }
+
     /// Titlebar trigger press (v1 `toggle`): close when
     /// this thread's card shows, else open it and
     /// remember the choice for the thread.
@@ -69,6 +89,7 @@ impl Panel {
             self.close();
         } else {
             self.open_thread = Some(thread_id.to_owned());
+            self.editor_menu = false;
             self.remembered.insert(thread_id.to_owned());
         }
     }
@@ -77,6 +98,7 @@ impl Panel {
     /// (v1 `closeEnvironmentPanel` clears the persisted
     /// flag). True when a card was showing.
     pub fn close(&mut self) -> bool {
+        self.editor_menu = false;
         match self.open_thread.take() {
             Some(thread_id) => {
                 self.remembered.remove(&thread_id);
@@ -100,6 +122,7 @@ impl Panel {
             return false;
         }
         self.open_thread = next;
+        self.editor_menu = false;
         true
     }
 
@@ -185,6 +208,27 @@ pub fn checkout_label(worktree_path: Option<&str>) -> String {
     }
 }
 
+/// Where the editor action opens (v1 EditorAction):
+/// this machine's folder, or another machine's folder
+/// over its saved SSH route. The caller builds the
+/// remote arm only from a saved route naming
+/// user/host; a discovery hint builds nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorTarget {
+    /// Folder on this machine.
+    Local {
+        /// Absolute folder path.
+        folder: String,
+    },
+    /// Folder on another machine, over SSH.
+    Remote {
+        /// Absolute folder path on that machine.
+        folder: String,
+        /// Saved SSH route to it.
+        route: crate::machines_rpc::SshRoute,
+    },
+}
+
 /// Rows the card paints, folded by the caller from
 /// state it already holds; `None` rows are omitted,
 /// never invented.
@@ -208,6 +252,10 @@ pub struct Rows {
     pub pull_request: Option<String>,
     /// Dirty file count, when known.
     pub dirty: Option<u64>,
+    /// Editor action target, when the thread's folder
+    /// is known (and, for another machine, a saved
+    /// SSH route names its user/host).
+    pub editor: Option<EditorTarget>,
 }
 
 /// One v1 `DetailRow`: 28 tall, gap 8, padding 8/6,
@@ -249,7 +297,117 @@ fn detail_row(
 /// `EnvironmentPanel` header): environment row first,
 /// as the default section order paints it, then the
 /// checkout and git rows the caller can stand behind.
-pub fn card(rows: &Rows, t: Tokens) -> El {
+/// Open `target` in `editor` (v1 EditorAction press):
+/// the pick becomes the remembered default once it
+/// opens, a failure lands on the notice pill like
+/// v1's toast, and the choices collapse either way.
+fn open_editor(s: &mut State, editor: &crate::editors::Editor, target: &EditorTarget) {
+    s.thread_details.editor_menu = false;
+    let opened = match target {
+        EditorTarget::Local { folder } => crate::editors::open_folder(editor, folder),
+        EditorTarget::Remote { folder, route } => {
+            crate::editors::open_remote_folder(editor, route, folder)
+        }
+    };
+    match opened {
+        Ok(()) => crate::onboarding::save_editor_pref(editor.id),
+        Err(reason) => s.rest.notice = Some(reason),
+    }
+}
+
+/// The editor action row + expanded choices (v1
+/// EditorAction): the row opens the preferred editor,
+/// its chevron expands the same installed-editor
+/// choices the local folder action offers — remote
+/// included, so an editor with no SSH folder mode
+/// refuses by name on press instead of vanishing.
+/// Live only: detection probes this machine, so a
+/// target-less (seeded) card never paints it.
+fn editor_section(target: &EditorTarget, menu_open: bool, t: Tokens) -> Option<El> {
+    let editors = crate::editors::installed_editors();
+    let saved = crate::onboarding::load_editor_pref();
+    let preferred = crate::editors::default_editor(&editors, saved.as_deref())?.clone();
+    let remote = matches!(target, EditorTarget::Remote { .. });
+    let row_target = target.clone();
+    let row_editor = preferred.clone();
+    let mut section = col().key("environment-editor").child(
+        row()
+            .h(28.0)
+            .items_center()
+            .gap(8.0)
+            .pl(8.0)
+            .pr(6.0)
+            .radius(6.0)
+            .child(icon(&FOLDER, 14.0).color(t.dim(0.62)))
+            .child(
+                el().key("environment-editor-open")
+                    .role("button")
+                    .label(format!("Open in {}", preferred.name))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .hover(t.wash(0.05))
+                    .on_press(move |s: &mut State| {
+                        open_editor(s, &row_editor, &row_target);
+                    })
+                    .child(label(
+                        &format!("Open in {}", preferred.name),
+                        13.0,
+                        400.0,
+                        t.text,
+                    )),
+            )
+            .child(if remote {
+                label("SSH", 12.0, 400.0, t.dim(0.62))
+            } else {
+                label("", 12.0, 400.0, t.dim(0.62))
+            })
+            .child(
+                el().key("environment-editor-menu")
+                    .size(24.0, 24.0)
+                    .radius(6.0)
+                    .center()
+                    .hover(t.wash(0.08))
+                    .role("button")
+                    .label("Choose editor")
+                    .child(icon(&CHEV_D, 14.0).color(t.dim(0.62)))
+                    .on_press(|s: &mut State| {
+                        s.thread_details.toggle_editor_menu();
+                    }),
+            ),
+    );
+    if menu_open {
+        for editor in editors {
+            let choice_target = target.clone();
+            let choice = editor.clone();
+            let is_preferred = editor.id == preferred.id;
+            section = section.child(
+                row()
+                    .key(format!("environment-editor-{}", editor.id))
+                    .role("button")
+                    .label(editor.name)
+                    .h(28.0)
+                    .items_center()
+                    .gap(8.0)
+                    .pl(30.0)
+                    .pr(6.0)
+                    .radius(6.0)
+                    .hover(t.wash(0.05))
+                    .on_press(move |s: &mut State| {
+                        open_editor(s, &choice, &choice_target);
+                    })
+                    .child(label(editor.name, 13.0, 400.0, t.text).grow(1.0).min_w(0.0))
+                    .child(if is_preferred {
+                        icon(&CHECK, 12.0).color(t.dim(0.62))
+                    } else {
+                        icon(&CHECK, 12.0).color(t.dim(0.0))
+                    }),
+            );
+        }
+    }
+    Some(section)
+}
+
+pub fn card(rows: &Rows, editor_menu_open: bool, t: Tokens) -> El {
     let mut card = col()
         .key("environment-panel")
         .role("region")
@@ -294,10 +452,17 @@ pub fn card(rows: &Rows, t: Tokens) -> El {
             None,
             t,
         ));
+    // Editor action between checkout and branch, as
+    // v1's default section order paints it.
+    if let Some(target) = &rows.editor
+        && let Some(section) = editor_section(target, editor_menu_open, t)
+    {
+        card = card.child(section);
+    }
     // v1 default section order (`detailLayout.ts`):
     // branch, pull request, repository, changes
-    // (editor/scripts between checkout and branch are
-    // owed; git actions start hidden). One divider
+    // (scripts between editor and branch are owed;
+    // git actions start hidden). One divider
     // opens the git group, as v1's standalone rule
     // paints before branch.
     let git_rows = rows.branch.is_some()
@@ -377,6 +542,17 @@ mod tests {
         assert!(!panel.any_open());
         assert!(panel.sync(Some("t1")));
         assert!(panel.is_open("t1"));
+        // Editor choices collapse on a thread switch
+        // and on close, never leak to the next card.
+        panel.toggle_editor_menu();
+        assert!(panel.editor_menu_open());
+        assert!(panel.sync(Some("t2")));
+        assert!(!panel.editor_menu_open());
+        assert!(panel.sync(Some("t1")));
+        panel.toggle_editor_menu();
+        panel.close();
+        assert!(!panel.editor_menu_open());
+        panel.toggle("t1");
         // Toggle off forgets the thread.
         panel.toggle("t1");
         assert!(!panel.any_open());
