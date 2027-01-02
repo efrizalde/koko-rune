@@ -1185,6 +1185,11 @@ struct Project {
     /// `None` for seed/free-chat rows and daemons without
     /// spaces. The space filter reads it (v1 `inSpace`).
     space_id: Option<String>,
+    /// Normalized origins (wire `repo.remote`, plus a
+    /// group's member `repos[].remote`): prompt-link
+    /// repo matching reads them (v1
+    /// `findPromptLinkProject`).
+    remotes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4795,17 +4800,31 @@ fn prune_pal_threads(s: &mut State) {
 fn open_prompt_link(s: &mut State, link: features::PromptLink) {
     let mut notice = None;
     let mut link_project = None;
-    if let Some(repo) = &link.repo {
-        let wanted = repo.to_lowercase();
-        link_project = s
-            .projects
-            .iter()
-            .find(|p| p.id.to_lowercase() == wanted || p.name.to_lowercase() == wanted)
-            .map(|p| p.id.clone())
-            .filter(|id| !id.is_empty());
+    // A vendor pull-request URL names its repository
+    // when no repo does (v1 `openPromptLink`).
+    let named_repo = link.repo.clone().or_else(|| {
+        link.pull_request
+            .clone()
+            .filter(|pr| features::prompt_link_repo_remote(pr).is_some())
+    });
+    if let Some(repo) = &named_repo {
+        link_project = features::prompt_link_project_index(
+            s.projects.iter().map(|p| {
+                (
+                    p.id.as_str(),
+                    p.name.as_str(),
+                    p.path.as_str(),
+                    &p.remotes[..],
+                )
+            }),
+            repo,
+        )
+        .map(|index| s.projects[index].id.clone())
+        .filter(|id| !id.is_empty());
         if link_project.is_none() {
             notice = Some(format!(
-                "Project {repo} is not added here. Draft opened without it."
+                "Project {} is not added here. Draft opened without it.",
+                features::prompt_link_repo_label(repo)
             ));
         }
     }
@@ -7198,6 +7217,7 @@ impl Default for State {
                     is_git: false,
                     checkout_machines: Some(Vec::new()),
                     space_id: None,
+                    remotes: Vec::new(),
                 })
                 .collect(),
             recents: SEED_RECENTS.iter().map(Thread::from).collect(),
@@ -9644,6 +9664,12 @@ impl State {
                     is_git: p.is_git,
                     checkout_machines: p.checkout_machines.clone(),
                     space_id: p.space_id.clone(),
+                    remotes: p
+                        .repo
+                        .iter()
+                        .chain(p.repos.iter())
+                        .filter_map(|identity| identity.remote.clone())
+                        .collect(),
                 }
             })
             .chain(optimistic)
@@ -34053,6 +34079,7 @@ mod tests {
             is_git: false,
             checkout_machines: Some(Vec::new()),
             space_id: None,
+            remotes: Vec::new(),
         });
         s.projects_ui.pending_adds.push(projects::AddRequest {
             path: "/repos/delta".to_owned(),

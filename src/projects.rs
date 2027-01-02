@@ -1894,6 +1894,7 @@ pub fn submit_create(s: &mut State) {
         is_git: false,
         checkout_machines: Some(Vec::new()),
         space_id: s.rest.active_space.clone(),
+        remotes: Vec::new(),
     });
     s.projects_ui.pending_adds.push(AddRequest {
         path,
@@ -2105,6 +2106,7 @@ fn add_repository(s: &mut State, path: String, extra_folders: Vec<String>) {
         is_git: false,
         checkout_machines: Some(Vec::new()),
         space_id: s.rest.active_space.clone(),
+        remotes: Vec::new(),
     });
     s.projects_ui.pending_adds.push(AddRequest {
         path,
@@ -2261,6 +2263,7 @@ pub fn submit_sheet(s: &mut State) {
         is_git: false,
         checkout_machines: Some(Vec::new()),
         space_id: s.rest.active_space.clone(),
+        remotes: Vec::new(),
     });
     s.projects_ui.view = View::Projects;
     s.projects_ui.hide_empty = false;
@@ -6579,6 +6582,7 @@ mod tests {
             is_git: false,
             checkout_machines: Some(Vec::new()),
             space_id: None,
+            remotes: Vec::new(),
         };
         let mut projects = vec![
             card("w", "website"),
@@ -6758,6 +6762,7 @@ mod tests {
             is_git: false,
             checkout_machines: Some(Vec::new()),
             space_id: None,
+            remotes: Vec::new(),
         });
         let empty = s.projects.last().expect("pushed");
         assert!(project_visible(empty, &s.projects_ui));
