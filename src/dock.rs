@@ -1434,6 +1434,12 @@ struct LinkDetail {
     additions: Option<u64>,
     deletions: Option<u64>,
     labels: Vec<PrLabel>,
+    /// Issue assignee logins from the row snapshot;
+    /// empty for pull requests and seeded rows.
+    assignees: Vec<String>,
+    /// Issue milestone title from the row snapshot;
+    /// empty when none.
+    milestone: String,
     linked: Vec<u64>,
     /// Issue OPEN | CLOSED from the row snapshot;
     /// empty for pull requests and seeded rows.
@@ -19553,27 +19559,44 @@ fn link_detail_pane(
     }
     body = body.child(label(&meta.join(" \u{b7} "), 12.0, 400.0, t.dim(0.62)).wrap());
     if detail.issue {
-        // v1 issue `Sidebar`: the Labels row always
-        // paints, chips with colour dots or `None`.
-        let values = if detail.labels.is_empty() {
-            row().child(label("None", 13.0, 400.0, t.dim(0.72)))
+        // v1 issue `Sidebar`, in its order: Assignees,
+        // Labels, Milestone, Pull requests — each row
+        // always paints, `None` when empty. Linked
+        // pulls read as plain `#n` labels, v1's
+        // snapshot arm before the titled detail rows.
+        let none = || row().child(label("None", 13.0, 400.0, t.dim(0.72)));
+        let assignees = if detail.assignees.is_empty() {
+            none()
+        } else {
+            let mut people = row().flex_wrap().items_center().gap(6.0);
+            for login in &detail.assignees {
+                people = people.child(pr_person(login, t));
+            }
+            people
+        };
+        body = body.child(pr_inspector_row("Assignees", assignees, t));
+        let labels = if detail.labels.is_empty() {
+            none()
         } else {
             pr_label_chips(&detail.labels, t)
         };
-        body = body.child(pr_inspector_row("Labels", values, t));
-    }
-    if !detail.linked.is_empty() {
-        let linked: Vec<String> = detail
-            .linked
-            .iter()
-            .map(|number| format!("#{number}"))
-            .collect();
-        body = body.child(label(
-            &format!("Linked pull requests: {}", linked.join(", ")),
-            12.0,
-            400.0,
-            t.dim(0.62),
-        ));
+        body = body.child(pr_inspector_row("Labels", labels, t));
+        let milestone = if detail.milestone.is_empty() {
+            none()
+        } else {
+            row().child(label(&detail.milestone, 13.0, 400.0, t.text))
+        };
+        body = body.child(pr_inspector_row("Milestone", milestone, t));
+        let pulls = if detail.linked.is_empty() {
+            none()
+        } else {
+            let mut numbers = col().gap(2.0);
+            for number in &detail.linked {
+                numbers = numbers.child(label(&format!("#{number}"), 13.0, 400.0, t.text));
+            }
+            numbers
+        };
+        body = body.child(pr_inspector_row("Pull requests", pulls, t));
     }
     let mut actions = row().gap(8.0);
     if !detail.issue && !dock.seeded && !dock.project_id.is_empty() {
@@ -20212,6 +20235,8 @@ fn links_pane(
                     additions: Some(u64::from(pull.additions)),
                     deletions: Some(u64::from(pull.deletions)),
                     labels: Vec::new(),
+                    assignees: Vec::new(),
+                    milestone: String::new(),
                     linked: Vec::new(),
                     state: String::new(),
                     state_reason: String::new(),
@@ -20337,6 +20362,8 @@ fn links_pane(
                                 additions: pull.additions,
                                 deletions: pull.deletions,
                                 labels: Vec::new(),
+                                assignees: Vec::new(),
+                                milestone: String::new(),
                                 linked: Vec::new(),
                                 state: String::new(),
                                 state_reason: String::new(),
@@ -20366,6 +20393,8 @@ fn links_pane(
                                 additions: None,
                                 deletions: None,
                                 labels: issue.labels.clone(),
+                                assignees: issue.assignees.clone(),
+                                milestone: issue.milestone.clone(),
                                 linked: issue.linked.clone(),
                                 state: issue.state.clone(),
                                 state_reason: issue.state_reason.clone(),
@@ -22511,6 +22540,8 @@ mod tests {
             additions: Some(3),
             deletions: Some(1),
             labels: Vec::new(),
+            assignees: Vec::new(),
+            milestone: String::new(),
             linked: Vec::new(),
             state: String::new(),
             state_reason: String::new(),
@@ -22578,6 +22609,8 @@ mod tests {
             repo: None,
             author: String::new(),
             labels: Vec::new(),
+            assignees: Vec::new(),
+            milestone: String::new(),
             linked: Vec::new(),
             state: String::new(),
             state_reason: String::new(),
@@ -22630,6 +22663,8 @@ mod tests {
             additions: None,
             deletions: None,
             labels: Vec::new(),
+            assignees: Vec::new(),
+            milestone: String::new(),
             linked: Vec::new(),
             state: String::new(),
             state_reason: String::new(),
@@ -22765,6 +22800,8 @@ mod tests {
             additions: None,
             deletions: None,
             labels: Vec::new(),
+            assignees: Vec::new(),
+            milestone: String::new(),
             linked: Vec::new(),
             state: String::new(),
             state_reason: String::new(),
@@ -22872,6 +22909,8 @@ mod tests {
             additions: None,
             deletions: None,
             labels: Vec::new(),
+            assignees: Vec::new(),
+            milestone: String::new(),
             linked: Vec::new(),
             state: String::new(),
             state_reason: String::new(),
@@ -23215,6 +23254,8 @@ mod tests {
             additions: None,
             deletions: None,
             labels: Vec::new(),
+            assignees: Vec::new(),
+            milestone: String::new(),
             linked: Vec::new(),
             state: String::new(),
             state_reason: String::new(),
@@ -23287,6 +23328,8 @@ mod tests {
             additions: None,
             deletions: None,
             labels: Vec::new(),
+            assignees: Vec::new(),
+            milestone: String::new(),
             linked: Vec::new(),
             state: String::new(),
             state_reason: String::new(),
@@ -23390,6 +23433,8 @@ mod tests {
             additions: None,
             deletions: None,
             labels: Vec::new(),
+            assignees: Vec::new(),
+            milestone: String::new(),
             linked: Vec::new(),
             state: String::new(),
             state_reason: String::new(),
@@ -23475,6 +23520,8 @@ mod tests {
             additions: None,
             deletions: None,
             labels: Vec::new(),
+            assignees: Vec::new(),
+            milestone: String::new(),
             linked: Vec::new(),
             state: String::new(),
             state_reason: String::new(),
