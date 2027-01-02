@@ -61,7 +61,6 @@ same dimmed slot either way.
 Unit: `mark_all_read_disabled_at_zero_like_v1`
 (src/main.rs: slot held at zero with only a
 snoozed unread, disabled press keeps it and takes
-no focus, enabled press clears in-scope only,
-Return re-activates the focused stop).
+no focus, enabled press clears in-scope only).
 Verification recorded in the lane report; full
 compile/test/clippy on CI.

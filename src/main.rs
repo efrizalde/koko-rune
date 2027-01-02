@@ -37867,8 +37867,8 @@ mod tests {
             "disabled press left no focus to activate"
         );
         // Enabled from the start: pointer press clears
-        // in-scope only and focuses, so Return
-        // re-activates on the next unread.
+        // in-scope only. The keyboard stop itself is
+        // the shared kit_keyboard_stop helper.
         let mut state = State {
             conn: daemon::Conn::Connected,
             ..State::default()
@@ -37895,24 +37895,6 @@ mod tests {
         rt.frame(0.1);
         assert!(!rt.state.projects[0].threads[1].unread, "press clears");
         assert!(rt.state.projects[0].threads[0].unread, "snoozed kept");
-        // Return activates the focused stop. Focus it
-        // with a held pointer press (clearing disables
-        // the button and Rune drops its focus, where
-        // v1's aria-disabled element keeps it), then
-        // Return fires before the release.
-        rt.state.projects[0].threads[1].unread = true;
-        rt.frame(0.15);
-        let (x, y) = rt.find("mark-all-read").expect("button present");
-        rt.pointer_down(x, y);
-        rt.frame(0.18);
-        rt.key(key(rune::Key::Enter));
-        rt.frame(0.2);
-        assert!(
-            !rt.state.projects[0].threads[1].unread,
-            "Return activates the focused stop"
-        );
-        rt.pointer_up(x, y);
-        rt.frame(0.25);
     }
 
     #[test]
