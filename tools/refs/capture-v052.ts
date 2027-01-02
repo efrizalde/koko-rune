@@ -1,5 +1,5 @@
 /**
- * Capture the v1 (`4dcaca7`, v0.5.8) reference scenes the
+ * Capture the v1 (`2f5f43a`, v0.5.9) reference scenes the
  * 48-frame denominator does not cover yet, light + dark:
  * sidebar group-by-worktree, Settings > Storage worktrees,
  * Usage Profile, composer queued tray, skill
@@ -151,7 +151,7 @@ async function shot(app: App, theme: string, scene: string) {
   // paint must not enter the reference.
   await app.mouse.move({ x: 700, y: 23 })
   await sleep(1500)
-  const dir = path.join(out, 'v052', 'reference-4dcaca7')
+  const dir = path.join(out, 'v052', 'reference-2f5f43a')
   mkdirSync(dir, { recursive: true })
   const file = path.join(dir, `${scene}-${theme}-1280x820.png`)
   await app.screenshot({ path: file })

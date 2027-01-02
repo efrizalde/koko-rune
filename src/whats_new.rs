@@ -66,7 +66,7 @@ static CHEVRON: Icon = glyph(
 pub(crate) const SEEN_KEY: &str = "koko.whatsNew.seenVersion";
 /// The running release (v1 `desktopVersion`): rune
 /// tracks the v1 release it ports; bump with the pin.
-pub(crate) const APP_VERSION: &str = "0.5.8";
+pub(crate) const APP_VERSION: &str = "0.5.9";
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ReleaseLink {
@@ -827,23 +827,23 @@ mod tests {
         assert!(
             first
                 .summary
-                .starts_with("Projects settings and chat cards get a fresh pass")
+                .starts_with("Drop files anywhere on a thread or new chat")
         );
         assert_eq!(
             eyebrow(first),
-            "What\u{2019}s new \u{b7} v0.5.8 \u{b7} Dec 31, 2026"
+            "What\u{2019}s new \u{b7} v0.5.9 \u{b7} Jan 2, 2027"
         );
-        // 0.5.7 stays in history, second; an upgrade
-        // from it shows the 0.5.8 notes exactly once.
-        assert_eq!(h.get(1).map(|e| e.version.as_str()), Some("0.5.7"));
+        // 0.5.8 stays in history, second; an upgrade
+        // from it shows the 0.5.9 notes exactly once.
+        assert_eq!(h.get(1).map(|e| e.version.as_str()), Some("0.5.8"));
         assert!(
             h[1].summary
-                .starts_with("Pal Heartbeat check-in moves in-flow")
+                .starts_with("Projects settings and chat cards get a fresh pass")
         );
-        let prefs = serde_json::json!({ SEEN_KEY: "0.5.7" });
+        let prefs = serde_json::json!({ SEEN_KEY: "0.5.8" });
         assert!(matches!(
             decide(APP_VERSION, Some(&prefs), h),
-            Decision::Show(entry) if entry.version == "0.5.8"
+            Decision::Show(entry) if entry.version == "0.5.9"
         ));
         assert_eq!(format_release_date("2026-01-05"), "Jan 5, 2026");
         assert_eq!(format_release_date("junk"), "junk");
