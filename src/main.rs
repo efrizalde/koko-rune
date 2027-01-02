@@ -37850,34 +37850,36 @@ mod tests {
         let (x, y) = rt.find("mark-all-read").expect("slot held at zero");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
-        rt.frame(0.5);
+        rt.frame(0.05);
         assert!(rt.state.projects[0].threads[0].unread, "snoozed kept");
         // The disabled press took no focus: an in-scope
         // unread arriving now is not cleared by Return.
         rt.state.projects[0].threads[1].unread = true;
-        rt.frame(1.0);
+        rt.frame(0.1);
         let key = |key: rune::Key| rune::KeyEvent {
             key,
             mods: rune::Mods::default(),
         };
         rt.key(key(rune::Key::Enter));
-        rt.frame(1.5);
+        rt.frame(0.15);
         assert!(
             rt.state.projects[0].threads[1].unread,
             "disabled press left no focus to activate"
         );
         // Enabled: pointer press clears and focuses, so
         // Return re-activates on the next unread.
+        rt.pointer_move(640.0, 400.0);
+        rt.frame(0.18);
         let (x, y) = rt.find("mark-all-read").expect("button present");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
-        rt.frame(2.0);
+        rt.frame(0.25);
         assert!(!rt.state.projects[0].threads[1].unread, "press clears");
         assert!(rt.state.projects[0].threads[0].unread, "snoozed kept");
         rt.state.projects[0].threads[1].unread = true;
-        rt.frame(2.5);
+        rt.frame(0.3);
         rt.key(key(rune::Key::Enter));
-        rt.frame(3.0);
+        rt.frame(0.35);
         assert!(
             !rt.state.projects[0].threads[1].unread,
             "Return activates the focused stop"
