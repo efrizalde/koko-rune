@@ -7351,6 +7351,9 @@ pub enum SelectMenu {
     /// Schedule editor > Computer (dynamic options,
     /// v1 `MachinePicker`).
     ScheduleMachine,
+    /// Schedule editor > Agent (dynamic options, the
+    /// v1 ModelPicker rail's available providers).
+    ScheduleAgent,
     /// Projects > Project picker (dynamic options).
     #[cfg_attr(
         not(test),
@@ -7451,6 +7454,7 @@ impl SelectMenu {
             | Self::RoleEffort
             | Self::ScheduleProject
             | Self::ScheduleMachine
+            | Self::ScheduleAgent
             | Self::RotationBudget
             | Self::AskDeadlineMax => 0,
         }
@@ -7481,6 +7485,7 @@ impl SelectMenu {
                 | Self::RoleEffort
                 | Self::ScheduleProject
                 | Self::ScheduleMachine
+                | Self::ScheduleAgent
                 | Self::RotationBudget
                 | Self::AskDeadlineMax
         )
@@ -7505,6 +7510,7 @@ impl SelectMenu {
             Self::SchedulePermission => "schedule-permission",
             Self::ScheduleProject => "schedule-project",
             Self::ScheduleMachine => "schedule-machine",
+            Self::ScheduleAgent => "schedule-agent",
             _ => "",
         }
     }
@@ -7918,6 +7924,33 @@ impl Settings {
                     && let Some(editor) = &mut self.schedule_editor
                 {
                     editor.draft["machine"] = value;
+                    editor.error = None;
+                }
+            }
+            SelectMenu::ScheduleAgent => {
+                // Draft form state only (v1 ModelPicker
+                // onProviderChange -> patch {provider,
+                // model, effort}); a locked shared
+                // schedule refuses, as schedule_patch
+                // did. A different agent clears model and
+                // effort and resets the instance (a model
+                // name carried over from another agent
+                // would be a broken automation); picking
+                // the draft's own agent changes nothing,
+                // so its account/model/effort survive.
+                let kind = self.select_options[index].0.clone();
+                if !self.schedule_locked()
+                    && let Some(editor) = &mut self.schedule_editor
+                    && editor
+                        .draft
+                        .pointer("/provider/kind")
+                        .and_then(serde_json::Value::as_str)
+                        != Some(kind.as_str())
+                {
+                    editor.draft["provider"] =
+                        serde_json::json!({"kind": kind, "instance": "default"});
+                    editor.draft["model"] = serde_json::Value::Null;
+                    editor.draft["effort"] = serde_json::Value::Null;
                     editor.error = None;
                 }
             }
@@ -14841,6 +14874,7 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
             | SelectMenu::SchedulePermission
             | SelectMenu::ScheduleProject
             | SelectMenu::ScheduleMachine
+            | SelectMenu::ScheduleAgent
     ) {
         return None;
     }
@@ -31662,13 +31696,145 @@ fn schedule_machine_picker(
     anchor
 }
 
+/// Agent options behind the schedule Agent picker:
+/// v1 `available` (selectable providers that are
+/// available, ACP out — a schedule's harness picker
+/// names instance `default`, which ACP accounts can't)
+/// in catalog order, labelled by display name. Until
+/// the catalog answers the seeded rail stands in, as
+/// the composer rail does (`agent_count`).
+fn schedule_agent_options(catalog: &[crate::daemon::ProviderRow]) -> Vec<(String, String)> {
+    if catalog.is_empty() {
+        return AGENT_KINDS
+            .iter()
+            .zip(AGENTS.iter())
+            .map(|(kind, name)| ((*kind).to_owned(), (*name).to_owned()))
+            .collect();
+    }
+    listed_providers(catalog)
+        .into_iter()
+        .filter(|row| row.available)
+        .map(|row| (row.kind.clone(), row.display_name.clone()))
+        .collect()
+}
+
+/// Schedule Agent picker (v1 ModelPicker rail in
+/// ScheduleEditor's runs-with card, side bottom): one
+/// row per available agent, provider mark beside its
+/// name with a check on the draft's agent; an outside
+/// press closes without picking and returns focus.
+/// Options snapshot at the press (dynamic select), so
+/// type-ahead, arrows and picks read the list the menu
+/// paints. The full ModelPicker popover (model pane,
+/// effort slider, account tabs) is still owed; this
+/// replaces the cycle-on-press trigger only.
+fn schedule_agent_picker(s: &State, t: Tokens, current: &str, label_text: &str) -> El {
+    let st = &s.settings;
+    let options = schedule_agent_options(&s.catalog);
+    let selected = options
+        .iter()
+        .position(|(kind, _)| kind == current)
+        .unwrap_or(0);
+    let mut anchor = el().key("schedule-agent-anchor").h(28.0).child(select(
+        "schedule-agent",
+        label_text,
+        t,
+        move |s: &mut State| {
+            // No available agent to offer: the press
+            // does nothing, never a fake list.
+            if options.is_empty() {
+                return;
+            }
+            s.settings.toggle_dynamic_select_menu_sized(
+                SelectMenu::ScheduleAgent,
+                options.clone(),
+                selected,
+                String::new(),
+                0.0,
+                224.0,
+                0.0,
+                "schedule-agent",
+            );
+        },
+    ));
+    if st.select_menu != Some(SelectMenu::ScheduleAgent) {
+        return anchor;
+    }
+    let mut popup = col()
+        .key("schedule-agent-menu")
+        .w(224.0)
+        .padding(4.0)
+        .gap(2.0)
+        .radius(10.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    for (i, (kind, name)) in st.select_options.iter().enumerate() {
+        let checked = kind == current;
+        popup = popup.child(
+            row()
+                .key(format!("schedule-agent-{kind}"))
+                .role("menuitem")
+                .label(name.clone())
+                .a11y_selected(checked)
+                .h(30.0)
+                .items_center()
+                .gap(8.0)
+                .pl(9.0)
+                .pr(8.0)
+                .radius(6.0)
+                .hover(t.wash(0.05))
+                .fill(if i == st.select_active {
+                    t.wash(0.05)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
+                    if hovered {
+                        s.settings.select_active = i;
+                    }
+                })
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.settings.select_active = i;
+                    pick_select_in(s, i);
+                    let trigger = s.settings.select_trigger.clone();
+                    if !trigger.is_empty() {
+                        tx.focus(trigger, true);
+                    }
+                })
+                .child(provider_mark(kind, 15.0, t))
+                .child(label(name, 13.0, 500.0, t.text).truncate().grow(1.0))
+                .child(if checked {
+                    icon(&CHECK, 14.0).color(t.text)
+                } else {
+                    el().size(14.0, 14.0)
+                }),
+        );
+    }
+    // Side bottom, PickerMenu's default 4 below the
+    // 28 trigger.
+    anchor = anchor
+        .child(
+            el().key("schedule-agent-scrim")
+                .size(4000.0, 4000.0)
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.settings.select_menu = None;
+                    tx.focus("schedule-agent", true);
+                })
+                .absolute(-2000.0, -2000.0),
+        )
+        .child(popup.absolute(0.0, 32.0));
+    anchor
+}
+
 /// The schedule editor page (v1 ScheduleEditor.tsx):
 /// name, summary, banners, prompt card, When card,
 /// runs-with card, More options, save row, past runs.
-/// The Computer and Project pickers and the
+/// The Computer, Project and Agent pickers and the
 /// More-options MenuChips and Permissions picker open
-/// their menus; the Agent-row pickers still cycle on
-/// press (their ModelPicker popover is owed).
+/// their menus; the Model/Account/Effort rows still
+/// cycle on press (the full ModelPicker popover is
+/// owed).
 /// Values and wire shapes are v1's.
 fn schedule_editor_view(s: &State, t: Tokens) -> El {
     let st = &s.settings;
@@ -32546,39 +32712,14 @@ fn schedule_editor_view(s: &State, t: Tokens) -> El {
         ))
         .child(schedule_card_row(
             "Agent",
-            select(
-                "schedule-agent",
+            schedule_agent_picker(
+                s,
+                t,
+                &provider_kind,
                 &if model_name.is_empty() {
                     agent_name
                 } else {
-                    format!("{agent_name} · {model_name}")
-                },
-                t,
-                move |s: &mut State| {
-                    let current = s
-                        .settings
-                        .schedule_editor
-                        .as_ref()
-                        .and_then(|editor| {
-                            editor
-                                .draft
-                                .pointer("/provider/kind")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_owned)
-                        })
-                        .unwrap_or_default();
-                    let index = AGENT_KINDS
-                        .iter()
-                        .position(|kind| *kind == current)
-                        .map_or(1, |index| (index + 1) % AGENT_KINDS.len());
-                    // A different agent clears the model (v1).
-                    schedule_patch(
-                        s,
-                        "provider",
-                        serde_json::json!({"kind": AGENT_KINDS[index], "instance": "default"}),
-                    );
-                    schedule_patch(s, "model", serde_json::Value::Null);
-                    schedule_patch(s, "effort", serde_json::Value::Null);
+                    format!("{agent_name} \u{b7} {model_name}")
                 },
             ),
             On::Yes,
@@ -37002,6 +37143,93 @@ mod tests {
             "preview re-asked: {:?}",
             st.outbox.len()
         );
+    }
+
+    #[test]
+    fn schedule_agent_picker_picks_instead_of_cycling() {
+        // v1 `available`: selectable providers that are
+        // available, ACP out, catalog order; the seeded
+        // rail stands in until the catalog answers.
+        let row = |kind: &str, name: &str, available: bool| crate::daemon::ProviderRow {
+            kind: kind.to_owned(),
+            display_name: name.to_owned(),
+            available,
+            unavailable_reason: None,
+            version: None,
+            binary_path: None,
+            supported_efforts: Vec::new(),
+            models: Vec::new(),
+            instances: Vec::new(),
+        };
+        let catalog = vec![
+            row("codex", "Codex", true),
+            row("claude-code", "Claude Code", false),
+            row("acp", "ACP", true),
+            row("pi", "pi", true),
+        ];
+        assert_eq!(
+            schedule_agent_options(&catalog),
+            [
+                ("codex".to_owned(), "Codex".to_owned()),
+                ("pi".to_owned(), "pi".to_owned()),
+            ]
+        );
+        assert_eq!(schedule_agent_options(&[]).len(), AGENT_KINDS.len());
+        assert_eq!(schedule_agent_options(&[])[1].0, "claude-code");
+
+        // Picking pi from claude-code writes the draft
+        // directly (no cycle lap, no daemon patch) and
+        // clears model/effort, as v1 onProviderChange;
+        // picking the draft's own agent keeps its
+        // account/model/effort; re-press closes.
+        let mut st = Settings::default();
+        st.new_schedule_editor("proj-1", "claude-code", None);
+        st.patches.clear();
+        let options = schedule_agent_options(&catalog);
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::ScheduleAgent,
+            options.clone(),
+            0,
+            String::new(),
+            0.0,
+            224.0,
+            0.0,
+            "schedule-agent",
+        );
+        assert_eq!(st.select_menu, Some(SelectMenu::ScheduleAgent));
+        st.pick_select(1);
+        assert_eq!(st.select_menu, None);
+        let draft = st.editor_draft().unwrap();
+        assert_eq!(
+            draft["provider"],
+            serde_json::json!({"kind": "pi", "instance": "default"})
+        );
+        assert_eq!(draft["model"], serde_json::Value::Null);
+        assert_eq!(draft["effort"], serde_json::Value::Null);
+        assert!(st.patches.is_empty());
+        if let Some(editor) = &mut st.schedule_editor {
+            editor.draft["provider"] = serde_json::json!({"kind": "pi", "instance": "work"});
+            editor.draft["model"] = serde_json::json!("some-model");
+            editor.draft["effort"] = serde_json::json!("high");
+        }
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::ScheduleAgent,
+            options,
+            1,
+            String::new(),
+            0.0,
+            224.0,
+            0.0,
+            "schedule-agent",
+        );
+        st.pick_select(1);
+        let draft = st.editor_draft().unwrap();
+        assert_eq!(
+            draft["provider"],
+            serde_json::json!({"kind": "pi", "instance": "work"})
+        );
+        assert_eq!(draft["model"], serde_json::json!("some-model"));
+        assert_eq!(draft["effort"], serde_json::json!("high"));
     }
 
     #[test]
