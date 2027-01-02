@@ -22,9 +22,11 @@
 //! in `overlay`.
 
 mod overlay;
+pub mod recent;
 
-pub use overlay::overlay;
 pub(crate) use overlay::{FOLDER_PLUS, FOLDERS, Kind as AddKind, TAG, pick_folders};
+pub use overlay::{draft_picker, overlay};
+pub use recent::logical_key_for;
 
 use rune::{Color, El, TextEdit, col, el, icon, row};
 
@@ -673,6 +675,22 @@ pub struct Ui {
     pub menu: Menu,
     pub search_open: bool,
     pub query: TextEdit,
+    /// Last-used projects, most recent first (v1
+    /// `recentProjects`, persisted in sidebar prefs):
+    /// logical-project keys, capped, free chat never
+    /// recorded. Opening a thread or sending in one
+    /// records; agent activity never does.
+    pub recent_projects: Vec<String>,
+    /// New-chat headline project picker open (v1
+    /// draft `projectPicker`).
+    pub draft_picker_open: bool,
+    /// Picker search field.
+    pub draft_picker_query: TextEdit,
+    /// Arrow-picked picker entry, remembered against
+    /// the query it was picked under; typing again
+    /// re-highlights the first match (v1).
+    pub draft_picker_highlight: Option<recent::Entry>,
+    pub draft_picker_highlight_query: String,
     pub create: Option<Create>,
     /// Several folders picked: choose Main (v1 NewProject).
     pub new_project: Option<NewProject>,
@@ -935,6 +953,9 @@ fn prefs_path() -> Option<std::path::PathBuf> {
 pub fn prefs_json(ui: &Ui) -> serde_json::Value {
     serde_json::json!({
         "project-order": ui.project_order,
+        // v1 `recentProjects`: last-used logical
+        // projects, most recent first.
+        "recentProjects": ui.recent_projects,
         "filter": {
             "threads": match ui.filter {
                 Filter::All => "all",
@@ -1055,6 +1076,9 @@ pub fn prefs_parse(ui: &mut Ui, value: &serde_json::Value) {
             }
         }
         ui.project_order = order;
+    }
+    if let Some(recent) = value.get("recentProjects") {
+        ui.recent_projects = recent::parse(recent);
     }
     if let Some(filter) = value.get("filter")
         && let Some(threads) = filter.get("threads").and_then(serde_json::Value::as_str)
@@ -1949,6 +1973,7 @@ pub fn submit_create(s: &mut State) {
         checkout_machines: Some(Vec::new()),
         space_id: s.rest.active_space.clone(),
         remotes: Vec::new(),
+        logical_key: String::new(),
     });
     s.projects_ui.pending_adds.push(AddRequest {
         path,
@@ -2163,6 +2188,7 @@ fn add_repository(s: &mut State, path: String, extra_folders: Vec<String>) {
         checkout_machines: Some(Vec::new()),
         space_id: s.rest.active_space.clone(),
         remotes: Vec::new(),
+        logical_key: String::new(),
     });
     s.projects_ui.pending_adds.push(AddRequest {
         path,
@@ -2324,6 +2350,7 @@ pub fn submit_sheet(s: &mut State) {
         checkout_machines: Some(Vec::new()),
         space_id: s.rest.active_space.clone(),
         remotes: Vec::new(),
+        logical_key: String::new(),
     });
     s.projects_ui.view = View::Projects;
     s.projects_ui.hide_empty = false;
@@ -6664,6 +6691,7 @@ mod tests {
             checkout_machines: Some(Vec::new()),
             space_id: None,
             remotes: Vec::new(),
+            logical_key: String::new(),
         };
         let mut projects = vec![
             card("w", "website"),
@@ -6846,6 +6874,7 @@ mod tests {
             checkout_machines: Some(Vec::new()),
             space_id: None,
             remotes: Vec::new(),
+            logical_key: String::new(),
         });
         let empty = s.projects.last().expect("pushed");
         assert!(project_visible(empty, &s.projects_ui));

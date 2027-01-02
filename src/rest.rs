@@ -27637,7 +27637,9 @@ mod tests {
         let mut s = State::default();
         let mut tx = rune::Tx::default();
         // New thread scopes the draft to the project;
-        // a plain new-chat entry clears the scope.
+        // a plain new-chat entry preselects it (the
+        // only recordable project), explicit free
+        // entry clears the scope.
         s.projects[0].id = "p-alpha".to_owned();
         open_project_menu(&mut s, 0, 40.0, 40.0);
         let labels: Vec<String> = sidebar_menu_rows(&s)
@@ -27660,6 +27662,12 @@ mod tests {
         assert!(s.new_chat);
         assert_eq!(s.draft_project.as_deref(), Some("p-alpha"));
         crate::enter_new_chat(&mut s);
+        assert_eq!(
+            s.draft_project.as_deref(),
+            Some("p-alpha"),
+            "plain entry preselects the last-used project"
+        );
+        crate::enter_free_chat(&mut s);
         assert_eq!(s.draft_project, None, "free entry clears scope");
         // Resume session opens the picker scoped to
         // this project (v1 `openSessionScope`).
