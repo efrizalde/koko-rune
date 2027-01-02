@@ -1522,11 +1522,15 @@ pub struct Selection {
     pub head: CellPoint,
 }
 
-/// One row as selection/find read it: cell texts (empty =
-/// never written or a wide glyph's second half).
+/// One row as selection/find read it: cell texts, with a
+/// wide glyph's second half marked in `tails` (v1 keeps
+/// it distinct from a never-written cell: `''` vs `NULL`,
+/// so only it backs a selection start up to the glyph
+/// and only it joins a word's tail).
 struct SelRow {
     id: u64,
     cells: Vec<String>,
+    tails: Vec<bool>,
     wrapped: bool,
 }
 
@@ -1857,6 +1861,7 @@ fn sel_row(row: &GridRow) -> SelRow {
     SelRow {
         id: row.id,
         cells: row.cells.iter().map(|cell| cell.text.clone()).collect(),
+        tails: row.cells.iter().map(|cell| cell.width == 0).collect(),
         wrapped: row.wrapped,
     }
 }
@@ -1890,7 +1895,10 @@ fn selection_columns(
 /// never-written cells trimmed (v1 `rowText`).
 fn row_text(row: &SelRow, from: usize, to: usize) -> String {
     let mut end = to.min(row.cells.len());
-    while end > from && row.cells[end - 1].is_empty() {
+    while end > from
+        && row.cells[end - 1].is_empty()
+        && !row.tails.get(end - 1).copied().unwrap_or(false)
+    {
         end -= 1;
     }
     row.cells[from.min(end)..end].concat()
@@ -1899,7 +1907,7 @@ fn row_text(row: &SelRow, from: usize, to: usize) -> String {
 /// A wide glyph belongs to both its cells (v1 `leadCell`):
 /// a selection starting on the trailing cell backs up.
 fn lead_cell(row: &SelRow, column: usize) -> usize {
-    if column > 0 && row.cells.get(column).is_some_and(String::is_empty) {
+    if column > 0 && row.tails.get(column).copied().unwrap_or(false) {
         column - 1
     } else {
         column
@@ -1913,6 +1921,12 @@ fn word_range(rows: &[SelRow], index: usize, column: usize, cols: usize) -> Opti
     let line = rows.get(index)?;
     let at = lead_cell(line, column.min(cols.saturating_sub(1)));
     let char_at = |i: usize| line.cells.get(i).map_or("", String::as_str);
+    // v1 reads cells through `cellText` and tests
+    // `WORD_SEPARATORS.includes(char)`: a never-written
+    // cell reads as a space and a wide glyph's second
+    // half as '', and both stop the word (every string
+    // includes ''), the second half joining only via
+    // the tail loop below.
     let is_separator = |i: usize| {
         let text = char_at(i);
         text.is_empty() || WORD_SEPARATORS.contains(text)
@@ -1938,7 +1952,7 @@ fn word_range(rows: &[SelRow], index: usize, column: usize, cols: usize) -> Opti
         end += 1;
     }
     // A wide glyph's second cell is part of the word.
-    while end + 1 < cols && char_at(end + 1).is_empty() && end + 1 < line.cells.len() {
+    while end + 1 < cols && line.tails.get(end + 1).copied().unwrap_or(false) {
         end += 1;
     }
     Some(Selection {
@@ -2943,6 +2957,7 @@ impl Session {
                 .enumerate()
                 .map(|(i, line)| SelRow {
                     id: (1_u64 << 62) | i as u64,
+                    tails: vec![false; line.text.chars().count()],
                     cells: line.text.chars().map(|c| c.to_string()).collect(),
                     wrapped: line.wrapped,
                 })
@@ -2951,6 +2966,7 @@ impl Session {
                 let i = rows.len();
                 rows.push(SelRow {
                     id: (1_u64 << 62) | i as u64,
+                    tails: vec![false; self.partial.chars().count()],
                     cells: self.partial.chars().map(|c| c.to_string()).collect(),
                     wrapped: self.partial_wrapped,
                 });
@@ -9538,6 +9554,33 @@ mod tests {
         assert_eq!(session.selected_text(), "\\");
         session.select_cell(0, 11, true, false, 2, false);
         assert_eq!(session.selected_text(), "grope");
+    }
+
+    #[test]
+    fn word_selection_wide_tail_and_blank_cells_like_v1() {
+        // v1 selection.ts keeps a wide glyph's second
+        // half (`''`) distinct from a never-written cell
+        // (`NULL`): `leadCell` backs up only from the
+        // second half, so a drag starting on blank cells
+        // after text selects no text, not the last
+        // character; and the word tail loop joins only
+        // that second half, so a word at the end of the
+        // text does not highlight the blank cells after
+        // it. The word itself stops at the second half
+        // (`WORD_SEPARATORS.includes('')` in v1).
+        let mut session = Session::new(info("term-1"));
+        session.push_bytes("a\u{754c}b c".as_bytes());
+        session.select_cell(0, 0, true, false, 2, false);
+        assert_eq!(session.selected_text(), "a\u{754c}");
+        assert_eq!(session.selection_columns(0), Some((0, 3)));
+        session.select_cell(0, 3, true, false, 2, false);
+        assert_eq!(session.selected_text(), "b");
+        session.select_cell(0, 5, true, false, 2, false);
+        assert_eq!(session.selected_text(), "c");
+        assert_eq!(session.selection_columns(0), Some((5, 6)));
+        session.select_cell(0, 6, true, false, 1, false);
+        session.select_cell(0, 9, false, true, 1, false);
+        assert_eq!(session.selected_text(), "");
     }
 
     #[test]
