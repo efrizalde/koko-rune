@@ -94,6 +94,7 @@ mod pal_mentions;
 pub mod pals_rpc;
 mod pals_transfer;
 mod pals_ui;
+mod pane_drop;
 #[cfg_attr(
     not(test),
     expect(
@@ -6987,6 +6988,12 @@ struct State {
     slice: transcript::Slice,
     /// Turn whose user footer hover overlay paints.
     hover_turn: Option<usize>,
+    /// A file drag is over the thread / new-chat pane
+    /// (v1 PaneDrop): the paint-only drop surface
+    /// shows. Flipped on pane crossings only, never
+    /// per drag move, so the transcript does not
+    /// re-render while dragging.
+    pane_drop_over: bool,
     /// Running-turn checklist expanded (#1590).
     checklist_open: bool,
     /// Reader toggles for transcript `<details>`
@@ -7425,6 +7432,7 @@ impl Default for State {
             transcript: Vec::new(),
             slice: transcript::Slice::Live,
             hover_turn: None,
+            pane_drop_over: false,
             checklist_open: false,
             details_open: transcript::DetailsOpen::new(),
             code_wrap: transcript::CodeWrap::new(),
@@ -16537,7 +16545,14 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     // plain footer (no hanging tab).
     let mut pill = col()
         .key("composer-pill")
-        .on_drop_files(|s: &mut State, files, _| attach_paths(s, files))
+        // Innermost drop target on the pane: a drop on
+        // the card stops here instead of reaching the
+        // pane handler (v1 PaneDrop propagation rule);
+        // both attach the same way.
+        .on_drop_files(|s: &mut State, files, _| {
+            s.pane_drop_over = false;
+            attach_paths(s, files);
+        })
         .w_full();
     pill = if legacy {
         pill.pt(14.0).pb(8.0).px(16.0)
@@ -18337,26 +18352,31 @@ fn content(s: &State, t: Tokens) -> El {
         if let Some(pal) = current_pal(s)
             && s.transcript.is_empty()
         {
-            return col()
-                .key("content")
-                .grow(1.0)
-                .h_full()
-                .min_h(0.0)
-                .px(114.0)
-                .pb(18.0)
-                .fill(t.content)
-                .corners([0.0, 12.0, 12.0, 0.0])
-                .border_sides(content_border(s), t.card_edge)
-                .child(pals_ui::empty_hero(
-                    &s.pals_ui,
-                    pal,
-                    pal_mark_live(s, pal),
-                    pal_smart_status(s, pal),
-                    heartbeat_card_el(s, t),
-                    t,
-                ))
-                .child(settings::requests_view(s, t, 736.0))
-                .child(composer(s, t));
+            return pane_drop::apply(
+                col()
+                    .key("content")
+                    .grow(1.0)
+                    .h_full()
+                    .min_h(0.0)
+                    .px(114.0)
+                    .pb(18.0)
+                    .fill(t.content)
+                    .corners([0.0, 12.0, 12.0, 0.0])
+                    .border_sides(content_border(s), t.card_edge)
+                    .child(pals_ui::empty_hero(
+                        &s.pals_ui,
+                        pal,
+                        pal_mark_live(s, pal),
+                        pal_smart_status(s, pal),
+                        heartbeat_card_el(s, t),
+                        t,
+                    ))
+                    .child(settings::requests_view(s, t, 736.0))
+                    .child(composer(s, t)),
+                s.pane_drop_over,
+                t,
+                pane_drop::Kind::Thread,
+            );
         }
         let body = col()
             .key("content")
@@ -18381,7 +18401,7 @@ fn content(s: &State, t: Tokens) -> El {
             .child(el().grow(1.0))
             .child(settings::requests_view(s, t, 736.0))
             .child(composer(s, t));
-        return body;
+        return pane_drop::apply(body, s.pane_drop_over, t, pane_drop::Kind::Thread);
     }
     if s.pals_ui.open_group_record().is_some() {
         // Group chat stage (v1 `GroupChatPage`) replaces
@@ -18417,7 +18437,11 @@ fn content(s: &State, t: Tokens) -> El {
                 t,
             ));
         }
-        return body;
+        // Whole thread pane is the composer's drop
+        // target (v1 PaneDrop); the overlay child is
+        // keyed/absolute so dragging never relayouts
+        // or re-renders the transcript rows.
+        return pane_drop::apply(body, s.pane_drop_over, t, pane_drop::Kind::Thread);
     }
     // New chat (b482d8f draft refs): scope headline over the
     // composer, group sitting above centre; empty thread keeps
@@ -18500,7 +18524,19 @@ fn content(s: &State, t: Tokens) -> El {
             .child(settings::requests_view(s, t, 736.0))
             .child(composer(s, t));
     }
-    body
+    // New-chat / empty-thread pane drop (v1 PaneDrop);
+    // on new chat the pill centres above the composer
+    // card, in a thread pane it centres in the pane.
+    pane_drop::apply(
+        body,
+        s.pane_drop_over,
+        t,
+        if s.new_chat {
+            pane_drop::Kind::NewChat
+        } else {
+            pane_drop::Kind::Thread
+        },
+    )
 }
 
 /// Inactive split pane (Split right): header press focuses
