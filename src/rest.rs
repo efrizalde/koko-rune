@@ -2131,10 +2131,14 @@ pub struct Rest {
     find_hits_offset: u64,
     /// The paging answer is the page before a jump window
     /// and should land on its last new hit (v1
-    /// `selectPrev`); `find_replace` wraps forward from a
-    /// jump window's end back to the first match overall.
+    /// `selectPrev`).
     find_select_prev: bool,
-    find_replace: bool,
+    /// How the in-flight find fetch settles (v1 `search`
+    /// page options): a fresh criteria search replaces
+    /// the held page even from a jump window, a further
+    /// page appends/prepends, and `Replace` wraps forward
+    /// from a jump window's end to the first match.
+    find_mode: FindPageMode,
     /// A cross-thread search jump still resolving its
     /// matched message through `threads.find` probes
     /// (v1 `pendingJumps`); newer navigation or criteria
@@ -2682,7 +2686,7 @@ impl Default for Rest {
             find_select_next: false,
             find_hits_offset: 0,
             find_select_prev: false,
-            find_replace: false,
+            find_mode: FindPageMode::Fresh,
             find_jump: None,
             find_reveal: false,
             find_reader: None,
@@ -3170,7 +3174,7 @@ impl Rest {
         self.find_hits_offset = 0;
         self.find_select_next = false;
         self.find_select_prev = false;
-        self.find_replace = false;
+        self.find_mode = FindPageMode::Fresh;
         self.find_jump = None;
         self.find_reveal = false;
         self.find_restore = None;
@@ -3628,13 +3632,18 @@ impl Rest {
             }
             self.find.begin();
             self.find_key = Some(key);
+            // A fresh search supersedes any page still in
+            // flight (v1 request-id guard): its landing
+            // flags must not steer this settle.
+            self.find_select_next = false;
+            self.find_select_prev = false;
         } else {
             if self.find_paging {
                 return;
             }
             self.find_paging = true;
-            self.find_replace = mode == FindPageMode::Replace;
         }
+        self.find_mode = mode;
         self.queue(SearchFetch::Find {
             thread_id: self.find_thread.clone(),
             query,
@@ -3748,18 +3757,23 @@ impl Rest {
                 == Some(&(thread_id.clone(), query.clone(), from.clone(), to.clone())) =>
             {
                 self.find_paging = false;
-                if self.find_replace {
+                if self.find_mode == FindPageMode::Replace {
                     // Wrap forward from a jump window's end:
                     // the first page again, first match
                     // active (v1 `replace`).
-                    self.find_replace = false;
                     self.find_hits_offset = 0;
                     self.find_index = (!page.hits.is_empty()).then_some(0);
                     self.find_searched.clone_from(query);
                     self.find = Load::Ready(page);
                     self.publish_find_target();
                     self.find_reveal = self.find_target.is_some();
-                } else if *offset == 0 && self.find_hits_offset == 0 {
+                } else if self.find_mode == FindPageMode::Fresh {
+                    // A fresh criteria search replaces the
+                    // held page whole (v1 non-page `search`),
+                    // jump window included: editing the
+                    // query after a search jump never
+                    // prepends the new first page onto the
+                    // window's hits.
                     // First jump lands at/after the reading
                     // row (v1 `firstIndexFrom` over the
                     // reading seq); before any viewport
@@ -3831,7 +3845,7 @@ impl Rest {
                     query,
                     from,
                     to,
-                    offset,
+                    ..
                 },
                 Err(reason),
             ) if self.find_key.as_ref()
@@ -3840,11 +3854,12 @@ impl Rest {
                 self.find_paging = false;
                 self.find_select_next = false;
                 self.find_select_prev = false;
-                self.find_replace = false;
                 // A failed further page keeps the results
-                // already shown (v1); a failed search names
-                // itself in the count.
-                if *offset == 0 && self.find_hits_offset == 0 {
+                // already shown (v1); a failed fresh search
+                // names itself in the count, jump window
+                // included — its held rows stay hidden
+                // (r88) and a step retries.
+                if self.find_mode == FindPageMode::Fresh {
                     self.find_searched.clear();
                     self.find_target = None;
                     self.find.fail(reason);
@@ -23860,6 +23875,84 @@ mod tests {
         );
         assert!(rest.take_pending().is_empty());
         assert!(rest.notice.is_some());
+    }
+
+    #[test]
+    fn find_edit_after_jump_window_searches_fresh_like_v1() {
+        // v1 `search` without page options replaces the
+        // session whole (hits, hitsOffset 0, searched,
+        // index from the reading row; failure clears to
+        // the failure headline), even when the bar sits
+        // in a search-jump window. Ours keyed the settle
+        // off offset vs hitsOffset, so a fresh first page
+        // prepended onto the window's hits and a fresh
+        // failure kept them painted under the new query.
+        let hit = |seq: i64| FindHit {
+            seq,
+            item_id: None,
+            part: "message".to_owned(),
+            snippet: "swap".to_owned(),
+            role: Some("assistant".to_owned()),
+            at: None,
+        };
+        let page = |hits: Vec<FindHit>, truncated: bool| {
+            Ok(SearchData::Find(FindPage {
+                hits,
+                truncated,
+                total: None,
+            }))
+        };
+        // Land in a jump window (uncounting daemon walk).
+        let window = || {
+            let mut rest = Rest::default();
+            rest.jump_to_search_hit(
+                "t9",
+                SearchJumpTarget {
+                    query: "swap".to_owned(),
+                    matched_seq: 50,
+                    matched_item_id: "m1".to_owned(),
+                },
+            );
+            let first = rest.take_pending();
+            rest.apply(&first[0], page(vec![hit(1)], true));
+            let walk = rest.take_pending();
+            rest.apply(&walk[0], page(vec![hit(50)], false));
+            assert_eq!(rest.find_hits_offset, 1, "jump window");
+            rest
+        };
+        // Edit the query: the fresh settle replaces the
+        // window, it does not prepend onto it.
+        let mut rest = window();
+        rest.find_query = TextEdit::new("other");
+        rest.tick(1.0, Link::Online, "t9");
+        assert!(rest.tick(1.13, Link::Online, "t9"));
+        let pending = rest.take_pending();
+        rest.apply(&pending[0], page(vec![hit(5), hit(6)], false));
+        assert_eq!(rest.find_hits_offset, 0);
+        assert_eq!(
+            rest.painted_find_page().map(|page| page
+                .hits
+                .iter()
+                .map(|hit| hit.seq)
+                .collect::<Vec<_>>()),
+            Some(vec![5, 6]),
+            "fresh page alone paints"
+        );
+        assert_eq!(rest.find_searched, "other");
+        assert_eq!(rest.find_index, Some(1), "tail-default first jump");
+        assert_eq!(rest.find_target.as_ref().map(|t| t.seq), Some(6));
+        // A fresh failure from the window names itself
+        // and hides the held rows; a step retries.
+        let mut rest = window();
+        rest.find_query = TextEdit::new("other");
+        rest.tick(1.0, Link::Online, "t9");
+        assert!(rest.tick(1.13, Link::Online, "t9"));
+        let pending = rest.take_pending();
+        rest.apply(&pending[0], Err("boom".to_owned()));
+        assert_eq!(rest.find.error(), Some("boom"));
+        assert!(rest.painted_find_page().is_none(), "failed hides rows");
+        assert!(!rest.step_find(Step::Next, 0));
+        assert_eq!(rest.take_pending().len(), 1, "failed search retries");
     }
 
     #[test]
