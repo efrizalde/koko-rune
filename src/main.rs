@@ -1175,6 +1175,12 @@ struct Project {
     group: bool,
     /// Git checkout (wire `is_git`): tasks tray worktree.
     is_git: bool,
+    /// Group member count (wire `members` length):
+    /// the header repo badge; 0 for plain projects.
+    members: usize,
+    /// A group member is missing on disk: the badge
+    /// paints its warning dot (v1 `RepoBadge`).
+    member_missing: bool,
     /// Machines with a checkout here (sidebar machine
     /// filter): `None` = free chat, `Some([])` = none
     /// recorded (local only). From
@@ -7196,6 +7202,8 @@ impl Default for State {
                     show_all: false,
                     group: false,
                     is_git: false,
+                    members: 0,
+                    member_missing: false,
                     checkout_machines: Some(Vec::new()),
                     space_id: None,
                 })
@@ -9642,6 +9650,8 @@ impl State {
                     show_all: fold.is_some_and(|(_, _, _, _, show)| *show),
                     group: p.group,
                     is_git: p.is_git,
+                    members: p.members,
+                    member_missing: p.member_missing,
                     checkout_machines: p.checkout_machines.clone(),
                     space_id: p.space_id.clone(),
                 }
@@ -11535,7 +11545,13 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
     let header = row()
         .key(format!("project-{pi}"))
         .role("button")
-        .label(p.name.clone())
+        // v1 header aria-label: a group speaks its
+        // member count too (`groupRowLabel`).
+        .label(if p.group {
+            projects::group_row_label(&p.name, p.members)
+        } else {
+            p.name.clone()
+        })
         .h(28.0)
         .w_full()
         .items_center()
@@ -11635,12 +11651,21 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                         .child(icon(&X, 13.0).color(t.dim(0.65))),
                 )
         } else {
-            row().grow(1.0).shrink().child(
+            // Name, then the group repo badge (v1
+            // `RepoBadge`, emphasized on the active
+            // header); the name truncates, the badge
+            // never does. Renaming paints neither.
+            let mut name_row = row().grow(1.0).shrink().items_center().gap(4.0).child(
                 label(&p.name, 14.0, 600.0, t.text)
                     .grow(1.0)
                     .shrink()
                     .truncate(),
-            )
+            );
+            if p.group {
+                name_row =
+                    name_row.child(projects::repo_badge(p.members, p.member_missing, active, t));
+            }
+            name_row
         })
         // v1 `CollapsedStatus`: a folded card keeps
         // one status glyph (pending > working >
@@ -33838,6 +33863,8 @@ mod tests {
                 is_git: true,
                 repo: None,
                 repos: Vec::new(),
+                members: 0,
+                member_missing: false,
             }],
             threads: vec![
                 daemon::ThreadRow {
@@ -34051,6 +34078,8 @@ mod tests {
             show_all: false,
             group: false,
             is_git: false,
+            members: 0,
+            member_missing: false,
             checkout_machines: Some(Vec::new()),
             space_id: None,
         });
@@ -34074,6 +34103,8 @@ mod tests {
                 is_git: true,
                 repo: None,
                 repos: Vec::new(),
+                members: 0,
+                member_missing: false,
             }],
             threads: Vec::new(),
             archived_projects: Vec::new(),
@@ -34113,6 +34144,8 @@ mod tests {
                     is_git: false,
                     repo: None,
                     repos: Vec::new(),
+                    members: 0,
+                    member_missing: false,
                 }],
                 threads,
                 archived_projects: Vec::new(),
@@ -34214,6 +34247,8 @@ mod tests {
                     is_git: false,
                     repo: None,
                     repos: Vec::new(),
+                    members: 0,
+                    member_missing: false,
                 }],
                 threads,
                 archived_projects: Vec::new(),
@@ -34357,6 +34392,8 @@ mod tests {
                     is_git: false,
                     repo: None,
                     repos: Vec::new(),
+                    members: 0,
+                    member_missing: false,
                 }],
                 threads,
                 archived_projects: Vec::new(),
@@ -34478,6 +34515,8 @@ mod tests {
                     is_git: false,
                     repo: None,
                     repos: Vec::new(),
+                    members: 0,
+                    member_missing: false,
                 }],
                 threads,
                 archived_projects: Vec::new(),
@@ -34671,6 +34710,8 @@ mod tests {
                 is_git: false,
                 repo: None,
                 repos: Vec::new(),
+                members: 0,
+                member_missing: false,
             }],
             threads: vec![row("t1", false), row("coord", true), row("t2", false)],
             archived_projects: Vec::new(),
@@ -34719,6 +34760,8 @@ mod tests {
                 remote: None,
             }),
             repos: Vec::new(),
+            members: 0,
+            member_missing: false,
             space_id: None,
             group: false,
             is_git: false,
@@ -34863,6 +34906,8 @@ mod tests {
                 remote: None,
             }),
             repos: Vec::new(),
+            members: 0,
+            member_missing: false,
             space_id: None,
             group: false,
             is_git: false,
@@ -35018,6 +35063,8 @@ mod tests {
                 remote: None,
             }),
             repos: Vec::new(),
+            members: 0,
+            member_missing: false,
             space_id: None,
             group: false,
             is_git: false,
@@ -35178,6 +35225,8 @@ mod tests {
                 checkout_machines: None,
                 repo: None,
                 repos: Vec::new(),
+                members: 0,
+                member_missing: false,
                 space_id: None,
                 group: false,
                 is_git: false,
