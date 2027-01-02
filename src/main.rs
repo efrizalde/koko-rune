@@ -1842,6 +1842,7 @@ fn open_queued_edit(s: &mut State, id: &str, message: &str) -> bool {
                 borrowed: true,
                 text: None,
                 hash: None,
+                path: None,
             }
         })
         .collect();
@@ -1899,6 +1900,7 @@ fn restore_stash(s: &mut State, id: u64) {
                 borrowed: a.borrowed,
                 text: None,
                 hash: a.hash.clone(),
+                path: None,
             }
         })
         .collect();
@@ -3703,6 +3705,7 @@ fn apply_declined_return(
                 borrowed: false,
                 text: None,
                 hash: None,
+                path: None,
             });
         } else if let Some(path) = &item.path {
             if s.attachments.iter().any(|att| att.name == item.name) {
@@ -4907,6 +4910,13 @@ struct Attachment {
     /// chip with no local text still matches a
     /// duplicate paste. `None` on a picked file.
     hash: Option<String>,
+    /// Picked/dropped file identity (v1 `path`):
+    /// what `attached::new_files` dedupes a second
+    /// pick of the same file against, however its
+    /// path is spelled. `None` on a paste, a
+    /// restored/borrowed chip, or a chip restored
+    /// from the persisted draft (path not stored).
+    path: Option<std::path::PathBuf>,
 }
 
 /// MIME type by extension (v1 `uploadMediaType` fallback).
@@ -4949,7 +4959,33 @@ const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
 /// Attaches picked/dropped files: read bytes (cap-checked),
 /// then upload. A read failure is a failed chip, named.
 fn attach_paths(s: &mut State, files: &[std::path::PathBuf]) {
-    for path in files {
+    // A file already attached (or still uploading) is
+    // not attached again, however its path is spelled
+    // (v1 `newFiles` over attachments + pending paths;
+    // Rune's uploading chip is the pending path). A
+    // failed chip holds nothing, so picking its file
+    // again retries instead of naming a duplicate.
+    let (fresh, duplicates) = attached::new_files(
+        s.attachments.iter().map(|att| {
+            (!matches!(att.state, AttachState::Failed(_)))
+                .then_some(att.path.as_deref())
+                .flatten()
+        }),
+        files,
+    );
+    if !duplicates.is_empty() {
+        let names: Vec<String> = duplicates
+            .iter()
+            .map(|path| {
+                path.file_name().map_or_else(
+                    || path.to_string_lossy().into_owned(),
+                    |n| n.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        s.rest.notice = Some(attached::already_attached_text(&names));
+    }
+    for path in &fresh {
         let name = path.file_name().map_or_else(
             || "attachment".to_owned(),
             |n| n.to_string_lossy().into_owned(),
@@ -4966,10 +5002,11 @@ fn attach_paths(s: &mut State, files: &[std::path::PathBuf]) {
                     borrowed: false,
                     text: None,
                     hash: None,
+                    path: Some(path.clone()),
                 });
             }
             _ => match std::fs::read(path) {
-                Ok(bytes) => attach_bytes(s, name, bytes),
+                Ok(bytes) => attach_bytes(s, name, bytes, Some(path.clone())),
                 Err(err) => {
                     let key = s.next_attach_key;
                     s.next_attach_key += 1;
@@ -4981,6 +5018,7 @@ fn attach_paths(s: &mut State, files: &[std::path::PathBuf]) {
                         borrowed: false,
                         text: None,
                         hash: None,
+                        path: Some(path.clone()),
                     });
                 }
             },
@@ -4991,7 +5029,7 @@ fn attach_paths(s: &mut State, files: &[std::path::PathBuf]) {
 /// Attaches file bytes: chip appears uploading, bytes go to
 /// `POST /assets` through the daemon client. Over the v1
 /// size cap the chip lands failed, named, never uploaded.
-fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
+fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>, path: Option<std::path::PathBuf>) {
     let media_type = media_type_for(&name).to_owned();
     // A text chip keeps its known text so the preview
     // can edit it as a draft copy (v1 `feac857`);
@@ -5017,6 +5055,7 @@ fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
             borrowed: false,
             text,
             hash: None,
+            path,
         });
         return;
     }
@@ -5029,6 +5068,7 @@ fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
             borrowed: false,
             text,
             hash: None,
+            path,
         });
         return;
     };
@@ -5054,6 +5094,7 @@ fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
         borrowed: false,
         text,
         hash: None,
+        path,
     });
 }
 
@@ -5339,7 +5380,7 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
         return true;
     }
     if let Some(image) = content.image() {
-        attach_bytes(s, "pasted-image.png".to_owned(), image.png().to_vec());
+        attach_bytes(s, "pasted-image.png".to_owned(), image.png().to_vec(), None);
         return true;
     }
     // The secret catcher wins over the large-paste
@@ -5417,7 +5458,7 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
         // v1 `pastedTextName`: a second large paste
         // gets its own name, never a colliding chip.
         let name = pasted_text::pasted_text_name(s.attachments.iter().map(|att| att.name.as_str()));
-        attach_bytes(s, name, text.as_bytes().to_vec());
+        attach_bytes(s, name, text.as_bytes().to_vec(), None);
         // A conversion that cannot even start its
         // upload (no daemon, over the size cap)
         // stays inline, named (v1 `addPastedText`
@@ -25991,6 +26032,7 @@ fn load_draft_attachments(s: &mut State, key: &str) {
                 borrowed: a.borrowed,
                 text: None,
                 hash: a.hash.clone(),
+                path: None,
             }
         })
         .collect();
@@ -28350,6 +28392,7 @@ fn seed_composer(s: &mut State, mode: Mode) {
             borrowed: false,
             text: None,
             hash: None,
+            path: None,
         },
         Attachment {
             key: 2,
@@ -28363,6 +28406,7 @@ fn seed_composer(s: &mut State, mode: Mode) {
             borrowed: false,
             text: None,
             hash: None,
+            path: None,
         },
     ];
     s.agent = 0;
@@ -30356,6 +30400,7 @@ mod tests {
             borrowed: false,
             text: None,
             hash: None,
+            path: None,
         });
         s.attachments.push(Attachment {
             key: 2,
@@ -30365,6 +30410,7 @@ mod tests {
             borrowed: false,
             text: None,
             hash: None,
+            path: None,
         });
         // The daemon's specific refusal (pointer stub,
         // too large, ...) reaches the person unchanged.
@@ -31516,6 +31562,7 @@ mod tests {
             borrowed: false,
             text: None,
             hash: None,
+            path: None,
         });
         assert!(!can_send(&s), "uploading chip blocks send");
         s.apply(daemon::Event::UploadSettled {
@@ -31566,6 +31613,7 @@ mod tests {
             borrowed: false,
             text: None,
             hash: None,
+            path: None,
         });
         s.apply(daemon::Event::SendSettled(Ok(daemon::SendOutcome {
             thread_id: "t-new".to_owned(),
@@ -32678,6 +32726,43 @@ mod tests {
     }
 
     #[test]
+    fn attaching_the_same_file_twice_makes_one_chip() {
+        // v1 `addFiles` + `newFiles`: a file already
+        // attached (or repeated in the batch, however
+        // spelled) is named, not attached again; two
+        // different files sharing a name both attach;
+        // a failed chip's file retries.
+        let mut s = State::default();
+        let (commands_tx, _commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        let dir = std::env::temp_dir().join(format!("koko-dedupe-{}", std::process::id()));
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("one.txt"), b"one").unwrap();
+        std::fs::write(b.join("one.txt"), b"two").unwrap();
+        attach_paths(
+            &mut s,
+            &[a.join("one.txt"), a.join("./one.txt"), b.join("one.txt")],
+        );
+        assert_eq!(s.attachments.len(), 2, "one chip per file");
+        assert_eq!(
+            s.rest.notice.as_deref(),
+            Some("one.txt is already attached.")
+        );
+        attach_paths(&mut s, &[a.join("one.txt")]);
+        assert_eq!(s.attachments.len(), 2, "still attached once");
+        s.attachments[0].state = AttachState::Failed("boom".to_owned());
+        attach_paths(&mut s, &[a.join("one.txt")]);
+        assert_eq!(s.attachments.len(), 3, "failed chip retries");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
     fn large_paste_upload_failure_restores_text_inline() {
         // v1 `addPastedText`: a failed upload puts
         // the text back inline and dismisses the
@@ -32734,6 +32819,7 @@ mod tests {
             &mut s,
             "pasted-text.txt".to_owned(),
             "c".repeat(LARGE_PASTE_BYTES).into_bytes(),
+            None,
         );
         let key = s.attachments.last().unwrap().key;
         let _ = commands_rx.try_recv().unwrap();
@@ -32911,6 +32997,7 @@ mod tests {
             borrowed: false,
             text: None,
             hash: None,
+            path: None,
         };
         let mut s = State {
             attachments: vec![uploading(41, "scan.bmp"), uploading(42, "notes.pdf")],
@@ -33019,7 +33106,12 @@ mod tests {
         // A picked file's text carries no hash in
         // v1: pasting it large still converts.
         let picked = "p".repeat(LARGE_PASTE_BYTES);
-        attach_bytes(&mut s, "notes.txt".to_owned(), picked.clone().into_bytes());
+        attach_bytes(
+            &mut s,
+            "notes.txt".to_owned(),
+            picked.clone().into_bytes(),
+            None,
+        );
         let _ = commands_rx.try_recv().unwrap();
         assert!(paste_into_composer(&mut s, &ClipboardContent::new(picked)));
         assert_eq!(s.attachments.len(), 3);
@@ -35967,6 +36059,7 @@ mod tests {
             borrowed: false,
             text: None,
             hash: None,
+            path: None,
         };
         let mut s = State {
             selected: 0,
@@ -36385,6 +36478,7 @@ mod tests {
             borrowed: true,
             text: Some("hello".to_owned()),
             hash: None,
+            path: None,
         });
         open_text_editor(&mut s, 7);
         assert!(s.text_editor.is_some());
@@ -36459,6 +36553,7 @@ mod tests {
             borrowed: false,
             text: Some("other".to_owned()),
             hash: None,
+            path: None,
         });
         open_text_editor(&mut s, 8);
         if let Some(editor) = &mut s.text_editor {
@@ -36490,6 +36585,7 @@ mod tests {
             borrowed: true,
             text: None,
             hash: None,
+            path: None,
         });
         let (commands_tx, commands_rx) = std::sync::mpsc::channel();
         let (_events_tx, events_rx) = std::sync::mpsc::channel();
@@ -36573,6 +36669,7 @@ mod tests {
             borrowed: true,
             text: None,
             hash: None,
+            path: None,
         });
         let (commands_tx, commands_rx) = std::sync::mpsc::channel();
         let (_events_tx, events_rx) = std::sync::mpsc::channel();
@@ -37070,6 +37167,7 @@ mod tests {
             borrowed,
             text: None,
             hash: None,
+            path: None,
         };
         s.attachments = vec![chip(1, "theirs.png", true), chip(2, "mine.png", false)];
         assert!(stash_current(&mut s));
