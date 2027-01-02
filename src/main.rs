@@ -15245,7 +15245,11 @@ fn queued_tray(s: &State, t: Tokens) -> El {
         .w_full()
         .mb(6.0)
         .radius(12.0)
-        .fill(t.composer)
+        // v1 StackedPanel fill is the popover surface
+        // (#F2F1EC / #2E2E2E in the 4dcaca7 ref), not
+        // the composer editor's white / #2A2A2A: the
+        // whole card sat past Δ8 in light.
+        .fill(t.popover)
         .border(1.0, t.wash(0.08));
     if let Some(error) = &f.queue_error {
         card = card.child(

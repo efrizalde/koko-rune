@@ -7,9 +7,18 @@ against the ref frames.
 
 ## Diagnosis
 
-The tray itself paints as the ref (three 28px rows,
-clock glyphs, Paused inline in amber, unlabelled card,
-footer toggle `3`). The drag was the seeded sidebar:
+Two drags. First the tray card fill: Rune painted
+the composer editor fill (white / `#2A2A2A`), but the
+ref card interior samples `#F2F1EC` light / `#2E2E2E`
+dark — the popover surface (v1 `StackedPanel`), while
+the composer below it samples white / `#2A2A2A`. In
+light the whole card sat past Δ8 (tray+composer region
+38.80 at Δ8 before the fix), which is why light
+trailed dark by ~6 points. Rows otherwise paint as
+the ref (three 28px rows, clock glyphs, Paused inline
+in amber, unlabelled card, footer toggle `3`).
+
+Second, the seeded sidebar:
 `seed_worktree_groups` stamped Alpha threads `[1..]`
 with the retry worktree, but Alpha's full-profile
 order is Investigate, Add, Fix, Approval, Streaming,
@@ -33,6 +42,7 @@ so plainly.
 
 ## Port
 
+- Tray card fills `t.popover`, not `t.composer`.
 - `seed_worktree_groups` stamps Alpha `[1..3]` only.
 - `seed_projects_worktrees` calls the same helper
   instead of its own copy, so the byte-identical
