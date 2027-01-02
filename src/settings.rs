@@ -5646,45 +5646,54 @@ pub fn parse_time(value: &str) -> (u32, u32) {
     (clamp(parts.next(), 23), clamp(parts.next(), 59))
 }
 
-/// Next Computer choice on a cycle press (v1
+/// Computer choices for the schedule editor (v1
 /// `MachinePicker` items in order): This computer, each
 /// other member machine as `fixed {machine_id, name}`,
-/// Any computer that's online, wrapping. With no other
-/// machine it toggles home/any as before; a fixed pick
-/// whose machine left the network cycles to any.
+/// Any computer that's online. The value is the exact
+/// draft `machine` object as JSON, so a pick writes
+/// v1's wire shape and nothing else.
 #[must_use]
-pub fn next_schedule_machine(
+pub fn schedule_machine_options(others: &[(String, String)]) -> Vec<(String, String)> {
+    let mut options = vec![(
+        serde_json::json!({"kind": "home"}).to_string(),
+        "This computer".to_owned(),
+    )];
+    options.extend(others.iter().map(|(id, name)| {
+        (
+            serde_json::json!({"kind": "fixed", "machine_id": id, "name": name}).to_string(),
+            name.clone(),
+        )
+    }));
+    options.push((
+        serde_json::json!({"kind": "any"}).to_string(),
+        "Any computer that\u{2019}s online".to_owned(),
+    ));
+    options
+}
+
+/// Index of the draft's machine in
+/// `schedule_machine_options`: kind, and machine_id for
+/// fixed. A fixed machine that left the network checks
+/// nothing in v1; the house seam still needs a
+/// highlight, so it opens on This computer without
+/// painting its check (the paint compares exactly).
+#[must_use]
+pub fn schedule_machine_selected(
+    options: &[(String, String)],
     machine: &serde_json::Value,
-    others: &[(String, String)],
-) -> serde_json::Value {
+) -> usize {
     let kind = machine
         .get("kind")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("home");
-    match kind {
-        "home" => match others.first() {
-            Some((id, name)) => {
-                serde_json::json!({"kind": "fixed", "machine_id": id, "name": name})
-            }
-            None => serde_json::json!({"kind": "any"}),
-        },
-        "fixed" => {
-            let current = machine
-                .get("machine_id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            match others.iter().position(|(id, _)| id == current) {
-                Some(index) => match others.get(index + 1) {
-                    Some((id, name)) => {
-                        serde_json::json!({"kind": "fixed", "machine_id": id, "name": name})
-                    }
-                    None => serde_json::json!({"kind": "any"}),
-                },
-                None => serde_json::json!({"kind": "any"}),
-            }
-        }
-        _ => serde_json::json!({"kind": "home"}),
-    }
+    options
+        .iter()
+        .position(|(value, _)| {
+            let option: serde_json::Value = serde_json::from_str(value).unwrap_or_default();
+            option.get("kind").and_then(serde_json::Value::as_str) == Some(kind)
+                && (kind != "fixed" || option.get("machine_id") == machine.get("machine_id"))
+        })
+        .unwrap_or(0)
 }
 
 /// One account choice for the schedule editor's Agent
@@ -7339,6 +7348,9 @@ pub enum SelectMenu {
     /// Schedule editor > Project (dynamic options,
     /// v1 `ProjectPickChip`).
     ScheduleProject,
+    /// Schedule editor > Computer (dynamic options,
+    /// v1 `MachinePicker`).
+    ScheduleMachine,
     /// Projects > Project picker (dynamic options).
     #[cfg_attr(
         not(test),
@@ -7438,6 +7450,7 @@ impl SelectMenu {
             | Self::RoleModel
             | Self::RoleEffort
             | Self::ScheduleProject
+            | Self::ScheduleMachine
             | Self::RotationBudget
             | Self::AskDeadlineMax => 0,
         }
@@ -7467,6 +7480,7 @@ impl SelectMenu {
                 | Self::RoleModel
                 | Self::RoleEffort
                 | Self::ScheduleProject
+                | Self::ScheduleMachine
                 | Self::RotationBudget
                 | Self::AskDeadlineMax
         )
@@ -7490,6 +7504,7 @@ impl SelectMenu {
             Self::ScheduleMissed => "schedule-missed",
             Self::SchedulePermission => "schedule-permission",
             Self::ScheduleProject => "schedule-project",
+            Self::ScheduleMachine => "schedule-machine",
             _ => "",
         }
     }
@@ -7884,6 +7899,25 @@ impl Settings {
                     && let Some(editor) = &mut self.schedule_editor
                 {
                     editor.draft["project_id"] = serde_json::json!(value);
+                    editor.error = None;
+                }
+            }
+            SelectMenu::ScheduleMachine => {
+                // Draft form state only (v1 MachinePicker
+                // onChange -> patch {machine}); a locked
+                // shared schedule refuses, as
+                // schedule_patch did. v1 also re-zones a
+                // new schedule to its keeper
+                // (draftZone/homeFor); no named-zone
+                // substrate here yet, so time_zone is
+                // left as the draft holds it.
+                let value: serde_json::Value =
+                    serde_json::from_str(&self.select_options[index].0).unwrap_or_default();
+                if value.is_object()
+                    && !self.schedule_locked()
+                    && let Some(editor) = &mut self.schedule_editor
+                {
+                    editor.draft["machine"] = value;
                     editor.error = None;
                 }
             }
@@ -14806,6 +14840,7 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
             | SelectMenu::ScheduleMissed
             | SelectMenu::SchedulePermission
             | SelectMenu::ScheduleProject
+            | SelectMenu::ScheduleMachine
     ) {
         return None;
     }
@@ -31373,13 +31408,209 @@ fn schedule_project_picker(
     anchor
 }
 
+/// Schedule Computer picker (v1 `MachinePicker` in
+/// ScheduleEditor's runs-with card, over PickerMenu
+/// side bottom, align start, width 320, padding 6,
+/// gap 2): This computer, each other member, Any
+/// computer that's online, each a name over its detail
+/// line with a check on the draft's machine; an
+/// outside press closes without picking and returns
+/// focus. Options snapshot at the press (dynamic
+/// select). With no other machine and a home draft v1
+/// paints no picker at all: "This computer \u{b7}" plus
+/// an Add a computer ghost button opening the
+/// Machines tab.
+fn schedule_machine_picker(
+    s: &State,
+    t: Tokens,
+    machine: &serde_json::Value,
+    label_text: &str,
+    project_name: &str,
+) -> El {
+    let st = &s.settings;
+    let others: Vec<(String, String)> = s
+        .rest
+        .machines
+        .iter()
+        .filter(|row| !row.local)
+        .map(|row| (row.id.clone(), row.name.clone()))
+        .collect();
+    let kind = machine
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("home");
+    if others.is_empty() && kind == "home" {
+        return row()
+            .key("schedule-machine-single")
+            .h(30.0)
+            .items_center()
+            .gap(6.0)
+            .pl(2.0)
+            .child(icon(&LAPTOP, 16.0).color(t.text.alpha(0.8)))
+            .child(label("This computer", 13.0, 500.0, t.text))
+            .child(label("\u{b7}", 13.0, 400.0, t.dim(0.45)))
+            .child(
+                row()
+                    .key("schedule-add-machine")
+                    .role("button")
+                    .label("Add a computer")
+                    .h(28.0)
+                    .items_center()
+                    .px(8.0)
+                    .radius(8.0)
+                    .hover(t.wash(0.06))
+                    .on_press(|s: &mut State| crate::rest::open_machines(s))
+                    .child(label("Add a computer", 13.0, 500.0, accent(t))),
+            );
+    }
+    let options = schedule_machine_options(&others);
+    let selected = schedule_machine_selected(&options, machine);
+    let mut anchor = el().key("schedule-machine-anchor").h(28.0).child(select(
+        "schedule-machine",
+        label_text,
+        t,
+        move |s: &mut State| {
+            s.settings.toggle_dynamic_select_menu_sized(
+                SelectMenu::ScheduleMachine,
+                options.clone(),
+                selected,
+                String::new(),
+                0.0,
+                320.0,
+                0.0,
+                "schedule-machine",
+            );
+        },
+    ));
+    if st.select_menu != Some(SelectMenu::ScheduleMachine) {
+        return anchor;
+    }
+    let local_name = s
+        .rest
+        .machines
+        .iter()
+        .find(|row| row.local)
+        .map(|row| row.name.clone());
+    let mut popup = col()
+        .key("schedule-machine-menu")
+        .w(320.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(10.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    for (i, (value, name)) in st.select_options.iter().enumerate() {
+        let option: serde_json::Value = serde_json::from_str(value).unwrap_or_default();
+        let option_kind = option
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let checked = option_kind == kind
+            && (option_kind != "fixed" || option.get("machine_id") == machine.get("machine_id"));
+        let detail = match option_kind {
+            "any" => format!(
+                "This one first, else another that has {}",
+                if project_name.is_empty() {
+                    "the project"
+                } else {
+                    project_name
+                }
+            ),
+            "fixed" => {
+                let id = option
+                    .get("machine_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if s.rest
+                    .machines
+                    .iter()
+                    .find(|row| row.id == id)
+                    .is_some_and(|row| !row.online)
+                {
+                    "Offline now \u{b7} runs are skipped while it\u{2019}s away".to_owned()
+                } else {
+                    "Online \u{b7} runs there".to_owned()
+                }
+            }
+            _ => local_name.as_ref().map_or_else(
+                || "Runs here".to_owned(),
+                |name| format!("{name} \u{b7} runs here"),
+            ),
+        };
+        popup = popup.child(
+            row()
+                .key(format!("schedule-machine-{i}"))
+                .role("menuitem")
+                .label(name.clone())
+                .a11y_selected(checked)
+                .min_h(40.0)
+                .items_center()
+                .gap(10.0)
+                .px(10.0)
+                .py(5.0)
+                .radius(8.0)
+                .hover(t.wash(0.05))
+                .fill(if i == st.select_active {
+                    t.wash(0.05)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
+                    if hovered {
+                        s.settings.select_active = i;
+                    }
+                })
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.settings.select_active = i;
+                    pick_select_in(s, i);
+                    let trigger = s.settings.select_trigger.clone();
+                    if !trigger.is_empty() {
+                        tx.focus(trigger, true);
+                    }
+                })
+                .child(if option_kind == "any" {
+                    icon(&GLOBE, 14.0).color(t.dim(0.68))
+                } else {
+                    icon(&LAPTOP, 18.0).color(t.text.alpha(0.8))
+                })
+                .child(
+                    col()
+                        .gap(1.0)
+                        .grow(1.0)
+                        .child(label(name, 13.0, 500.0, t.text).truncate())
+                        .child(label(&detail, 12.0, 400.0, t.dim(0.68)).truncate()),
+                )
+                .child(if checked {
+                    icon(&CHECK, 14.0).color(t.text)
+                } else {
+                    el().size(14.0, 14.0)
+                }),
+        );
+    }
+    // Side bottom, PickerMenu's default 4 below the
+    // 28 trigger.
+    anchor = anchor
+        .child(
+            el().key("schedule-machine-scrim")
+                .size(4000.0, 4000.0)
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.settings.select_menu = None;
+                    tx.focus("schedule-machine", true);
+                })
+                .absolute(-2000.0, -2000.0),
+        )
+        .child(popup.absolute(0.0, 32.0));
+    anchor
+}
+
 /// The schedule editor page (v1 ScheduleEditor.tsx):
 /// name, summary, banners, prompt card, When card,
 /// runs-with card, More options, save row, past runs.
-/// The Project picker and the More-options MenuChips
-/// and Permissions picker open their menus; the other
-/// runs-with pickers still cycle on press (their
-/// popovers are owed).
+/// The Computer and Project pickers and the
+/// More-options MenuChips and Permissions picker open
+/// their menus; the Agent-row pickers still cycle on
+/// press (their ModelPicker popover is owed).
 /// Values and wire shapes are v1's.
 fn schedule_editor_view(s: &State, t: Tokens) -> El {
     let st = &s.settings;
@@ -32215,31 +32446,21 @@ fn schedule_editor_view(s: &State, t: Tokens) -> El {
             row()
                 .items_center()
                 .gap(8.0)
-                .child(select(
-                    "schedule-machine",
-                    &match machine_kind.as_str() {
-                        "fixed" => machine_name,
-                        "any" => "Any computer that's online".to_owned(),
-                        _ => "This computer".to_owned(),
-                    },
+                .child(schedule_machine_picker(
+                    s,
                     t,
-                    move |s: &mut State| {
-                        let others: Vec<(String, String)> = s
+                    &machine,
+                    &match machine_kind.as_str() {
+                        "fixed" => s
                             .rest
                             .machines
                             .iter()
-                            .filter(|row| !row.local)
-                            .map(|row| (row.id.clone(), row.name.clone()))
-                            .collect();
-                        let current = s
-                            .settings
-                            .schedule_editor
-                            .as_ref()
-                            .and_then(|editor| editor.draft.get("machine").cloned())
-                            .unwrap_or_default();
-                        let next = next_schedule_machine(&current, &others);
-                        schedule_patch(s, "machine", next);
+                            .find(|row| row.id == text(&machine, "machine_id"))
+                            .map_or_else(|| machine_name.clone(), |row| row.name.clone()),
+                        "any" => "Any computer that\u{2019}s online".to_owned(),
+                        _ => "This computer".to_owned(),
                     },
+                    &project_name,
                 ))
                 .child(if fixed_offline {
                     label("Offline now", 12.0, 400.0, t.dim(0.45))
@@ -36549,38 +36770,94 @@ mod tests {
     }
 
     #[test]
-    fn schedule_machine_cycle_and_time_picker() {
+    fn schedule_machine_picker_picks_instead_of_cycling() {
         // v1 MachinePicker order: home, fixed others in
-        // network order, any, wrap; no others toggles.
+        // network order, any; values are the exact draft
+        // machine objects.
         let others = vec![
             ("m2".to_owned(), "fedora".to_owned()),
             ("m3".to_owned(), "mac".to_owned()),
         ];
-        let home = serde_json::json!({"kind": "home"});
-        let fixed2 = next_schedule_machine(&home, &others);
+        let options = schedule_machine_options(&others);
+        let labels: Vec<&str> = options.iter().map(|(_, l)| l.as_str()).collect();
         assert_eq!(
-            fixed2,
-            serde_json::json!({"kind": "fixed", "machine_id": "m2", "name": "fedora"})
-        );
-        let fixed3 = next_schedule_machine(&fixed2, &others);
-        assert_eq!(fixed3["machine_id"], "m3");
-        assert_eq!(
-            next_schedule_machine(&fixed3, &others),
-            serde_json::json!({"kind": "any"})
-        );
-        assert_eq!(
-            next_schedule_machine(&serde_json::json!({"kind": "any"}), &others),
-            home
+            labels,
+            [
+                "This computer",
+                "fedora",
+                "mac",
+                "Any computer that\u{2019}s online"
+            ]
         );
         assert_eq!(
-            next_schedule_machine(&home, &[]),
-            serde_json::json!({"kind": "any"})
+            schedule_machine_selected(&options, &serde_json::json!({"kind": "home"})),
+            0
         );
-        let gone = serde_json::json!({"kind": "fixed", "machine_id": "gone", "name": "old"});
         assert_eq!(
-            next_schedule_machine(&gone, &others),
-            serde_json::json!({"kind": "any"})
+            schedule_machine_selected(
+                &options,
+                &serde_json::json!({"kind": "fixed", "machine_id": "m3", "name": "mac"})
+            ),
+            2
         );
+        assert_eq!(
+            schedule_machine_selected(&options, &serde_json::json!({"kind": "any"})),
+            3
+        );
+        // A machine that left the network opens on This
+        // computer (no check painted there).
+        assert_eq!(
+            schedule_machine_selected(
+                &options,
+                &serde_json::json!({"kind": "fixed", "machine_id": "gone", "name": "old"})
+            ),
+            0
+        );
+        // Picking mac from home writes the draft directly
+        // (no cycle lap through fedora, no daemon patch)
+        // and closes; re-press closes without a pick.
+        let mut st = Settings::default();
+        st.new_schedule_editor("proj-1", "claude-code", None);
+        st.patches.clear();
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::ScheduleMachine,
+            options.clone(),
+            0,
+            String::new(),
+            0.0,
+            320.0,
+            0.0,
+            "schedule-machine",
+        );
+        assert_eq!(st.select_menu, Some(SelectMenu::ScheduleMachine));
+        st.pick_select(2);
+        assert_eq!(st.select_menu, None);
+        assert_eq!(
+            st.editor_draft().unwrap()["machine"],
+            serde_json::json!({"kind": "fixed", "machine_id": "m3", "name": "mac"})
+        );
+        assert!(st.patches.is_empty());
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::ScheduleMachine,
+            options,
+            2,
+            String::new(),
+            0.0,
+            320.0,
+            0.0,
+            "schedule-machine",
+        );
+        st.toggle_dynamic_select_menu_sized(
+            SelectMenu::ScheduleMachine,
+            Vec::new(),
+            0,
+            String::new(),
+            0.0,
+            320.0,
+            0.0,
+            "schedule-machine",
+        );
+        assert_eq!(st.select_menu, None);
 
         // v1 kit parseTime clamps; picker pick writes the
         // slot zero-padded and re-asks the preview.
