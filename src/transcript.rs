@@ -5360,11 +5360,12 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
                 .child(work_fold(turn, idx, t, find, Some(&s.copied_at)));
     }
     let blocks = parse_blocks(&turn.assistant);
-    // Slice framing at 4dcaca7: palette/find/projects refs
-    // share the rich-bottom background exactly (prev card
-    // bottom 215, footer ink 233, card 402..641), so
-    // Palette frames as Tail. The dock column sits its
-    // own geometry (prev card bottom 169, card top 402).
+    // Slice framing: palette/find/projects refs share
+    // the rich-bottom background exactly (prev card
+    // bottom 214, card 401..640 in reference-2f5f43a),
+    // so Palette frames as Tail. The dock column sits
+    // its own geometry (prev card bottom 168, card
+    // top 401).
     let body_pt = if turn.assistant.is_empty() && !turn.consultations.is_empty() {
         // Pal-only turn: the consultation row carries
         // its own top padding under the bubble.
@@ -5628,7 +5629,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
         col_el = col_el.child(card);
     }
     if turn.edited_card {
-        // Card top 402 in every 4dcaca7 framing; the dock
+        // Card top 401 in every framing; the dock
         // column's narrower body wraps taller to match.
         let gap = 8.0;
         col_el = col_el
@@ -6274,18 +6275,21 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
     let mut column = col().key("transcript-column").w(column_w);
     match s.slice {
         Slice::Tail => {
-            // 4dcaca7 rich-bottom framing: bottom-anchored
-            // tail — the previous turn's edited-files card
-            // with its header scrolled off but all four file
-            // rows showing (row dividers 80/125/170, bottom
-            // 215; the first row's top 34 clips under the
-            // titlebar), its 9:15 footer (ink 233), then the
-            // last turn whole (card top 402, bottom 641)
-            // with empty space to the composer. Painting
-            // rows 1..4 here sat the whole backdrop one
-            // edited-file row high against the refs.
+            // Rich-bottom framing (measured on the
+            // reference-2f5f43a frames, 0-based rows):
+            // bottom-anchored tail — the previous turn's
+            // edited-files card with its header scrolled
+            // off but all four file rows showing (row
+            // dividers 79/124/169, bottom 214; the first
+            // row's top clips under the titlebar), its
+            // 9:15 footer, then the last turn whole
+            // (edited card top 401, bottom 640) with empty
+            // space to the composer. mt(-13) sat every
+            // horizontal rule in the column exactly 1px
+            // high against the refs (r95 measure: centre
+            // bad 38774 -> 25549 light under a +1 shift).
             column = column
-                .child(edited_card(t, 0..4, Slice::Tail, EditedHead::ScrolledOff).mt(-13.0))
+                .child(edited_card(t, 0..4, Slice::Tail, EditedHead::ScrolledOff).mt(-12.0))
                 .child(el().h(8.0))
                 .child(footer(
                     "9:15 AM",
@@ -6306,13 +6310,15 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
         Slice::Dock => {
             // Bottom-anchored: previous turn's card tail +
             // footer, then the last turn whole.
-            // Dock/terminal refs (4dcaca7): prev card rows
-            // 1..4, first row top 33 clipped under the
-            // titlebar, dividers 79/124, bottom 169; the
-            // narrower body wraps one line taller, so the
-            // tail card still lands at top 402 like Tail.
+            // Dock/terminal refs (reference-2f5f43a,
+            // 0-based rows): prev card rows 1..4, first
+            // row top clipped under the titlebar,
+            // dividers 78/123, bottom 168; the narrower
+            // body wraps one line taller, so the tail
+            // card still lands at top 401 like Tail.
+            // mt(-14) sat the column 1px high (r95).
             column = column
-                .child(edited_card(t, 1..4, Slice::Dock, EditedHead::ScrolledOff).mt(-14.0))
+                .child(edited_card(t, 1..4, Slice::Dock, EditedHead::ScrolledOff).mt(-13.0))
                 .child(el().h(10.0))
                 .child(footer(
                     "9:15 AM",
@@ -6332,9 +6338,9 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
         }
         Slice::Palette => {
             // Palette/find/projects refs: same background
-            // as rich-bottom (4dcaca7), Tail framing.
+            // as rich-bottom, Tail framing (mt -12, r95).
             column = column
-                .child(edited_card(t, 0..4, Slice::Palette, EditedHead::ScrolledOff).mt(-13.0))
+                .child(edited_card(t, 0..4, Slice::Palette, EditedHead::ScrolledOff).mt(-12.0))
                 .child(el().h(8.0))
                 .child(footer(
                     "9:15 AM",
