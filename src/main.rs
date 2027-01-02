@@ -26614,13 +26614,17 @@ fn apply_clipboard_paste(s: &mut State) -> bool {
     true
 }
 
-/// Seeded usage-profile scene: center Most active
-/// like the scrolled v1 ref frame, once. Real Usage
-/// opens never set the flag, so the page top paints.
+/// Seeded usage-profile scene: land Most active
+/// where the scrolled v1 ref frame puts it — head
+/// ~124pt below the viewport top, breakdown note
+/// above it, Activity and Subscription value below.
+/// Centering the section pushed both off the frame's
+/// lower half. Real Usage opens never set the flag,
+/// so the page top paints.
 fn take_usage_profile_reveal(s: &mut State, tx: &mut Tx) -> bool {
     if s.features.usage_profile_reveal > 0 {
         s.features.usage_profile_reveal -= 1;
-        tx.scroll_center_in_instant("usage-viewport", "usage-profile");
+        tx.scroll_key_to("usage-profile", 124.0);
         if s.features.usage_profile_reveal > 0 {
             tx.request_poll();
         }
@@ -29472,8 +29476,14 @@ fn seed_usage_profile(s: &mut State, mode: Mode) {
         row("GPT-6.1-Sol", 268, 6_100_000, 820_000, Some("codex")),
     ]);
     // Weekday-ish activity over the last 26 weeks,
-    // ending the pinned capture day.
+    // ending the pinned capture day. The hour rows
+    // mirror the fakedaemon `day_hour` answer v1 was
+    // captured against (`xtask/src/seed_v052.rs`
+    // `day_rows`): every row at local noon, so the
+    // ref week's only lit cell is Dec 28 12:00 and
+    // the header reads "Busiest around 12:00".
     let mut days = Vec::new();
+    let mut hours = Vec::new();
     let start = s.features.usage_now - 181 * 86_400;
     for i in 0..182_i64 {
         if i % 7 == 5 {
@@ -29489,23 +29499,31 @@ fn seed_usage_profile(s: &mut State, mode: Mode) {
             6_000 + weight * 4_200,
             None,
         ));
+        let turns = 2 + u64::try_from(i % 5).unwrap_or(0);
+        hours.push(row(
+            &format!("{}T12", &day[..10]),
+            turns,
+            turns * 24_000,
+            turns * 3_100,
+            Some("claude-code"),
+        ));
     }
     s.features.usage_profile_days = Some(days);
-    // By day so the seeded scene exercises the
-    // calendar in its Activity home (v1 default is
-    // By hour).
-    s.features.usage_activity_days = true;
+    s.features.usage_hours = Some(("2026-06-30T00:00:00Z".to_owned(), hours));
+    // Activity stays on v1's By hour default, like the
+    // ref frame; seeding By day painted the 26-week
+    // calendar where the ref shows the week grid
+    // (r93 usage-profile 72.39/72.71). The calendar
+    // still paints when the toggle is picked.
     // The v1 v052 ref frame is scrolled to Most
     // active (capture wheels past chart + breakdown);
-    // reveal it once so the snap paints the same
-    // section instead of the page top (72.42 frame).
+    // reveal it so the snap paints the same section
+    // instead of the page top (72.42 frame).
     s.features.usage_profile_reveal = 30;
-    // Hand-set plan costs so Subscription value paints
-    // its combined multiple in the seeded scene.
-    s.features.plan_costs = vec![
-        ("claude-code".to_owned(), 200.0),
-        ("codex".to_owned(), 20.0),
-    ];
+    // No hand-set plan costs: the ref's Subscription
+    // value paints the unset state ("Set plan cost"
+    // per agent, no combined multiple). Seeding costs
+    // painted the multiple the ref never shows.
     // Daily-cost chart timeline: last 7 days split by
     // provider, ending the pinned capture day.
     let mut timeline = Vec::new();
@@ -38906,6 +38924,10 @@ mod tests {
 
         let mut state = State::default();
         seed_usage_profile(&mut state, Mode::Dark);
+        // Ref-frame state: By hour default, no hand-set
+        // plan costs (the unset Subscription value).
+        assert!(!state.features.usage_activity_days, "by hour seeded");
+        assert!(state.features.plan_costs.is_empty(), "plan unset seeded");
         let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
         rt.frame(0.0);
         assert!(rt.find("usage-profile").is_some(), "profile paints");
@@ -38917,11 +38939,17 @@ mod tests {
             "most active strip paints"
         );
         assert!(rt.find("usage-activity-view").is_some(), "activity toggle");
-        assert!(rt.find("usage-calendar").is_some(), "calendar paints");
-        assert!(rt.find("usage-day-2026-12-28").is_some());
-        // Seeded reveal: Most active centers in the
-        // viewport like the scrolled v1 ref frame,
-        // instead of painting the page top; one-shot.
+        assert!(
+            rt.find("usage-hour-2026-12-28T12").is_some(),
+            "by-hour grid paints the ref week's lit cell"
+        );
+        assert!(
+            rt.find("usage-plan-edit-claude-code").is_some(),
+            "unset plan cost paints"
+        );
+        // Seeded reveal: Most active lands at the
+        // scrolled v1 ref frame's offset, instead of
+        // painting the page top; retried, then done.
         let (_, top_y) = rt.find("usage-profile").expect("profile");
         assert!(top_y > 820.0, "profile below fold pre-reveal: {top_y}");
         rt.update(|s: &mut State, tx: &mut Tx| {
