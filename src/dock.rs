@@ -1548,6 +1548,19 @@ pub struct Dock {
     commit: usize,
     expanded: Vec<String>,
     tree_selected: String,
+    /// Keyboard focus row in the Explorer tree (v1
+    /// Explorer `focus`): arrows/Home/End/Page move it,
+    /// Right/Left expand/collapse or step to the parent,
+    /// Enter/Space activates, typing typeaheads.
+    tree_focus: usize,
+    /// The focus fill paints once the keyboard has moved
+    /// it; before that the initial row stays unpainted,
+    /// as the seeded refs show it.
+    tree_keyboard: bool,
+    /// Typeahead buffer and when it last grew (v1
+    /// `typeAhead`, 700ms window).
+    tree_typeahead: String,
+    tree_typeahead_at: Option<std::time::Instant>,
     file_search: TextEdit,
     /// Changes-tab path filter (v1 f6b138f `pathFilter`):
     /// narrows the visible list only, never stage/discard/
@@ -1985,6 +1998,10 @@ impl Default for Dock {
             commit: 0,
             expanded: Vec::new(),
             tree_selected: String::new(),
+            tree_focus: 0,
+            tree_keyboard: false,
+            tree_typeahead: String::new(),
+            tree_typeahead_at: None,
             file_search: TextEdit::default(),
             changes_filter: TextEdit::default(),
             repo_filter: None,
@@ -4057,6 +4074,10 @@ impl Dock {
         self.listings.clear();
         self.expanded.clear();
         self.tree_selected.clear();
+        self.tree_focus = 0;
+        self.tree_keyboard = false;
+        self.tree_typeahead.clear();
+        self.tree_typeahead_at = None;
         self.search = Load::Idle;
         self.search_key = None;
         self.search_refresh_at = None;
@@ -7994,26 +8015,229 @@ impl Dock {
         self.sync_kept_drafts(0.0, On::Yes);
     }
 
-    fn tree_press(&mut self, path: String, is_dir: On) {
-        let is_dir = is_dir == On::Yes;
-        self.tree_selected = path.clone();
-        if is_dir {
-            if let Some(index) = self.expanded.iter().position(|dir| *dir == path) {
+    fn tree_press(&mut self, path: String, is_dir: On, index: usize) {
+        // A click moves keyboard focus to the row too
+        // (v1 `activateRow` setFocus).
+        self.tree_focus = index;
+        self.activate_tree(&path, is_dir, On::No);
+    }
+
+    /// Activate one tree row (v1 Explorer `activate`):
+    /// a directory toggles and loads, a file opens —
+    /// preview on click, kept on Enter/Space
+    /// (`keep=true`); double-click pin and Open in new
+    /// tab need click-count / row menu substrate, owed.
+    fn activate_tree(&mut self, path: &str, is_dir: On, keep: On) {
+        if is_dir == On::Yes {
+            self.tree_selected = path.to_owned();
+            if let Some(index) = self.expanded.iter().position(|dir| dir == path) {
                 self.expanded.remove(index);
             } else {
-                self.expanded.push(path.clone());
-                self.queue_tree(&path, Refresh::Cached);
+                self.expanded.push(path.to_owned());
+                self.queue_tree(path, Refresh::Cached);
             }
         } else if self.seeded {
+            self.tree_selected = path.to_owned();
             if path == "src/payments/webhook.rs" {
                 self.choose(Tab::File);
             }
+        } else if keep == On::Yes {
+            self.tree_selected = path.to_owned();
+            self.open_file(path.to_owned());
         } else {
-            // Explorer single click is a preview open
-            // (v1 activate, keep=false); double-click pin
-            // and Open in new tab need click-count / row
-            // menu substrate, owed.
-            self.open_file_preview(path);
+            self.open_file_preview(path.to_owned());
+        }
+    }
+
+    /// The Explorer rows on screen, in paint order (v1
+    /// Explorer `rows`): search hits as flat file rows,
+    /// else listings unfolded under expanded dirs with
+    /// Loading / Couldn't read / Empty state rows.
+    fn tree_entries(&self) -> Vec<TreeEntry> {
+        let query = self.file_search.text.trim().to_owned();
+        if self.seeded {
+            let query = query.to_lowercase();
+            return TREE
+                .iter()
+                .filter(|(path, _, depth, _)| {
+                    if query.is_empty() {
+                        tree_visible(self, path, *depth)
+                    } else {
+                        path.to_lowercase().contains(&query)
+                    }
+                })
+                .map(|(path, name, depth, is_dir)| TreeEntry {
+                    path: (*path).to_owned(),
+                    name: if query.is_empty() { *name } else { *path }.to_owned(),
+                    depth: *depth,
+                    kind: if *is_dir {
+                        TreeKind::Dir
+                    } else {
+                        TreeKind::File
+                    },
+                })
+                .collect();
+        }
+        if self.project_id.is_empty() {
+            return Vec::new();
+        }
+        if !query.is_empty() && !self.text_mode() {
+            return match self.search.data() {
+                Some(paths) if !paths.is_empty() => paths
+                    .iter()
+                    .map(|path| TreeEntry {
+                        path: path.clone(),
+                        name: path.clone(),
+                        depth: 0,
+                        kind: TreeKind::File,
+                    })
+                    .collect(),
+                Some(_) => vec![TreeEntry {
+                    path: String::new(),
+                    name: "No matching files".to_owned(),
+                    depth: 0,
+                    kind: TreeKind::State { retry: false },
+                }],
+                None => Vec::new(),
+            };
+        }
+        let mut out = Vec::new();
+        self.collect_tree_entries("", 0, &mut out);
+        out
+    }
+
+    fn collect_tree_entries(&self, dir: &str, depth: usize, out: &mut Vec<TreeEntry>) {
+        let state = |name: &str, retry: bool| TreeEntry {
+            path: dir.to_owned(),
+            name: name.to_owned(),
+            depth,
+            kind: TreeKind::State { retry },
+        };
+        let Some(load) = self.listings.get(dir) else {
+            out.push(state("Loading\u{2026}", false));
+            return;
+        };
+        if load.error().is_some() && load.data().is_none() {
+            out.push(state("Couldn\u{2019}t read this folder \u{b7} Retry", true));
+            return;
+        }
+        let Some(entries) = load.data() else {
+            out.push(state("Loading\u{2026}", false));
+            return;
+        };
+        if entries.is_empty() {
+            out.push(state("Empty folder", false));
+            return;
+        }
+        for entry in entries {
+            out.push(TreeEntry {
+                path: entry.path.clone(),
+                name: entry.name.clone(),
+                depth,
+                kind: if entry.is_dir {
+                    TreeKind::Dir
+                } else {
+                    TreeKind::File
+                },
+            });
+            if entry.is_dir && self.expanded.contains(&entry.path) {
+                self.collect_tree_entries(&entry.path, depth + 1, out);
+            }
+        }
+    }
+
+    /// One Explorer tree key (v1 Explorer tree
+    /// `onKeyDown`, 4dcaca7): Down/Up step, Page moves
+    /// a page (v1 measures the pane; the handler has no
+    /// bounds here, so v1's 280px fallback page of 9
+    /// rows), Home/End jump, Right expands a closed
+    /// directory else steps in, Left collapses an open
+    /// one else goes to the parent, Enter/Space
+    /// activates kept, and a typed character typeaheads
+    /// within 700ms (repeating one character cycles).
+    /// Cmd/Ctrl/Alt keys are not the tree's. Returns
+    /// the focus row to reveal, or `None` unhandled.
+    fn tree_key(&mut self, key: &Key, mods: Mods) -> Option<usize> {
+        if mods.cmd || mods.ctrl || mods.alt {
+            return None;
+        }
+        let entries = self.tree_entries();
+        let row = entries.get(self.tree_focus.min(entries.len().checked_sub(1)?))?;
+        let index = self.tree_focus.min(entries.len() - 1);
+        let last = entries.len() - 1;
+        let mut next = index;
+        match key {
+            Key::Down => next = (index + 1).min(last),
+            Key::Up => next = index.saturating_sub(1),
+            Key::PageDown => next = (index + 9).min(last),
+            Key::PageUp => next = index.saturating_sub(9),
+            Key::Home => next = 0,
+            Key::End => next = last,
+            Key::Right => {
+                if row.kind == TreeKind::Dir && !self.expanded.contains(&row.path) {
+                    let path = row.path.clone();
+                    self.activate_tree(&path, On::Yes, On::Yes);
+                } else if row.kind == TreeKind::Dir {
+                    next = (index + 1).min(last);
+                }
+            }
+            Key::Left => {
+                if row.kind == TreeKind::Dir && self.expanded.contains(&row.path) {
+                    let path = row.path.clone();
+                    self.activate_tree(&path, On::Yes, On::Yes);
+                } else if let Some(parent) = entries[..index]
+                    .iter()
+                    .rposition(|entry| entry.depth < row.depth)
+                {
+                    next = parent;
+                }
+            }
+            Key::Enter => self.activate_tree_entry(row),
+            Key::Text(text) if text == " " => self.activate_tree_entry(row),
+            Key::Text(text) if text.chars().count() == 1 => {
+                let now = std::time::Instant::now();
+                let fresh = self
+                    .tree_typeahead_at
+                    .is_some_and(|at| now.duration_since(at).as_millis() < 700);
+                if !fresh {
+                    self.tree_typeahead.clear();
+                }
+                self.tree_typeahead.push_str(&text.to_lowercase());
+                self.tree_typeahead_at = Some(now);
+                let value = self.tree_typeahead.clone();
+                let repeated = value.chars().all(|c| Some(c) == value.chars().next());
+                let prefix: &str = if repeated {
+                    &value[..value.chars().next().map_or(0, char::len_utf8)]
+                } else {
+                    &value
+                };
+                for step in 1..=entries.len() {
+                    let at = (index + step) % entries.len();
+                    if entries[at].name.to_lowercase().starts_with(prefix) {
+                        next = at;
+                        break;
+                    }
+                }
+            }
+            _ => return None,
+        }
+        self.tree_focus = next;
+        self.tree_keyboard = true;
+        Some(next)
+    }
+
+    /// Enter/Space on a row (v1 `activate(row, true)`):
+    /// an error state row retries its folder, loading
+    /// and empty rows do nothing.
+    fn activate_tree_entry(&mut self, row: &TreeEntry) {
+        match row.kind {
+            TreeKind::Dir => self.activate_tree(&row.path.clone(), On::Yes, On::Yes),
+            TreeKind::File => self.activate_tree(&row.path.clone(), On::No, On::Yes),
+            TreeKind::State { retry: true } => {
+                let dir = row.path.clone();
+                self.queue_tree(&dir, Refresh::Force);
+            }
+            TreeKind::State { retry: false } => {}
         }
     }
 
@@ -13490,7 +13714,60 @@ fn tree_visible(dock: &Dock, path: &str, depth: usize) -> bool {
     true
 }
 
+/// One Explorer row on screen (v1 `TreeRow`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct TreeEntry {
+    path: String,
+    name: String,
+    depth: usize,
+    kind: TreeKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TreeKind {
+    File,
+    Dir,
+    /// Loading / Couldn't read / Empty / No matching
+    /// files; `retry` rows re-read their folder.
+    State {
+        retry: bool,
+    },
+}
+
+impl TreeEntry {
+    fn key(&self) -> String {
+        match self.kind {
+            TreeKind::State { .. } => format!("dock-file-state-{}", self.path),
+            _ => format!("dock-file-{}", self.path),
+        }
+    }
+}
+
+/// Tree key wiring shared by file, directory, and
+/// state rows: the row the keyboard lands on takes
+/// Rune focus and scrolls into view (v1 container
+/// `onKeyDown` + `scrollToRow`).
+fn tree_key_handler() -> impl Fn(&mut State, &KeyEvent, &mut rune::Tx) -> bool {
+    // Keys route by the dock's focus index, as v1's
+    // container handler does, whichever row holds
+    // Rune focus.
+    move |s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
+        let Some(next) = s.dock.tree_key(&ev.key, ev.mods) else {
+            return false;
+        };
+        if let Some(entry) = s.dock.tree_entries().get(next) {
+            tx.focus(entry.key(), true);
+            tx.scroll_into_view_in("dock-file-tree", entry.key());
+        }
+        true
+    }
+}
+
 /// One Explorer tree row (seeded + live share geometry).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "row identity, state, and geometry travel together"
+)]
 fn tree_row(
     path: &str,
     name: &str,
@@ -13498,10 +13775,16 @@ fn tree_row(
     is_dir: On,
     selected: On,
     expanded: On,
+    focused: On,
+    index: usize,
     t: Tokens,
 ) -> El {
-    let (is_dir, selected, expanded) =
-        (is_dir == On::Yes, selected == On::Yes, expanded == On::Yes);
+    let (is_dir, selected, expanded, focused) = (
+        is_dir == On::Yes,
+        selected == On::Yes,
+        expanded == On::Yes,
+        focused == On::Yes,
+    );
     // Files paint their registry mark + colour
     // (00aa03d: Cargo.lock is the rust mark, a bare
     // `.lock` the lock glyph, .md the markdown mark);
@@ -13525,9 +13808,12 @@ fn tree_row(
     };
     row()
         .key(format!("dock-file-{path}"))
-        .role("button")
+        .role("treeitem")
         .label(name.to_owned())
         .a11y_selected(selected)
+        .focusable(true)
+        .focus_selected(focused)
+        .on_key(tree_key_handler())
         // Pitch 29, selected fill 28 (195-222 in
         // the refs) with the gap below the row.
         .h(28.0)
@@ -13548,11 +13834,15 @@ fn tree_row(
             // in the 6b5042c files refs; 0.035 both
             // painted #1d1d1d dark.
             t.wash(if t.dark { 0.027 } else { 0.035 })
+        } else if focused {
+            // Keyboard focus fill (v1 `t.selected` under
+            // the selected fill).
+            t.wash(0.08)
         } else {
             Color::TRANSPARENT
         })
         .hover(t.wash(0.08))
-        .on_press(move |s: &mut State| s.dock.tree_press(owned.clone(), is_dir.into()))
+        .on_press(move |s: &mut State| s.dock.tree_press(owned.clone(), is_dir.into(), index))
         .child(el().size(16.0, 16.0).center().child(if is_dir {
             icon(if expanded { &CHEV_D } else { &CHEV_R }, 14.0).color(t.dim(0.64))
         } else {
@@ -13592,11 +13882,26 @@ fn tree_row(
 
 /// A tree state row: Loading… / Couldn't read / Empty folder
 /// (v1 Explorer row kinds).
-fn tree_state_row(dir: &str, depth: usize, text: &str, retry: On, t: Tokens) -> El {
+fn tree_state_row(
+    dir: &str,
+    depth: usize,
+    text: &str,
+    retry: On,
+    focused: On,
+    t: Tokens,
+) -> El {
     let retry = retry == On::Yes;
     let owned = dir.to_owned();
     let mut row_ = row()
         .key(format!("dock-file-state-{dir}"))
+        .focusable(true)
+        .focus_selected(focused == On::Yes)
+        .fill(if focused == On::Yes {
+            t.wash(0.08)
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_key(tree_key_handler())
         .h(32.0)
         .items_center()
         .gap(6.0)
@@ -13621,46 +13926,6 @@ fn tree_state_row(dir: &str, depth: usize, text: &str, retry: On, t: Tokens) -> 
             });
     }
     row_
-}
-
-/// Live tree rows: listings unfold under expanded dirs.
-fn live_tree_rows(dock: &Dock, dir: &str, depth: usize, t: Tokens, out: &mut Vec<El>) {
-    let Some(load) = dock.listings.get(dir) else {
-        out.push(tree_state_row(dir, depth, "Loading\u{2026}", On::No, t));
-        return;
-    };
-    if load.error().is_some() && load.data().is_none() {
-        out.push(tree_state_row(
-            dir,
-            depth,
-            "Couldn\u{2019}t read this folder \u{b7} Retry",
-            On::Yes,
-            t,
-        ));
-        return;
-    }
-    let Some(entries) = load.data() else {
-        out.push(tree_state_row(dir, depth, "Loading\u{2026}", On::No, t));
-        return;
-    };
-    if entries.is_empty() {
-        out.push(tree_state_row(dir, depth, "Empty folder", On::No, t));
-        return;
-    }
-    for entry in entries {
-        out.push(tree_row(
-            &entry.path,
-            &entry.name,
-            depth,
-            entry.is_dir.into(),
-            (entry.path == dock.tree_selected).into(),
-            dock.expanded.contains(&entry.path).into(),
-            t,
-        ));
-        if entry.is_dir && dock.expanded.contains(&entry.path) {
-            live_tree_rows(dock, &entry.path, depth + 1, t, out);
-        }
-    }
 }
 
 /// What a screen reader hears from text search (v1
@@ -13901,27 +14166,15 @@ fn content_results(dock: &Dock, t: Tokens) -> El {
 
 fn explorer_pane(dock: &Dock, t: Tokens) -> El {
     let query = dock.file_search.text.trim().to_owned();
-    let mut tree = col().key("dock-file-tree").w_full();
-    if dock.seeded {
-        let query = query.to_lowercase();
-        for (path, name, depth, is_dir) in TREE {
-            if !query.is_empty() && !path.to_lowercase().contains(&query) {
-                continue;
-            }
-            if query.is_empty() && !tree_visible(dock, path, depth) {
-                continue;
-            }
-            tree = tree.child(tree_row(
-                path,
-                if query.is_empty() { name } else { path },
-                depth,
-                is_dir.into(),
-                (path == dock.tree_selected).into(),
-                dock.expanded.iter().any(|dir| dir == path).into(),
-                t,
-            ));
-        }
-    } else if dock.project_id.is_empty() {
+    // One tab stop for the tree (v1 `tabIndex: 0`
+    // container); rows rove by keyboard from there.
+    let mut tree = col()
+        .key("dock-file-tree")
+        .role("tree")
+        .label("Project files")
+        .focus_group()
+        .w_full();
+    if !dock.seeded && dock.project_id.is_empty() {
         tree = tree.child(dock_empty(
             "dock-explorer-empty",
             &FOLDER,
@@ -13929,45 +14182,25 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
             "Open a thread in a project to browse its files.",
             t,
         ));
-    } else if !query.is_empty() && !dock.text_mode() {
-        // Live search: daemon hits, or its loading/error state.
-        if let Some(reason) = dock.search.error() {
-            tree = tree.child(error_line(
-                "dock-file-search-problem",
-                "search the project files",
-                reason,
-                Retry::Search,
-                t,
-            ));
-        }
-        match dock.search.data() {
-            Some(paths) if !paths.is_empty() => {
-                for path in paths {
-                    tree = tree.child(tree_row(
-                        path,
-                        path,
-                        0,
-                        On::No,
-                        (*path == dock.tree_selected).into(),
-                        On::No,
-                        t,
-                    ));
-                }
-            }
-            Some(_) => {
-                tree = tree.child(tree_state_row("", 0, "No matching files", On::No, t));
-            }
-            None => {
-                if dock.search.error().is_none() {
-                    tree = tree.child(loading_lines("dock-file-search-loading", t));
-                }
-            }
-        }
     } else {
-        if let Some(reason) = dock
-            .listings
-            .get("")
-            .and_then(|load| load.error().map(str::to_owned))
+        if !dock.seeded && !query.is_empty() && !dock.text_mode() {
+            if let Some(reason) = dock.search.error() {
+                tree = tree.child(error_line(
+                    "dock-file-search-problem",
+                    "search the project files",
+                    reason,
+                    Retry::Search,
+                    t,
+                ));
+            }
+            if dock.search.data().is_none() && dock.search.error().is_none() {
+                tree = tree.child(loading_lines("dock-file-search-loading", t));
+            }
+        } else if !dock.seeded
+            && let Some(reason) = dock
+                .listings
+                .get("")
+                .and_then(|load| load.error().map(str::to_owned))
             && dock
                 .listings
                 .get("")
@@ -13981,10 +14214,29 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
                 t,
             ));
         }
-        let mut rows = Vec::new();
-        live_tree_rows(dock, "", 0, t, &mut rows);
-        for row_ in rows {
-            tree = tree.child(row_);
+        for (index, entry) in dock.tree_entries().iter().enumerate() {
+            let focused = On::from(dock.tree_keyboard && index == dock.tree_focus);
+            tree = tree.child(match entry.kind {
+                TreeKind::State { retry } => tree_state_row(
+                    &entry.path,
+                    entry.depth,
+                    &entry.name,
+                    retry.into(),
+                    focused,
+                    t,
+                ),
+                TreeKind::File | TreeKind::Dir => tree_row(
+                    &entry.path,
+                    &entry.name,
+                    entry.depth,
+                    (entry.kind == TreeKind::Dir).into(),
+                    (entry.path == dock.tree_selected).into(),
+                    dock.expanded.contains(&entry.path).into(),
+                    focused,
+                    index,
+                    t,
+                ),
+            });
         }
     }
     // File-search announcer (v1 role status, aria-live
@@ -22516,6 +22768,97 @@ mod tests {
         assert!(tree_visible(&dock, "Cargo.toml", 0));
     }
 
+    #[test]
+    fn explorer_tree_keyboard_matches_v1() {
+        // Seeded files scene, docs/tests folded: docs,
+        // src, payments, mod/retry/webhook.rs, lib/main/
+        // orders.rs, tests, Cargo.lock/toml, README.md.
+        let mut dock = Dock::seeded("files");
+        assert_eq!(dock.tree_entries().len(), 13);
+        assert_eq!(dock.tree_entries()[0].name, "docs");
+        let key = |dock: &mut Dock, key: Key| dock.tree_key(&key, Mods::default());
+        // Down/Up clamp at the ends; Home/End jump.
+        assert_eq!(key(&mut dock, Key::Up), Some(0));
+        assert_eq!(key(&mut dock, Key::Down), Some(1));
+        assert_eq!(key(&mut dock, Key::End), Some(12));
+        assert_eq!(key(&mut dock, Key::Down), Some(12));
+        assert_eq!(key(&mut dock, Key::Home), Some(0));
+        // Page moves v1's fallback page of 9 rows.
+        assert_eq!(key(&mut dock, Key::PageDown), Some(9));
+        assert_eq!(key(&mut dock, Key::PageUp), Some(0));
+        // Right opens the folded docs, Right again steps
+        // in; Left from the child returns to the parent,
+        // Left again folds it.
+        assert_eq!(key(&mut dock, Key::Right), Some(0));
+        assert!(dock.expanded.contains(&"docs".to_owned()));
+        assert_eq!(dock.tree_entries().len(), 14);
+        assert_eq!(key(&mut dock, Key::Right), Some(1));
+        assert_eq!(key(&mut dock, Key::Left), Some(0));
+        assert_eq!(key(&mut dock, Key::Left), Some(0));
+        assert!(!dock.expanded.contains(&"docs".to_owned()));
+        assert_eq!(key(&mut dock, Key::Right), Some(0));
+        // Typeahead: "re" lands on retry.rs; repeating
+        // one character cycles through its matches.
+        assert_eq!(key(&mut dock, Key::Text("r".into())), Some(1));
+        assert_eq!(key(&mut dock, Key::Text("e".into())), Some(5));
+        assert_eq!(dock.tree_entries()[5].name, "retry.rs");
+        dock.tree_typeahead.clear();
+        dock.tree_typeahead_at = None;
+        assert_eq!(key(&mut dock, Key::Text("c".into())), Some(11));
+        assert_eq!(key(&mut dock, Key::Text("c".into())), Some(12));
+        assert_eq!(key(&mut dock, Key::Text("c".into())), Some(11));
+        // Enter on a directory toggles it; Enter on the
+        // seeded webhook opens the file tab.
+        assert_eq!(key(&mut dock, Key::Home), Some(0));
+        assert_eq!(key(&mut dock, Key::Enter), Some(0));
+        assert!(!dock.expanded.contains(&"docs".to_owned()));
+        dock.tree_focus = 5;
+        assert_eq!(dock.tree_entries()[5].name, "webhook.rs");
+        assert_eq!(key(&mut dock, Key::Enter), Some(5));
+        assert_eq!(dock.active, Some(Tab::File));
+        // Cmd/Ctrl/Alt keys are not the tree's.
+        let cmd = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        assert_eq!(dock.tree_key(&Key::Down, cmd), None);
+        // Live: Enter on a file opens a kept tab (not
+        // the click preview); an error row retries.
+        let mut live = live_dock();
+        live.listings.insert(
+            String::new(),
+            Load::Ready(vec![
+                EntryRow {
+                    name: "a.rs".into(),
+                    path: "a.rs".into(),
+                    is_dir: false,
+                },
+                EntryRow {
+                    name: "gone".into(),
+                    path: "gone".into(),
+                    is_dir: true,
+                },
+            ]),
+        );
+        live.expanded.push("gone".into());
+        live.listings
+            .insert("gone".into(), Load::Failed("nope".into(), None));
+        assert_eq!(live.tree_entries().len(), 3);
+        assert_eq!(live.tree_entries()[2].kind, TreeKind::State { retry: true });
+        live.take_pending();
+        assert_eq!(key(&mut live, Key::Enter), Some(0));
+        assert_eq!(live.file_path, "a.rs");
+        assert!(live.preview_file.is_none(), "kept tab, not preview");
+        live.tree_focus = 2;
+        assert_eq!(key(&mut live, Key::Text(" ".into())), Some(2));
+        assert!(
+            live.take_pending()
+                .iter()
+                .any(|fetch| matches!(fetch, DockFetch::Tree { path, .. } if path == "gone")),
+            "error row Space retries its folder"
+        );
+    }
+
     fn live_dock() -> Dock {
         let mut dock = Dock::default();
         dock.set_context("t1", "p1", "Live", "/work/app", Link::Online);
@@ -24521,7 +24864,7 @@ mod tests {
             }]
         );
         assert!(dock.note_saving);
-        dock.tree_press("src".into(), On::Yes);
+        dock.tree_press("src".into(), On::Yes, 1);
         assert_eq!(
             dock.take_pending(),
             vec![DockFetch::Tree {
@@ -24531,7 +24874,7 @@ mod tests {
             }],
             "expanding a folder lists it"
         );
-        dock.tree_press("src/lib.rs".into(), On::No);
+        dock.tree_press("src/lib.rs".into(), On::No, 2);
         assert_eq!(dock.active, Some(Tab::File));
         assert_eq!(
             dock.take_pending(),
