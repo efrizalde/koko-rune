@@ -34,6 +34,21 @@ pub fn thread_key(thread_id: &str) -> String {
     format!("thread:{thread_id}")
 }
 
+/// A project's new-thread draft key (v1
+/// `project:<id>:main` sidebar mark, from the
+/// project composer's stored key): each project
+/// keeps its own unsent new-thread text, apart
+/// from the free draft and every other project.
+pub fn project_key(project_id: &str) -> String {
+    format!("project:{project_id}")
+}
+
+/// Whether a stored draft sits under `key`
+/// (v1 sidebar marks derive from stored keys).
+pub fn has_key(drafts: &[StoredDraft], key: &str) -> bool {
+    drafts.iter().any(|draft| draft.key == key)
+}
+
 /// The queued follow-up a draft is editing
 /// (v1 `composer/queuedEdit.ts`): row id plus a
 /// fingerprint of its parts when editing began,

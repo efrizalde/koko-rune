@@ -4348,42 +4348,44 @@ pub(crate) fn open_thread_by_id(s: &mut State, thread_id: &str) {
         return;
     }
     // Stash the leaving draft under its own key, never
-    // the selected row's (the child is not that row).
-    let held = !s.secret_queue.is_empty();
-    if held {
-        s.secret_queue.clear();
-        s.secret_form = None;
-    }
-    let leaving = current_thread_id(s);
-    let text = std::mem::take(&mut s.draft.text);
-    let text = if held { String::new() } else { text };
+    // the selected row's (the child is not that row);
+    // a project draft parks with its project.
     if s.new_chat {
-        s.free_draft = text;
-        stash_draft_attachments(s, drafts::FREE_KEY);
-    } else if let Some(pal) = s
-        .pals_ui
-        .pals
-        .iter_mut()
-        .find(|pal| pal.owns_thread(&leaving))
-    {
-        pal.draft = text;
-        stash_draft_attachments(s, &drafts::thread_key(&leaving));
-    } else if s.thread_at(s.selected).is_some_and(|th| th.id == leaving) {
-        if let Some(th) = s.thread_at_mut(s.selected) {
-            th.draft = text;
+        stash_new_chat_draft(s);
+    } else {
+        let held = !s.secret_queue.is_empty();
+        if held {
+            s.secret_queue.clear();
+            s.secret_form = None;
         }
-        stash_draft_attachments(s, &drafts::thread_key(&leaving));
-    } else if !leaving.is_empty() {
-        let attachments = stored_attachments(s);
-        let edit = drafts::queued_edit_for(&s.stored_drafts, &drafts::thread_key(&leaving));
-        drafts::keep(
-            &mut s.stored_drafts,
-            &drafts::thread_key(&leaving),
-            &text,
-            &attachments,
-            edit.as_ref(),
-        );
-        stash_draft_attachments(s, &drafts::thread_key(&leaving));
+        let leaving = current_thread_id(s);
+        let text = std::mem::take(&mut s.draft.text);
+        let text = if held { String::new() } else { text };
+        if let Some(pal) = s
+            .pals_ui
+            .pals
+            .iter_mut()
+            .find(|pal| pal.owns_thread(&leaving))
+        {
+            pal.draft = text;
+            stash_draft_attachments(s, &drafts::thread_key(&leaving));
+        } else if s.thread_at(s.selected).is_some_and(|th| th.id == leaving) {
+            if let Some(th) = s.thread_at_mut(s.selected) {
+                th.draft = text;
+            }
+            stash_draft_attachments(s, &drafts::thread_key(&leaving));
+        } else if !leaving.is_empty() {
+            let attachments = stored_attachments(s);
+            let edit = drafts::queued_edit_for(&s.stored_drafts, &drafts::thread_key(&leaving));
+            drafts::keep(
+                &mut s.stored_drafts,
+                &drafts::thread_key(&leaving),
+                &text,
+                &attachments,
+                edit.as_ref(),
+            );
+            stash_draft_attachments(s, &drafts::thread_key(&leaving));
+        }
     }
     let key = drafts::thread_key(thread_id);
     s.draft = TextEdit::new(
@@ -4914,8 +4916,7 @@ fn open_prompt_link(s: &mut State, link: features::PromptLink) {
     s.settings.open = false;
     s.settings.schedules_open = false;
     s.rest.page = rest::Page::Home;
-    enter_new_chat(s);
-    s.draft_project = link_project;
+    enter_project_new_chat(s, link_project);
     let text = match &link.pull_request {
         Some(pr) => format!("{}\n\nPull request: {pr}", link.text),
         None => link.text.clone(),
@@ -7735,16 +7736,17 @@ impl State {
         // the free draft the same way, so its text never
         // leaks into the arriving thread's composer.
         if self.new_chat {
-            // A held key is never saved as a draft (v1).
-            let held = !self.secret_queue.is_empty();
-            if held {
+            // The new-chat draft parks under its own
+            // key — its project's, or the free draft's
+            // — never the arriving thread's.
+            if attachments_stashed {
+                // The Pal path above already parked the
+                // words and chips; a held secret still
+                // drops, never saved (v1).
                 self.secret_queue.clear();
                 self.secret_form = None;
-            }
-            let text = std::mem::take(&mut self.draft.text);
-            self.free_draft = if held { String::new() } else { text };
-            if !attachments_stashed {
-                stash_draft_attachments(self, drafts::FREE_KEY);
+            } else {
+                stash_new_chat_draft(self);
             }
             if let Some(th) = self.thread_at_mut(idx) {
                 self.draft = TextEdit::new(std::mem::take(&mut th.draft));
@@ -11848,6 +11850,20 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 name_row =
                     name_row.child(projects::repo_badge(p.members, p.member_missing, active, t));
             }
+            // v1 `DraftMarker` on the header: the
+            // pencil while this project holds an
+            // unsent new-thread draft — parked under
+            // its key, or live in the composer now.
+            // Renaming paints neither badge nor marker
+            // (this row is the non-rename branch).
+            let has_draft = !p.id.is_empty()
+                && (drafts::has_key(&s.stored_drafts, &drafts::project_key(&p.id))
+                    || (s.new_chat
+                        && s.draft_project.as_deref() == Some(p.id.as_str())
+                        && (!s.draft.text.is_empty() || !s.attachments.is_empty())));
+            if has_draft {
+                name_row = name_row.child(draft_marker(MarkerSide::Top, t));
+            }
             name_row
         })
         // v1 `CollapsedStatus`: a folded card keeps
@@ -14259,7 +14275,7 @@ fn save_quote_comment(s: &mut State) {
 /// threads speaks on return, in that draft only.
 fn paste_spoken_identity(s: &State) -> String {
     if s.new_chat {
-        drafts::FREE_KEY.to_owned()
+        new_chat_draft_key(s)
     } else {
         drafts::thread_key(&current_thread_id(s))
     }
@@ -14610,12 +14626,10 @@ fn settle_parked_upload(
 /// copy a return reads, and the only one a
 /// delegated child has).
 fn restore_into_parked_draft(s: &mut State, identity: &str, text: &str) {
-    if identity == drafts::FREE_KEY {
-        if s.new_chat {
-            s.draft.insert(text);
-        } else {
-            s.free_draft.push_str(text);
-        }
+    if s.new_chat && identity == new_chat_draft_key(s) {
+        s.draft.insert(text);
+    } else if identity == drafts::FREE_KEY {
+        s.free_draft.push_str(text);
     } else if let Some(thread_id) = identity.strip_prefix("thread:") {
         for th in s
             .projects
@@ -25961,18 +25975,76 @@ pub(crate) fn load_more_threads(s: &mut State, project_id: &str) {
     }
 }
 
+/// The live new-chat draft's stored key: a
+/// project's own key while the draft targets it
+/// (v1 project composer draft), else the free
+/// draft's.
+fn new_chat_draft_key(s: &State) -> String {
+    match s.draft_project.as_deref() {
+        Some(id) if !id.is_empty() => drafts::project_key(id),
+        _ => drafts::FREE_KEY.to_owned(),
+    }
+}
+
+/// Park the live new-chat draft under its own
+/// key (v1 `keep` per composer): a project
+/// draft stays with its project, the free draft
+/// in its field; chips and any refusal park
+/// beside it. A held secret is dropped, never
+/// saved as a draft (v1).
+fn stash_new_chat_draft(s: &mut State) {
+    let held = !s.secret_queue.is_empty();
+    if held {
+        s.secret_queue.clear();
+        s.secret_form = None;
+    }
+    let text = std::mem::take(&mut s.draft.text);
+    let text = if held { String::new() } else { text };
+    let key = new_chat_draft_key(s);
+    if key == drafts::FREE_KEY {
+        s.free_draft = text;
+    } else {
+        let attachments = stored_attachments(s);
+        drafts::keep(&mut s.stored_drafts, &key, &text, &attachments, None);
+    }
+    stash_draft_attachments(s, &key);
+}
+
+/// Restore the arriving new-chat draft (the
+/// `draft_project` scope's own text and chips,
+/// v1 draft `get`): a project's parked words
+/// return only there, the free draft's only to
+/// free chat.
+fn load_new_chat_draft(s: &mut State) {
+    let key = new_chat_draft_key(s);
+    let text = if key == drafts::FREE_KEY {
+        std::mem::take(&mut s.free_draft)
+    } else {
+        drafts::text_for(&s.stored_drafts, &key)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    s.draft = TextEdit::new(&text);
+    load_draft_attachments(s, &key);
+    s.secret_seen_draft = s.draft.text.clone();
+}
+
 /// Enter the new-chat surface, swapping drafts
 /// (v1 free draft): the leaving thread/Pal keeps
 /// its unsent text, the free draft returns to
-/// the composer. A held secret is dropped, never
-/// saved as a draft (v1).
+/// the composer. Already in a project draft, the
+/// plain entry parks that project's words and
+/// opens free chat instead of carrying them over.
 pub(crate) fn enter_new_chat(s: &mut State) {
-    // A plain new-chat entry is a free chat; the
-    // project-scoped entry sets `draft_project` after.
-    s.draft_project = None;
     if s.new_chat {
+        if s.draft_project.is_some() {
+            stash_new_chat_draft(s);
+            s.draft_project = None;
+            load_new_chat_draft(s);
+        }
         return;
     }
+    s.draft_project = None;
     let held = !s.secret_queue.is_empty();
     if held {
         s.secret_queue.clear();
@@ -26009,27 +26081,44 @@ pub(crate) fn enter_new_chat(s: &mut State) {
     } else {
         s.attachments.clear();
     }
-    s.draft = TextEdit::new(std::mem::take(&mut s.free_draft));
-    load_draft_attachments(s, drafts::FREE_KEY);
-    s.secret_seen_draft = s.draft.text.clone();
+    load_new_chat_draft(s);
     s.new_chat = true;
+}
+
+/// Enter a project's new-thread draft (v1
+/// `newThread(project.id)`): the leaving draft —
+/// free or another project's — parks under its
+/// own key and this project's parked words
+/// return, so unsent text never leaks across
+/// projects. `None` is the plain free entry.
+pub(crate) fn enter_project_new_chat(s: &mut State, project_id: Option<String>) {
+    let project_id = project_id.filter(|id| !id.is_empty());
+    if project_id.is_none() {
+        enter_new_chat(s);
+        return;
+    }
+    if s.new_chat && s.draft_project == project_id {
+        return;
+    }
+    if s.new_chat {
+        stash_new_chat_draft(s);
+    } else {
+        enter_new_chat(s);
+        stash_new_chat_draft(s);
+    }
+    s.draft_project = project_id;
+    load_new_chat_draft(s);
 }
 
 /// Leave new chat for the selected thread,
 /// swapping drafts back (nav restore): the
-/// free draft stashes, the thread's returns.
+/// new-chat draft stashes under its own key,
+/// the thread's returns.
 pub(crate) fn leave_new_chat(s: &mut State) {
     if !s.new_chat {
         return;
     }
-    let held = !s.secret_queue.is_empty();
-    if held {
-        s.secret_queue.clear();
-        s.secret_form = None;
-    }
-    let text = std::mem::take(&mut s.draft.text);
-    s.free_draft = if held { String::new() } else { text };
-    stash_draft_attachments(s, drafts::FREE_KEY);
+    stash_new_chat_draft(s);
     if let Some(th) = s.thread_at_mut(s.selected) {
         s.draft = TextEdit::new(std::mem::take(&mut th.draft));
     }
@@ -26189,12 +26278,18 @@ fn sync_stored_drafts(s: &mut State) {
         s.features.end_queued_edit(&thread_id);
         s.rest.notice = Some("Queued edit cleared, the follow-up is unchanged".to_owned());
     }
-    let free = if s.new_chat {
+    // The live new-chat draft syncs under its own
+    // key: its project's while scoped there, the
+    // free draft's otherwise (v1 `keep` per
+    // composer). The parked other key survives.
+    let live_new_chat_key = s.new_chat.then(|| new_chat_draft_key(s));
+    let free_live = live_new_chat_key.as_deref() == Some(drafts::FREE_KEY);
+    let free = if free_live {
         s.draft.text.clone()
     } else {
         s.free_draft.clone()
     };
-    let free_attachments = if s.new_chat {
+    let free_attachments = if free_live {
         stored_attachments(s)
     } else {
         drafts::attachments_for(&s.stored_drafts, drafts::FREE_KEY).to_vec()
@@ -26206,6 +26301,16 @@ fn sync_stored_drafts(s: &mut State) {
         &free_attachments,
         None,
     );
+    if let Some(key) = live_new_chat_key.filter(|key| key != drafts::FREE_KEY) {
+        let attachments = stored_attachments(s);
+        drafts::keep(
+            &mut s.stored_drafts,
+            &key,
+            &s.draft.text.clone(),
+            &attachments,
+            None,
+        );
+    }
     let pal_open = current_pal(s).map(|pal| pal.id.clone());
     // The live thread's draft carries the edit
     // lock; a non-live thread keeps whatever ref
@@ -36379,6 +36484,80 @@ mod tests {
             drafts::text_for(&s.stored_drafts, drafts::FREE_KEY),
             Some("free words, more"),
             "unvisited-by-clear free draft survives"
+        );
+    }
+
+    #[test]
+    fn project_drafts_park_per_project_and_never_leak() {
+        // v1 project composer drafts (`drafts.ts`
+        // `sidebarDraftKeys`, `model.ts` `hasDraft`):
+        // each project keeps its own unsent
+        // new-thread text, apart from the free draft
+        // and every other project; the header pencil
+        // marks the project holding one.
+        let mut s = State {
+            selected: 0,
+            free_draft: "free words".into(),
+            ..State::default()
+        };
+        s.projects[0].id = "alpha".into();
+        s.projects[1].id = "beta".into();
+        // Type in Alpha's new-thread draft, move to
+        // Beta: Beta starts clean, Alpha parks.
+        rest::new_thread_in_project(&mut s, 0);
+        assert_eq!(s.draft.text, "", "alpha starts clean");
+        s.draft = TextEdit::new("alpha words");
+        rest::new_thread_in_project(&mut s, 1);
+        assert_eq!(s.draft.text, "", "no leak into beta");
+        assert_eq!(
+            drafts::text_for(&s.stored_drafts, "project:alpha"),
+            Some("alpha words")
+        );
+        s.draft = TextEdit::new("beta words");
+        // Free chat restores only the free draft.
+        enter_new_chat(&mut s);
+        assert_eq!(s.draft.text, "free words");
+        assert_eq!(
+            drafts::text_for(&s.stored_drafts, "project:beta"),
+            Some("beta words")
+        );
+        // Back to Alpha: its words return; sync keeps
+        // all three keys apart.
+        rest::new_thread_in_project(&mut s, 0);
+        assert_eq!(s.draft.text, "alpha words");
+        sync_stored_drafts(&mut s);
+        assert_eq!(
+            drafts::text_for(&s.stored_drafts, drafts::FREE_KEY),
+            Some("free words")
+        );
+        assert_eq!(
+            drafts::text_for(&s.stored_drafts, "project:alpha"),
+            Some("alpha words")
+        );
+        assert_eq!(
+            drafts::text_for(&s.stored_drafts, "project:beta"),
+            Some("beta words")
+        );
+        // Leaving for a thread parks Alpha's draft
+        // with Alpha, not in the free draft.
+        s.draft = TextEdit::new("alpha words, more");
+        s.select_thread(0);
+        assert_eq!(s.free_draft, "free words");
+        assert_eq!(
+            drafts::text_for(&s.stored_drafts, "project:alpha"),
+            Some("alpha words, more")
+        );
+        // The header pencil paints for a project
+        // holding a parked draft.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(s, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.find("draft-marker").is_some(),
+            "header draft pencil paints"
         );
     }
 
