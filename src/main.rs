@@ -1900,7 +1900,7 @@ fn restore_stash(s: &mut State, id: u64) {
                 borrowed: a.borrowed,
                 text: None,
                 hash: a.hash.clone(),
-                path: None,
+                path: a.path.as_deref().map(std::path::PathBuf::from),
             }
         })
         .collect();
@@ -4913,9 +4913,10 @@ struct Attachment {
     /// Picked/dropped file identity (v1 `path`):
     /// what `attached::new_files` dedupes a second
     /// pick of the same file against, however its
-    /// path is spelled. `None` on a paste, a
-    /// restored/borrowed chip, or a chip restored
-    /// from the persisted draft (path not stored).
+    /// path is spelled. `None` on a paste or a
+    /// borrowed chip; a chip restored from the
+    /// stash or the persisted draft keeps the
+    /// path it was picked by (v1 `path`).
     path: Option<std::path::PathBuf>,
 }
 
@@ -25935,6 +25936,13 @@ pub(crate) fn leave_new_chat(s: &mut State) {
     }
 }
 
+/// A chip's picked path in stored form (v1
+/// `path`): only a path that spells as text
+/// rides the JSON; a paste has none.
+fn stored_path(a: &Attachment) -> Option<String> {
+    a.path.as_deref()?.to_str().map(str::to_owned)
+}
+
 /// Live chips in stored form (stash shape): a
 /// ready chip keeps its asset, an uploading or
 /// failed one rides name-only and restores as
@@ -25955,6 +25963,7 @@ fn stored_attachments(s: &State) -> Vec<stash::StashedAttachment> {
                 size: *size,
                 borrowed: a.borrowed,
                 hash: a.hash.clone(),
+                path: stored_path(a),
             },
             _ => stash::StashedAttachment {
                 name: a.name.clone(),
@@ -25964,6 +25973,7 @@ fn stored_attachments(s: &State) -> Vec<stash::StashedAttachment> {
                 size: 0,
                 borrowed: a.borrowed,
                 hash: a.hash.clone(),
+                path: stored_path(a),
             },
         })
         .collect()
@@ -26032,7 +26042,7 @@ fn load_draft_attachments(s: &mut State, key: &str) {
                 borrowed: a.borrowed,
                 text: None,
                 hash: a.hash.clone(),
-                path: None,
+                path: a.path.as_deref().map(std::path::PathBuf::from),
             }
         })
         .collect();
@@ -32759,6 +32769,49 @@ mod tests {
         s.attachments[0].state = AttachState::Failed("boom".to_owned());
         attach_paths(&mut s, &[a.join("one.txt")]);
         assert_eq!(s.attachments.len(), 3, "failed chip retries");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn a_restored_chip_still_dedupes_its_file() {
+        // v1 `StashedAttachment.path` rides the stash
+        // and the stored draft (same shape), so a chip
+        // restored from either still names a second
+        // pick of its file instead of attaching twice.
+        let mut s = State::default();
+        let (commands_tx, _commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        let dir = std::env::temp_dir().join(format!("koko-restore-dedupe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("one.txt");
+        std::fs::write(&file, b"one").unwrap();
+        attach_paths(&mut s, std::slice::from_ref(&file));
+        s.attachments[0].state = AttachState::Ready {
+            asset_id: "asset-1".to_owned(),
+            media_type: "text/plain".to_owned(),
+            size: 3,
+        };
+        s.draft = TextEdit::new("look");
+        assert!(stash_current(&mut s));
+        let id = s.stashes.list()[0].id;
+        restore_stash(&mut s, id);
+        attach_paths(&mut s, std::slice::from_ref(&file));
+        assert_eq!(s.attachments.len(), 1, "stash restore keeps identity");
+        assert_eq!(
+            s.rest.notice.as_deref(),
+            Some("one.txt is already attached.")
+        );
+        // The persisted draft restores the same way.
+        let stored = stored_attachments(&s);
+        drafts::keep(&mut s.stored_drafts, "thread:t1", "look", &stored, None);
+        s.attachments.clear();
+        load_draft_attachments(&mut s, "thread:t1");
+        attach_paths(&mut s, std::slice::from_ref(&file));
+        assert_eq!(s.attachments.len(), 1, "draft restore keeps identity");
         drop(std::fs::remove_dir_all(&dir));
     }
 
