@@ -2593,6 +2593,11 @@ pub struct Rest {
     /// Daemon-shaped intents recorded, in order. No daemon
     /// write is claimed for any of these.
     pub intents: Vec<String>,
+    /// Most-recently-used threads, front first (v1
+    /// `recentThreads.ts` behind the thread switcher):
+    /// `(thread id, machine id)`, capped at 20. Feeds
+    /// the palette Switch to recent thread row.
+    pub recent_threads: Vec<(String, Option<String>)>,
     /// Back stack of opened threads/pages (Go back pops).
     pub nav_back: Vec<NavEntry>,
     /// Forward stack (Go forward pops; a fresh
@@ -2859,6 +2864,7 @@ impl Default for Rest {
             rename_project_id: None,
             rename_project_input: TextEdit::default(),
             intents: Vec::new(),
+            recent_threads: Vec::new(),
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
             closed_pane: None,
@@ -6249,6 +6255,9 @@ enum PaletteAction {
     ClosePane,
     GoBack,
     GoForward,
+    /// Bounce to the previous thread (v1
+    /// `recent-thread`, the switcher MRU).
+    SwitchRecent,
     SettleThread,
     ReopenThread,
     MarkUnread,
@@ -6596,6 +6605,7 @@ fn palette_keywords(action: &PaletteAction) -> Option<&'static str> {
         PaletteAction::ClosePane => "close pane split group column",
         PaletteAction::GoBack => "back previous history navigate return",
         PaletteAction::GoForward => "forward next history navigate",
+        PaletteAction::SwitchRecent => "recent previous switch bounce thread mru",
         PaletteAction::SettleThread | PaletteAction::ReopenThread => {
             "settle reopen done shelf inactive thread"
         }
@@ -6703,7 +6713,7 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
     // read the chord in force (see `PaletteCaps`); they
     // spell Ctrl for the primary and palette_kbd swaps in
     // ⌘ on macOS, as v1 `platform/keys.ts`.
-    let suggested: [(&str, PaletteCaps, &'static Icon, u32, PaletteAction); 29] = [
+    let suggested: [(&str, PaletteCaps, &'static Icon, u32, PaletteAction); 30] = [
         (
             "Resume session",
             PaletteCaps::Empty,
@@ -6754,6 +6764,20 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             &UNDO,
             0x0070_B8F3,
             PaletteAction::GoBack,
+        ),
+        (
+            // v1 `recent-thread`: paints on home once
+            // the switcher MRU holds another thread
+            // (skipped below); the light
+            // `reference-2f5f43a` palette frame paints
+            // it after Go back, the dark frame's MRU
+            // held only the open thread. Glyph is v1
+            // `A.recentThread` = `rewind` artwork.
+            "Switch to recent thread",
+            PaletteCaps::Bound("recent-thread-switcher"),
+            &REWIND,
+            0x0070_B8F3,
+            PaletteAction::SwitchRecent,
         ),
         (
             // v1 `go-forward`: paints only with forward
@@ -6990,6 +7014,14 @@ fn palette_items_counted(s: &State) -> (Vec<PaletteItem>, (usize, usize)) {
             continue;
         }
         if matches!(action, PaletteAction::GoForward) && !can_forward {
+            continue;
+        }
+        // v1 `recent-thread` paints on home only, once
+        // the switcher list holds more than the open
+        // thread (`switcherList().entries.length > 1`).
+        if matches!(action, PaletteAction::SwitchRecent)
+            && (s.rest.page != Page::Home || switcher_entries(s).len() <= 1)
+        {
             continue;
         }
         // v1 page gating (`Palette.tsx` 4dcaca7): Notes
@@ -8853,9 +8885,91 @@ pub(crate) fn nav_availability(s: &State) -> (bool, bool) {
     )
 }
 
+/// Note the open thread as most recently used (v1
+/// `recordThreadUse` on every selection change):
+/// move-to-front, deduped by `(id, machine)`, capped
+/// at 20 (`RECENT_THREAD_LIMIT`). Seed rows carry an
+/// empty id and record nothing, so seeded scenes are
+/// unchanged.
+pub(crate) fn record_recent_thread(s: &mut State) {
+    if s.new_chat {
+        return;
+    }
+    let Some(entry) = s
+        .thread_at(s.selected)
+        .filter(|th| !th.id.is_empty())
+        .map(|th| (th.id.clone(), th.machine_id.clone()))
+    else {
+        return;
+    };
+    if s.rest.recent_threads.first() == Some(&entry) {
+        return;
+    }
+    s.rest.recent_threads.retain(|item| item != &entry);
+    s.rest.recent_threads.insert(0, entry);
+    s.rest.recent_threads.truncate(20);
+}
+
+/// The switcher list as flat thread indices (v1
+/// `switcherEntries`): the remembered MRU order with
+/// the open thread first even when unrecorded, only
+/// threads that can still open (listed, not archived;
+/// a delegated child resolves through `toast_children`
+/// in v1 and is not listed here), first ten
+/// (`RECENT_THREAD_ROWS`).
+fn switcher_entries(s: &State) -> Vec<usize> {
+    let mut ordered: Vec<(String, Option<String>)> = Vec::new();
+    if !s.new_chat
+        && let Some(entry) = s
+            .thread_at(s.selected)
+            .filter(|th| !th.id.is_empty())
+            .map(|th| (th.id.clone(), th.machine_id.clone()))
+    {
+        ordered.push(entry);
+    }
+    for entry in &s.rest.recent_threads {
+        if !ordered.contains(entry) {
+            ordered.push(entry.clone());
+        }
+    }
+    ordered
+        .iter()
+        .filter_map(|(id, machine)| {
+            (0..s.thread_count()).find(|&idx| {
+                s.thread_at(idx).is_some_and(|th| {
+                    &th.id == id && &th.machine_id == machine && !th.archived
+                })
+            })
+        })
+        .take(10)
+        .collect()
+}
+
+/// Bounce to the previous thread (v1
+/// `switchToPreviousThread`): the entry after the
+/// open one, or the most recent when the open thread
+/// is not in the list. True when it moved.
+fn switch_to_previous_thread(s: &mut State) -> bool {
+    let entries = switcher_entries(s);
+    let has_current = entries.first() == Some(&s.selected) && !s.new_chat;
+    let target = if has_current {
+        entries.get(1)
+    } else {
+        entries.first()
+    };
+    let Some(&idx) = target else {
+        return false;
+    };
+    s.select_thread(idx);
+    true
+}
+
 /// Apply one history entry (back/forward share
 /// the surface restore).
 fn apply_nav(s: &mut State, entry: NavEntry) {
+    if !s.new_chat {
+        record_recent_thread(s);
+    }
     // Drafts swap with the surface (v1 free
     // draft): entering stashes the leaving
     // thread's text before selection moves,
@@ -8896,6 +9010,7 @@ fn apply_nav(s: &mut State, entry: NavEntry) {
         th.unread = false;
     }
     s.request_open();
+    record_recent_thread(s);
     follow_space(s);
 }
 
@@ -9723,6 +9838,9 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
         PaletteAction::GoForward => {
             go_forward(s);
         }
+        PaletteAction::SwitchRecent => {
+            switch_to_previous_thread(s);
+        }
         PaletteAction::ReopenThread => {
             // The row paints only on a settled thread;
             // settle_at toggles it back out of Settled
@@ -10366,6 +10484,9 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
                 | "reset-color-theme"
                 | "next-tab"
                 | "previous-tab"
+                // A focused terminal yields the switcher
+                // chord and nothing else (v1 keys.ts).
+                | "recent-thread-switcher"
         )
     {
         let shell_chord = ((chord.primary || chord.ctrl) && !chord.shift)
@@ -10542,6 +10663,24 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
                 return false;
             }
             run_palette_tx(s, PaletteAction::CopySurface, tx);
+            true
+        }
+        // Thread switcher tap (v1 `begin`): stands down
+        // in Settings, the palette, sessions, and kit
+        // dialogs; otherwise the press bounces to the
+        // previous thread and is consumed even with
+        // nowhere to go. The hold-to-preview overlay
+        // is not ported yet, so a press switches at
+        // once, as a tap does.
+        "recent-thread-switcher" => {
+            if s.settings.open
+                || s.rest.palette_open
+                || s.rest.dialog.is_some()
+                || s.sessions.open
+            {
+                return false;
+            }
+            switch_to_previous_thread(s);
             true
         }
         "stash-draft"
@@ -26880,6 +27019,58 @@ mod tests {
         run_palette(&mut state, PaletteAction::NewSpace);
         assert_eq!(state.rest.dialog, Some(Dialog::NewSpace));
         assert!(state.rest.intents.is_empty());
+    }
+
+    #[test]
+    fn palette_switch_recent_row_and_bounce() {
+        // v1 `recent-thread` (Palette.tsx 2f5f43a): the
+        // row paints on home after Go back once the
+        // switcher MRU holds another thread, caps read
+        // the switcher chord, running it bounces back.
+        let mut s = State::default();
+        for (i, th) in s.projects[0].threads.iter_mut().enumerate() {
+            th.id = format!("t{i}");
+        }
+        let has = |s: &State| {
+            palette_items(s)
+                .iter()
+                .any(|i| i.label == "Switch to recent thread")
+        };
+        // Seed ids alone record no MRU: no row, as the
+        // dark reference-2f5f43a palette frame.
+        assert!(!has(&s));
+        // Open t0 from the selected t2: MRU [t0], the
+        // open thread leads the switcher list.
+        s.select_thread(0);
+        assert_eq!(s.selected, 0);
+        assert!(has(&s));
+        let items = palette_items(&s);
+        let row = items
+            .iter()
+            .find(|i| i.label == "Switch to recent thread")
+            .expect("switch row");
+        assert_eq!(row.keys, ["Ctrl", "O"]);
+        assert_eq!(row.glyph.name, "rewind");
+        // Keyword search finds it by v1 keywords.
+        s.rest.palette_query = TextEdit::new("bounce");
+        assert!(has(&s));
+        s.rest.palette_query = TextEdit::default();
+        // Running it bounces to t2, the previous thread;
+        // running again bounces back to t0.
+        run_palette(&mut s, PaletteAction::SwitchRecent);
+        assert_eq!(s.selected, 2);
+        run_palette(&mut s, PaletteAction::SwitchRecent);
+        assert_eq!(s.selected, 0);
+        // Archived previous thread drops out of the
+        // switcher list, and with it the row.
+        s.projects[0].threads[2].archived = true;
+        assert!(!has(&s));
+        assert!(!switch_to_previous_thread(&mut s));
+        assert_eq!(s.selected, 0);
+        // Off home the row hides even with an MRU.
+        s.projects[0].threads[2].archived = false;
+        s.rest.page = Page::Tasks;
+        assert!(!has(&s));
     }
 
     #[test]

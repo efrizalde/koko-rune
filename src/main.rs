@@ -7836,6 +7836,13 @@ impl State {
                 .unwrap_or_default();
             load_draft_attachments(self, &arriving);
         }
+        // The leaving thread joins the switcher MRU
+        // before the arriving one (v1 tracking notes
+        // the open thread from the start, so the first
+        // switch away still remembers it).
+        if !self.new_chat {
+            rest::record_recent_thread(self);
+        }
         if !quiet {
             self.record_nav();
             self.rest.page = rest::Page::Home;
@@ -7880,6 +7887,7 @@ impl State {
             self.open_thread.clear();
         }
         self.request_open();
+        rest::record_recent_thread(self);
         if !quiet {
             rest::follow_space(self);
         }

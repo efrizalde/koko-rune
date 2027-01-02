@@ -53,6 +53,16 @@ pub const COMMANDS: &[Command] = &[
     cmd("new-chat", "New chat", "Everywhere", "mod+n"),
     cmd("snooze-thread", "Snooze thread", "Thread", "mod+shift+z"),
     cmd("open-search", "Search", "Everywhere", "mod+k"),
+    // r95: the thread switcher chord (v1
+    // keybindings.ts `recent-thread-switcher`, mod+o);
+    // a press bounces to the previous thread, the
+    // palette row's caps read it.
+    cmd(
+        "recent-thread-switcher",
+        "Switch to recent thread",
+        "Everywhere",
+        "mod+o",
+    ),
     // r86: the dock toggle and thread rename join
     // the table (v1 keybindings.ts:90,218), so the
     // palette caps and dispatch read the chord in
@@ -834,7 +844,7 @@ mod tests {
                 command.id
             );
         }
-        assert_eq!(COMMANDS.len(), 47);
+        assert_eq!(COMMANDS.len(), 48);
     }
 
     #[test]
