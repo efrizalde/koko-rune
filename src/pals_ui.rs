@@ -2576,7 +2576,13 @@ impl PalsUi {
             },
             (_, Err(reason)) => {
                 // Fields kept for another press (v1).
-                self.onboarding_failed(&reason);
+                // Refusal copy is v1 `problemSentence`
+                // with action "save your Pal setup",
+                // not the raw daemon words.
+                self.onboarding_failed(
+                    &crate::rest::TaskFailure::from(reason.as_str())
+                        .sentence("save your Pal setup"),
+                );
                 Some(None)
             }
         }
@@ -9438,12 +9444,17 @@ mod tests {
             "Works on Koko. In Japan for now; home base is Jakarta."
         );
         assert_eq!(params["capabilities"]["model"]["model"], "grok-4");
-        // Refusal keeps the dialog + fields, names it.
+        // Refusal keeps the dialog + fields, names it
+        // in v1 `problemSentence` shape (action "save
+        // your Pal setup"), not the raw daemon words.
         let action = ui.outbox.remove(0);
         assert_eq!(ui.apply(&action, Err("version moved".into())), None);
         let form = ui.onboarding.as_deref().expect("still open");
         assert!(!form.busy);
-        assert_eq!(form.error, "version moved");
+        assert_eq!(
+            form.error,
+            "Couldn\u{2019}t save your Pal setup. version moved."
+        );
         // Success closes, queues open, remembers the
         // chat-apps landing for the open settle.
         ui.submit_onboarding(On::Yes);
