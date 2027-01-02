@@ -13326,7 +13326,11 @@ fn sidebar(s: &State, t: Tokens) -> El {
     let summary = ui.summary();
     if let Some(summary) = &summary {
         section = section
-            .child(label("·", 14.0, 400.0, t.dim(0.58)).key("section-filter-dot"))
+            .child(
+                label("·", 14.0, 400.0, t.dim(0.58))
+                    .key("section-filter-dot")
+                    .w(6.0),
+            )
             .child(
                 label(summary, 14.0, 400.0, t.dim(0.7))
                     .key("section-filter-summary")
@@ -32848,10 +32852,17 @@ mod tests {
             unreachable!("expected file upload command");
         };
         assert_eq!(req.bytes, b"copied");
-        // Missing copied file: failed chip, named, no upload.
+        // Missing copied file: failed chip, named, no
+        // upload. A different path than the one above:
+        // re-pasting that same file is a duplicate
+        // (attached::new_files), not a failed chip.
+        let missing = std::env::temp_dir().join(format!(
+            "koko-rune-paste-missing-{}.txt",
+            std::process::id()
+        ));
         assert!(paste_into_composer(
             &mut s,
-            &ClipboardContent::new("").with_files([path])
+            &ClipboardContent::new("").with_files([missing])
         ));
         assert!(matches!(s.attachments[2].state, AttachState::Failed(_)));
         assert!(commands_rx.try_recv().is_err());
@@ -37941,8 +37952,14 @@ mod tests {
         // summary pair (v1 `SectionLabel`); the keyed
         // spacer/trailing hold their identity either way.
         rt.state.projects_ui.filter = projects::Filter::Pinned;
+        // Settle the swap's entrance before looking.
         rt.frame(0.5);
-        assert!(rt.find("section-filter-dot").is_some(), "summary dot keyed");
+        rt.frame(0.5);
+        assert!(
+            rt.find("section-filter-dot").is_some(),
+            "summary dot keyed (summary label present: {})",
+            rt.find("section-filter-summary").is_some()
+        );
         assert!(
             rt.find("section-filter-summary").is_some(),
             "summary label keyed"
@@ -37956,6 +37973,7 @@ mod tests {
         // Clearing brings the space name back.
         rt.state.projects_ui.clear_filters();
         rt.frame(1.0);
+        rt.frame(0.5);
         assert!(rt.find("section-space").is_some(), "space name returns");
         assert!(rt.find("section-filter-summary").is_none());
     }
