@@ -2055,6 +2055,12 @@ pub struct Rest {
     pub palette_tab: PaletteTab,
     /// Highlighted palette row (v1 ↑↓/Enter target).
     pub palette_highlight: usize,
+    /// Pointer's last window position over the palette
+    /// list (v1 `pointerAt`): hover moves the highlight
+    /// only when the pointer actually moved, so results
+    /// streaming in under a still pointer never steal
+    /// the keyboard highlight.
+    pub palette_pointer: Option<(f32, f32)>,
     /// Archived history rows from `threads.search` (live
     /// only; seeded scenes never fetch and paint the
     /// local fold).
@@ -2648,6 +2654,7 @@ impl Default for Rest {
             palette_query: TextEdit::default(),
             palette_tab: PaletteTab::Active,
             palette_highlight: 0,
+            palette_pointer: None,
             archived: Load::Idle,
             history_active: Load::Idle,
             archived_key: None,
@@ -2926,6 +2933,7 @@ impl Rest {
         self.palette_query = TextEdit::default();
         self.palette_tab = PaletteTab::Active;
         self.palette_highlight = 0;
+        self.palette_pointer = None;
         self.machine_menu_open = false;
         self.seen_palette_query.clear();
         self.seen_palette_tab = PaletteTab::Active;
@@ -10689,6 +10697,25 @@ fn palette_move(highlight: usize, len: usize, step: i32) -> usize {
     }
 }
 
+/// One pointer move over palette row `row` (v1
+/// `onMouseMove`): the highlight follows the pointer
+/// only when it actually moved since the last move over
+/// the list — results streaming in (or the list
+/// scrolling) under a stationary pointer must not steal
+/// the keyboard highlight. Answers the position to
+/// remember and the highlight to set, if it changes;
+/// `active` is the clamped row paint/Enter use, as v1
+/// compares against it.
+fn palette_hover(
+    last: Option<(f32, f32)>,
+    at: (f32, f32),
+    active: usize,
+    row: usize,
+) -> (Option<(f32, f32)>, Option<usize>) {
+    let moved = last.is_none_or(|point| point != at);
+    (Some(at), (moved && active != row).then_some(row))
+}
+
 /// Root keyboard entry (Rune `on_key_preview`, capture
 /// phase so chords work while a field has focus): ⌘K
 /// toggles the palette, ⌘F opens find on the open thread,
@@ -11766,7 +11793,8 @@ fn palette(s: &State, t: Tokens) -> El {
             );
         }
         let action = item.action.clone();
-        let highlighted = i == s.rest.palette_highlight.min(items.len().saturating_sub(1));
+        let active = s.rest.palette_highlight.min(items.len().saturating_sub(1));
+        let highlighted = i == active;
         list = list.child(
             row()
                 .key(format!("palette-item-{i}"))
@@ -11802,6 +11830,23 @@ fn palette(s: &State, t: Tokens) -> El {
                 .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                     run_palette_tx(s, action.clone(), tx)
                 })
+                // v1 `onMouseMove`: a moved pointer takes
+                // the highlight (ring and Enter target
+                // follow it); a still one never does.
+                .on_pointer_move_local(
+                    move |s: &mut State, e: rune::PointerEvent, _tx: &mut rune::Tx| {
+                        let (last, next) = palette_hover(
+                            s.rest.palette_pointer,
+                            (e.window_x, e.window_y),
+                            active,
+                            i,
+                        );
+                        s.rest.palette_pointer = last;
+                        if let Some(next) = next {
+                            s.rest.palette_highlight = next;
+                        }
+                    },
+                )
                 .child(
                     el().size(20.0, 20.0).center().child(
                         // v1 `SpaceLogo` at 16: radius 5,
@@ -24442,6 +24487,35 @@ mod tests {
         assert_eq!(palette_move(10, 3, -1), 1);
         assert_eq!(palette_move(10, 0, 1), 10);
         assert_eq!(palette_move(10, 0, -1), 10);
+    }
+
+    #[test]
+    fn palette_hover_moves_highlight_only_when_pointer_moved() {
+        // v1 `onMouseMove` over a row: the first move
+        // seen (no remembered position) counts as moved
+        // and takes the highlight from the keyboard row.
+        assert_eq!(
+            palette_hover(None, (10.0, 20.0), 0, 3),
+            (Some((10.0, 20.0)), Some(3))
+        );
+        // A moved pointer over another row follows it.
+        assert_eq!(
+            palette_hover(Some((10.0, 20.0)), (10.0, 52.0), 3, 4),
+            (Some((10.0, 52.0)), Some(4))
+        );
+        // The list scrolling or results streaming in
+        // under a stationary pointer: same position, a
+        // different row beneath it, highlight stays.
+        assert_eq!(
+            palette_hover(Some((10.0, 52.0)), (10.0, 52.0), 4, 7),
+            (Some((10.0, 52.0)), None)
+        );
+        // Moving within the already-active row sets
+        // nothing (v1 `active !== at`).
+        assert_eq!(
+            palette_hover(Some((10.0, 52.0)), (30.0, 60.0), 4, 4),
+            (Some((30.0, 60.0)), None)
+        );
     }
 
     #[test]
