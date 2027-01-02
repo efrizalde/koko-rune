@@ -14423,11 +14423,57 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
         })
 }
 
-/// Tiny Rust tint for the editor, matching v1's semantic
+/// The editor's syntax family, from the file path (v1
+/// FileEditor hands `path` to its native syntax document,
+/// which parses per language; the port's tint follows the
+/// same split with per-family keyword/comment/string rules
+/// instead of painting every file as Rust).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodeLang {
+    Rust,
+    /// C-family languages whose keywords largely overlap
+    /// Rust's (C/C++/Java/C#/Kotlin/Swift/Scala/PHP).
+    CLike,
+    /// TypeScript/JavaScript.
+    Script,
+    /// Python and Ruby (hash comments, `def`/`class`).
+    Python,
+    Go,
+    Json,
+    /// TOML/YAML/INI: hash comments, `key =`/`key:` rows.
+    Config,
+    Shell,
+    Plain,
+}
+
+fn code_lang(path: &str) -> CodeLang {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("rs") => CodeLang::Rust,
+        Some(
+            "c" | "h" | "cpp" | "hpp" | "cc" | "java" | "cs" | "kt" | "kts" | "swift" | "scala"
+            | "php",
+        ) => CodeLang::CLike,
+        Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts") => CodeLang::Script,
+        Some("py" | "pyi" | "rb") => CodeLang::Python,
+        Some("go") => CodeLang::Go,
+        Some("json" | "jsonc") => CodeLang::Json,
+        Some("toml" | "yaml" | "yml" | "ini" | "cfg") => CodeLang::Config,
+        Some("sh" | "bash" | "zsh") => CodeLang::Shell,
+        _ => CodeLang::Plain,
+    }
+}
+
+/// Tiny syntax tint for the editor, matching v1's semantic
 /// classes in the refs: keyword red, definition/parameter/
 /// constructor orange, field/`self` blue, function purple,
-/// plain types and `async`/`await` in text ink.
-fn highlight(line: &str, t: Tokens) -> Vec<Span> {
+/// plain types and Rust `async`/`await` in text ink. The
+/// keyword/comment/string rules follow `lang`, so a `.ts`
+/// or `.py` file no longer paints with Rust's classes.
+fn highlight(line: &str, t: Tokens, lang: CodeLang) -> Vec<Span> {
     // v1's editor theme: Primer light hues stepped a
     // shade darker than the token values (keyword
     // #cc202c, variable #803000, constant #0853b4,
@@ -14493,26 +14539,224 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
         comment.alpha(a),
         string.alpha(a),
     );
-    const KEYWORDS: &[&str] = &[
+    if lang == CodeLang::Plain {
+        return Vec::new();
+    }
+    const RUST_KEYWORDS: &[&str] = &[
         "use", "pub", "struct", "impl", "fn", "let", "mut", "match", "if", "else", "return",
         "crate", "enum", "trait", "type", "const", "static", "ref", "move", "loop", "while", "for",
         "in", "break", "continue", "where", "dyn", "unsafe", "extern", "mod", "as",
     ];
+    const CLIKE_KEYWORDS: &[&str] = &[
+        "class",
+        "interface",
+        "public",
+        "private",
+        "protected",
+        "void",
+        "int",
+        "long",
+        "float",
+        "double",
+        "bool",
+        "boolean",
+        "char",
+        "new",
+        "delete",
+        "virtual",
+        "override",
+        "final",
+        "abstract",
+        "package",
+        "import",
+        "namespace",
+        "using",
+        "extends",
+        "implements",
+        "throws",
+        "try",
+        "catch",
+        "finally",
+        "throw",
+        "switch",
+        "case",
+        "default",
+        "do",
+        "sizeof",
+        "template",
+        "typename",
+        "val",
+        "var",
+        "fun",
+        "object",
+        "companion",
+        "init",
+        "guard",
+        "defer",
+        "protocol",
+        "extension",
+        "func",
+    ];
+    const SCRIPT_KEYWORDS: &[&str] = &[
+        "const",
+        "let",
+        "var",
+        "function",
+        "return",
+        "if",
+        "else",
+        "for",
+        "while",
+        "do",
+        "switch",
+        "case",
+        "break",
+        "continue",
+        "new",
+        "delete",
+        "typeof",
+        "instanceof",
+        "in",
+        "of",
+        "class",
+        "extends",
+        "import",
+        "from",
+        "export",
+        "default",
+        "async",
+        "await",
+        "yield",
+        "try",
+        "catch",
+        "finally",
+        "throw",
+        "interface",
+        "type",
+        "enum",
+        "implements",
+        "readonly",
+        "public",
+        "private",
+        "protected",
+        "abstract",
+        "static",
+        "get",
+        "set",
+        "void",
+        "keyof",
+        "infer",
+        "is",
+        "as",
+        "satisfies",
+        "declare",
+        "namespace",
+        "module",
+    ];
+    const PYTHON_KEYWORDS: &[&str] = &[
+        "def", "class", "return", "if", "elif", "else", "for", "while", "import", "from", "as",
+        "with", "try", "except", "finally", "raise", "lambda", "pass", "break", "continue", "and",
+        "or", "not", "in", "is", "async", "await", "yield", "global", "nonlocal", "assert", "del",
+        "end", "module", "require", "rescue", "ensure", "begin", "then", "elsif",
+    ];
+    const GO_KEYWORDS: &[&str] = &[
+        "package",
+        "import",
+        "func",
+        "var",
+        "const",
+        "type",
+        "struct",
+        "interface",
+        "map",
+        "chan",
+        "go",
+        "defer",
+        "select",
+        "case",
+        "switch",
+        "if",
+        "else",
+        "for",
+        "range",
+        "return",
+        "break",
+        "continue",
+        "fallthrough",
+        "goto",
+        "default",
+    ];
+    const SHELL_KEYWORDS: &[&str] = &[
+        "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac",
+        "function", "return", "local", "export", "readonly", "declare", "typeset", "shift", "exit",
+        "in",
+    ];
+    let keywords: &[&str] = match lang {
+        CodeLang::Rust => RUST_KEYWORDS,
+        CodeLang::CLike => CLIKE_KEYWORDS,
+        CodeLang::Script => SCRIPT_KEYWORDS,
+        CodeLang::Python => PYTHON_KEYWORDS,
+        CodeLang::Go => GO_KEYWORDS,
+        CodeLang::Shell => SHELL_KEYWORDS,
+        CodeLang::Json | CodeLang::Config | CodeLang::Plain => &[],
+    };
+    // Constants take the blue slot (v1 Primer constant);
+    // `self`/`this` join them outside Rust's `&self` rule.
+    let constants: &[&str] = match lang {
+        CodeLang::Script => &["true", "false", "null", "undefined", "this", "super"],
+        CodeLang::Python => &[
+            "None", "True", "False", "self", "cls", "nil", "true", "false",
+        ],
+        CodeLang::Go => &["true", "false", "nil", "iota"],
+        CodeLang::Json | CodeLang::Config => &["true", "false", "null"],
+        CodeLang::CLike => &["true", "false", "null", "this", "super", "nil"],
+        CodeLang::Rust | CodeLang::Shell | CodeLang::Plain => &[],
+    };
+    let comment_marker = match lang {
+        CodeLang::Python | CodeLang::Config | CodeLang::Shell => "#",
+        CodeLang::Json => "",
+        _ => "//",
+    };
     let mut spans = Vec::new();
-    if line.trim_start().starts_with("//") {
+    if !comment_marker.is_empty() && line.trim_start().starts_with(comment_marker) {
         let start = line.len() - line.trim_start().len();
         spans.push(Span::new(start, line.len()).color(comment));
         return spans;
     }
     let chars: Vec<(usize, char)> = line.char_indices().collect();
-    // Parameter names sit inside the fn signature parens.
-    let sig_open = line
-        .find("fn ")
+    // Parameter names sit inside the signature parens.
+    let sig_open = ["fn ", "def ", "function ", "func "]
+        .iter()
+        .filter_map(|marker| line.find(marker))
+        .min()
         .and_then(|at| line[at..].find('(').map(|open| at + open));
+    // The signature's closing paren bounds the parameter
+    // rule, so `-> Result<Ack, Error>` types stay plain.
+    let sig_close = sig_open.and_then(|open| {
+        let mut depth = 0usize;
+        line[open..].char_indices().find_map(|(at, ch)| {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            (depth == 0).then_some(open + at)
+        })
+    });
     let mut prev_word = "";
     let mut i = 0;
     while i < chars.len() {
         let (pos, ch) = chars[i];
+        if !comment_marker.is_empty()
+            && line[pos..].starts_with(comment_marker)
+            && (comment_marker == "//" || pos == 0 || line[..pos].ends_with([' ', '\t']))
+        {
+            // Trailing comment: the rest of the line takes
+            // the comment ink (strings are consumed first,
+            // so a marker inside one never lands here).
+            spans.push(Span::new(pos, line.len()).color(comment));
+            break;
+        }
         if ch.is_ascii_alphabetic() || ch == '_' {
             let mut j = i;
             while j < chars.len() && (chars[j].1.is_ascii_alphanumeric() || chars[j].1 == '_') {
@@ -14527,19 +14771,38 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
             let rest = &line[end..];
             let before = line[..pos].trim_end();
             let colon = rest.starts_with(':') && !rest.starts_with("::");
-            let color = if KEYWORDS.contains(&word) {
+            let color = if keywords.contains(&word)
+                || (lang == CodeLang::CLike && RUST_KEYWORDS.contains(&word))
+            {
                 Some(keyword)
-            } else if matches!(word, "Self" | "Ok" | "Err" | "Result")
-                || matches!(prev_word, "struct" | "enum" | "trait" | "type")
+            } else if (lang == CodeLang::Rust && matches!(word, "Self" | "Ok" | "Err" | "Result"))
+                || matches!(
+                    prev_word,
+                    "struct" | "enum" | "trait" | "type" | "class" | "interface"
+                )
             {
                 Some(orange)
-            } else if word == "self" {
+            } else if lang == CodeLang::Rust && word == "self" {
                 // `&self` parameter orange, body `self` blue.
                 Some(if before.ends_with('&') { orange } else { blue })
-            } else if colon && sig_open.is_some_and(|open| pos > open) {
+            } else if constants.contains(&word) {
+                Some(blue)
+            } else if (sig_open.is_some_and(|open| pos > open)
+                && sig_close.is_none_or(|close| pos < close)
+                && (colon || before.ends_with('(') || before.ends_with(',')))
+                || (colon && before.ends_with('('))
+            {
+                // Parameter name in the signature parens
+                // (typed `name: Type` or bare `name,`).
                 Some(orange)
             } else if colon && before.is_empty() {
-                // Field definition at line start.
+                // Field/key definition at line start.
+                Some(blue)
+            } else if lang == CodeLang::Config
+                && before.is_empty()
+                && rest.trim_start().starts_with('=')
+            {
+                // TOML/INI `key = value` row.
                 Some(blue)
             } else if rest.trim_start().starts_with('(') && !before.ends_with("::") {
                 Some(func)
@@ -14551,9 +14814,67 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
             }
             prev_word = word;
             i = j;
-        } else if ch == '"' {
+        } else if ch == '@'
+            && matches!(lang, CodeLang::Script | CodeLang::Python)
+            && chars
+                .get(i + 1)
+                .is_some_and(|(_, next)| next.is_ascii_alphabetic() || *next == '_')
+        {
+            // Decorator name takes the function ink.
             let mut j = i + 1;
-            while j < chars.len() && chars[j].1 != '"' {
+            while j < chars.len() && (chars[j].1.is_ascii_alphanumeric() || chars[j].1 == '_') {
+                j += 1;
+            }
+            let end = if j < chars.len() {
+                chars[j].0
+            } else {
+                line.len()
+            };
+            spans.push(Span::new(pos, end).color(func));
+            i = j;
+        } else if ch == '$' && lang == CodeLang::Shell {
+            // `$name` / `${name}` variable, constant ink.
+            let mut j = i + 1;
+            while j < chars.len()
+                && (chars[j].1.is_ascii_alphanumeric() || matches!(chars[j].1, '_' | '{' | '}'))
+            {
+                j += 1;
+            }
+            if j > i + 1 {
+                let end = if j < chars.len() {
+                    chars[j].0
+                } else {
+                    line.len()
+                };
+                spans.push(Span::new(pos, end).color(blue));
+            }
+            i = j.max(i + 1);
+        } else if ch == '\'' && matches!(lang, CodeLang::Rust | CodeLang::CLike | CodeLang::Go) {
+            // Char literal (`'a'`, `'\n'`), not a lifetime:
+            // a closing quote close by with no space inside.
+            let close = (i + 2..(i + 14).min(chars.len()))
+                .find(|&j| chars[j].1 == '\'' && !line[pos..chars[j].0].contains(' '));
+            if let Some(j) = close {
+                spans.push(Span::new(pos, chars[j].0 + 1).color(string));
+                i = j + 1;
+            } else {
+                i += 1;
+            }
+        } else if matches!(ch, '"' | '\'' | '`')
+            && match lang {
+                CodeLang::Script => true,
+                CodeLang::Python | CodeLang::Config | CodeLang::Shell => ch != '`',
+                _ => ch == '"' || (lang == CodeLang::Go && ch == '`'),
+            }
+        {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].1 != ch {
+                // An escaped quote stays inside the string
+                // (raw backticks and shell single quotes
+                // have no escapes).
+                if chars[j].1 == '\\' && ch != '`' && !(lang == CodeLang::Shell && ch == '\'') {
+                    j += 1;
+                }
                 j += 1;
             }
             let end = if j < chars.len() {
@@ -14561,11 +14882,25 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
             } else {
                 line.len()
             };
-            spans.push(Span::new(pos, end).color(string));
+            // A JSON object key takes the constant ink,
+            // its value the string ink.
+            let ink = if lang == CodeLang::Json && line[end..].trim_start().starts_with(':') {
+                blue
+            } else {
+                string
+            };
+            spans.push(Span::new(pos, end).color(ink));
             i = j + 1;
         } else if ch.is_ascii_digit() {
             let mut j = i;
-            while j < chars.len() && chars[j].1.is_ascii_alphanumeric() {
+            while j < chars.len()
+                && (chars[j].1.is_ascii_alphanumeric()
+                    || chars[j].1 == '_'
+                    || (chars[j].1 == '.'
+                        && chars
+                            .get(j + 1)
+                            .is_some_and(|(_, next)| next.is_ascii_digit())))
+            {
                 j += 1;
             }
             let end = if j < chars.len() {
@@ -14575,7 +14910,11 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
             };
             spans.push(Span::new(pos, end).color(blue));
             i = j;
-        } else if ch == '?' || (ch == '=' && !line[..pos].ends_with(['<', '>', '!', '='])) {
+        } else if (ch == '?' && matches!(lang, CodeLang::Rust | CodeLang::CLike | CodeLang::Script))
+            || (ch == '='
+                && !matches!(lang, CodeLang::Json | CodeLang::Config | CodeLang::Shell)
+                && !line[..pos].ends_with(['<', '>', '!']))
+        {
             // Assignment, match arm and try operators take
             // the keyword ink in the refs (`=`, `=>`, `?`
             // medians sit on the keyword hue); `->`, `::`
@@ -14601,11 +14940,12 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
 /// buffer byte offsets, painted over the field with
 /// `El::spans` so the `TextEdit` itself stays plain —
 /// no marks to drift under typing, undo, or save.
-fn editor_spans(text: &str, t: Tokens) -> Vec<Span> {
+fn editor_spans(text: &str, t: Tokens, path: &str) -> Vec<Span> {
+    let lang = code_lang(path);
     let mut spans = Vec::new();
     let mut offset = 0;
     for line in text.split('\n') {
-        for span in highlight(line, t) {
+        for span in highlight(line, t, lang) {
             let mut span = span;
             span.start += u32::try_from(offset).unwrap_or(u32::MAX);
             span.end += u32::try_from(offset).unwrap_or(u32::MAX);
@@ -16287,7 +16627,7 @@ fn editor_pane(dock: &Dock, reader: &crate::transcript::ReaderState<'_>, t: Toke
     if dock.seeded {
         let mut code = col().key("dock-file-content").w_full().pt(4.0);
         for (i, line) in WEBHOOK_RS.lines().chain([""]).enumerate() {
-            code = code.child(code_line(i, line, t, None));
+            code = code.child(code_line(i, line, t, None, CodeLang::Rust));
         }
         return pane.child(code.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
     }
@@ -16620,7 +16960,7 @@ fn editor_pane(dock: &Dock, reader: &crate::transcript::ReaderState<'_>, t: Toke
                     } else {
                         t.text.alpha(0.985)
                     })
-                    .spans(editor_spans(&buffer.edit.text, t))
+                    .spans(editor_spans(&buffer.edit.text, t, &dock.file_path))
                     .return_inserts_newline(true)
                     .on_edit(|s: &mut State| {
                         &mut s.dock.buffer.get_or_insert_with(FileBuffer::empty).edit
@@ -16681,7 +17021,13 @@ fn editor_pane(dock: &Dock, reader: &crate::transcript::ReaderState<'_>, t: Toke
                     break;
                 }
                 count = i + 1;
-                code = code.child(code_line(i, line, t, Some(dock.wrap_lines)));
+                code = code.child(code_line(
+                    i,
+                    line,
+                    t,
+                    Some(dock.wrap_lines),
+                    code_lang(&dock.file_path),
+                ));
             }
             if data.truncated || data.content.lines().count() > count {
                 code = code.child(
@@ -18271,7 +18617,7 @@ fn fm_add_key(s: &mut State) {
 /// for live read-only files (v1 FileCode: soft-wrap, or
 /// sideways scroll); `None` is the seeded scene, which
 /// keeps its truncating rows for parity.
-fn code_line(index: usize, line: &str, t: Tokens, wrap: Option<bool>) -> El {
+fn code_line(index: usize, line: &str, t: Tokens, wrap: Option<bool>, lang: CodeLang) -> El {
     // Gutter 44: v1 code ink starts x786 in the 49fe014
     // refs (dock x742 + 44); at 43 every mono glyph sat
     // 1px left of its ref stem.
@@ -18283,7 +18629,7 @@ fn code_line(index: usize, line: &str, t: Tokens, wrap: Option<bool>) -> El {
     } else {
         row_.h(20.0).items_center()
     };
-    let text = rich(line.to_owned(), highlight(line, t))
+    let text = rich(line.to_owned(), highlight(line, t, lang))
         .mt(-1.0)
         .font(font(12.0, 400.0).mono().lh(20.0))
         // Plain code ink is the text token in v1;
@@ -22705,22 +23051,22 @@ mod tests {
     fn highlight_matches_v1_semantic_classes() {
         let t = Tokens::of(crate::Mode::Light);
         // Field definition coloured, its type plain.
-        assert_eq!(highlight("    orders: Orders,", t).len(), 1);
+        assert_eq!(highlight("    orders: Orders,", t, CodeLang::Rust).len(), 1);
         // pub/fn/handle/&self/event/Result coloured;
         // async and the plain types are not.
         let sig = "pub async fn handle(&self, event: Event) -> Result<Ack, Error> {";
-        assert_eq!(highlight(sig, t).len(), 6);
+        assert_eq!(highlight(sig, t, CodeLang::Rust).len(), 6);
         // let/self/get plus the `=` and `?` operators
         // coloured; await plain.
         let body = "let order = self.orders.get(event.order_id).await?;";
-        assert_eq!(highlight(body, t).len(), 5);
+        assert_eq!(highlight(body, t, CodeLang::Rust).len(), 5);
     }
 
     #[test]
     fn editor_spans_offset_each_line_into_the_buffer() {
         let t = Tokens::of(crate::Mode::Dark);
         let text = "// note\npub fn main() {}";
-        let spans = editor_spans(text, t);
+        let spans = editor_spans(text, t, "src/main.rs");
         // Comment line whole, then pub/fn/main on line 2,
         // every range inside its own line's bytes.
         assert_eq!(spans.len(), 4);
@@ -22728,7 +23074,64 @@ mod tests {
         let line2 = u32::try_from(text.find('\n').unwrap() + 1).unwrap();
         assert!(spans[1..].iter().all(|s| s.start >= line2));
         assert_eq!(&text[spans[1].start as usize..spans[1].end as usize], "pub");
-        assert!(editor_spans("", t).is_empty());
+        assert!(editor_spans("", t, "src/main.rs").is_empty());
+    }
+
+    #[test]
+    fn highlight_follows_the_file_language() {
+        let t = Tokens::of(crate::Mode::Dark);
+        let texts = |line: &'static str, lang: CodeLang| {
+            highlight(line, t, lang)
+                .iter()
+                .map(|span| &line[span.start as usize..span.end as usize])
+                .collect::<Vec<_>>()
+        };
+        assert!(matches!(code_lang("src/app.tsx"), CodeLang::Script));
+        assert!(matches!(code_lang("tools/run.PY"), CodeLang::Python));
+        assert!(matches!(code_lang("notes.txt"), CodeLang::Plain));
+        // TypeScript: keywords, call, string, and the
+        // trailing comment; the binding name stays plain.
+        let ts = texts(
+            "export const name = await load(\"x\"); // note",
+            CodeLang::Script,
+        );
+        assert_eq!(
+            ts,
+            ["export", "const", "=", "await", "load", "\"x\"", "// note"]
+        );
+        assert!(
+            texts("export class Webhook extends Base {", CodeLang::Script).contains(&"Webhook")
+        );
+        // Python: hash comment, bare parameters, `self`,
+        // and an escaped quote inside a single-quoted
+        // string staying one span.
+        assert_eq!(
+            texts("def handle(self, event):  # go", CodeLang::Python),
+            ["def", "handle", "self", "event", "# go"]
+        );
+        assert!(texts("msg = 'it\\'s ok'", CodeLang::Python).contains(&"'it\\'s ok'"));
+        // Go and JSON constants/keys.
+        assert!(texts("func main() { x := nil }", CodeLang::Go).contains(&"nil"));
+        assert_eq!(
+            texts("{\"name\": \"koko\", \"count\": 3}", CodeLang::Json),
+            ["\"name\"", "\"koko\"", "\"count\"", "3"]
+        );
+        // TOML: key and string coloured, `=` plain.
+        assert_eq!(
+            texts("name = \"koko\" # label", CodeLang::Config),
+            ["name", "\"koko\"", "# label"]
+        );
+        // Shell variable and comment; plain text unpainted.
+        assert_eq!(texts("echo $HOME # hi", CodeLang::Shell), ["$HOME", "# hi"]);
+        assert!(texts("let x = \"y\"", CodeLang::Plain).is_empty());
+        // Rust keeps its classes and gains trailing
+        // comments and char literals; a lifetime is not
+        // a char literal.
+        assert_eq!(
+            texts("let c = 'x'; // note", CodeLang::Rust),
+            ["let", "=", "'x'", "// note"]
+        );
+        assert!(!texts("fn f<'a>(x: &'a str) {}", CodeLang::Rust).contains(&"'a"));
     }
 
     #[test]
