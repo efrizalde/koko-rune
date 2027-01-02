@@ -8,6 +8,12 @@ use crate::onboarding::{WIN_H, WIN_W, brand, canvas, finish, go};
 use crate::rest::{ghost, open_add_machine};
 use crate::{LOGO, State, Tokens, font, glyph, hue, label};
 
+/// v1 `Hero.tsx` SUBLINE at `2f5f43a`: Grok Build
+/// replaced Cursor in the agent list (the onboarding
+/// parity drop vs `reference-2f5f43a`).
+const SUBLINE: &str =
+    "Claude Code, Codex, OpenCode, Grok Build, Antigravity, and ACP agents in one workbench.";
+
 static SCRIM_ELLIPSE: Icon = glyph(
     "scrim-ellipse",
     r#"<ellipse cx="12" cy="12" rx="12" ry="12" fill="currentColor"/>"#,
@@ -95,15 +101,7 @@ pub(crate) fn hero(_s: &State, t: Tokens) -> El {
             col()
                 .w(680.0)
                 .items_center()
-                .child(
-                    label(
-                        "Claude Code, Codex, OpenCode, Cursor, Antigravity, and ACP agents in one workbench.",
-                        15.5,
-                        400.0,
-                        t.dim(0.57),
-                    )
-                    .font(font(15.5, 400.0).lh(23.0)),
-                ),
+                .child(label(SUBLINE, 15.5, 400.0, t.dim(0.57)).font(font(15.5, 400.0).lh(23.0))),
         )
         .child(el().h(28.0))
         .child(
@@ -143,10 +141,7 @@ pub(crate) fn hero(_s: &State, t: Tokens) -> El {
                     t,
                     |s: &mut State| finish(s),
                 ))
-                .child(
-                    label("·", 12.0, 400.0, t.dim(0.45))
-                        .font(font(12.0, 400.0).lh(16.0)),
-                )
+                .child(label("·", 12.0, 400.0, t.dim(0.45)).font(font(12.0, 400.0).lh(16.0)))
                 .child(ghost(
                     "onboarding-connect",
                     "Connect to another machine",
@@ -154,4 +149,18 @@ pub(crate) fn hero(_s: &State, t: Tokens) -> El {
                     |s: &mut State| open_add_machine(s),
                 )),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SUBLINE;
+
+    #[test]
+    fn subline_names_grok_build_not_cursor() {
+        // v1 Hero SUBLINE at 2f5f43a, verbatim.
+        assert_eq!(
+            SUBLINE,
+            "Claude Code, Codex, OpenCode, Grok Build, Antigravity, and ACP agents in one workbench."
+        );
+    }
 }
