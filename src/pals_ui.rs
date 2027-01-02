@@ -339,12 +339,23 @@ impl Pal {
     }
 
     /// v1 `palMark` precedence from live thread state.
+    /// A waiting heartbeat suggestion counts unread on
+    /// an active Pal (v1 `usePalMark`/`usePalsMark`:
+    /// `status === 'active' && !!heartbeat?.message`),
+    /// so the card, folded section and header all say
+    /// so even when no thread is unread.
     pub fn effective_mark(&self, live: LiveState) -> Mark {
         let LiveState {
             waiting,
             working,
             unread,
         } = live;
+        let unread = unread
+            || (self.status == PalStatus::Active
+                && self
+                    .heartbeat
+                    .as_ref()
+                    .is_some_and(|heartbeat| heartbeat.message.is_some()));
         if waiting || self.attention_blocked {
             Mark::Waiting
         } else if self.status == PalStatus::Error || self.has_attention {
@@ -10294,6 +10305,35 @@ mod tests {
         );
         assert_eq!(folded_mark([Mark::Paused, Mark::Unread]), Mark::Unread);
         assert_eq!(folded_mark([Mark::Paused, Mark::None]), Mark::None);
+    }
+
+    #[test]
+    fn heartbeat_suggestion_marks_active_pal_unread() {
+        // v1 usePalMark/usePalsMark: a waiting heartbeat
+        // message is unread on an active Pal, below
+        // working; a paused Pal keeps its paused mark.
+        let mut ui = PalsUi::seeded();
+        let pal = &mut ui.pals[0];
+        pal.heartbeat = Some(PalHeartbeat {
+            message: Some(HeartbeatMessage {
+                id: "hb-1".into(),
+                thread_id: "thread-riri".into(),
+                at: "2026-12-26T08:00:00Z".into(),
+                text: "Pick one task.".into(),
+                reason: "A saved idea was due".into(),
+            }),
+            ..PalHeartbeat::default()
+        });
+        assert_eq!(pal.effective_mark(LiveState::default()), Mark::Unread);
+        assert_eq!(
+            pal.effective_mark(LiveState {
+                working: true,
+                ..LiveState::default()
+            }),
+            Mark::Working
+        );
+        pal.status = PalStatus::Paused;
+        assert_eq!(pal.effective_mark(LiveState::default()), Mark::Paused);
     }
 
     #[test]
