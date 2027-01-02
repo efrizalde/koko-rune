@@ -35,7 +35,18 @@ never used it.
 
 ## Verification
 
-- Recorded after push (fmt + targeted test / CI).
+- `cargo fmt` clean; ohmyrust audit 0 errors.
+  CI run 53238986665 linux: fmt + clippy
+  `-D warnings` green, targeted test
+  `onboarding_finish_updates_opens_and_lands_chat_apps`
+  ok; workspace suite 1256 passed / 4 failed, the
+  failures unrelated to this lane
+  (`attached::one_file_spelled_differently_is_attached_once`,
+  `pull_follow::unknown_mergeability_keeps_last_known_and_rechecks_once`,
+  `composer_paste_attaches_image_files_and_large_text`,
+  `section_header_summary_keys_and_space_swap`).
+  Local targeted run was stopped under lane
+  contention once CI had the verdict.
 - No parity number claimed; no seeded scene covers
   an onboarding refusal. Not release-ready:
   unsigned, no device test.
