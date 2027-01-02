@@ -28818,20 +28818,13 @@ fn read_preview(preview: &str) -> OptionPreview {
     }
 }
 
-/// A request well's fill + rim (v1 Card.tsx
-/// `useCardTokens` `wellFill` / `wellRim`, shared by
-/// `Well` and Question.tsx `PreviewWell`): on
-/// whole-window glass the well is black at 16% inside
-/// the frost rim (white 10% dark, ink 10% light);
-/// solid and sidebar-only keep the `codeSurface` wash
-/// (ink 4% light / 2.6% dark) inside `borderLight`.
-/// Glass is v1 `effectiveWindowState` scope `window`:
-/// a window-scope backdrop forces it, a sidebar-scope
-/// backdrop forces sidebar, else the variant material
-/// decides (translucent past sidebar-only). The card
-/// around the well still paints solid popover here;
-/// its frostStacked glass fill is still owed.
-fn request_well_paint(st: &Settings, t: Tokens) -> (Color, Color) {
+/// Whole-window glass for the requests stack (v1
+/// `effectiveWindowState` scope `window`, read by
+/// `useGlass().on`): a window-scope backdrop forces
+/// it, a sidebar-scope backdrop forces sidebar, else
+/// the variant material decides (translucent past
+/// sidebar-only).
+fn request_glass(st: &Settings, t: Tokens) -> bool {
     let material = st.window_material[usize::from(!t.dark)];
     let variant = if t.dark {
         crate::theme::Variant::Dark
@@ -28840,7 +28833,7 @@ fn request_well_paint(st: &Settings, t: Tokens) -> (Color, Color) {
     };
     let bg = st.backgrounds.get(variant);
     let material_glass = material.translucent && !material.sidebar_only();
-    let glass = if bg.active() {
+    if bg.active() {
         match bg.scope {
             crate::background::Scope::Window => true,
             crate::background::Scope::Sidebar => false,
@@ -28848,18 +28841,68 @@ fn request_well_paint(st: &Settings, t: Tokens) -> (Color, Color) {
         }
     } else {
         material_glass
-    };
-    if glass {
-        (
-            Color::BLACK.alpha(0.16),
-            if t.dark {
-                Color::WHITE.alpha(0.1)
-            } else {
-                hue(0x000D_0D0D).alpha(0.1)
-            },
-        )
+    }
+}
+
+/// The frost rim on glass (v1 `frostRim`): white 10%
+/// dark, ink `rgb(13,13,13)` 10% light.
+fn request_frost_rim(t: Tokens) -> Color {
+    if t.dark {
+        Color::WHITE.alpha(0.1)
+    } else {
+        hue(0x000D_0D0D).alpha(0.1)
+    }
+}
+
+/// A request well's fill + rim (v1 Card.tsx
+/// `useCardTokens` `wellFill` / `wellRim`, shared by
+/// `Well` and Question.tsx `PreviewWell`): on
+/// whole-window glass the well is black at 16% inside
+/// the frost rim; solid and sidebar-only keep the
+/// `codeSurface` wash (ink 4% light / 2.6% dark)
+/// inside `borderLight`.
+fn request_well_paint(st: &Settings, t: Tokens) -> (Color, Color) {
+    if request_glass(st, t) {
+        (Color::BLACK.alpha(0.16), request_frost_rim(t))
     } else {
         (t.wash(if t.dark { 0.026 } else { 0.04 }), t.border_light())
+    }
+}
+
+/// The stacked panel's fill + rim (v1 Requests.tsx
+/// `StackedPanel` / `QueueSlivers`): on whole-window
+/// glass the `frostStacked` recipe — dark
+/// `rgb(46,46,46)` at 48%, light white at 60%, each
+/// scaled by the Surface opacity over its 55/70
+/// default and capped at 1 (theme.ts `glassTokens`,
+/// translucency.ts `glassRecipe`) — inside the frost
+/// rim; solid and sidebar-only keep the opaque
+/// popover inside `borderLight`, byte-identical to
+/// before. `opacity` is a queue sliver's element
+/// opacity: on glass it multiplies both paints as
+/// v1's element opacity does; solid keeps the
+/// pre-glass sliver (fill faded, rim whole). Rune
+/// has no backdrop-blur substrate, so the alpha tint
+/// paints over what is under it instead of blurring
+/// it (the composer fill's precedent); the GlassEdge
+/// highlight and the frosted quiet-ink lift are
+/// still owed.
+fn request_panel_paint(st: &Settings, t: Tokens, opacity: f32) -> (Color, Color) {
+    if request_glass(st, t) {
+        let material = st.window_material[usize::from(!t.dark)];
+        let (base, default) = if t.dark { (0.48, 55.0) } else { (0.60, 70.0) };
+        let scale = material
+            .surface_opacity
+            .map_or(1.0, |v| f32::from(v) / default);
+        let alpha = (base * scale).min(1.0) * opacity;
+        let fill = if t.dark {
+            hue(0x002E_2E2E).alpha(alpha)
+        } else {
+            Color::WHITE.alpha(alpha)
+        };
+        (fill, request_frost_rim(t).alpha(0.1 * opacity))
+    } else {
+        (t.popover.alpha(opacity), t.border_light())
     }
 }
 
@@ -29184,13 +29227,14 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
         };
         let key = pending.key.clone();
         let dismiss_key = key.clone();
+        let panel_paint = request_panel_paint(st, t, 1.0);
         return column.child(
             col()
                 .key("request-restore-notice")
                 .w(width)
                 .radius(12.0)
-                .fill(t.popover)
-                .border(1.0, t.border_light())
+                .fill(panel_paint.0)
+                .border(1.0, panel_paint.1)
                 .px(16.0)
                 .py(12.0)
                 .gap(4.0)
@@ -29241,13 +29285,14 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
         } else {
             format!("{} · hidden while you read", front.title)
         };
+        let panel_paint = request_panel_paint(st, t, 1.0);
         return column.child(
             col()
                 .key("thread-request")
                 .w(width)
                 .radius(12.0)
-                .fill(t.popover)
-                .border(1.0, t.border_light())
+                .fill(panel_paint.0)
+                .border(1.0, panel_paint.1)
                 .child(
                     row()
                         .key("request-collapsed-bar")
@@ -29285,16 +29330,17 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
     let well_paint = request_well_paint(st, t);
     // Sheets peeking above the card while more wait (max 2).
     let sliver = |width: f32, alpha: f32| {
+        let paint = request_panel_paint(st, t, alpha);
         el().w(width)
             .h(5.0)
             // Sliver tops pitch 4 in the refs
             // (443/447, front card top 451).
             .mb(-1.0)
             .corners([10.0, 10.0, 0.0, 0.0])
-            .fill(t.popover.alpha(alpha))
+            .fill(paint.0)
             // Border fades with the sheet (refs: sliver
             // top rows 232/230 light, 38/50 dark).
-            .border(1.0, t.border_light())
+            .border(1.0, paint.1)
     };
     if st.requests.len() > 2 {
         column = column.child(sliver(width * 0.84, 0.45));
@@ -29302,12 +29348,13 @@ pub fn requests_view(s: &State, t: Tokens, width: f32) -> El {
     if st.requests.len() > 1 {
         column = column.child(sliver(width * 0.887, 0.7));
     }
+    let panel_paint = request_panel_paint(st, t, 1.0);
     let mut card = col()
         .key("request-card")
         .w(width)
         .radius(12.0)
-        .fill(t.popover)
-        .border(1.0, t.border_light());
+        .fill(panel_paint.0)
+        .border(1.0, panel_paint.1);
     // Card geometry at 4dcaca7 (v0.5.8): StackedPanel
     // radius 12 + borderLight, CardShell pad 12/10,
     // bare 16 glyph in the 24 tile, plain chip, hide
@@ -34332,6 +34379,88 @@ mod tests {
         assert_eq!(
             request_well_paint(&st, dark),
             (dark.wash(0.026), dark.border_light())
+        );
+    }
+
+    #[test]
+    fn request_panel_paints_frost_stacked_like_v1() {
+        // Solid (seeded) and sidebar-only keep the
+        // opaque popover in borderLight, sliver fill
+        // faded by its element opacity, rim whole.
+        let mut st = Settings::default();
+        let dark = Tokens::of(Mode::Dark);
+        let light = Tokens::of(Mode::Light);
+        assert_eq!(
+            request_panel_paint(&st, dark, 1.0),
+            (dark.popover, dark.border_light())
+        );
+        assert_eq!(
+            request_panel_paint(&st, light, 0.7),
+            (light.popover.alpha(0.7), light.border_light())
+        );
+        st.window_material[0].translucent = true;
+        assert_eq!(
+            request_panel_paint(&st, dark, 1.0),
+            (dark.popover, dark.border_light())
+        );
+        // Whole-window glass: frostStacked at the
+        // recipe default (no Surface opacity set) in
+        // the frost rim, per variant.
+        st.window_material[0].content_opacity = 90;
+        assert_eq!(
+            request_panel_paint(&st, dark, 1.0),
+            (hue(0x002E_2E2E).alpha(0.48), Color::WHITE.alpha(0.1))
+        );
+        assert_eq!(
+            request_panel_paint(&st, light, 1.0),
+            (light.popover, light.border_light())
+        );
+        st.window_material[1].translucent = true;
+        st.window_material[1].content_opacity = 90;
+        assert_eq!(
+            request_panel_paint(&st, light, 1.0),
+            (Color::WHITE.alpha(0.60), hue(0x000D_0D0D).alpha(0.1))
+        );
+        // Surface opacity scales the recipe alpha over
+        // its 55/70 default, capped at 1; a sliver's
+        // element opacity multiplies fill and rim.
+        st.window_material[0].surface_opacity = Some(110);
+        assert_eq!(
+            request_panel_paint(&st, dark, 1.0).0,
+            hue(0x002E_2E2E).alpha(0.96)
+        );
+        st.window_material[1].surface_opacity = Some(140);
+        assert_eq!(
+            request_panel_paint(&st, light, 1.0).0,
+            Color::WHITE.alpha(1.0)
+        );
+        st.window_material[0].surface_opacity = None;
+        assert_eq!(
+            request_panel_paint(&st, dark, 0.45),
+            (
+                hue(0x002E_2E2E).alpha(0.48 * 0.45),
+                Color::WHITE.alpha(0.1 * 0.45)
+            )
+        );
+        // A window-scope backdrop forces glass over a
+        // solid material; a sidebar-scope backdrop
+        // forces it off over window material (v1
+        // `effectiveWindowState`).
+        st.window_material = [VariantMaterial::SEEDED; 2];
+        let bg = st.backgrounds.get_mut(crate::theme::Variant::Dark);
+        bg.kind = crate::background::Kind::Gradient;
+        bg.scope = crate::background::Scope::Window;
+        assert_eq!(
+            request_panel_paint(&st, dark, 1.0),
+            (hue(0x002E_2E2E).alpha(0.48), Color::WHITE.alpha(0.1))
+        );
+        st.window_material[0].translucent = true;
+        st.window_material[0].content_opacity = 90;
+        st.backgrounds.get_mut(crate::theme::Variant::Dark).scope =
+            crate::background::Scope::Sidebar;
+        assert_eq!(
+            request_panel_paint(&st, dark, 1.0),
+            (dark.popover, dark.border_light())
         );
     }
 
