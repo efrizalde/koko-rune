@@ -5030,7 +5030,7 @@ fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>, path: Option<std::p
             borrowed: false,
             text,
             hash: None,
-            path: path.clone(),
+            path,
         });
         return;
     }
@@ -5043,7 +5043,7 @@ fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>, path: Option<std::p
             borrowed: false,
             text,
             hash: None,
-            path: path.clone(),
+            path,
         });
         return;
     };
