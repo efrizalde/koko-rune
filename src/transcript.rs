@@ -5761,25 +5761,94 @@ impl FindReveal {
     }
 }
 
+/// What one post-layout read of the active mark asks
+/// the transcript to do (v1 `useFindJump` placement).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FindScroll {
+    /// Already in view, or revealed with no mark to
+    /// place from: hold still.
+    Stay,
+    /// Place the mark a third down below the bar.
+    Place,
+    /// Reveal the target's row at the viewport top,
+    /// then place from the mark it mounts.
+    RevealRow,
+}
+
+/// Which read of the active mark is deciding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FindPhase {
+    /// First read, target row known.
+    First,
+    /// First read, no row known (the seeded local
+    /// fold): the mark places unconditionally.
+    Local,
+    /// Read after the row reveal.
+    Revealed,
+}
+
+/// Decide a find jump's scroll from the active mark's
+/// post-layout bounds (`None`: unmounted/elided, or no
+/// mark paints at all — Markdown hid the match, its
+/// result still loading). Before the row reveal, a
+/// mark already in view holds still and anything else
+/// reveals the row first, as v1 does (`scrollToItem`
+/// to the row top, then place from the marked
+/// element's bounds). After the reveal, a mark that
+/// reports places third-down even if the reveal put
+/// it in view (v1 places on its first attempt
+/// regardless), and one that still does not report
+/// stays at the row top — v1's "a block with no text
+/// to mark stays at the top of the viewport".
+fn find_scroll(mark: Option<(f32, f32)>, viewport_h: f32, phase: FindPhase) -> FindScroll {
+    match phase {
+        FindPhase::Revealed => {
+            if mark.is_some() {
+                FindScroll::Place
+            } else {
+                FindScroll::Stay
+            }
+        }
+        FindPhase::First | FindPhase::Local => {
+            if mark.is_some_and(|(top, bottom)| find_already_in_view(top, bottom, viewport_h)) {
+                FindScroll::Stay
+            } else if phase == FindPhase::First {
+                FindScroll::RevealRow
+            } else {
+                FindScroll::Place
+            }
+        }
+    }
+}
+
 /// Reveal the active find match in the transcript scroll
 /// viewport (v1 `useFindJump` placement): a match
 /// already in view below the bar scrolls nothing;
-/// otherwise it is placed a third down below the bar
-/// ([`find_placement_center_y`]) via Rune's anchored
-/// highlight placement, instant as v1's `scrollToItem`
-/// placement is. Rune has no unless-visible anchored
+/// otherwise its row (`row`, v1 `findRowIndex`'s row)
+/// is revealed at the viewport top and, once the
+/// marked element reports bounds, placed a third down
+/// below the bar ([`find_placement_center_y`]) via
+/// Rune's anchored highlight placement, instant as
+/// v1's `scrollToItem` placement is. A target whose
+/// block paints no mark (Markdown hid the match, its
+/// result still loading) stays at the row top, as in
+/// v1, instead of asking for a highlight key that
+/// never exists. Rune has no unless-visible anchored
 /// placement, so with a known viewport the active
 /// highlight's post-layout geometry is read first
 /// (`read_highlights_after_layout`: the frame that
 /// paints the new active match, fold opened, measures
-/// it) and the placement is queued from there, a frame
-/// later than the old unconditional place. A highlight
-/// the read cannot resolve (unmounted/elided) places
-/// unconditionally, as before. Until the transcript has
+/// it) and the reveal/placement is queued from there,
+/// a frame later than v1's. Until the transcript has
 /// reported its viewport height there is no third to
 /// compute, so the centre-unless-visible reveal stands
 /// in.
-pub fn scroll_to_active(tx: &mut rune::Tx, viewport_h: f32, reveal: FindReveal) {
+pub fn scroll_to_active(
+    tx: &mut rune::Tx,
+    viewport_h: f32,
+    reveal: FindReveal,
+    row: Option<String>,
+) {
     if viewport_h <= 0.0 {
         tx.scroll_center_unless_visible_in("transcript-scroll", FIND_ACTIVE_KEY);
         return;
@@ -5796,17 +5865,52 @@ pub fn scroll_to_active(tx: &mut rune::Tx, viewport_h: f32, reveal: FindReveal) 
                 .viewport_rect
                 .map_or(viewport_h, |rect| rect[3])
                 .max(0.0);
-            let in_view = batch
+            let mark = batch
                 .highlights
                 .first()
                 .and_then(Option::as_ref)
-                .is_some_and(|highlight| {
-                    find_already_in_view(highlight.top(), highlight.bottom(), height)
-                });
-            if in_view {
-                tx.live_only();
+                .map(|highlight| (highlight.top(), highlight.bottom()));
+            let phase = if row.is_some() {
+                FindPhase::First
             } else {
-                tx.scroll_key_center_at(FIND_ACTIVE_KEY, find_placement_center_y(height));
+                FindPhase::Local
+            };
+            match find_scroll(mark, height, phase) {
+                FindScroll::Stay => tx.live_only(),
+                FindScroll::Place => {
+                    tx.scroll_key_center_at(FIND_ACTIVE_KEY, find_placement_center_y(height));
+                }
+                FindScroll::RevealRow => {
+                    let Some(row) = row else {
+                        tx.live_only();
+                        return;
+                    };
+                    tx.scroll_key_to(row, 0.0);
+                    tx.read_highlights_after_layout(
+                        "transcript-scroll",
+                        [FIND_ACTIVE_KEY],
+                        move |s: &mut State, batch, tx| {
+                            if !reveal.is_current(s.rest.find_mark().as_ref()) {
+                                tx.live_only();
+                                return;
+                            }
+                            let height =
+                                batch.viewport_rect.map_or(height, |rect| rect[3]).max(0.0);
+                            let mark = batch
+                                .highlights
+                                .first()
+                                .and_then(Option::as_ref)
+                                .map(|highlight| (highlight.top(), highlight.bottom()));
+                            match find_scroll(mark, height, FindPhase::Revealed) {
+                                FindScroll::Place => tx.scroll_key_center_at(
+                                    FIND_ACTIVE_KEY,
+                                    find_placement_center_y(height),
+                                ),
+                                FindScroll::Stay | FindScroll::RevealRow => tx.live_only(),
+                            }
+                        },
+                    );
+                }
             }
         },
     );
@@ -5908,7 +6012,25 @@ pub fn jump_to_target(
     if searched.is_empty() {
         tx.scroll_key_to(format!("turn-{idx}"), 0.0);
     } else {
-        scroll_to_active(tx, viewport_h, FindReveal::Target(target.clone()));
+        // The row v1 reveals before placing (its
+        // `findRowIndex`): an answer match's answer row,
+        // else the turn's main row. A keyword target
+        // whose block paints no mark stays there.
+        let turn = &turns[idx];
+        let row = if target.seq == turn.assistant_seq
+            && target.part == "message"
+            && !turn.assistant.is_empty()
+        {
+            format!("assistant-{idx}")
+        } else {
+            format!("turn-{idx}")
+        };
+        scroll_to_active(
+            tx,
+            viewport_h,
+            FindReveal::Target(target.clone()),
+            Some(row),
+        );
     }
     true
 }
@@ -12599,6 +12721,38 @@ mod tests {
         };
         assert!(FindReveal::Local(2).is_current(Some(&local)));
         assert!(!FindReveal::Local(3).is_current(Some(&local)));
+        // Reveal-then-place (v1 useFindJump): a mark in
+        // view holds still; off-view or unreported with
+        // a known row reveals the row first; no row
+        // (seeded local fold) places as before. After
+        // the reveal a reporting mark places third-down
+        // even in view, and a block painting no mark
+        // (Markdown hid it, still loading) stays at the
+        // row top instead of scrolling nothing.
+        assert_eq!(
+            find_scroll(Some((100.0, 124.0)), 600.0, FindPhase::First),
+            FindScroll::Stay
+        );
+        assert_eq!(
+            find_scroll(Some((700.0, 724.0)), 600.0, FindPhase::First),
+            FindScroll::RevealRow
+        );
+        assert_eq!(
+            find_scroll(None, 600.0, FindPhase::First),
+            FindScroll::RevealRow
+        );
+        assert_eq!(
+            find_scroll(None, 600.0, FindPhase::Local),
+            FindScroll::Place
+        );
+        assert_eq!(
+            find_scroll(Some((100.0, 124.0)), 600.0, FindPhase::Revealed),
+            FindScroll::Place
+        );
+        assert_eq!(
+            find_scroll(None, 600.0, FindPhase::Revealed),
+            FindScroll::Stay
+        );
         // Older page only when the row is missing and older
         // than everything loaded.
         assert!(needs_older_page(
