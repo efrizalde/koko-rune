@@ -1198,6 +1198,15 @@ struct Thread {
     /// with the checkout's current branch (v1
     /// `BranchNotice`). `None` when unrecorded.
     branch: Option<String>,
+    /// Creation instant (wire `created_at`, ISO); the
+    /// new-chat preselection's newest-thread fallback
+    /// reads it (v1 draft project pick). Empty for
+    /// seed rows and older daemons.
+    created_at: String,
+    /// Delegated background task (wire `delegation`
+    /// present); excluded from that fallback with
+    /// subagents, as v1 excludes both.
+    delegation: bool,
 }
 
 impl Thread {
@@ -1260,6 +1269,12 @@ struct Project {
     /// repo matching reads them (v1
     /// `findPromptLinkProject`).
     remotes: Vec<String>,
+    /// Logical-project key across machines (v1
+    /// `recentProjects` key): root commit, else
+    /// remote, else the project id, prefixed by kind.
+    /// Empty for seed/optimistic rows, whose key
+    /// falls back to the id once one lands.
+    logical_key: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1328,6 +1343,8 @@ impl From<&SeedThread> for Thread {
             keep_out_of_older: false,
             older_at: String::new(),
             branch: None,
+            created_at: String::new(),
+            delegation: false,
         }
     }
 }
@@ -4085,6 +4102,10 @@ fn send_with(s: &mut State, steer_once: Option<DeliveryPick>) {
     // Tagged sends record their Pals in the recent
     // MRU (v1 store `sendToThread`).
     record_pal_mentions(s, &pal_ids);
+    // Sending records the project use (v1
+    // `recentProjects`), once the send is on its
+    // way; a refused send above records nothing.
+    projects::recent::record_send(s, &thread_id);
     s.send_error = None;
     if delivery == daemon::Delivery::Queue {
         // Return at once (v1 `sendToThread` queue
@@ -7389,6 +7410,7 @@ impl Default for State {
                     checkout_machines: Some(Vec::new()),
                     space_id: None,
                     remotes: Vec::new(),
+                    logical_key: String::new(),
                 })
                 .collect(),
             recents: SEED_RECENTS.iter().map(Thread::from).collect(),
@@ -7857,6 +7879,13 @@ impl State {
             }
         }
         self.selected = idx;
+        // Opening a thread records its project use
+        // (v1 `recentProjects`); a quiet behind-page
+        // swap and list refreshes/agent activity
+        // never write it.
+        if !quiet {
+            projects::recent::record_thread_at(self, idx);
+        }
         if let Some(th) = self.thread_at_mut(idx) {
             th.unread = false;
             // The arriving thread's mode names the chip
@@ -9636,6 +9665,8 @@ impl State {
                     String::new()
                 },
                 branch: t.branch.clone(),
+                created_at: t.created_at.clone(),
+                delegation: t.delegation,
             }
         };
         // Child rows feed the toast children map (v1
@@ -9898,6 +9929,7 @@ impl State {
                         .chain(p.repos.iter())
                         .filter_map(|identity| identity.remote.clone())
                         .collect(),
+                    logical_key: projects::logical_key_for(p),
                 }
             })
             .chain(optimistic)
@@ -18415,10 +18447,21 @@ fn content(s: &State, t: Tokens) -> El {
                     .key("new-chat-scope")
                     .role("button")
                     .label(scope.clone())
+                    .a11y_selected(s.projects_ui.draft_picker_open)
                     .h(30.0)
                     .mt(3.0)
                     .items_center()
                     .gap(6.0)
+                    .px(8.0)
+                    .radius(8.0)
+                    .hover(t.wash(0.05))
+                    .on_press(|s: &mut State| {
+                        if s.projects_ui.draft_picker_open {
+                            projects::recent::close(s);
+                        } else {
+                            projects::recent::open(s);
+                        }
+                    })
                     .child(label(&scope, 24.0, 500.0, t.text))
                     .child(icon(&CHEV_D, 14.0).color(t.dim(0.45))),
             )
@@ -25743,6 +25786,37 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s.features.export = None;
                 return true;
             }
+            // New-chat project picker (v1): Escape
+            // closes the picker only, never the draft
+            // behind it; Enter picks the highlighted
+            // entry (first match while searching);
+            // arrows move the highlight.
+            if s.projects_ui.draft_picker_open && s.new_chat {
+                let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+                match ev.key {
+                    Key::Escape if plain => {
+                        projects::recent::close(s);
+                        return true;
+                    }
+                    Key::Enter if plain => {
+                        if let Some(entry) = projects::recent::highlighted(s)
+                            && projects::recent::pick(s, &entry)
+                        {
+                            projects::pick_folders(s, tx, projects::AddKind::Repository);
+                        }
+                        return true;
+                    }
+                    Key::Down if plain => {
+                        projects::recent::move_highlight(s, 1);
+                        return true;
+                    }
+                    Key::Up if plain => {
+                        projects::recent::move_highlight(s, -1);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
             rest::key(s, ev, tx) || stray_key(s, ev, tx)
         })
         .on_window_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
@@ -25836,6 +25910,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(overlay) = projects::overlay(s, t) {
         root = root.child(overlay);
+    }
+    if let Some(picker) = projects::draft_picker(s, t) {
+        root = root.child(picker);
     }
     if let Some(overlay) = rest::overlay(s, t) {
         root = root.child(overlay);
@@ -26188,22 +26265,41 @@ fn load_new_chat_draft(s: &mut State) {
     s.secret_seen_draft = s.draft.text.clone();
 }
 
-/// Enter the new-chat surface, swapping drafts
-/// (v1 free draft): the leaving thread/Pal keeps
-/// its unsent text, the free draft returns to
-/// the composer. Already in a project draft, the
-/// plain entry parks that project's words and
-/// opens free chat instead of carrying them over.
+/// Enter the new-chat surface (v1 draft headline):
+/// the draft starts in the last-used project —
+/// else the newest-thread, else name-order project
+/// (`projects::recent`) — and that project's parked
+/// words return. Free chat is the picker's bottom
+/// row, never the plain entry's landing.
 pub(crate) fn enter_new_chat(s: &mut State) {
+    let scope = projects::recent::preselected(s);
+    enter_new_chat_scoped(s, scope);
+}
+
+/// Enter the free-chat draft explicitly (the picker
+/// Free chat row, a prompt link naming no project,
+/// a space's free draft): never preselected.
+pub(crate) fn enter_free_chat(s: &mut State) {
+    enter_new_chat_scoped(s, None);
+}
+
+/// Enter the new-chat surface scoped to `scope`,
+/// swapping drafts: the leaving thread/Pal keeps
+/// its unsent text, the arriving scope's parked
+/// draft returns to the composer. Already in a
+/// draft, the leaving scope's words park under
+/// their own key instead of carrying over.
+fn enter_new_chat_scoped(s: &mut State, scope: Option<String>) {
+    projects::recent::close(s);
     if s.new_chat {
-        if s.draft_project.is_some() {
+        if s.draft_project != scope {
             stash_new_chat_draft(s);
-            s.draft_project = None;
+            s.draft_project = scope;
             load_new_chat_draft(s);
         }
         return;
     }
-    s.draft_project = None;
+    s.draft_project = scope;
     let held = !s.secret_queue.is_empty();
     if held {
         s.secret_queue.clear();
@@ -26249,20 +26345,21 @@ pub(crate) fn enter_new_chat(s: &mut State) {
 /// free or another project's — parks under its
 /// own key and this project's parked words
 /// return, so unsent text never leaks across
-/// projects. `None` is the plain free entry.
+/// projects. `None` is the explicit free entry.
 pub(crate) fn enter_project_new_chat(s: &mut State, project_id: Option<String>) {
     let project_id = project_id.filter(|id| !id.is_empty());
     if project_id.is_none() {
-        enter_new_chat(s);
+        enter_free_chat(s);
         return;
     }
+    projects::recent::close(s);
     if s.new_chat && s.draft_project == project_id {
         return;
     }
     if s.new_chat {
         stash_new_chat_draft(s);
     } else {
-        enter_new_chat(s);
+        enter_free_chat(s);
         stash_new_chat_draft(s);
     }
     s.draft_project = project_id;
@@ -28721,6 +28818,8 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             keep_out_of_older: false,
             older_at: String::new(),
             branch: None,
+            created_at: String::new(),
+            delegation: false,
         })
         .collect();
 }
@@ -34918,6 +35017,7 @@ mod tests {
             checkout_machines: Some(Vec::new()),
             space_id: None,
             remotes: Vec::new(),
+            logical_key: String::new(),
         });
         s.projects_ui.pending_adds.push(projects::AddRequest {
             path: "/repos/delta".to_owned(),
@@ -36757,7 +36857,7 @@ mod tests {
         );
         s.draft = TextEdit::new("beta words");
         // Free chat restores only the free draft.
-        enter_new_chat(&mut s);
+        enter_free_chat(&mut s);
         assert_eq!(s.draft.text, "free words");
         assert_eq!(
             drafts::text_for(&s.stored_drafts, "project:beta"),
@@ -36801,6 +36901,66 @@ mod tests {
             rt.find("draft-marker").is_some(),
             "header draft pencil paints"
         );
+    }
+
+    #[test]
+    fn new_chat_preselects_last_used_and_picker_keys_pick() {
+        // v1 draft P1.1: opening a thread records its
+        // project; plain new chat preselects it; the
+        // picker search highlights the first match and
+        // Enter picks it; Escape closes the picker
+        // only.
+        let mut s = State {
+            selected: 0,
+            ..State::default()
+        };
+        s.projects[0].id = "alpha".into();
+        s.projects[0].archived = false;
+        s.projects[1].id = "beta".into();
+        for (pi, id) in [(0, "t-alpha"), (1, "t-beta")] {
+            s.projects[pi].threads[0].id = id.into();
+        }
+        let beta_at = s.projects[0].threads.len();
+        s.select_thread(beta_at);
+        assert_eq!(
+            s.projects_ui.recent_projects,
+            ["project:beta"],
+            "opening records the project use"
+        );
+        enter_new_chat(&mut s);
+        assert_eq!(s.draft_project.as_deref(), Some("beta"));
+        // Picker: search narrows to Alpha, highlighted
+        // while the query is present; Enter picks it
+        // without recording a use (only open/send do).
+        projects::recent::open(&mut s);
+        s.projects_ui.draft_picker_query = TextEdit::new("alpha service");
+        assert_eq!(
+            projects::recent::highlighted(&s),
+            Some(projects::recent::Entry::Project("alpha".into()))
+        );
+        let entry = projects::recent::highlighted(&s).expect("highlight");
+        assert!(!projects::recent::pick(&mut s, &entry));
+        assert_eq!(s.draft_project.as_deref(), Some("alpha"));
+        assert!(!s.projects_ui.draft_picker_open);
+        assert_eq!(s.projects_ui.recent_projects, ["project:beta"]);
+        // Escape closes the picker only: scope and
+        // draft survive.
+        s.draft = TextEdit::new("alpha words");
+        projects::recent::open(&mut s);
+        projects::recent::close(&mut s);
+        assert_eq!(s.draft_project.as_deref(), Some("alpha"));
+        assert_eq!(s.draft.text, "alpha words");
+        // Free chat is explicit, and a plain entry
+        // after it preselects again.
+        enter_free_chat(&mut s);
+        assert_eq!(s.draft_project, None);
+        enter_new_chat(&mut s);
+        assert_eq!(s.draft_project.as_deref(), Some("beta"));
+        // Prefs round-trip carries recentProjects.
+        let json = projects::prefs_json(&s.projects_ui);
+        let mut back = projects::Ui::default();
+        projects::prefs_parse(&mut back, &json);
+        assert_eq!(back.recent_projects, ["project:beta"]);
     }
 
     #[test]

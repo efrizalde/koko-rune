@@ -4,6 +4,7 @@
 
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, el, icon, row, text, text_input};
 
+use super::recent::{self, Entry};
 use super::{
     Candidate, CloneCall, CloneStatus, Create, Filter, Menu, Sheet, View, all_tags,
     clone_card_action, clone_status_line, derive_name, folder_panel_failed,
@@ -1931,6 +1932,171 @@ fn panel_is_empty(s: &State, query: &str) -> bool {
             .recents
             .iter()
             .any(|th| s.thread_on_machine(th) && th.title.to_lowercase().contains(query))
+}
+
+/// New-chat headline project picker (v1 draft
+/// `projectPicker` at 2f5f43a): search field over
+/// the projects in last-used order, Free chat and
+/// Add project kept at the bottom. The highlighted
+/// row is Enter's target; while a query is present
+/// that is the first match. Anchored under the
+/// centred headline, over the composer.
+pub fn draft_picker(s: &State, t: Tokens) -> Option<El> {
+    if !s.projects_ui.draft_picker_open || !s.new_chat {
+        return None;
+    }
+    let machines = recent::machines_of(s);
+    let matches = recent::matches(s, &machines);
+    let highlighted = recent::highlighted(s);
+    let mut list = col().key("draft-picker-projects").w_full();
+    if matches.is_empty() {
+        list = list.child(
+            label("No projects match", 13.5, 400.0, t.dim(0.6))
+                .key("draft-picker-no-match")
+                .px(10.0)
+                .py(6.0),
+        );
+    }
+    for (project, hint) in &matches {
+        let entry = Entry::Project(project.id.clone());
+        let active = highlighted.as_ref() == Some(&entry);
+        let current = s.draft_project.as_deref() == Some(project.id.as_str());
+        let picked = entry.clone();
+        let mut row_ = row()
+            .key(format!("draft-picker-project-{}", project.id))
+            .role("option")
+            .label(match hint {
+                Some(hint) => format!("{}, {hint}", project.name),
+                None => project.name.clone(),
+            })
+            .a11y_selected(current)
+            .h(32.0)
+            .items_center()
+            .gap(8.0)
+            .px(10.0)
+            .radius(8.0)
+            .fill(if active {
+                t.wash(0.06)
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(t.wash(0.05))
+            .on_press(move |s: &mut State| {
+                recent::pick(s, &picked);
+            })
+            .child(icon(&FOLDER_FILLED, 15.0).color(t.dim(0.8)))
+            .child(label(&project.name, 14.0, 400.0, t.text).truncate());
+        if let Some(hint) = hint {
+            row_ = row_.child(
+                label(hint, 12.5, 400.0, t.dim(0.55))
+                    .key(format!("draft-picker-hint-{}", project.id))
+                    .truncate(),
+            );
+        }
+        row_ = row_.child(el().grow(1.0)).child(if current {
+            icon(&CHECK, 13.0).color(t.dim(0.85))
+        } else {
+            el().size(13.0, 13.0)
+        });
+        list = list.child(row_);
+    }
+    let bottom = |entry: Entry, key: &str, name: &str, glyph: &'static Icon, badge: bool| {
+        let active = highlighted.as_ref() == Some(&entry);
+        let current = entry == Entry::Free && s.draft_project.is_none();
+        let picked = entry.clone();
+        row()
+            .key(key.to_owned())
+            .role("option")
+            .label(name.to_owned())
+            .a11y_selected(current)
+            .h(32.0)
+            .items_center()
+            .gap(8.0)
+            .px(10.0)
+            .radius(8.0)
+            .fill(if active {
+                t.wash(0.06)
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(t.wash(0.05))
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                if recent::pick(s, &picked) {
+                    pick_folders(s, tx, Kind::Repository);
+                }
+            })
+            .child(if badge {
+                // v1 larger Add-project badge (681a564):
+                // the folder-plus rides a filled capsule,
+                // not a bare glyph.
+                row()
+                    .key("draft-picker-add-badge")
+                    .h(20.0)
+                    .items_center()
+                    .px(6.0)
+                    .radius(10.0)
+                    .fill(t.wash(0.08))
+                    .child(icon(glyph, 14.0).color(t.dim(0.85)))
+            } else {
+                row().child(icon(glyph, 15.0).color(t.dim(0.8)))
+            })
+            .child(label(name, 14.0, 400.0, t.text).truncate())
+            .child(el().grow(1.0))
+            .child(if current {
+                icon(&CHECK, 13.0).color(t.dim(0.85))
+            } else {
+                el().size(13.0, 13.0)
+            })
+    };
+    Some(
+        col()
+            .key("draft-project-picker")
+            .w(320.0)
+            .padding(6.0)
+            .gap(2.0)
+            .radius(12.0)
+            .fill(t.popover)
+            .border(1.0, t.wash(0.10))
+            .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+            .child(
+                row()
+                    .key("draft-picker-search")
+                    .h(30.0)
+                    .items_center()
+                    .gap(6.0)
+                    .px(8.0)
+                    .radius(8.0)
+                    .fill(t.popover_field)
+                    .child(icon(&SEARCH, 14.0).color(t.dim(0.62)))
+                    .child(
+                        text_input(&s.projects_ui.draft_picker_query, font(13.5, 400.0))
+                            .key("draft-picker-search-input")
+                            .label("Search projects")
+                            .color(t.text)
+                            .placeholder("Search projects".to_owned(), t.dim(0.42))
+                            .on_edit(|s: &mut State| &mut s.projects_ui.draft_picker_query)
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            )
+            .child(list.scroll(ScrollSpec::default()).max_h(256.0))
+            .child(separator(t))
+            .child(bottom(
+                Entry::Free,
+                "draft-picker-free",
+                "Free chat",
+                &MARK,
+                false,
+            ))
+            .child(bottom(
+                Entry::Add,
+                "draft-picker-add",
+                "Add project",
+                &FOLDER_PLUS,
+                true,
+            ))
+            .absolute(480.0, 312.0),
+    )
 }
 
 /// Root overlay: group sheet > folders review > new
