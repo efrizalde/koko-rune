@@ -5845,11 +5845,18 @@ pub fn jump_to_message(tx: &mut rune::Tx, turns: &[Turn], target: &MessageJump) 
 /// Returns false when the target's turn is not loaded —
 /// the caller pages older history in first
 /// ([`needs_older_page`], bounded by `MAX_FIND_PAGES`)
-/// and retries, as v1 `pageInTarget` does.
+/// and retries, as v1 `pageInTarget` does. A date-only
+/// search (`searched` empty) paints no wash and registers
+/// no mark in v1 (`findWash`/`useFindMark` read the
+/// searched query), so its jump is the row reveal alone:
+/// the turn's main row at the viewport top
+/// (`useFindJump`'s `scrollToItem(index + lead, 0)`, with
+/// no mark bounds to place third-down from).
 pub fn jump_to_target(
     tx: &mut rune::Tx,
     turns: &mut [Turn],
     target: &FindTarget,
+    searched: &str,
     viewport_h: f32,
 ) -> bool {
     let Some(idx) = turn_index_for_target(turns, target) else {
@@ -5860,7 +5867,11 @@ pub fn jump_to_target(
     {
         turn.work_open = true;
     }
-    scroll_to_active(tx, viewport_h, FindReveal::Target(target.clone()));
+    if searched.is_empty() {
+        tx.scroll_key_to(format!("turn-{idx}"), 0.0);
+    } else {
+        scroll_to_active(tx, viewport_h, FindReveal::Target(target.clone()));
+    }
     true
 }
 
@@ -12394,6 +12405,7 @@ mod tests {
             &mut tx,
             &mut turns,
             &target(21, "tool_output", 0),
+            "swap",
             600.0
         ));
         assert!(turns[1].work_open, "fold holding the match opens");
@@ -12402,8 +12414,23 @@ mod tests {
             &mut tx,
             &mut turns,
             &target(5, "message", 0),
+            "swap",
             600.0
         ));
+        // A date-only target has no wash or mark to place
+        // from (v1 `findWash`/`useFindMark`): the jump
+        // still scrolls, revealing the turn's main row at
+        // the viewport top instead of asking for highlight
+        // geometry that never paints.
+        let mut tx = rune::Tx::default();
+        assert!(jump_to_target(
+            &mut tx,
+            &mut turns,
+            &target(21, "message", 0),
+            "",
+            600.0
+        ));
+        assert!(tx.scroll_asked(), "date-only jump scrolls to its row");
         // Third-down placement (v1 useFindJump): slice top
         // 56 + (600 - 56) / 3 - 24, midpoint 12 further; a
         // short viewport keeps it just below the bar.

@@ -3267,7 +3267,13 @@ impl Rest {
             self.find_reveal = false;
             return None;
         };
-        if crate::transcript::jump_to_target(tx, turns, &target, self.transcript_viewport_h) {
+        if crate::transcript::jump_to_target(
+            tx,
+            turns,
+            &target,
+            &self.find_searched,
+            self.transcript_viewport_h,
+        ) {
             self.find_reveal = false;
             Some((target, self.find_searched.clone()))
         } else {
@@ -10069,6 +10075,7 @@ fn reveal_find(s: &mut State, tx: &mut rune::Tx) {
                 tx,
                 &mut s.transcript,
                 &target,
+                &s.rest.find_searched,
                 s.rest.transcript_viewport_h,
             ) {
                 // v1 `expandCode`: the fence the jump
@@ -23685,6 +23692,58 @@ mod tests {
         assert!(rest.find_key.is_none());
         assert!(rest.find_target.is_none(), "clear drops the target");
         assert!(rest.find_mark().is_none(), "clear drops the wash");
+    }
+
+    #[test]
+    fn find_date_only_settle_reveals_its_row_like_v1() {
+        // A date range alone is criteria (v1
+        // `hasFindCriteria`): the settle publishes a
+        // target with an empty searched query, so no
+        // wash or mark paints — but the jump still
+        // scrolls to the hit's row (v1 `useFindJump`
+        // reveals it with no mark to place from).
+        let mut rest = Rest::default();
+        rest.open_find("t1");
+        rest.find_from = TextEdit::new("2026-12-01");
+        rest.tick(0.0, Link::Online, "t1");
+        assert!(rest.tick(0.13, Link::Online, "t1"));
+        let pending = rest.take_pending();
+        assert_eq!(
+            pending,
+            [SearchFetch::Find {
+                thread_id: "t1".to_owned(),
+                query: String::new(),
+                from: "2026-12-01".to_owned(),
+                to: String::new(),
+                offset: 0,
+            }]
+        );
+        rest.apply(
+            &pending[0],
+            Ok(SearchData::Find(FindPage {
+                hits: vec![FindHit {
+                    seq: 2,
+                    item_id: None,
+                    part: "message".to_owned(),
+                    snippet: "that day".to_owned(),
+                    role: Some("assistant".to_owned()),
+                    at: None,
+                }],
+                truncated: false,
+                total: Some(1),
+            })),
+        );
+        assert!(rest.find_searched.is_empty());
+        assert!(rest.find_mark().is_none(), "no wash without a query");
+        assert!(rest.find_reveal_pending(), "reveal owed");
+        let mut turns = vec![crate::transcript::Turn {
+            assistant_seq: 2,
+            ..crate::transcript::Turn::default()
+        }];
+        let mut tx = rune::Tx::default();
+        assert!(rest.reveal_pending_find(&mut turns, &mut tx).is_some());
+        assert!(tx.scroll_asked(), "date-only jump scrolls to its row");
+        assert!(!rest.find_reveal_pending());
     }
 
     #[test]
