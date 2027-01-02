@@ -6917,6 +6917,13 @@ impl Terminals {
     /// earlier suggestion there (v1
     /// `noteInsertedSuggestion`). Nothing is sent;
     /// the insert path types the line itself.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "v1 suggestion insert surface wiring owed; bar and clearing landed r93"
+        )
+    )]
     pub fn note_inserted_suggestion(&mut self, terminal_id: &str, text: &str) {
         if let Some(slot) = self
             .suggestions
