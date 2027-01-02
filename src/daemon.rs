@@ -7119,12 +7119,20 @@ impl Client<'_> {
                 // fetch carries no machine (the daemon routes
                 // the thread), so the key scopes by thread.
                 let key = git_status_miss_key("local", thread_id, None);
-                let git = match self.misses.git.remembered(
-                    &mut self.misses.locked(),
-                    &self.account,
-                    &key,
-                    *explicit,
-                ) {
+                // Lock through a cloned Arc: a guard borrowed
+                // from `self.misses` in the match scrutinee
+                // would live across the whole match and block
+                // the `&mut self` RPC and the `&mut` settle.
+                let cache = Arc::clone(&self.misses.cache);
+                let remembered = {
+                    let mut cache = cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    self.misses
+                        .git
+                        .remembered(&mut cache, &self.account, &key, *explicit)
+                };
+                let git = match remembered {
                     Some(remembered) => remembered,
                     None => {
                         let probe = self.misses.locked().begin(&self.account);
@@ -7137,8 +7145,11 @@ impl Client<'_> {
                                 );
                                 (error.message, kind)
                             });
+                        let mut cache = cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         self.misses.git.settle(
-                            &mut self.misses.locked(),
+                            &mut cache,
                             &probe,
                             &self.account,
                             &key,
