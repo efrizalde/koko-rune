@@ -2235,8 +2235,11 @@ fn pick_delivery(s: &mut State, pick: DeliveryPick) {
 /// move to the next thread in visible sidebar order
 /// once the send settles accepted (a failed send
 /// keeps the reader here; see `advance_settled`).
-/// A new chat's background-start leg and a Pal
-/// thread send in place for now (docs/composer-r88.md).
+/// In a new chat it is a background start (#256):
+/// the create runs, the reader stays on the fresh
+/// draft with its project kept, and the settle
+/// names the start instead of opening the thread.
+/// A Pal thread sends in place.
 /// A held secret is never sent by habit: the chord
 /// is not claimed while one is held (v1 keeps it
 /// as text first). True = key consumed.
@@ -2258,6 +2261,16 @@ pub(crate) fn send_chord(s: &mut State) -> bool {
         && s.send_order.back() == Some(&daemon::Delivery::Send)
     {
         s.advance_pending = Some((thread_id, s.send_order.len(), daemon::now_unix() + 60));
+    }
+    // Background start: only a plain create that
+    // actually left counts; a slash command or a
+    // refused draft dispatches nothing and stays.
+    if s.new_chat
+        && current_pal(s).is_none()
+        && s.send_order.len() > dispatched
+        && s.send_order.back() == Some(&daemon::Delivery::Send)
+    {
+        s.background_pending = Some((s.draft_project.clone(), s.send_order.len()));
     }
     true
 }
@@ -7168,6 +7181,15 @@ struct State {
     /// deadline past which the send counts as
     /// failed for advance purposes (v1 60s).
     advance_pending: Option<(String, usize, i64)>,
+    /// New-chat background start waiting on its
+    /// create's settle (v1 `background` +
+    /// `backgroundNote`, #256): the draft project
+    /// the chord was pressed in (`None` = free
+    /// chat) and how many FIFO settles remain
+    /// until that create's own. Its settle never
+    /// opens the created thread; it leaves the
+    /// fresh draft in place and names the start.
+    background_pending: Option<(Option<String>, usize)>,
     /// Queued follow-ups still delivering, for the
     /// optimistic row's settle (drop + restore on
     /// failure, never overwrite a newer draft).
@@ -7440,6 +7462,7 @@ impl Default for State {
             send_busy: false,
             send_order: std::collections::VecDeque::new(),
             advance_pending: None,
+            background_pending: None,
             queued_pending: std::collections::VecDeque::new(),
             delivery_steer: false,
             delivery_thread: String::new(),
@@ -8156,6 +8179,23 @@ impl State {
                 // or yanks the open thread.
                 let delivery = self.send_order.pop_front();
                 let send_ok = result.is_ok();
+                // A background start counts settles
+                // down the same FIFO: only its own
+                // create's settle is the background
+                // one (v1 awaits that create).
+                let mut background_project = None;
+                let background_due = match &mut self.background_pending {
+                    Some((_, left)) if *left > 1 => {
+                        *left -= 1;
+                        false
+                    }
+                    Some(_) => {
+                        background_project =
+                            self.background_pending.take().map(|(project, _)| project);
+                        true
+                    }
+                    None => false,
+                };
                 if delivery == Some(daemon::Delivery::Resend) {
                     // v1 `resend` is fire-and-forget: a
                     // refusal is swallowed and success
@@ -8241,14 +8281,28 @@ impl State {
                                 // loadQueue after queue.add).
                                 self.features.queue_requested = false;
                             }
-                            // Open the outcome thread (a create
-                            // landing, or the sent-from thread)
+                            // A background start never opens
+                            // its thread (v1 `background`):
+                            // the fresh draft stays, project
+                            // kept, and the start is named —
                             // only while the reader is still
-                            // where the send left from: moving
-                            // on meanwhile is never yanked back
-                            // (v1 `onAdvance` moved-on leg; the
-                            // advance below re-checks the same).
-                            if current_thread_id(self) == self.send_thread {
+                            // on that draft, so a move on
+                            // meanwhile is never yanked back
+                            // or told about a draft they left.
+                            if background_due {
+                                if self.new_chat
+                                    && background_project == Some(self.draft_project.clone())
+                                {
+                                    self.rest.notice = Some("Started in the background".to_owned());
+                                }
+                            } else if current_thread_id(self) == self.send_thread {
+                                // Open the outcome thread (a
+                                // create landing, or the
+                                // sent-from thread) only while
+                                // the reader is still where
+                                // the send left from (v1
+                                // `onAdvance` moved-on leg; the
+                                // advance below re-checks).
                                 self.new_chat = false;
                                 if outcome.thread_id != self.open_thread {
                                     self.open_thread = outcome.thread_id.clone();
@@ -16475,14 +16529,22 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         // button is Stop.
         // v1 SendButton tip: idle in a thread it
         // names the advance chord ("Send ↵ · Send
-        // & next ⌘↵"); the chord is rebindable, so
-        // the bound label rides the line.
-        let send_tip = if !s.new_chat && !composer_running(s) && pal.is_none() {
+        // & next ⌘↵"), in a new chat the background
+        // start ("Send ↵ · Start in background
+        // ⌘↵"); the chord is rebindable, so the
+        // bound label rides the line.
+        let send_tip = if !composer_running(s) && pal.is_none() {
             keybindings::COMMANDS
                 .iter()
                 .find(|command| command.id == "steer-or-send-and-advance")
                 .and_then(|command| s.settings.keybindings.chord(command))
-                .map(|chord| format!("Send \u{21b5} \u{b7} Send & next {}", chord.label()))
+                .map(|chord| {
+                    if s.new_chat {
+                        format!("Send \u{21b5} \u{b7} Start in background {}", chord.label())
+                    } else {
+                        format!("Send \u{21b5} \u{b7} Send & next {}", chord.label())
+                    }
+                })
                 .unwrap_or_else(|| "Send \u{21b5}".to_owned())
         } else {
             "Send \u{21b5}".to_owned()
@@ -32258,6 +32320,72 @@ mod tests {
             queued: false,
         })));
         assert_eq!(current_thread_id(&s), "t-one");
+    }
+
+    #[test]
+    fn new_chat_send_chord_starts_in_background_and_stays() {
+        // v1 #256: the chord in a new chat creates
+        // the thread in the background and leaves a
+        // fresh draft in the same project, naming
+        // the start; a refused create keeps the
+        // draft and its error here.
+        let mut s = State::default();
+        s.projects.clear();
+        s.recents.truncate(1);
+        s.recents[0].id = "t-old".to_owned();
+        s.recents[0].status = Status::Idle;
+        s.selected = 0;
+        s.open_thread = "t-old".to_owned();
+        s.new_chat = true;
+        s.draft_project = Some("alpha".to_owned());
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        s.draft = TextEdit::new("start this quietly");
+        assert!(send_chord(&mut s));
+        assert!(s.send_busy);
+        assert_eq!(s.background_pending, Some((Some("alpha".to_owned()), 1)));
+        let daemon::Command::Send(req) = commands_rx.try_recv().unwrap() else {
+            unreachable!("expected send command");
+        };
+        assert_eq!(req.thread_id, None, "a create, not a follow-up");
+        assert_eq!(req.project_id.as_deref(), Some("alpha"));
+        // Accepted: still on the fresh alpha draft,
+        // the created thread unopened, start named.
+        s.apply(daemon::Event::SendSettled(Ok(daemon::SendOutcome {
+            thread_id: "t-new".to_owned(),
+            queued: false,
+        })));
+        assert!(s.new_chat, "reader stays on the draft");
+        assert_eq!(s.draft_project.as_deref(), Some("alpha"));
+        assert_eq!(s.open_thread, "t-old", "created thread not opened");
+        assert!(s.draft.text.is_empty(), "fresh draft");
+        assert_eq!(s.rest.notice.as_deref(), Some("Started in the background"));
+        assert!(s.background_pending.is_none());
+        // Refused: the draft and error stay here.
+        s.rest.notice = None;
+        s.draft = TextEdit::new("try again");
+        assert!(send_chord(&mut s));
+        drop(commands_rx.try_recv().unwrap());
+        s.apply(daemon::Event::SendSettled(Err("create refused".to_owned())));
+        assert!(s.new_chat);
+        assert_eq!(s.draft.text, "try again");
+        assert!(s.send_error.as_deref().unwrap().contains("create refused"));
+        assert!(s.rest.notice.is_none(), "no start named on a refusal");
+        // Moved on meanwhile: the settle neither
+        // opens the thread nor names the start.
+        assert!(send_chord(&mut s));
+        drop(commands_rx.try_recv().unwrap());
+        s.new_chat = false;
+        s.apply(daemon::Event::SendSettled(Ok(daemon::SendOutcome {
+            thread_id: "t-late".to_owned(),
+            queued: false,
+        })));
+        assert_eq!(s.open_thread, "t-old");
+        assert!(s.rest.notice.is_none());
     }
 
     #[test]
