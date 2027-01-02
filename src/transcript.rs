@@ -1210,7 +1210,9 @@ fn thematic_break(line: &str) -> bool {
     let mut count = 0usize;
     for byte in line[indent..].bytes() {
         match byte {
-            b' ' | b'\t' => {}
+            // Spaces/tabs only between or after markers;
+            // a leading tab is indent, not a break.
+            b' ' | b'\t' if count > 0 => {}
             b'-' | b'_' | b'*' if marker == 0 || marker == byte => {
                 marker = byte;
                 count += 1;
@@ -11326,6 +11328,7 @@ mod tests {
         ));
         assert!(thematic_break("  _ _ _  "));
         assert!(!thematic_break("___x"));
+        assert!(!thematic_break("\t---"));
     }
 
     #[test]
