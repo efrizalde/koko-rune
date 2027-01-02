@@ -3605,7 +3605,9 @@ fn parse_providers(result: &Value) -> Vec<ProviderRow> {
                 .map(|row| ProviderRow {
                     kind: str_field(row, "kind").to_owned(),
                     display_name: {
-                        let name = str_field(row, "display_name");
+                        // A blank catalog name never titles
+                        // a row (v1 592600c).
+                        let name = str_field(row, "display_name").trim();
                         if name.is_empty() {
                             str_field(row, "kind").to_owned()
                         } else {
@@ -3630,7 +3632,7 @@ fn parse_providers(result: &Value) -> Vec<ProviderRow> {
                                 .map(|m| ModelRow {
                                     id: str_field(m, "id").to_owned(),
                                     display_name: {
-                                        let name = str_field(m, "display_name");
+                                        let name = str_field(m, "display_name").trim();
                                         if name.is_empty() {
                                             str_field(m, "id").to_owned()
                                         } else {
@@ -10325,8 +10327,8 @@ mod tests {
     #[test]
     fn parse_providers_and_send_shapes() {
         let rows = parse_providers(&json!({"providers": [
-            {"kind": "claude-code", "available": true, "models": [
-                {"id": "opus", "description": "deep"},
+            {"kind": "claude-code", "display_name": "   ", "available": true, "models": [
+                {"id": "opus", "display_name": "  ", "description": "deep"},
                 {"id": "", "display_name": "junk"},
             ]},
             {"display_name": "no kind"},
@@ -10334,7 +10336,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(
             rows[0].display_name, "claude-code",
-            "name falls back to kind"
+            "blank name falls back to kind"
         );
         assert_eq!(rows[0].models.len(), 1);
         assert_eq!(rows[0].models[0].display_name, "opus");
@@ -14234,6 +14236,7 @@ mod tests {
                 thread_id: "t1".into(),
                 machine: None,
                 kind: "claude-code".into(),
+                instance: "default".into(),
                 model: Some("opus".into()),
             },
         )

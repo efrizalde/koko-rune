@@ -1824,7 +1824,7 @@ fn model_page(s: &State, drawer: &Drawer, t: Tokens) -> El {
     let agents = crate::agent_count(s);
     let mut agent_rows = col().gap(2.0);
     for agent in 0..agents {
-        let kind = crate::agent_kind(s, agent).to_owned();
+        let kind = crate::agent_kind(s, agent);
         if kind == "acp" {
             continue;
         }
@@ -1833,7 +1833,7 @@ fn model_page(s: &State, drawer: &Drawer, t: Tokens) -> El {
             continue;
         }
         let selected = drawer.model_agent == agent;
-        let name = crate::agent_name(s, agent).to_owned();
+        let name = crate::agent_name(s, agent);
         agent_rows = agent_rows.child(
             row()
                 .key(format!("pal-settings-agent-{kind}"))
@@ -1858,7 +1858,7 @@ fn model_page(s: &State, drawer: &Drawer, t: Tokens) -> El {
                         .or_else(|| models.first())
                         .map(|m| m.id.clone());
                     let provider = ProviderInstance {
-                        kind: crate::agent_kind(s, agent).to_owned(),
+                        kind: crate::agent_kind(s, agent),
                         instance: crate::agent_instance(s, agent),
                     };
                     if let Some(drawer) = &mut s.pals_settings {
@@ -1925,8 +1925,7 @@ fn model_page(s: &State, drawer: &Drawer, t: Tokens) -> El {
                     kind: crate::agent_kind(
                         s,
                         s.pals_settings.as_ref().map_or(0, |d| d.model_agent),
-                    )
-                    .to_owned(),
+                    ),
                     instance: crate::agent_instance(
                         s,
                         s.pals_settings.as_ref().map_or(0, |d| d.model_agent),
