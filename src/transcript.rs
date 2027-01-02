@@ -5840,16 +5840,20 @@ fn find_scroll(mark: Option<(f32, f32)>, viewport_h: f32, phase: FindPhase) -> F
 /// paints the new active match, fold opened, measures
 /// it) and the reveal/placement is queued from there,
 /// a frame later than v1's. Until the transcript has
-/// reported its viewport height there is no third to
-/// compute, so the centre-unless-visible reveal stands
-/// in.
+/// reported its viewport height the read's own
+/// viewport rect supplies it, so a jump before the
+/// first scroll report still reveals its row when no
+/// mark paints instead of asking for a highlight key
+/// that never exists; only the row-less seeded local
+/// fold keeps the centre-unless-visible stand-in
+/// there, having no row to reveal.
 pub fn scroll_to_active(
     tx: &mut rune::Tx,
     viewport_h: f32,
     reveal: FindReveal,
     row: Option<String>,
 ) {
-    if viewport_h <= 0.0 {
+    if viewport_h <= 0.0 && row.is_none() {
         tx.scroll_center_unless_visible_in("transcript-scroll", FIND_ACTIVE_KEY);
         return;
     }
@@ -12753,6 +12757,30 @@ mod tests {
             find_scroll(None, 600.0, FindPhase::Revealed),
             FindScroll::Stay
         );
+        // Before the transcript reports a viewport
+        // height (no scroll report yet) the post-layout
+        // read supplies it; with neither, a known row
+        // still reveals first — a no-mark target lands
+        // at its row top as in v1 instead of asking for
+        // the missing highlight key and scrolling
+        // nothing — and a mark cannot be proven in
+        // view, so it reveals before placing too.
+        assert_eq!(
+            find_scroll(None, 0.0, FindPhase::First),
+            FindScroll::RevealRow
+        );
+        assert_eq!(
+            find_scroll(Some((100.0, 124.0)), 0.0, FindPhase::First),
+            FindScroll::RevealRow
+        );
+        let mut tx = rune::Tx::default();
+        assert!(jump_to_target(
+            &mut tx,
+            &mut turns,
+            &target(21, "message", 0),
+            "swap",
+            0.0
+        ));
         // Older page only when the row is missing and older
         // than everything loaded.
         assert!(needs_older_page(
