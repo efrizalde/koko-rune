@@ -10303,11 +10303,7 @@ fn thread_details_overlay(s: &State, t: Tokens) -> Option<El> {
             .w_full()
             .justify_end()
             .pr(20.0 + dock_room)
-            .child(thread_details::card(
-                &rows,
-                s.thread_details.editor_menu_open(),
-                t,
-            ))
+            .child(thread_details::card(&rows, &s.thread_details, t))
             .absolute(0.0, 58.0),
     )
 }

@@ -323,7 +323,7 @@ fn open_editor(s: &mut State, editor: &crate::editors::Editor, target: &EditorTa
 /// refuses by name on press instead of vanishing.
 /// Live only: detection probes this machine, so a
 /// target-less (seeded) card never paints it.
-fn editor_section(target: &EditorTarget, menu_open: bool, t: Tokens) -> Option<El> {
+fn editor_section(target: &EditorTarget, panel: &Panel, t: Tokens) -> Option<El> {
     let editors = crate::editors::installed_editors();
     let saved = crate::onboarding::load_editor_pref();
     let preferred = crate::editors::default_editor(&editors, saved.as_deref())?.clone();
@@ -375,7 +375,7 @@ fn editor_section(target: &EditorTarget, menu_open: bool, t: Tokens) -> Option<E
                     }),
             ),
     );
-    if menu_open {
+    if panel.editor_menu_open() {
         for editor in editors {
             let choice_target = target.clone();
             let choice = editor.clone();
@@ -407,7 +407,7 @@ fn editor_section(target: &EditorTarget, menu_open: bool, t: Tokens) -> Option<E
     Some(section)
 }
 
-pub fn card(rows: &Rows, editor_menu_open: bool, t: Tokens) -> El {
+pub fn card(rows: &Rows, panel: &Panel, t: Tokens) -> El {
     let mut card = col()
         .key("environment-panel")
         .role("region")
@@ -455,7 +455,7 @@ pub fn card(rows: &Rows, editor_menu_open: bool, t: Tokens) -> El {
     // Editor action between checkout and branch, as
     // v1's default section order paints it.
     if let Some(target) = &rows.editor
-        && let Some(section) = editor_section(target, editor_menu_open, t)
+        && let Some(section) = editor_section(target, panel, t)
     {
         card = card.child(section);
     }
