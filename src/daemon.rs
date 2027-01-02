@@ -178,6 +178,15 @@ pub struct ProjectRow {
     pub repo: Option<RepoIdentity>,
     /// A group's member identities (wire `repos`).
     pub repos: Vec<RepoIdentity>,
+    /// Group member count (wire `members` length, v1
+    /// `Project.members`): the header badge's count.
+    /// `repos` undercounts it — a member with no
+    /// identity yet drops out of that list.
+    pub members: usize,
+    /// A group member is missing on disk (wire member
+    /// `status` other than `ok`, v1 `RepoBadge`): the
+    /// badge paints its warning dot.
+    pub member_missing: bool,
     /// Wire `is_git`: the tasks tray worktree chip and
     /// `use_worktree` default read it (v1 `Project.is_git`).
     pub is_git: bool,
@@ -2792,6 +2801,17 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                                 .collect()
                         })
                         .unwrap_or_default(),
+                    members: row
+                        .get("members")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len),
+                    member_missing: row.get("members").and_then(Value::as_array).is_some_and(
+                        |members| {
+                            members
+                                .iter()
+                                .any(|member| str_field(member, "status").trim() != "ok")
+                        },
+                    ),
                 })
                 .collect()
         })
@@ -9523,6 +9543,9 @@ mod tests {
                  "repo": {"root_commit": "r1", "root_commits": ["r2", "r1"],
                           "remote": "github.com/a/alpha"}},
                 {"id": "g1", "name": "Group", "kind": "group",
+                 "members": [{"path": "api", "name": "api", "status": "ok"},
+                             {"path": "web", "name": "web", "status": "missing"},
+                             {"path": "docs", "name": "docs", "status": "ok"}],
                  "repos": [{"root_commit": "api"}, {"remote": "github.com/a/web"}, {}]},
                 {"id": "p2", "name": "Beta", "space_id": null},
                 {"id": "", "name": "junk"},
@@ -9572,6 +9595,14 @@ mod tests {
             }),
         );
         assert_eq!(lists.projects.len(), 3);
+        // Group members ride the row whole (v1
+        // `Project.members`): the count is the wire
+        // length, not the identity list's, and a
+        // non-ok member marks the badge's dot.
+        assert_eq!(lists.projects[1].members, 3);
+        assert!(lists.projects[1].member_missing);
+        assert_eq!(lists.projects[0].members, 0);
+        assert!(!lists.projects[0].member_missing);
         assert_eq!(lists.projects[0].space_id.as_deref(), Some("sp-work"));
         assert_eq!(lists.projects[2].space_id, None);
         assert_eq!(lists.threads.len(), 6);

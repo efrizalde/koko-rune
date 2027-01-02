@@ -823,6 +823,58 @@ pub fn project_header_press(active: bool, renaming: bool) -> Option<ProjectHeade
     }
 }
 
+/// Group header badge words (v1 `repoBadge` in
+/// `packages/koko-client/src/groups.ts` at 4dcaca7):
+/// "3 repos", singular at one.
+pub fn repo_badge_label(members: usize) -> String {
+    if members == 1 {
+        "1 repo".to_owned()
+    } else {
+        format!("{members} repos")
+    }
+}
+
+/// Accessible name of a group project header (v1
+/// `groupRowLabel` at 4dcaca7): "acme, group of 3
+/// repositories". A plain project's header speaks
+/// its name alone.
+pub fn group_row_label(name: &str, members: usize) -> String {
+    if members == 1 {
+        format!("{name}, group of 1 repository")
+    } else {
+        format!("{name}, group of {members} repositories")
+    }
+}
+
+/// The group badge after the project name (v1
+/// `groups/RepoBadge.tsx` at 4dcaca7): an 18px
+/// capsule, ink 0.06 (0.08 emphasized — the active
+/// header; v1 also lifts it on hover, which the
+/// Rune header does not track), 11/500 secondary
+/// words that never truncate (the name does), and
+/// a 6px warning dot ahead of the count while a
+/// member is missing on disk. The hover card
+/// naming the folder and members stays owed.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameters; an enum would only rename them"
+)]
+pub fn repo_badge(members: usize, member_missing: bool, emphasized: bool, t: Tokens) -> El {
+    let mut badge = row()
+        .key("project-repo-badge")
+        .h(18.0)
+        .items_center()
+        .gap(4.0)
+        .pl(6.0)
+        .pr(6.0)
+        .radius(9.0)
+        .fill(t.wash(if emphasized { 0.08 } else { 0.06 }));
+    if member_missing {
+        badge = badge.child(el().size(6.0, 6.0).radius(3.0).fill(amber_text(t)));
+    }
+    badge.child(label(&repo_badge_label(members), 11.0, 500.0, t.dim(0.58)))
+}
+
 /// v1 `orderProjects`: projects in the reader's
 /// order; ones the order does not mention yet
 /// (added since the last reorder) follow it
@@ -1892,6 +1944,8 @@ pub fn submit_create(s: &mut State) {
         show_all: false,
         group,
         is_git: false,
+        members: 0,
+        member_missing: false,
         checkout_machines: Some(Vec::new()),
         space_id: s.rest.active_space.clone(),
         remotes: Vec::new(),
@@ -2104,6 +2158,8 @@ fn add_repository(s: &mut State, path: String, extra_folders: Vec<String>) {
         show_all: false,
         group: false,
         is_git: false,
+        members: 0,
+        member_missing: false,
         checkout_machines: Some(Vec::new()),
         space_id: s.rest.active_space.clone(),
         remotes: Vec::new(),
@@ -2261,6 +2317,10 @@ pub fn submit_sheet(s: &mut State) {
         show_all: false,
         group: true,
         is_git: false,
+        // The picked members badge the optimistic
+        // card until the lists refresh owns it.
+        members: request.members.len(),
+        member_missing: false,
         checkout_machines: Some(Vec::new()),
         space_id: s.rest.active_space.clone(),
         remotes: Vec::new(),
@@ -6417,6 +6477,25 @@ mod tests {
     }
 
     #[test]
+    fn group_badge_and_row_label_name_the_members() {
+        // v1 groups.ts `repoBadge` / `groupRowLabel`
+        // at 4dcaca7: badge counts repos, the header's
+        // spoken name counts repositories, both
+        // singular at one.
+        assert_eq!(repo_badge_label(3), "3 repos");
+        assert_eq!(repo_badge_label(1), "1 repo");
+        assert_eq!(repo_badge_label(0), "0 repos");
+        assert_eq!(
+            group_row_label("acme-platform", 3),
+            "acme-platform, group of 3 repositories"
+        );
+        assert_eq!(
+            group_row_label("acme-platform", 1),
+            "acme-platform, group of 1 repository"
+        );
+    }
+
+    #[test]
     fn project_fold_prefs_survive_relaunch() {
         // v1 nav prefs persist `collapsed` (Recents
         // under the free-chat id), `olderOpen` and
@@ -6580,6 +6659,8 @@ mod tests {
             show_all: false,
             group: false,
             is_git: false,
+            members: 0,
+            member_missing: false,
             checkout_machines: Some(Vec::new()),
             space_id: None,
             remotes: Vec::new(),
@@ -6760,6 +6841,8 @@ mod tests {
             show_all: false,
             group: false,
             is_git: false,
+            members: 0,
+            member_missing: false,
             checkout_machines: Some(Vec::new()),
             space_id: None,
             remotes: Vec::new(),

@@ -858,6 +858,8 @@ mod tests {
                 remote: None,
             }),
             repos: Vec::new(),
+            members: 0,
+            member_missing: false,
             space_id: Some("s-mac".to_owned()),
             group: false,
             is_git: false,
