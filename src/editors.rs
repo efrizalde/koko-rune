@@ -1,6 +1,8 @@
 //! Installed code editors (v1 `dock/editors.ts` at
 //! `4dcaca7`: detection, default pick, and opening a
-//! file at a line). macOS looks for app bundles,
+//! file at a line; `environment/EditorAction.tsx` at
+//! `2f5f43a`: opening a folder, another machine's
+//! folder over its saved SSH route included). macOS looks for app bundles,
 //! Windows the usual install paths, Linux the
 //! command-line tool on the login shell's PATH (the
 //! fallback folders answer first, the login shell
@@ -495,14 +497,165 @@ fn plan(
     }
 }
 
+/// How one editor opens one folder on this machine
+/// (v1 EditorAction local arm): the file plan's
+/// editors without the line — scheme URL for the VS
+/// Code family, the CLI/app handed the folder for
+/// the rest, the system opener for Default app.
+fn folder_plan(
+    platform: &str,
+    editor: &Editor,
+    folder: &str,
+    exists: impl Fn(&Path) -> bool,
+) -> Plan {
+    let app = editor.app.to_string_lossy().into_owned();
+    match platform {
+        "macos" => match editor.id {
+            "vscode" | "cursor" | "windsurf" => launch(
+                "open",
+                vec![format!("{}://file{}", editor.id, encode_uri(folder))],
+            ),
+            "zed" => {
+                let cli = editor.app.join("Contents/MacOS/cli");
+                if exists(&cli) {
+                    launch(cli.to_string_lossy().into_owned(), vec![folder.into()])
+                } else {
+                    launch("open", vec!["-a".into(), app, folder.into()])
+                }
+            }
+            "sublime" => {
+                let cli = editor.app.join("Contents/SharedSupport/bin/subl");
+                if exists(&cli) {
+                    launch(cli.to_string_lossy().into_owned(), vec![folder.into()])
+                } else {
+                    launch("open", vec!["-a".into(), app, folder.into()])
+                }
+            }
+            "intellij" | "webstorm" => launch(
+                "open",
+                vec!["-na".into(), app, "--args".into(), folder.into()],
+            ),
+            _ => launch("open", vec!["-a".into(), app, folder.into()]),
+        },
+        "windows" => match editor.id {
+            "vscode" | "cursor" | "windsurf" => Plan::OpenTarget(format!(
+                "{}://file/{}",
+                editor.id,
+                encode_uri(&folder.replace('\\', "/"))
+            )),
+            "zed" | "sublime" => launch(app, vec![folder.into()]),
+            _ => Plan::OpenTarget(folder.to_owned()),
+        },
+        _ => match editor.id {
+            "default" => Plan::OpenTarget(folder.to_owned()),
+            _ => launch(app, vec![folder.into()]),
+        },
+    }
+}
+
+/// The folder as a remote path in an editor URI:
+/// forward slashes, a leading slash (a Windows
+/// drive path gains one), URI-encoded.
+fn remote_path(folder: &str) -> String {
+    let folder = folder.replace('\\', "/");
+    let folder = if folder.starts_with('/') {
+        folder
+    } else {
+        format!("/{folder}")
+    };
+    encode_uri(&folder)
+}
+
+/// How one editor opens another machine's folder
+/// over SSH (v1 EditorAction remote arm): the VS
+/// Code family takes its `vscode-remote/ssh-remote+`
+/// authority URI, Zed an `ssh://` folder argument.
+/// Editors with no SSH folder mode refuse by name —
+/// the caller toasts it, never a silent local open
+/// of a path that only exists on the other machine.
+fn remote_folder_plan(
+    platform: &str,
+    editor: &Editor,
+    route: &crate::machines_rpc::SshRoute,
+    folder: &str,
+    exists: impl Fn(&Path) -> bool,
+) -> Result<Plan, String> {
+    let authority = route.authority();
+    let app = editor.app.to_string_lossy().into_owned();
+    match editor.id {
+        "vscode" | "cursor" | "windsurf" => {
+            let uri = format!(
+                "{}://vscode-remote/ssh-remote+{authority}{}",
+                editor.id,
+                remote_path(folder)
+            );
+            Ok(match platform {
+                "macos" => launch("open", vec![uri]),
+                "windows" => Plan::OpenTarget(uri),
+                _ => launch(app, vec!["--folder-uri".into(), uri]),
+            })
+        }
+        "zed" => {
+            let target = format!("ssh://{authority}{}", remote_path(folder));
+            Ok(if platform == "macos" {
+                let cli = editor.app.join("Contents/MacOS/cli");
+                if exists(&cli) {
+                    launch(cli.to_string_lossy().into_owned(), vec![target])
+                } else {
+                    launch("open", vec!["-a".into(), app, target])
+                }
+            } else {
+                launch(app, vec![target])
+            })
+        }
+        _ => Err(format!(
+            "{} can't open a folder over SSH. Pick Visual Studio Code, Cursor, Windsurf or Zed.",
+            editor.name
+        )),
+    }
+}
+
+/// Open `folder` in `editor` (v1 EditorAction local
+/// arm). The caller remembers the pick as the
+/// default and toasts a failure.
+pub(crate) fn open_folder(editor: &Editor, folder: &str) -> Result<(), String> {
+    run_plan(
+        editor,
+        folder_plan(std::env::consts::OS, editor, folder, |path| path.exists()),
+    )
+}
+
+/// Open another machine's `folder` in `editor` over
+/// its saved SSH `route` (v1 EditorAction remote
+/// arm, 2f5f43a). Same pick/toast contract as
+/// [`open_folder`].
+pub(crate) fn open_remote_folder(
+    editor: &Editor,
+    route: &crate::machines_rpc::SshRoute,
+    folder: &str,
+) -> Result<(), String> {
+    let plan = remote_folder_plan(std::env::consts::OS, editor, route, folder, |path| {
+        path.exists()
+    })?;
+    run_plan(editor, plan)
+}
+
 /// Open `file` (absolute) at `line` in `editor` (v1
 /// `openInEditor`): spawn detached, never a shell.
 /// The caller remembers the pick as the default (v1
 /// `setDefaultEditor` rides the same press).
 pub(crate) fn open_in_editor(editor: &Editor, file: &str, line: usize) -> Result<(), String> {
-    match plan(std::env::consts::OS, editor, file, line, |path| {
-        path.exists()
-    }) {
+    run_plan(
+        editor,
+        plan(std::env::consts::OS, editor, file, line, |path| {
+            path.exists()
+        }),
+    )
+}
+
+/// Run one open plan: spawn detached, never a shell.
+fn run_plan(editor: &Editor, plan: Plan) -> Result<(), String> {
+    match plan {
         Plan::OpenTarget(target) => crate::copy_file::open_file(&target).map_err(|_| {
             format!(
                 "Unable to open {}. Check your default apps, then try again.",
@@ -726,5 +879,118 @@ mod tests {
                 vec!["nova://open?path=%2Fa%20b.ts&line=2".into()]
             )
         );
+    }
+
+    #[test]
+    fn folder_and_remote_folder_plans() {
+        let editor = |id: &'static str, app: &str| Editor {
+            id,
+            name: id,
+            app: PathBuf::from(app),
+        };
+        let route = crate::machines_rpc::SshRoute {
+            user: "ada".into(),
+            host: "dev-box".into(),
+            port: Some(2222),
+        };
+        // Local folder: scheme URI without a line on
+        // Windows, the CLI handed the folder on Linux,
+        // Default app to the system opener.
+        assert_eq!(
+            folder_plan(
+                "windows",
+                &editor("cursor", r"C:\Cursor\Cursor.exe"),
+                r"C:\Users\ada\my proj",
+                |_| true,
+            ),
+            Plan::OpenTarget("cursor://file/C:/Users/ada/my%20proj".into())
+        );
+        assert_eq!(
+            folder_plan(
+                "linux",
+                &editor("zed", "/usr/bin/zed"),
+                "/home/ada/p",
+                |_| true
+            ),
+            Plan::Launch("/usr/bin/zed".into(), vec!["/home/ada/p".into()])
+        );
+        assert_eq!(
+            folder_plan("linux", &DEFAULT_APP, "/home/ada/p", |_| true),
+            Plan::OpenTarget("/home/ada/p".into())
+        );
+        // Remote folder: VS Code family authority URI
+        // (port spelled, spaces encoded), Zed ssh://
+        // argument, per platform launch shape.
+        assert_eq!(
+            remote_folder_plan(
+                "windows",
+                &editor("vscode", r"C:\Code\Code.exe"),
+                &route,
+                "/home/ada/my proj",
+                |_| true,
+            ),
+            Ok(Plan::OpenTarget(
+                "vscode://vscode-remote/ssh-remote+ada@dev-box:2222/home/ada/my%20proj".into()
+            ))
+        );
+        assert_eq!(
+            remote_folder_plan(
+                "linux",
+                &editor("windsurf", "/usr/bin/windsurf"),
+                &route,
+                "/srv/app",
+                |_| true,
+            ),
+            Ok(Plan::Launch(
+                "/usr/bin/windsurf".into(),
+                vec![
+                    "--folder-uri".into(),
+                    "windsurf://vscode-remote/ssh-remote+ada@dev-box:2222/srv/app".into(),
+                ]
+            ))
+        );
+        assert_eq!(
+            remote_folder_plan(
+                "macos",
+                &editor("zed", "/Applications/Zed.app"),
+                &route,
+                "/srv/app",
+                |_| true,
+            ),
+            Ok(Plan::Launch(
+                "/Applications/Zed.app/Contents/MacOS/cli".into(),
+                vec!["ssh://ada@dev-box:2222/srv/app".into()]
+            ))
+        );
+        // A Windows folder on the other machine gains
+        // its leading slash in the URI.
+        assert_eq!(
+            remote_folder_plan(
+                "macos",
+                &editor("vscode", "/Applications/Visual Studio Code.app"),
+                &route,
+                r"C:\work\app",
+                |_| true,
+            ),
+            Ok(Plan::Launch(
+                "open".into(),
+                vec!["vscode://vscode-remote/ssh-remote+ada@dev-box:2222/C:/work/app".into()]
+            ))
+        );
+        // Editors with no SSH folder mode refuse by
+        // name instead of opening the path locally.
+        let refused = remote_folder_plan(
+            "linux",
+            &editor("sublime", "/usr/bin/subl"),
+            &route,
+            "/srv/app",
+            |_| true,
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("sublime can't open a folder over SSH"),
+            "{refused}"
+        );
+        assert!(remote_folder_plan("linux", &DEFAULT_APP, &route, "/srv/app", |_| true).is_err());
     }
 }

@@ -10455,17 +10455,64 @@ fn thread_details_overlay(s: &State, t: Tokens) -> Option<El> {
     if !s.thread_details.is_open(&thread_id) {
         return None;
     }
+    let project = s
+        .projects
+        .iter()
+        .find(|project| project.threads.iter().any(|thread| thread.id == thread_id));
     let thread = s
         .projects
         .iter()
         .flat_map(|project| &project.threads)
         .chain(&s.recents)
         .find(|thread| thread.id == thread_id);
+    let owner = thread
+        .and_then(|thread| thread.machine_id.as_deref())
+        .and_then(|machine_id| {
+            s.rest
+                .machines
+                .iter()
+                .find(|machine| machine.id == machine_id)
+        });
     let machine = match thread.and_then(|thread| thread.machine_id.as_ref()) {
-        Some(_) => "Remote".to_owned(),
+        Some(_) => owner.map_or_else(|| "Remote".to_owned(), |machine| machine.name.clone()),
         None if !s.hostname.is_empty() => s.hostname.clone(),
         None => "Local".to_owned(),
     };
+    // Editor action (v1 EditorAction at 2f5f43a): the
+    // thread's folder — worktree, else cwd, else its
+    // project's folder. Another machine's folder is
+    // offered only when a saved SSH route names its
+    // user/host; a discovery hint (no route) offers
+    // nothing, and neither does an unknown folder.
+    let folder = thread
+        .and_then(|thread| {
+            thread
+                .worktree_path
+                .as_deref()
+                .filter(|path| !path.is_empty())
+                .or_else(|| (!thread.cwd.is_empty()).then_some(thread.cwd.as_str()))
+        })
+        .or_else(|| {
+            project
+                .map(|project| project.path.as_str())
+                .filter(|path| !path.is_empty())
+        });
+    let editor = folder.and_then(|folder| {
+        let remote = thread.is_some_and(|thread| {
+            thread.machine_id.is_some() && thread.machine_id.as_deref() != s.local_machine()
+        });
+        if !remote {
+            return Some(thread_details::EditorTarget::Local {
+                folder: folder.to_owned(),
+            });
+        }
+        owner
+            .and_then(|machine| machine.ssh_route.clone())
+            .map(|route| thread_details::EditorTarget::Remote {
+                folder: folder.to_owned(),
+                route,
+            })
+    });
     // v1 `checkoutLabel(thread.worktree?.path)`: the
     // worktree folder's name, else `Local checkout`.
     let worktree_path = thread.and_then(|thread| thread.worktree_path.as_deref());
@@ -10487,6 +10534,7 @@ fn thread_details_overlay(s: &State, t: Tokens) -> Option<El> {
         repository,
         pull_request,
         dirty,
+        editor,
     };
     // Content card's trailing edge sits 8 inside the
     // window; the dock, when open, takes its width
@@ -10498,7 +10546,7 @@ fn thread_details_overlay(s: &State, t: Tokens) -> Option<El> {
             .w_full()
             .justify_end()
             .pr(20.0 + dock_room)
-            .child(thread_details::card(&rows, t))
+            .child(thread_details::card(&rows, &s.thread_details, t))
             .absolute(0.0, 58.0),
     )
 }
@@ -13091,6 +13139,7 @@ fn seed_machines_footer(s: &mut State) {
         update: None,
         update_progress: false,
         online_ratio_7d: None,
+        ssh_route: None,
     };
     s.rest.machines = vec![
         machine("m-self", "This computer", "Online", true, false),
@@ -36358,6 +36407,7 @@ mod tests {
             update: None,
             update_progress: false,
             online_ratio_7d: None,
+            ssh_route: None,
         };
         s.rest.machines = vec![machine("m-self", true), machine("m-studio", false)];
         let project = |id: &str, root: &str| daemon::ProjectRow {
@@ -36500,6 +36550,7 @@ mod tests {
             update: None,
             update_progress: false,
             online_ratio_7d: None,
+            ssh_route: None,
         };
         s.rest.machines = vec![
             machine("m-self", true),
@@ -36661,6 +36712,7 @@ mod tests {
             update: None,
             update_progress: false,
             online_ratio_7d: None,
+            ssh_route: None,
         };
         s.rest.machines = vec![machine("m-self", true), machine("m-studio", false)];
         let project = |id: &str, root: &str| daemon::ProjectRow {
@@ -36886,6 +36938,7 @@ mod tests {
             update: None,
             update_progress: false,
             online_ratio_7d: None,
+            ssh_route: None,
         };
         let paints = |online: bool, shown: projects::View| {
             let mut state = State {
@@ -39010,6 +39063,72 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
         assert!(rt.find("environment-panel").is_none(), "card closes");
+    }
+
+    #[test]
+    fn remote_folder_editor_offered_only_with_saved_ssh_route() {
+        if editors::installed_editors().is_empty() {
+            return;
+        }
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State {
+            open_thread: "t-remote".to_owned(),
+            ..State::default()
+        };
+        // The open thread lives on another machine; its
+        // folder is that machine's cwd.
+        let thread = &mut state.projects[0].threads[0];
+        thread.id = "t-remote".to_owned();
+        thread.cwd = "/srv/app".to_owned();
+        thread.machine_id = Some("m-dev".to_owned());
+        state.rest.machines.push(rest::Machine {
+            id: "m-dev".to_owned(),
+            name: "Dev box".to_owned(),
+            detail: String::new(),
+            status: "Online".to_owned(),
+            online: true,
+            local: false,
+            paused: false,
+            version: None,
+            update: None,
+            update_progress: false,
+            online_ratio_7d: None,
+            ssh_route: Some(machines_rpc::SshRoute {
+                user: "ada".to_owned(),
+                host: "dev-box".to_owned(),
+                port: None,
+            }),
+        });
+        state.thread_details.toggle("t-remote");
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.find("environment-editor").is_some(),
+            "saved route offers the remote folder"
+        );
+        // The chevron expands the editor choices (the
+        // local folder action's list, remote included).
+        let (x, y) = rt.find("environment-editor-menu").expect("editor menu");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find("environment-editor-default").is_some(),
+            "editor choices expand"
+        );
+        // A discovery hint alone (no saved route) never
+        // offers another machine's folder.
+        for machine in &mut rt.state.rest.machines {
+            machine.ssh_route = None;
+        }
+        rt.frame(2.0 / 60.0);
+        assert!(
+            rt.find("environment-editor").is_none(),
+            "no saved route, no remote folder offer"
+        );
     }
 
     #[test]

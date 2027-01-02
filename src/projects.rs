@@ -6406,6 +6406,7 @@ mod tests {
             update: None,
             update_progress: false,
             online_ratio_7d: None,
+            ssh_route: None,
         };
         let mut s = State::default();
         s.rest.machines = vec![
