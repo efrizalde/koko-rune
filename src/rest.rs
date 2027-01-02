@@ -3838,7 +3838,6 @@ impl Rest {
                 // itself in the count.
                 if *offset == 0 && self.find_hits_offset == 0 {
                     self.find_searched.clear();
-                    self.find_index = None;
                     self.find_target = None;
                     self.find.fail(reason);
                 }

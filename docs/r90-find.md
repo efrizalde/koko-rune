@@ -15,10 +15,12 @@ hit.
 - `Rest::find_index` is now `Option<usize>`, `None`
   being v1's `index: -1`, set everywhere v1 sets -1:
   session open on a new thread, close/drop, criteria
-  cleared, jump seeded and failed (`fail_jump`), a
-  failed fresh search, and a settle with no hits
-  (fresh via `first_index_from`, wrap-forward
-  `replace`). Stepping already spoke `Option`
+  cleared, jump seeded and failed (`fail_jump`), and
+  a settle with no hits (fresh via
+  `first_index_from`, wrap-forward `replace`). A
+  failed fresh search keeps the held page's index, as
+  before: its rows stay hidden (r88) and a step
+  retries instead of stepping it. Stepping already spoke `Option`
   (`step_index`), so next from `None` lands on the
   first hit and prev wraps to the last, as v1.
 - Paint follows: the active-row fill requires
