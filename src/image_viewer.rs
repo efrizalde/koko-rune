@@ -438,8 +438,11 @@ mod tests {
         // Second failure paints the card, no loop.
         assert!(viewer.settle(Err(404)).is_none());
         assert!(matches!(viewer.phase, Phase::Failed { status: 404, .. }));
-        // Retry reloads the file fetch.
-        assert_eq!(viewer.retry(), Some(fallback));
+        // Retry reloads the file fetch, explicitly, so it
+        // bypasses the negative cache.
+        let mut expected = fallback;
+        expected.explicit = true;
+        assert_eq!(viewer.retry(), Some(expected));
         assert!(matches!(viewer.phase, Phase::Loading));
     }
 
