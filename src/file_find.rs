@@ -729,16 +729,16 @@ pub fn expand_replacement(
             rest = stripped;
         } else if !digits.is_empty() {
             let number: usize = digits.parse().unwrap_or(0);
-            // `$0` is past no group in v1's indexing and
-            // expands to nothing.
             match number.checked_sub(1).map(|index| matched.groups.get(index)) {
                 Some(Some(Some(group))) => out.push_str(group),
                 // A group that exists but did not
-                // participate expands to nothing; a
-                // reference past the last group stays
-                // literal (v1).
-                Some(Some(None)) | None => {}
-                Some(None) => {
+                // participate expands to nothing.
+                Some(Some(None)) => {}
+                // `$0` names no group (`$&` is the whole
+                // match), so it stays literal like a
+                // reference past the last group instead
+                // of vanishing (v1 2f5f43a).
+                Some(None) | None => {
                     out.push('$');
                     out.push_str(&digits);
                 }
@@ -1152,6 +1152,13 @@ mod tests {
         assert_eq!(
             expand_replacement("[$2][$9]", &matched, "a", regex),
             "[][$9]"
+        );
+        // `$0`/`$00` name no group and stay literal,
+        // like a reference past the last group (v1
+        // 2f5f43a); `$&` is the whole match.
+        assert_eq!(
+            expand_replacement("[$0][$00][$&]", &matched, "a", regex),
+            "[$0][$00][a]"
         );
     }
 
