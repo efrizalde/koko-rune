@@ -7858,7 +7858,7 @@ pub enum CursorKeys {
 /// Whether a key press that sends input to the
 /// shell edits or runs the line, ending the
 /// suggestion marker (v1 `keyEndsSuggestion`):
-/// caret-only keys and Ctrl-A/Ctrl-E keep it,
+/// caret-only keys and Ctrl-A/E/B/F keep it,
 /// everything else that reaches the shell ends it.
 fn key_ends_suggestion(event: &rune::KeyEvent) -> bool {
     use rune::Key;
@@ -7869,8 +7869,12 @@ fn key_ends_suggestion(event: &rune::KeyEvent) -> bool {
         return false;
     }
     // Ctrl-A and Ctrl-E only move to the start or
-    // end of the line.
-    if event.mods.ctrl && !event.mods.alt && matches!(event.key, Key::Command('a' | 'e')) {
+    // end of the line, Ctrl-B and Ctrl-F one
+    // character (v1 2f5f43a `keyEndsSuggestion`).
+    if event.mods.ctrl
+        && !event.mods.alt
+        && matches!(event.key, Key::Command('a' | 'e' | 'b' | 'f'))
+    {
         return false;
     }
     true
@@ -11402,7 +11406,7 @@ mod tests {
         term.note_inserted_suggestion("term-1", "git diff");
         assert_eq!(term.suggestion_for("term-1"), Some("git diff"));
         assert_eq!(term.active_suggestion(), Some("git diff"));
-        // Caret movement and Ctrl-A/E keep the marker.
+        // Caret movement and Ctrl-A/E/B/F keep the marker.
         for key in [
             rune::Key::Left,
             rune::Key::Right,
@@ -11414,7 +11418,7 @@ mod tests {
             assert!(term.send_key(&ev(key, rune::Mods::default())));
             assert_eq!(term.active_suggestion(), Some("git diff"));
         }
-        for ch in ['a', 'e'] {
+        for ch in ['a', 'e', 'b', 'f'] {
             assert!(term.send_key(&ev(rune::Key::Command(ch), mods(4))));
             assert_eq!(term.active_suggestion(), Some("git diff"));
         }
