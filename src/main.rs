@@ -17924,14 +17924,21 @@ fn delivery_menu(s: &State, t: Tokens) -> El {
 fn skill_menu_el(s: &State, t: Tokens) -> Option<El> {
     let (trigger, rows, index, loading) = skill_menu(s)?;
     let narrow = s.dock.open || s.rest.terminal_open || s.rest.panes.len() == 2;
+    // Thread composer top is y749 in the v1 refs, so
+    // the list's bottom edge sits 8px above it at
+    // y741 (reference-4dcaca7 skill-insert frame:
+    // list y484-741, first row y520-555). The old
+    // y700 anchor floated the whole list 41px high,
+    // over the transcript, with a dead gap above
+    // the composer.
     let (x, width, bottom) = if narrow {
-        (364.0, 312.0, 700.0)
+        (364.0, 312.0, 741.0)
     } else if s.new_chat {
         (394.0, 792.0, 430.0)
     } else if s.transcript.is_empty() {
-        (394.0, 792.0, 700.0)
+        (394.0, 792.0, 741.0)
     } else {
-        (422.0, 736.0, 700.0)
+        (422.0, 736.0, 741.0)
     };
     // v1 CompletionList: grouped section labels
     // (Skills, then Other agents for a skill with a
@@ -38964,7 +38971,14 @@ mod tests {
         let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
         rt.frame(0.0);
         assert!(rt.find("completion").is_some(), "skill list paints");
-        assert!(rt.find("completion-0").is_some());
+        // Anchored 8px above the thread composer
+        // (top y749): bottom edge y741, so the
+        // 256px list centers at y613 and its first
+        // row at y538, as in the v1 ref frame.
+        let (_, menu_y) = rt.find("completion").expect("skill list");
+        assert!((menu_y - 613.0).abs() < 2.0, "list anchor: {menu_y}");
+        let (_, row_y) = rt.find("completion-0").expect("first skill row");
+        assert!((row_y - 538.0).abs() < 2.0, "first row anchor: {row_y}");
         assert!(rt.find("completion-4").is_some(), "other-agent row paints");
         assert!(
             rt.find("completion-insert-text").is_some(),
