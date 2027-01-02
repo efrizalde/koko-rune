@@ -76,6 +76,10 @@ pub struct Signature {
     pub conflict: bool,
     /// Uppercase merge-state status.
     pub merge_state: String,
+    /// The host is still calculating mergeability, so
+    /// conflict and readiness are not known yet (v1
+    /// `mergeUnknown`).
+    pub merge_unknown: bool,
 }
 
 /// One persisted follow (v1 `FollowRecord`).
@@ -147,11 +151,16 @@ pub fn signature_of(detail: &Value) -> Option<(String, String, Signature)> {
         })
         .unwrap_or_default();
     failing.sort();
+    let state = str_field(pr, "state").to_ascii_uppercase();
+    let merge_unknown = state == "OPEN"
+        && (merge_state == "UNKNOWN"
+            || (str_field(pr, "mergeable").eq_ignore_ascii_case("UNKNOWN")
+                && merge_state.is_empty()));
     Some((
         str_field(pr, "title").to_owned(),
         str_field(pr, "url").to_owned(),
         Signature {
-            state: str_field(pr, "state").to_ascii_uppercase(),
+            state,
             draft: pr.get("is_draft").and_then(Value::as_bool).unwrap_or(false),
             head: str_field(detail, "head_sha").to_owned(),
             failing,
@@ -159,8 +168,32 @@ pub fn signature_of(detail: &Value) -> Option<(String, String, Signature)> {
             comments: detail.get("comment_count").and_then(Value::as_u64),
             conflict: str_field(pr, "mergeable") == "CONFLICTING" || merge_state == "DIRTY",
             merge_state,
+            merge_unknown,
         },
     ))
+}
+
+/// Mergeability still calculating (v1 `mergeUnknown`): the
+/// mark, or a stored `UNKNOWN` merge state from before it.
+pub fn merge_unknown(signature: &Signature) -> bool {
+    signature.merge_unknown || signature.merge_state == "UNKNOWN"
+}
+
+/// An unknown mergeability read carries the last known
+/// conflict and merge state, so it cannot hide a conflict
+/// or make the next known read announce the same conflict
+/// again; the unknown mark stays for the short recheck
+/// (v1 `withKnownMergeState`).
+pub fn with_known_merge_state(previous: Option<&Signature>, next: Signature) -> Signature {
+    let Some(previous) = previous.filter(|_| merge_unknown(&next)) else {
+        return next;
+    };
+    Signature {
+        conflict: previous.conflict,
+        merge_state: previous.merge_state.clone(),
+        merge_unknown: true,
+        ..next
+    }
 }
 
 /// Changes worth one notice; no previous signature is the
@@ -228,14 +261,14 @@ pub fn events(previous: Option<&Signature>, next: &Signature) -> Vec<Event> {
             },
         });
     }
-    if next.conflict && !previous.conflict {
+    if !merge_unknown(next) && next.conflict && !previous.conflict {
         out.push(Event {
             kind: "conflict",
             text: "Now has conflicts".to_owned(),
         });
     }
     let ready = |s: &Signature| matches!(s.merge_state.as_str(), "CLEAN" | "HAS_HOOKS");
-    if !next.draft && !next.conflict && ready(next) && !ready(previous) {
+    if !merge_unknown(next) && !next.draft && !next.conflict && ready(next) && !ready(previous) {
         out.push(Event {
             kind: "ready",
             text: "Ready to merge".to_owned(),
@@ -340,6 +373,7 @@ fn signature_json(signature: &Signature) -> Value {
         "comments": signature.comments,
         "conflict": signature.conflict,
         "mergeState": signature.merge_state,
+        "mergeUnknown": signature.merge_unknown,
     })
 }
 
@@ -361,6 +395,12 @@ fn parse_signature(value: &Value) -> Option<Signature> {
         },
         conflict: value.get("conflict")?.as_bool()?,
         merge_state: value.get("mergeState")?.as_str()?.to_owned(),
+        // Optional in v1's stored shape; a non-boolean
+        // mark drops the signature like any malformed field.
+        merge_unknown: match value.get("mergeUnknown") {
+            None => false,
+            Some(other) => other.as_bool()?,
+        },
     })
 }
 
@@ -457,6 +497,10 @@ pub struct Follow {
     in_flight: HashSet<String>,
     /// Rate-limit pause end (unix seconds).
     rate_limited_until: i64,
+    /// Head last given a short mergeability recheck per
+    /// record key, so an unknown state rechecks once, not
+    /// every few seconds (v1 `unknownRechecked`).
+    unknown_rechecked: HashMap<String, String>,
 }
 
 impl Follow {
@@ -533,6 +577,7 @@ impl Follow {
         let key = target.key();
         self.failures.remove(&key);
         self.unreachable.remove(&key);
+        self.unknown_rechecked.remove(&key);
         self.due.remove(&key);
         self.records.retain(|r| r.target.key() != key);
         self.save();
@@ -646,8 +691,19 @@ impl Follow {
                 self.failures.remove(&key);
                 self.unreachable.remove(&key);
                 self.due.insert(key.clone(), now_unix + delay_secs(0));
-                let (title, url, signature) = signature_of(&detail)?;
+                let (title, url, raw) = signature_of(&detail)?;
+                // Mergeability still calculating: recheck
+                // once shortly for this head, then back to
+                // the normal minute so a stuck unknown
+                // cannot spend quota (v1).
+                if merge_unknown(&raw) && self.unknown_rechecked.get(&key) != Some(&raw.head) {
+                    self.unknown_rechecked.insert(key.clone(), raw.head.clone());
+                    self.due.insert(key.clone(), now_unix + 15);
+                } else if !merge_unknown(&raw) {
+                    self.unknown_rechecked.remove(&key);
+                }
                 let record = self.records.iter_mut().find(|r| r.target.key() == key)?;
+                let signature = with_known_merge_state(record.signature.as_ref(), raw);
                 let found = events(record.signature.as_ref(), &signature)
                     .into_iter()
                     .filter(|event| {
@@ -699,6 +755,7 @@ mod tests {
             comments: Some(1),
             conflict: false,
             merge_state: "BLOCKED".to_owned(),
+            merge_unknown: false,
         }
     }
 
@@ -730,6 +787,91 @@ mod tests {
             !events(Some(&sig("OPEN")), &next)
                 .iter()
                 .any(|e| e.kind == "checks")
+        );
+    }
+
+    #[test]
+    fn unknown_mergeability_keeps_last_known_and_rechecks_once() {
+        // v1 followModel.test: an UNKNOWN read is marked,
+        // a known CLEAN read is not.
+        let detail = |mergeable: &str, merge_state: &str| {
+            json!({
+                "pull_request": {"title": "T", "url": "u", "state": "OPEN",
+                    "is_draft": false, "review_decision": "",
+                    "mergeable": mergeable, "merge_state_status": merge_state},
+                "head_sha": "abc", "checks": [], "comment_count": 2,
+            })
+        };
+        let (_, _, unknown) = signature_of(&detail("UNKNOWN", "")).expect("unknown detail parses");
+        assert!(merge_unknown(&unknown));
+        let (_, _, clean) =
+            signature_of(&detail("MERGEABLE", "CLEAN")).expect("clean detail parses");
+        assert!(!merge_unknown(&clean));
+        // The carried signature keeps the known conflict,
+        // so neither the unknown read nor the next known
+        // conflicting read announces it again.
+        let mut conflicting = sig("OPEN");
+        conflicting.conflict = true;
+        conflicting.merge_state = "DIRTY".to_owned();
+        let mut unknown_state = unknown.clone();
+        unknown_state.merge_state = "UNKNOWN".to_owned();
+        let carried = with_known_merge_state(Some(&conflicting), unknown_state);
+        assert!(carried.conflict);
+        assert_eq!(carried.merge_state, "DIRTY");
+        assert!(carried.merge_unknown);
+        assert!(events(Some(&conflicting), &carried).is_empty());
+        assert!(events(Some(&carried), &conflicting).is_empty());
+        // Unknown alone never announces conflict or readiness.
+        let mut unknown_conflict = sig("OPEN");
+        unknown_conflict.conflict = true;
+        unknown_conflict.merge_state = "UNKNOWN".to_owned();
+        assert!(events(Some(&sig("OPEN")), &unknown_conflict).is_empty());
+        // A conflict first seen after an unknown baseline
+        // still announces once.
+        let baseline = with_known_merge_state(None, unknown);
+        let texts: Vec<_> = events(Some(&baseline), &conflicting)
+            .into_iter()
+            .map(|e| e.text)
+            .collect();
+        assert_eq!(texts, ["Now has conflicts"]);
+        // The poller rechecks an unknown head once after
+        // 15s, then returns to the normal minute.
+        let prefs = NotifyPrefs::default();
+        let mut follow = Follow::default();
+        let target = Target {
+            project_id: "p1".to_owned(),
+            number: 7,
+            repo: None,
+        };
+        follow.follow(target.clone(), "T".into(), "u".into());
+        assert_eq!(
+            follow.apply(&prefs, &target, Ok(detail("UNKNOWN", "")), 1000),
+            None,
+            "first read is the baseline"
+        );
+        assert!(
+            follow
+                .due_now(&prefs, 1014, (12, 0, 0), Link::Online)
+                .is_empty()
+        );
+        assert_eq!(
+            follow.due_now(&prefs, 1015, (12, 0, 0), Link::Online).len(),
+            1,
+            "unknown head rechecks after 15s"
+        );
+        assert_eq!(
+            follow.apply(&prefs, &target, Ok(detail("UNKNOWN", "")), 1015),
+            None
+        );
+        assert!(
+            follow
+                .due_now(&prefs, 1030, (12, 0, 0), Link::Online)
+                .is_empty(),
+            "same unknown head is not rechecked short twice"
+        );
+        assert_eq!(
+            follow.due_now(&prefs, 1075, (12, 0, 0), Link::Online).len(),
+            1
         );
     }
 
