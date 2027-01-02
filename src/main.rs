@@ -11308,11 +11308,10 @@ fn thread_row(
             .key(format!("thread-tags-{idx}"))
             .opacity(if th.machine_offline { 0.5 } else { 1.0 })
             .h(28.0)
-            .w_full()
-            .mx(6.0)
+            .mx(8.0)
             .items_center()
             .gap(4.0)
-            .pl(4.0 + depth * 6.0)
+            .pl(2.0 + depth * 6.0)
             .pr(10.0)
             .radius(8.0)
             .fill(t.wash(0.037))
@@ -11374,11 +11373,10 @@ fn thread_row(
             .key(format!("thread-rename-{idx}"))
             .opacity(if th.machine_offline { 0.5 } else { 1.0 })
             .h(28.0)
-            .w_full()
-            .mx(6.0)
+            .mx(8.0)
             .items_center()
             .gap(4.0)
-            .pl(4.0 + depth * 6.0)
+            .pl(2.0 + depth * 6.0)
             .pr(10.0)
             .radius(8.0)
             .fill(t.wash(0.037))
@@ -11448,7 +11446,8 @@ fn thread_row(
     // The pending words ride the cue label after the
     // title (v1 threadRowCue); the glyph alone stays
     // trailing.
-    let trailing = match projects::status_glyph(th, signals) {
+    let glyph = projects::status_glyph(th, signals);
+    let trailing = match glyph {
         Some(projects::StatusGlyph::Pending) => icon(&HOURGLASS, 13.0).color(amber),
         Some(projects::StatusGlyph::Working) => {
             icon(&WORKING_RING, 14.0).color(hue(if t.dark { 0x006A_A7F4 } else { 0x0027_6ED2 }))
@@ -11534,19 +11533,23 @@ fn thread_row(
         ))
         .a11y_selected(selected)
         .h(28.0)
-        .w_full()
-        // v1 row wrapper INSET 6: selected/hover pill sits
-        // inside the card edge, content x unchanged.
-        .mx(6.0)
+        // v1 row wrapper INSET 6 inside the card
+        // interior (x60..300 in the 4dcaca7 refs): the
+        // selected/hover pill spans x66..294. The card
+        // block box starts 2px wider on each side, so
+        // mx(8) without w_full lands the pill there;
+        // w_full + mx only shifted the full-width row
+        // right and the pill overflowed the card edge.
+        // pl drops the same 2px so mark/title x hold.
+        .mx(8.0)
         .items_center()
         .gap(4.0)
-        .pl(4.0 + depth * 6.0)
-        // Ref trailing status ink ends ~14px shy of the
-        // card edge, idle rows included. mx(6) shifts the
-        // w_full row right, so pr carries both insets.
-        // Hovered, the reveal cluster sits at v1
-        // TRAILING right 2 inside the inset instead.
-        .pr(if hovered { 8.0 } else { 20.0 })
+        .pl(2.0 + depth * 6.0)
+        // Resting status glyph: v1 absolute right 6 in
+        // a 15px box (ink ends x287 in the refs), so
+        // pr(6) with the 15px slot below. Hovered, the
+        // reveal cluster sits at v1 TRAILING right 2.
+        .pr(if hovered { 2.0 } else { 6.0 })
         .radius(8.0)
         .fill(if selected {
             t.wash(0.037)
@@ -11738,11 +11741,10 @@ fn thread_row(
     }
     if stem && let Some(nested) = nested {
         // The stem below an open branch (v1
-        // `TreeLines` on the nested root): the row
-        // box sits 6px inside the card, so the stem
-        // shifts 2px to sit under the mark centre
-        // (pl 10 + 8) and runs through the gap.
-        for piece in projects::tree_lines(idx, &nested, 14.0, 30.0, 2.0, t) {
+        // `TreeLines` on the nested root): stem x16
+        // in the row box is the mark centre (pl 8 + 8);
+        // it runs through the gap below.
+        for piece in projects::tree_lines(idx, &nested, 14.0, 30.0, 0.0, t) {
             row_ = row_.child(piece);
         }
     }
@@ -11766,7 +11768,13 @@ fn thread_row(
             t,
         ))
     } else {
-        row_.child(el().center().child(trailing))
+        // v1 resting glyph box: 15 wide, glyph centred;
+        // idle rows reserve no slot (trailingPad 8).
+        row_.child(
+            el().size(if glyph.is_some() { 15.0 } else { 0.0 }, 28.0)
+                .center()
+                .child(trailing),
+        )
     }
 }
 
@@ -38185,6 +38193,25 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.state.settings.open);
         assert_eq!(rt.state.settings.tab, crate::settings::MACHINES_TAB);
+    }
+
+    #[test]
+    fn thread_row_pill_insets_like_v1() {
+        // v1 `INSET` 6 inside the card interior
+        // (x60..300 in the 4dcaca7 projects refs):
+        // the selected pill spans x66..294, centre
+        // x180. w_full + mx(6) used to shift the
+        // full-width row right, pill x64..308.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State::default();
+        seed_add_menu(&mut state, Mode::Light);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        let (x, _) = rt.find("thread-5").expect("selected row paints");
+        assert!((x - 180.0).abs() < 1.0, "pill centre x {x}, want 180");
     }
 
     #[test]
