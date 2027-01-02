@@ -53,6 +53,14 @@ pub struct StashedAttachment {
     /// paste with no local text. `None` on a
     /// picked file, which v1 gives no hash.
     pub hash: Option<String>,
+    /// Picked/dropped file identity (v1 `path`):
+    /// kept so a chip restored from the stash or
+    /// the persisted draft still dedupes a second
+    /// pick of the same file. `None` on a paste
+    /// (v1's data-URI path; the hash is its
+    /// identity here), a borrowed chip, or a row
+    /// saved before the path rode along.
+    pub path: Option<String>,
 }
 
 /// One set-aside draft (v1 `StashEntry`).
@@ -408,6 +416,9 @@ pub(crate) fn attachment_json(a: &StashedAttachment) -> Value {
     if let Some(hash) = &a.hash {
         row["hash"] = json!(hash);
     }
+    if let Some(path) = &a.path {
+        row["path"] = json!(path);
+    }
     row
 }
 
@@ -424,6 +435,9 @@ pub(crate) fn parse_attachment(row: &Value) -> Option<StashedAttachment> {
             .unwrap_or(false),
         hash: text_of(row, "hash")
             .filter(|hash| !hash.is_empty())
+            .map(str::to_owned),
+        path: text_of(row, "path")
+            .filter(|path| !path.is_empty())
             .map(str::to_owned),
     })
 }
@@ -572,6 +586,7 @@ mod tests {
             size: 1,
             borrowed: false,
             hash: None,
+            path: None,
         });
         assert_eq!(stash_preview(&files), "log.txt");
         assert_eq!(stash_preview(&entry(3, "")), "Empty prompt");
@@ -606,6 +621,7 @@ mod tests {
             size: 42,
             borrowed: true,
             hash: Some("a9993e364706816aba3e25717850c26c9cd0d89d".to_owned()),
+            path: Some("/home/grope/log.txt".to_owned()),
         });
         held.quotes.push(quote("thread-1", "check this"));
         let mut stashes = StashStore::default();
@@ -623,6 +639,11 @@ mod tests {
             loaded.get(7).expect("held").attachments[0].hash.as_deref(),
             Some("a9993e364706816aba3e25717850c26c9cd0d89d"),
             "kept hash survives the round trip"
+        );
+        assert_eq!(
+            loaded.get(7).expect("held").attachments[0].path.as_deref(),
+            Some("/home/grope/log.txt"),
+            "kept path survives the round trip"
         );
         assert_eq!(loaded.next_key(), 8, "ids never reissued");
         assert_eq!(loaded.max_quote_key(), 1);

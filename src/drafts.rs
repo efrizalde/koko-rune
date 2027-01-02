@@ -414,6 +414,7 @@ mod tests {
             size: 42,
             borrowed: true,
             hash: Some("a9993e364706816aba3e25717850c26c9cd0d89d".into()),
+            path: Some("/home/grope/shot.png".into()),
         };
         let mut drafts = Vec::new();
         keep(
