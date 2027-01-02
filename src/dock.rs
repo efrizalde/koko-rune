@@ -21639,16 +21639,77 @@ fn note_group_key(note: &NoteRow) -> &str {
     }
 }
 
+/// v1 `Ring` (`notes/kit.tsx` at 4dcaca7): 12px
+/// checklist ring, r 4.75 stroke 1.4, faint track
+/// (stroke-opacity 0.32) under a round-capped arc for
+/// the done share from the top. Painted here in a 24
+/// viewBox (x2) as one icon; bodies are `&'static str`,
+/// so each share quantized to 0.5% is leaked once into
+/// a bounded cache (<= 201 bodies, rail-ring pattern).
+/// Ink is the when-label dim: v1 colours both
+/// `muted(t, 0.55)`, calibrated to dim 0.34 below.
+fn checklist_ring(done: u64, total: u64, t: Tokens) -> El {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<u16, &'static Icon>>> = OnceLock::new();
+    #[expect(clippy::cast_possible_truncation, reason = "quantized 0..=200")]
+    #[expect(clippy::cast_sign_loss, reason = "clamped share")]
+    let step = if total == 0 {
+        0
+    } else {
+        ((done.min(total) as f64 / total as f64) * 200.0).round() as u16
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = match cache.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let ring = *guard.entry(step).or_insert_with(|| {
+        let body: &'static str = Box::leak(checklist_ring_body(step).into_boxed_str());
+        let name: &'static str = Box::leak(format!("note-checklist-ring-{step}").into_boxed_str());
+        Box::leak(Box::new(Icon {
+            name,
+            view: 24.0,
+            body,
+        }))
+    });
+    icon(ring, 12.0).color(t.dim(0.34))
+}
+
+/// Track + done-share arc for `checklist_ring`, share
+/// `step / 200` clockwise from the top (v1 rotates its
+/// dasharray -90deg; an arc path needs no transform).
+fn checklist_ring_body(step: u16) -> String {
+    let track = "<circle cx=\"12\" cy=\"12\" r=\"9.5\" fill=\"none\" \
+        stroke=\"currentColor\" stroke-opacity=\"0.32\" stroke-width=\"2.8\"/>";
+    if step == 0 {
+        return track.to_owned();
+    }
+    let share = f64::from(step.min(200)) / 200.0;
+    let angle = share * std::f64::consts::TAU;
+    let (x, y) = (12.0 + 9.5 * angle.sin(), 12.0 - 9.5 * angle.cos());
+    let large = u8::from(share > 0.5);
+    // A full share ends where it starts; split at the
+    // bottom so the arc does not collapse to nothing.
+    let arc = if step >= 200 {
+        "M12 2.5A9.5 9.5 0 1 1 12 21.5A9.5 9.5 0 1 1 12 2.5".to_owned()
+    } else {
+        format!("M12 2.5A9.5 9.5 0 {large} 1 {x:.2} {y:.2}")
+    };
+    format!(
+        "{track}<path d=\"{arc}\" fill=\"none\" stroke=\"currentColor\" \
+         stroke-width=\"2.8\" stroke-linecap=\"round\"/>"
+    )
+}
+
 fn note_row(
     id: &str,
     title: &str,
     author: &str,
     snippet: NoteSnippet,
     when: &str,
-    checklist: On,
+    checklist: Option<(u64, u64)>,
     t: Tokens,
 ) -> El {
-    let checklist = checklist == On::Yes;
     let mut title_row = row().items_center().gap(8.0).child(
         label(title, 14.0, 400.0, t.text)
             .h(21.0)
@@ -21656,13 +21717,8 @@ fn note_row(
             .shrink()
             .truncate(),
     );
-    if checklist {
-        title_row = title_row.child(
-            row()
-                .items_center()
-                .gap(4.0)
-                .child(el().size(12.0, 12.0).radius(6.0).border(1.5, t.dim(0.45))),
-        );
+    if let Some((done, total)) = checklist {
+        title_row = title_row.child(checklist_ring(done, total, t));
     }
     // When ink core ~94 dark / ~164 light in the
     // 04b022b refs: dim 0.34 both modes (0.55 painted
@@ -21856,7 +21912,8 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
                 "You",
                 NoteSnippet::Preview(note.preview.to_owned()),
                 note.when,
-                note.checklist.is_some().into(),
+                note.checklist
+                    .map(|(done, total)| (u64::from(done), u64::from(total))),
                 t,
             ));
         }
@@ -21868,7 +21925,8 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
                 "You",
                 NoteSnippet::Preview(note.preview.to_owned()),
                 note.when,
-                note.checklist.is_some().into(),
+                note.checklist
+                    .map(|(done, total)| (u64::from(done), u64::from(total))),
                 t,
             ));
         }
@@ -21971,7 +22029,7 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
                         note_author(note),
                         note_snippet(note, history_since),
                         &relative_time(&note.updated_at, now),
-                        (note.checklist.1 > 0).into(),
+                        (note.checklist.1 > 0).then_some(note.checklist),
                         t,
                     )
                 };
@@ -22139,7 +22197,7 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
             note_author(note),
             note_snippet(note, dock.notes_history_since.as_deref()),
             &relative_time(&note.updated_at, now_secs()),
-            (note.checklist.1 > 0).into(),
+            (note.checklist.1 > 0).then_some(note.checklist),
             t,
         ))),
         None => pane.child(
@@ -22246,6 +22304,22 @@ pub fn view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checklist_ring_body_paints_track_and_done_share_arc() {
+        // v1 Ring at 4dcaca7: faint track always, arc
+        // clockwise from the top for the done share.
+        let none = checklist_ring_body(0);
+        assert!(none.contains("stroke-opacity=\"0.32\""));
+        assert!(!none.contains("<path"));
+        // Half done ends at the bottom, small-arc side.
+        assert!(checklist_ring_body(100).contains("M12 2.5A9.5 9.5 0 0 1 12.00 21.50"));
+        // Seeded 2/3 (step 133) is a large arc ending in
+        // the lower-left quadrant.
+        assert!(checklist_ring_body(133).contains("0 1 1 3.82 16.84"));
+        // Full share splits at the bottom, never collapses.
+        assert_eq!(checklist_ring_body(200).matches('A').count(), 2);
+    }
 
     #[test]
     fn button_and_field_fills_match_the_52d4680_previews_refs() {
