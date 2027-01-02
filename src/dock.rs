@@ -8013,7 +8013,7 @@ impl Dock {
         // A click moves keyboard focus to the row too
         // (v1 `activateRow` setFocus).
         self.tree_focus = index;
-        self.activate_tree(&path, is_dir == On::Yes, On::No);
+        self.activate_tree(&path, is_dir, On::No);
     }
 
     /// Activate one tree row (v1 Explorer `activate`):
@@ -8021,8 +8021,8 @@ impl Dock {
     /// preview on click, kept on Enter/Space
     /// (`keep=true`); double-click pin and Open in new
     /// tab need click-count / row menu substrate, owed.
-    fn activate_tree(&mut self, path: &str, is_dir: bool, keep: On) {
-        if is_dir {
+    fn activate_tree(&mut self, path: &str, is_dir: On, keep: On) {
+        if is_dir == On::Yes {
             self.tree_selected = path.to_owned();
             if let Some(index) = self.expanded.iter().position(|dir| dir == path) {
                 self.expanded.remove(index);
@@ -8170,7 +8170,7 @@ impl Dock {
             Key::Right => {
                 if row.kind == TreeKind::Dir && !self.expanded.contains(&row.path) {
                     let path = row.path.clone();
-                    self.activate_tree(&path, true, On::Yes);
+                    self.activate_tree(&path, On::Yes, On::Yes);
                 } else if row.kind == TreeKind::Dir {
                     next = (index + 1).min(last);
                 }
@@ -8178,7 +8178,7 @@ impl Dock {
             Key::Left => {
                 if row.kind == TreeKind::Dir && self.expanded.contains(&row.path) {
                     let path = row.path.clone();
-                    self.activate_tree(&path, true, On::Yes);
+                    self.activate_tree(&path, On::Yes, On::Yes);
                 } else if let Some(parent) = entries[..index]
                     .iter()
                     .rposition(|entry| entry.depth < row.depth)
@@ -8225,8 +8225,8 @@ impl Dock {
     /// and empty rows do nothing.
     fn activate_tree_entry(&mut self, row: &TreeEntry) {
         match row.kind {
-            TreeKind::Dir => self.activate_tree(&row.path.clone(), true, On::Yes),
-            TreeKind::File => self.activate_tree(&row.path.clone(), false, On::Yes),
+            TreeKind::Dir => self.activate_tree(&row.path.clone(), On::Yes, On::Yes),
+            TreeKind::File => self.activate_tree(&row.path.clone(), On::No, On::Yes),
             TreeKind::State { retry: true } => {
                 let dir = row.path.clone();
                 self.queue_tree(&dir, Refresh::Force);
