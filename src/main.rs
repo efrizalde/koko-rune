@@ -13117,15 +13117,24 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 .child(label(view_name, 14.0, 500.0, t.dim(0.78)))
                 .child(icon(&CHEV_D, 12.0).color(t.chrome())),
         );
-    if let Some(summary) = ui.summary() {
+    // Every section-row child carries a stable key: the
+    // summary pair and the space name swap in and out, and
+    // unkeyed siblings after them would shift identity.
+    let summary = ui.summary();
+    if let Some(summary) = &summary {
         section = section
-            .child(label("·", 14.0, 400.0, t.dim(0.58)))
-            .child(label(&summary, 14.0, 400.0, t.dim(0.7)).truncate());
+            .child(label("·", 14.0, 400.0, t.dim(0.58)).key("section-filter-dot"))
+            .child(
+                label(summary, 14.0, 400.0, t.dim(0.7))
+                    .key("section-filter-summary")
+                    .truncate(),
+            );
     }
     // Active space name follows the section label (v1
     // `SectionLabel`, 12px secondary) once a second space
-    // exists.
-    if let Some(space) = (s.rest.spaces.len() >= 2)
+    // exists; v1 paints it only while not filtering, the
+    // filter summary taking its place.
+    if let Some(space) = (s.rest.spaces.len() >= 2 && summary.is_none())
         .then(|| {
             s.rest
                 .active_space
@@ -13140,10 +13149,10 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 .truncate(),
         );
     }
-    let section = section.child(el().grow(1.0));
+    let section = section.child(el().key("section-spacer").grow(1.0));
     // Trailing cluster at 24px pitch like the project
     // header (ref ink centres 239/263/287).
-    let trailing = row().items_center();
+    let trailing = row().key("section-trailing").items_center();
     // v1 mark-all-read holds its slot dimmed at zero,
     // tooltip naming the scope either way.
     let mark_all = rest::mark_all_read_count(s);
@@ -13169,8 +13178,11 @@ fn sidebar(s: &State, t: Tokens) -> El {
             .opacity(if mark_all > 0 { 1.0 } else { 0.55 })
             .on_press(|s: &mut State| rest::mark_all_read(s)),
         )
-        .child(
-            press_button(
+        // v1 names these buttons ("Filter threads" /
+        // "Add project") and drops the tooltip while its
+        // own menu is open.
+        .child({
+            let button = press_button(
                 "filter",
                 &FILTER,
                 t,
@@ -13189,16 +13201,22 @@ fn sidebar(s: &State, t: Tokens) -> El {
                     };
                 },
             )
+            .label("Filter threads")
             .fill(
                 if ui.dimensions() || (ui.view == projects::View::Projects && ui.hide_empty) {
                     t.accent().alpha(if t.dark { 0.16 } else { 0.11 })
                 } else {
                     Color::TRANSPARENT
                 },
-            ),
-        )
-        .child(
-            press_button(
+            );
+            if ui.menu == projects::Menu::Filter {
+                button
+            } else {
+                button.help("Filter threads")
+            }
+        })
+        .child({
+            let button = press_button(
                 "add-project",
                 &projects::FOLDER_PLUS,
                 t,
@@ -13215,27 +13233,37 @@ fn sidebar(s: &State, t: Tokens) -> El {
                     };
                 },
             )
+            .label("Add project")
             .fill(if ui.menu == projects::Menu::Add {
                 t.accent().alpha(if t.dark { 0.16 } else { 0.11 })
             } else {
                 Color::TRANSPARENT
-            }),
-        );
+            });
+            if ui.menu == projects::Menu::Add {
+                button
+            } else {
+                button.help("Add project")
+            }
+        });
     // v1 SectionLabel trailing order: mark-all, filter,
     // add project, then Activity's New thread last.
     let trailing = if ui.view == projects::View::Activity {
-        trailing.child(press_button(
-            "activity-new-thread",
-            &CHAT_PLUS,
-            t,
-            t.pack(0x006C_B4EE),
-            |s: &mut State| {
-                s.record_nav();
-                enter_new_chat(s);
-                s.pals_ui.close_group();
-                s.transcript.clear();
-            },
-        ))
+        trailing.child(
+            press_button(
+                "activity-new-thread",
+                &CHAT_PLUS,
+                t,
+                t.pack(0x006C_B4EE),
+                |s: &mut State| {
+                    s.record_nav();
+                    enter_new_chat(s);
+                    s.pals_ui.close_group();
+                    s.transcript.clear();
+                },
+            )
+            .label("New thread")
+            .help("New thread"),
+        )
     } else {
         trailing
     };
@@ -37379,6 +37407,57 @@ mod tests {
         click(&mut rt, "palette-item-0");
         assert_eq!(rt.state.selected, 4);
         assert!(!rt.state.rest.palette_open);
+    }
+
+    #[test]
+    fn section_header_summary_keys_and_space_swap() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
+        // Two spaces, the first active: its name paints
+        // beside the section label while unfiltered.
+        state.rest.spaces = ["sp-work", "sp-home"]
+            .iter()
+            .map(|id| rest::Space {
+                id: (*id).to_owned(),
+                name: (*id).to_owned(),
+                color: "blue".to_owned(),
+                is_default: *id == "sp-work",
+            })
+            .collect();
+        state.rest.active_space = Some("sp-work".to_owned());
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("section-space").is_some(), "space name paints");
+        assert!(rt.find("section-filter-summary").is_none());
+        assert!(rt.find("section-spacer").is_some());
+        assert!(rt.find("section-trailing").is_some());
+        // Filtering swaps the space name for the keyed
+        // summary pair (v1 `SectionLabel`); the keyed
+        // spacer/trailing hold their identity either way.
+        rt.state.projects_ui.filter = projects::Filter::Pinned;
+        rt.frame(0.5);
+        assert!(rt.find("section-filter-dot").is_some(), "summary dot keyed");
+        assert!(
+            rt.find("section-filter-summary").is_some(),
+            "summary label keyed"
+        );
+        assert!(
+            rt.find("section-space").is_none(),
+            "space name yields to the summary"
+        );
+        assert!(rt.find("section-spacer").is_some());
+        assert!(rt.find("section-trailing").is_some());
+        // Clearing brings the space name back.
+        rt.state.projects_ui.clear_filters();
+        rt.frame(1.0);
+        assert!(rt.find("section-space").is_some(), "space name returns");
+        assert!(rt.find("section-filter-summary").is_none());
     }
 
     #[test]
