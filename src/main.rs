@@ -913,6 +913,66 @@ fn thread_status_label(th: &Thread, signals: projects::Signals) -> Option<&'stat
     }
 }
 
+/// Projects/Recents row spoken label (v1 `ThreadRow`
+/// aria-label + aria-description at 4dcaca7,
+/// `sidebar/rows.tsx`): title (`Untitled` when empty),
+/// compare, recap, snoozed wake, mention count, and
+/// the pending next-turn pick, comma-joined, with the
+/// status words last (the named deviation above: Rune
+/// has no separate description). Spoken once: a shown
+/// recap already says Failed or that the turn finished
+/// unseen, so those status words drop to Pinned or
+/// nothing (v1 `spokenStatus`). The snoozed wake
+/// names itself even when a pending badge wins the
+/// painted cue, as in v1's label.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "v1 aria-label parts; a struct would only rename them"
+)]
+fn thread_row_label(
+    title: &str,
+    compare: Option<&str>,
+    recap: Option<&str>,
+    snoozed_wake: Option<&str>,
+    mentions: usize,
+    next_turn: Option<&str>,
+    status_words: Option<&str>,
+    pinned: bool,
+) -> String {
+    let mut parts = vec![if title.is_empty() {
+        "Untitled".to_owned()
+    } else {
+        title.to_owned()
+    }];
+    if let Some(compare) = compare {
+        parts.push(compare.to_owned());
+    }
+    if let Some(recap) = recap {
+        parts.push(recap.to_owned());
+    }
+    if let Some(wake) = snoozed_wake {
+        parts.push(format!("Snoozed {wake}"));
+    }
+    if mentions > 0 {
+        parts.push(format!(
+            "{mentions} mention{} of you",
+            if mentions == 1 { "" } else { "s" }
+        ));
+    }
+    if let Some(next_turn) = next_turn {
+        parts.push(next_turn.to_owned());
+    }
+    let spoken = if recap.is_some() && matches!(status_words, Some("Failed" | "Unread")) {
+        pinned.then_some("Pinned")
+    } else {
+        status_words
+    };
+    if let Some(words) = spoken {
+        parts.push(words.to_owned());
+    }
+    parts.join(", ")
+}
+
 /// Attention rank (v1 `threadAttention.ts`
 /// `attentionKind` at 7d6028d): blocked/pending first,
 /// then failed, then unread (done). Children, subagents,
@@ -11328,38 +11388,28 @@ fn thread_row(
         // (v1 rows.tsx `remote.offline` opacity 0.5).
         .opacity(if th.machine_offline { 0.5 } else { 1.0 })
         .role("button")
-        .label({
-            // Title, then compare label, then status
-            // words (v1 aria-label order, #1888).
-            let mut parts = vec![if th.coordinator() {
-                "Coordinator".to_owned()
+        .label(thread_row_label(
+            if th.coordinator() {
+                "Coordinator"
             } else {
-                th.title.clone()
-            }];
-            if let Some(compare) = &th.compare_label {
-                parts.push(compare.clone());
-            }
-            if let Some(cue) = &cue
-                && cue.kind == thread_cue::CueKind::Recap
-            {
-                parts.push(cue.full.clone());
-            }
-            if mentions > 0 {
-                parts.push(format!(
-                    "{mentions} mention{} of you",
-                    if mentions == 1 { "" } else { "s" }
-                ));
-            }
-            // Pending next-turn pick last before the
-            // status words (v1 aria-label order, #2323).
-            if let Some(next_turn) = &th.next_turn_label {
-                parts.push(next_turn.clone());
-            }
-            if let Some(words) = thread_status_label(th, s.projects_ui.signals(&th.id)) {
-                parts.push(words.to_owned());
-            }
-            parts.join(", ")
-        })
+                &th.title
+            },
+            th.compare_label.as_deref(),
+            cue.as_ref()
+                .filter(|cue| cue.kind == thread_cue::CueKind::Recap)
+                .map(|cue| cue.full.as_str()),
+            // The wake words name themselves in the
+            // label even when a badge wins the cue
+            // (v1 rows.tsx aria-label).
+            th.snoozed
+                .then(|| rest::wake_label(rest::WakeUntil::of(th), daemon::now_unix()))
+                .filter(|wake| !wake.is_empty())
+                .as_deref(),
+            mentions,
+            th.next_turn_label.as_deref(),
+            thread_status_label(th, s.projects_ui.signals(&th.id)),
+            th.pinned || th.status == Status::Pinned,
+        ))
         .a11y_selected(selected)
         .h(28.0)
         .w_full()
@@ -30611,6 +30661,73 @@ mod tests {
             }),
         };
         assert_eq!(label(th, child_waiting), Some("Needs input"));
+    }
+
+    #[test]
+    fn thread_row_label_matches_v1_aria() {
+        // v1 rows.tsx ThreadRow aria-label +
+        // aria-description at 4dcaca7: Untitled
+        // fallback, snoozed wake in label order, and
+        // a shown recap swallowing Failed/Unread.
+        assert_eq!(
+            thread_row_label("", None, None, None, 0, None, None, false),
+            "Untitled"
+        );
+        assert_eq!(
+            thread_row_label(
+                "Fix it",
+                Some("Compare 1 of 3"),
+                None,
+                Some("until 9:00 AM"),
+                1,
+                Some("Next: Opus"),
+                Some("Pending approval"),
+                false,
+            ),
+            "Fix it, Compare 1 of 3, Snoozed until 9:00 AM, \
+             1 mention of you, Next: Opus, Pending approval"
+        );
+        // Recap shown: Failed/Unread drop to Pinned
+        // or nothing; other status words still speak.
+        assert_eq!(
+            thread_row_label(
+                "Fix it",
+                None,
+                Some("Tests failed"),
+                None,
+                0,
+                None,
+                Some("Failed"),
+                true,
+            ),
+            "Fix it, Tests failed, Pinned"
+        );
+        assert_eq!(
+            thread_row_label(
+                "Fix it",
+                None,
+                Some("Done unseen"),
+                None,
+                2,
+                None,
+                Some("Unread"),
+                false,
+            ),
+            "Fix it, Done unseen, 2 mentions of you"
+        );
+        assert_eq!(
+            thread_row_label(
+                "Fix it",
+                None,
+                Some("Still going"),
+                None,
+                0,
+                None,
+                Some("Working"),
+                false,
+            ),
+            "Fix it, Still going, Working"
+        );
     }
 
     #[test]
