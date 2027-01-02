@@ -31279,10 +31279,11 @@ fn schedule_project_picker(
         .iter()
         .position(|(id, _)| id == current)
         .unwrap_or(0);
-    let mut anchor = el()
-        .key("schedule-project-anchor")
-        .h(28.0)
-        .child(select("schedule-project", label_text, t, move |s: &mut State| {
+    let mut anchor = el().key("schedule-project-anchor").h(28.0).child(select(
+        "schedule-project",
+        label_text,
+        t,
+        move |s: &mut State| {
             s.settings.toggle_dynamic_select_menu_sized(
                 SelectMenu::ScheduleProject,
                 options.clone(),
@@ -31293,7 +31294,8 @@ fn schedule_project_picker(
                 0.0,
                 "schedule-project",
             );
-        }));
+        },
+    ));
     if st.select_menu != Some(SelectMenu::ScheduleProject) {
         return anchor;
     }
@@ -37138,7 +37140,6 @@ mod tests {
         st.toggle_select_menu(SelectMenu::ScheduleThread);
         assert_eq!(st.select_menu, None);
     }
-
 
     #[test]
     fn schedule_project_picker_picks_instead_of_cycling() {
