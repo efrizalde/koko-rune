@@ -24,7 +24,7 @@
 //! first-open effect is a no-op comment there — so
 //! neither does this.
 
-use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, el, icon, row};
+use rune::{Color, El, Icon, Key, ScrollSpec, TextEdit, col, el, icon, row};
 
 use crate::pals_create::{ModelTarget, button, disc, model_field, text_area, text_field};
 use crate::pals_rpc::{Pal, PalCapabilities, PalModel, PalPreset};
@@ -306,6 +306,16 @@ fn nav_button(
     el
 }
 
+/// v1 starter-card `onKeyDown`: Enter or Space
+/// picks, every other key falls through.
+fn starter_key_picks(key: &Key) -> bool {
+    match key {
+        Key::Enter => true,
+        Key::Text(text) => text == " ",
+        _ => false,
+    }
+}
+
 fn starter_card(s: &State, choice: &Choice, active: On, t: Tokens) -> El {
     let ui = &s.pals_ui;
     let active = active == On::Yes;
@@ -376,10 +386,13 @@ fn starter_card(s: &State, choice: &Choice, active: On, t: Tokens) -> El {
         }
     };
     let picked = choice.clone();
+    let key_picked = choice.clone();
     let mut card = col()
         .key(key)
         .role("button")
         .label(name.clone())
+        .a11y_selected(active)
+        .focusable(true)
         .grow(1.0)
         .min_w(0.0)
         .max_w(250.0)
@@ -402,6 +415,15 @@ fn starter_card(s: &State, choice: &Choice, active: On, t: Tokens) -> El {
         })
         .hover(t.wash(if t.dark { 0.06 } else { 0.045 }))
         .on_press(move |s: &mut State| s.pals_ui.pick_onboarding(picked.clone()))
+        .on_key(
+            move |s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| {
+                if starter_key_picks(&ev.key) {
+                    s.pals_ui.pick_onboarding(key_picked.clone());
+                    return true;
+                }
+                false
+            },
+        )
         .child(face)
         .child(
             col()
@@ -822,4 +844,20 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
             .child(dialog)
             .absolute(0.0, 0.0),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starter_card_picks_on_enter_and_space() {
+        // v1 Onboarding starter card: role button,
+        // tabIndex 0, aria-selected, Enter/Space picks.
+        assert!(starter_key_picks(&Key::Enter));
+        assert!(starter_key_picks(&Key::Text(" ".into())));
+        assert!(!starter_key_picks(&Key::Escape));
+        assert!(!starter_key_picks(&Key::Tab));
+        assert!(!starter_key_picks(&Key::Text("r".into())));
+    }
 }
