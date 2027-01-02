@@ -7340,7 +7340,7 @@ impl Client<'_> {
                 if !explicit
                     && self
                         .misses
-                        .cache
+                        .locked()
                         .lookup(&self.account, &root_key, false)
                         .is_some()
                 {
