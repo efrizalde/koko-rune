@@ -10096,6 +10096,7 @@ fn reveal_find(s: &mut State, tx: &mut rune::Tx) {
             tx,
             s.rest.transcript_viewport_h,
             crate::transcript::FindReveal::Local(s.rest.find_index.unwrap_or(0)),
+            None,
         ),
     }
 }
