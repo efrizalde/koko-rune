@@ -6182,7 +6182,12 @@ impl Dock {
                     // retries, so no error line replaces the
                     // editor.
                     if file_gone_reason(&reason) {
+                        // Gone supersedes a conflict (v1
+                        // `noteGone`): one notice decides.
                         self.file_gone = true;
+                        if let Some(buffer) = &mut self.buffer {
+                            buffer.conflict = None;
+                        }
                     }
                     if let Some(data) = self.file.data().cloned() {
                         self.file = Load::Ready(data);
@@ -7919,8 +7924,10 @@ impl Dock {
     }
 
     /// Save the open buffer (v1 `saveBuffer`): no-op when
-    /// clean, saving, conflicted, or when the convert bar
-    /// is already asking about exactly this text.
+    /// clean, saving, conflicted, gone from disk (edits
+    /// are kept, never saved over the checkout move), or
+    /// when the convert bar is already asking about
+    /// exactly this text.
     fn save_file(&mut self, convert: On) {
         let convert = convert == On::Yes;
         if self.seeded || self.project_id.is_empty() || self.file_path.is_empty() {
@@ -7932,7 +7939,7 @@ impl Dock {
         let Some(buffer) = &mut self.buffer else {
             return;
         };
-        if !buffer.dirty() || buffer.saving || buffer.conflict.is_some() {
+        if !buffer.dirty() || buffer.saving || buffer.conflict.is_some() || self.file_gone {
             return;
         }
         if !convert
@@ -7942,11 +7949,6 @@ impl Dock {
                 .is_some_and(|(_, text)| *text == buffer.edit.text)
         {
             return;
-        }
-        if self.file_gone {
-            // Saving a deleted file recreates it: no disk
-            // version to expect against.
-            buffer.version = None;
         }
         buffer.saving = true;
         buffer.error = None;
@@ -8012,6 +8014,23 @@ impl Dock {
         }
         // Reload discards for good: the kept copy goes
         // now (v1 `reloadBuffer` clearDraft flush).
+        self.sync_kept_drafts(0.0, On::Yes);
+    }
+
+    /// Gone bar Reload, second click (v1 Explorer):
+    /// discard the kept edits and re-read the path, so
+    /// a file still missing lands as the open error and
+    /// one that came back opens fresh. The tab stays.
+    fn discard_gone_file(&mut self) {
+        if !self.file_gone {
+            return;
+        }
+        self.buffer = None;
+        self.stash.remove(&self.file_path);
+        self.file_gone = false;
+        self.queue_file(Refresh::Force);
+        // Discarding is final: the kept copy goes now
+        // (v1 `discardBuffer`).
         self.sync_kept_drafts(0.0, On::Yes);
     }
 
@@ -16250,49 +16269,76 @@ fn editor_pane(dock: &Dock, reader: &crate::transcript::ReaderState<'_>, t: Toke
                 ),
             ],
         ));
-    } else if dock.file_gone && buffer.is_some() {
-        let dirty = buffer.is_some_and(FileBuffer::dirty);
-        pane = pane.child(editor_bar(
-            "dock-file-gone",
-            &if dirty {
-                format!(
-                    "{name} was deleted on disk. Save to recreate it, \
-                     or discard your edits."
-                )
-            } else {
-                format!("{name} was deleted on disk.")
-            },
-            t,
-            if dirty {
+    } else if dock.file_gone && buffer.is_some_and(FileBuffer::dirty) {
+        // Deleted on disk (v1 Explorer): the edits are
+        // kept here and never saved over the checkout;
+        // Copy contents keeps them elsewhere, Reload
+        // asks, then discards and re-reads. A clean gone
+        // buffer paints no bar.
+        let confirm = buffer.is_some_and(|buffer| buffer.confirm_reload);
+        pane = if confirm {
+            pane.child(editor_bar(
+                "dock-file-gone",
+                "Reloading discards your edits.",
+                t,
                 vec![
+                    button(
+                        "dock-file-gone-cancel",
+                        "Keep editing",
+                        t,
+                        ButtonKind::Ghost,
+                        |s: &mut State| {
+                            if let Some(buffer) = &mut s.dock.buffer {
+                                buffer.confirm_reload = false;
+                            }
+                        },
+                    ),
                     button(
                         "dock-file-gone-discard",
                         "Discard edits",
                         t,
+                        ButtonKind::Secondary,
+                        |s: &mut State| s.dock.discard_gone_file(),
+                    ),
+                ],
+            ))
+        } else {
+            pane.child(editor_bar(
+                "dock-file-gone",
+                &format!(
+                    "{name} was deleted on disk. Your edits are kept here \
+                     and are not saved over the checkout."
+                ),
+                t,
+                vec![
+                    button(
+                        "dock-file-gone-copy",
+                        "Copy contents",
+                        t,
                         ButtonKind::Ghost,
-                        |s: &mut State| s.dock.discard_and_close(),
+                        |s: &mut State| {
+                            let text = s
+                                .dock
+                                .buffer
+                                .as_ref()
+                                .map_or_else(String::new, |buffer| buffer.edit.text.clone());
+                            let _ = crate::copy_file::write_clipboard_text(&text);
+                        },
                     ),
                     button(
-                        "dock-file-gone-save",
-                        "Save",
+                        "dock-file-gone-reload",
+                        "Reload",
                         t,
                         ButtonKind::Primary,
-                        |s: &mut State| s.dock.save_file(On::No),
+                        |s: &mut State| {
+                            if let Some(buffer) = &mut s.dock.buffer {
+                                buffer.confirm_reload = true;
+                            }
+                        },
                     ),
-                ]
-            } else {
-                vec![button(
-                    "dock-file-gone-close",
-                    "Close",
-                    t,
-                    ButtonKind::Primary,
-                    |s: &mut State| {
-                        let path = s.dock.file_path.clone();
-                        s.dock.close_file(&path);
-                    },
-                )]
-            },
-        ));
+                ],
+            ))
+        };
     } else if let Some(buffer) = buffer
         && buffer.conflict.is_some()
     {
@@ -25934,7 +25980,7 @@ mod tests {
     }
 
     #[test]
-    fn editor_disk_poll_gone_bar_and_recreate() {
+    fn editor_disk_poll_gone_bar_never_saves_over_checkout() {
         let mut dock = live_dock();
         open_live_file(&mut dock, "src/lib.rs", "base\n", "v1");
         // First tick polls at once; the next waits 2s.
@@ -25966,31 +26012,26 @@ mod tests {
         assert!(dock.file.data().is_some(), "editor stays painted");
         dock.apply(&fetch, Err("permission denied".into()));
         assert!(dock.file_gone, "transient error keeps the gone bar");
-        // Save recreates: no expected_version against a
-        // file that is not there.
+        // Save never recreates it over the checkout
+        // (v1 `saveBuffer` returns false while gone):
+        // no write queues, edits and the bar stay.
         dock.save_file(On::No);
+        assert!(dock.take_pending().is_empty(), "gone buffer queues no save");
+        assert!(dock.file_gone && dock.file_dirty());
+        // Reload's second click discards the edits and
+        // re-reads the path; still missing lands as the
+        // open error, tab kept.
+        dock.discard_gone_file();
+        assert!(!dock.file_gone && dock.buffer.is_none());
+        assert!(dock.tabs.contains(&Tab::File), "tab stays");
         let pending = dock.take_pending();
-        assert!(matches!(
-            &pending[0],
-            DockFetch::FileSave {
-                expected_version: None,
-                content,
-                ..
-            } if content == "mine\n"
-        ));
-        dock.apply(
-            &pending[0],
-            Ok(DockData::FileSaved {
-                version: "v3".into(),
-                size: 5,
-            }),
-        );
-        assert!(!dock.file_gone && !dock.file_dirty());
-        // Reappearing on disk clears gone via the poll read.
-        dock.apply(&fetch, Err("file not found".into()));
-        assert!(dock.file_gone);
+        assert_eq!(pending, vec![fetch.clone()]);
+        dock.apply(&pending[0], Err("file not found".into()));
+        assert!(dock.file.error().is_some(), "open error paints");
+        // Reappearing on disk opens fresh via the read.
         dock.apply(&fetch, Ok(DockData::File(file_data("mine\n", "v3"))));
-        assert!(!dock.file_gone);
+        assert!(!dock.file_gone && !dock.file_dirty());
+        assert_eq!(dock.buffer.as_ref().unwrap().edit.text, "mine\n");
     }
 
     #[test]
