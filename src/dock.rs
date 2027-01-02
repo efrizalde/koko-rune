@@ -13741,12 +13741,11 @@ impl TreeEntry {
 /// state rows: the row the keyboard lands on takes
 /// Rune focus and scrolls into view (v1 container
 /// `onKeyDown` + `scrollToRow`).
-fn tree_key_handler(index: usize) -> impl Fn(&mut State, &KeyEvent, &mut rune::Tx) -> bool {
+fn tree_key_handler() -> impl Fn(&mut State, &KeyEvent, &mut rune::Tx) -> bool {
+    // Keys route by the dock's focus index, as v1's
+    // container handler does, whichever row holds
+    // Rune focus.
     move |s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
-        // Keys belong to the focused row; a stale row
-        // (list changed under it) still routes by the
-        // dock's focus index, as v1's container does.
-        let _ = index;
         let Some(next) = s.dock.tree_key(&ev.key, ev.mods) else {
             return false;
         };
@@ -13808,7 +13807,7 @@ fn tree_row(
         .a11y_selected(selected)
         .focusable(true)
         .focus_selected(focused)
-        .on_key(tree_key_handler(index))
+        .on_key(tree_key_handler())
         // Pitch 29, selected fill 28 (195-222 in
         // the refs) with the gap below the row.
         .h(28.0)
@@ -13883,7 +13882,6 @@ fn tree_state_row(
     text: &str,
     retry: On,
     focused: On,
-    index: usize,
     t: Tokens,
 ) -> El {
     let retry = retry == On::Yes;
@@ -13897,7 +13895,7 @@ fn tree_state_row(
         } else {
             Color::TRANSPARENT
         })
-        .on_key(tree_key_handler(index))
+        .on_key(tree_key_handler())
         .h(32.0)
         .items_center()
         .gap(6.0)
@@ -14219,7 +14217,6 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
                     &entry.name,
                     retry.into(),
                     focused,
-                    index,
                     t,
                 ),
                 TreeKind::File | TreeKind::Dir => tree_row(
