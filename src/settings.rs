@@ -20837,49 +20837,45 @@ fn update_track_status(dev: bool, version: &str) -> Option<String> {
     prerelease.then(|| format!("Koko stays on {version} until a stable release is newer."))
 }
 
-/// About rows (v1 About.tsx): app version (this build),
-/// update track, daemon facts from `daemon.info`
-/// (Daemon/Protocol/Host/Data, "…" until info lands),
-/// Setup Again. Protocol/Host/Data paint only once info
-/// has landed, so seeded scenes keep their shape.
-fn about_rows(st: &Settings, t: Tokens) -> Vec<El> {
-    let mut rows = vec![
-        value_row(
-            "Koko",
-            "App version and update status.",
-            crate::whats_new::APP_VERSION,
-            t,
-        ),
-        value_row(
-            "Daemon",
-            "Bundled with the app and updated with it.",
-            if st.daemon_version.is_empty() {
-                "…"
-            } else {
-                &st.daemon_version
-            },
-            t,
-        ),
-    ];
-    if st.daemon_protocol > 0 {
-        rows.push(value_row(
+/// Daemon facts for About (v1 About.tsx): each row's
+/// description is the value itself — version, protocol,
+/// `hostname · os arch`, data dir — with no trailing
+/// value. "…" stands in for v1's loading skeleton until
+/// `daemon.info` lands (the port holds no error state
+/// for the read, so v1's `-`/ProblemLine have no arm).
+fn about_daemon_facts(st: &Settings) -> [(&'static str, String); 4] {
+    let fact = |value: &str| {
+        if value.is_empty() {
+            "…".to_owned()
+        } else {
+            value.to_owned()
+        }
+    };
+    [
+        ("Daemon", fact(&st.daemon_version)),
+        (
             "Protocol",
-            "Wire protocol the daemon speaks.",
-            &st.daemon_protocol.to_string(),
-            t,
-        ));
-        if !st.daemon_host.is_empty() {
-            rows.push(value_row("Host", "This computer.", &st.daemon_host, t));
-        }
-        if !st.daemon_data_dir.is_empty() {
-            rows.push(value_row(
-                "Data",
-                "Where the daemon keeps its data.",
-                &st.daemon_data_dir,
-                t,
-            ));
-        }
-    }
+            if st.daemon_protocol > 0 {
+                st.daemon_protocol.to_string()
+            } else {
+                "…".to_owned()
+            },
+        ),
+        ("Host", fact(&st.daemon_host)),
+        ("Data", fact(&st.daemon_data_dir)),
+    ]
+}
+
+/// About rows (v1 About.tsx order): Koko (description
+/// is the app version), Update track, the daemon facts,
+/// Setup Again.
+fn about_rows(st: &Settings, t: Tokens) -> Vec<El> {
+    let mut rows = vec![setting_row(
+        "Koko",
+        crate::whats_new::APP_VERSION,
+        el().size(0.0, 0.0),
+        t,
+    )];
     // v1 UpdateTrackRow is a Segmented (Stable | Dev),
     // not a select; picking the current track is a
     // no-op (`choose`), and the status line explains
@@ -20898,6 +20894,9 @@ fn about_rows(st: &Settings, t: Tokens) -> Vec<El> {
         ),
         t,
     ));
+    for (title, value) in about_daemon_facts(st) {
+        rows.push(setting_row(title, &value, el().size(0.0, 0.0), t));
+    }
     // v1 About.tsx setup-again (04b022b): closes
     // settings, restarts the flow at hero, saved data
     // intact.
@@ -33510,6 +33509,36 @@ mod tests {
             Some("Koko stays on v0.21.0-dev.2 until a stable release is newer.")
         );
         assert_eq!(update_track_status(false, "0.21-dev"), None);
+    }
+
+    #[test]
+    fn about_daemon_facts_are_the_descriptions() {
+        // v1 About.tsx: Daemon/Protocol/Host/Data rows
+        // carry the value as the description, in that
+        // order after Update track; "…" until info lands.
+        let mut st = Settings::default();
+        assert_eq!(
+            about_daemon_facts(&st),
+            [
+                ("Daemon", "…".to_owned()),
+                ("Protocol", "…".to_owned()),
+                ("Host", "…".to_owned()),
+                ("Data", "…".to_owned()),
+            ]
+        );
+        st.daemon_version = "0.5.8".to_owned();
+        st.daemon_protocol = 7;
+        st.daemon_host = "mac · darwin arm64".to_owned();
+        st.daemon_data_dir = "/home/x/.koko".to_owned();
+        assert_eq!(
+            about_daemon_facts(&st),
+            [
+                ("Daemon", "0.5.8".to_owned()),
+                ("Protocol", "7".to_owned()),
+                ("Host", "mac · darwin arm64".to_owned()),
+                ("Data", "/home/x/.koko".to_owned()),
+            ]
+        );
     }
 
     #[test]
