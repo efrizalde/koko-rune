@@ -14349,6 +14349,151 @@ fn tab_edit(
     Some((from, to, next.join("\n"), caret, shifted(end, total)))
 }
 
+/// The non-Tab keys v1 `codeEditing.codeKeyEdit` takes
+/// over in the file editor (`FileEditor` INTERCEPT).
+enum CodeKey {
+    Enter,
+    Backspace,
+    Char(char),
+}
+
+/// v1 `OPEN`: the closer an opener pairs with.
+fn open_pair(c: char) -> Option<char> {
+    match c {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        '`' => Some('`'),
+        _ => None,
+    }
+}
+
+/// Enter / Backspace / bracket-quote typing in the file
+/// editor (v1 `codeEditing.codeKeyEdit` past the tab
+/// branch): Enter keeps the line's indent, adds one unit
+/// after an opener (or a Python block's `:`), and splits
+/// an opener/closer pair onto three lines; Backspace
+/// between a pair deletes both sides; typing a closer
+/// over itself steps over it (an escaped quote does
+/// not); an opener wraps the selection (quotes refuse a
+/// multi-line one) or auto-pairs at a caret when what
+/// follows is free and, for quotes, what precedes is not
+/// a word character, backslash, or the same quote.
+/// `None` lets the native key run, as v1. Returns
+/// (start, end, text, caret, caret_end) byte offsets.
+fn typing_edit(
+    text: &str,
+    start: usize,
+    end: usize,
+    key: CodeKey,
+    unit: &str,
+    path: &str,
+) -> Option<(usize, usize, String, usize, usize)> {
+    let empty = start == end;
+    let previous = text[..start].chars().next_back();
+    let next = text[end..].chars().next();
+    match key {
+        CodeKey::Enter => {
+            let from = text[..start].rfind('\n').map_or(0, |i| i + 1);
+            let line_to = text[from..].find('\n').map_or(text.len(), |i| from + i);
+            let line = &text[from..line_to];
+            // The line's indent, cut at the caret when it
+            // sits inside that indent.
+            let mut indent = "";
+            for (i, c) in line.char_indices() {
+                if !c.is_whitespace() || i + c.len_utf8() > start - from {
+                    break;
+                }
+                indent = &line[..i + c.len_utf8()];
+            }
+            let last = text[from..start].trim_end().chars().next_back();
+            let opens = matches!(last, Some('(' | '[' | '{'))
+                || (path.len() >= 3
+                    && path.as_bytes()[path.len() - 3..].eq_ignore_ascii_case(b".py")
+                    && last == Some(':'));
+            let after_to = text[end..].find('\n').map_or(text.len(), |i| end + i);
+            let after = text[end..after_to].trim_start();
+            if let Some(closer) = last.filter(|_| opens).and_then(open_pair)
+                && after.starts_with(closer)
+            {
+                let inner = format!("\n{indent}{unit}");
+                let caret = start + inner.len();
+                return Some((start, end, format!("{inner}\n{indent}"), caret, caret));
+            }
+            let insert = format!("\n{indent}{}", if opens { unit } else { "" });
+            let caret = start + insert.len();
+            Some((start, end, insert, caret, caret))
+        }
+        CodeKey::Backspace => {
+            let previous = previous.filter(|_| empty && start > 0)?;
+            let pair = open_pair(previous)?;
+            (next == Some(pair)).then(|| {
+                (
+                    start - previous.len_utf8(),
+                    end + pair.len_utf8(),
+                    String::new(),
+                    start - previous.len_utf8(),
+                    start - previous.len_utf8(),
+                )
+            })
+        }
+        CodeKey::Char(c) => {
+            let quote = matches!(c, '"' | '\'' | '`');
+            if matches!(c, ')' | ']' | '}' | '"' | '\'' | '`')
+                && empty
+                && next == Some(c)
+                && !(quote && previous == Some('\\'))
+            {
+                return Some((
+                    start,
+                    end,
+                    String::new(),
+                    start + c.len_utf8(),
+                    start + c.len_utf8(),
+                ));
+            }
+            let pair = open_pair(c)?;
+            if !empty {
+                let inner = &text[start..end];
+                if quote && inner.contains('\n') {
+                    return None;
+                }
+                return Some((
+                    start,
+                    end,
+                    format!("{c}{inner}{pair}"),
+                    start + c.len_utf8(),
+                    end + c.len_utf8(),
+                ));
+            }
+            let free_after = next.is_none_or(|n| {
+                n.is_whitespace()
+                    || matches!(
+                        n,
+                        ')' | ']' | '}' | '"' | '\'' | '`' | ';' | ',' | '.' | ':'
+                    )
+            });
+            if !free_after {
+                return None;
+            }
+            if quote
+                && previous.is_some_and(|p| p.is_alphanumeric() || p == '_' || p == '\\' || p == c)
+            {
+                return None;
+            }
+            Some((
+                start,
+                end,
+                format!("{c}{pair}"),
+                start + c.len_utf8(),
+                start + c.len_utf8(),
+            ))
+        }
+    }
+}
+
 /// The save chord (v1 \u{2318}S; Ctrl+S off macOS, as
 /// `is_command` reports both): no Shift/Alt variants.
 fn save_chord(ev: &KeyEvent) -> bool {
@@ -15673,18 +15818,24 @@ fn editor_pane(dock: &Dock, reader: &crate::transcript::ReaderState<'_>, t: Toke
                     }
                 }
                 true
-            } else if ev.key == Key::Tab
-                && !ev.mods.cmd
+            } else if !ev.mods.cmd
                 && !ev.mods.ctrl
                 && !ev.mods.alt
                 && tx.focused() == Some("dock-file-input")
+                && (matches!(ev.key, Key::Tab | Key::Enter | Key::Backspace)
+                    || matches!(&ev.key, Key::Text(text)
+                        if text.chars().count() == 1
+                            && text.starts_with(['(', ')', '[', ']', '{', '}', '"', '\'', '`'])))
             {
-                // Tab / Shift-Tab indent in the live editor
-                // (v1 FileEditor `codeKeyEdit`): only while
-                // the file field itself has focus, so find,
-                // goto, and header controls keep native Tab.
-                // The unit comes from the text as read, as
-                // v1 memoizes it from the initial buffer.
+                // Code typing in the live editor (v1
+                // FileEditor `codeKeyEdit`): Tab indent,
+                // Enter keeps indent, brackets/quotes
+                // pair. Only while the file field itself
+                // has focus, so find, goto, and header
+                // controls keep their native keys. The
+                // unit comes from the text as read, as v1
+                // memoizes it from the initial buffer.
+                let path = s.dock.file_path.clone();
                 let Some(buffer) = &mut s.dock.buffer else {
                     return false;
                 };
@@ -15697,9 +15848,30 @@ fn editor_pane(dock: &Dock, reader: &crate::transcript::ReaderState<'_>, t: Toke
                     return false;
                 }
                 let unit = indent_unit(&buffer.base);
-                let Some((from, to, text, caret, caret_end)) =
-                    tab_edit(&buffer.edit.text, start, end, ev.mods.shift, unit)
-                else {
+                let edit = match &ev.key {
+                    Key::Tab => tab_edit(&buffer.edit.text, start, end, ev.mods.shift, unit),
+                    Key::Enter => {
+                        typing_edit(&buffer.edit.text, start, end, CodeKey::Enter, unit, &path)
+                    }
+                    Key::Backspace => typing_edit(
+                        &buffer.edit.text,
+                        start,
+                        end,
+                        CodeKey::Backspace,
+                        unit,
+                        &path,
+                    ),
+                    Key::Text(text) => typing_edit(
+                        &buffer.edit.text,
+                        start,
+                        end,
+                        CodeKey::Char(text.chars().next().unwrap_or_default()),
+                        unit,
+                        &path,
+                    ),
+                    _ => None,
+                };
+                let Some((from, to, text, caret, caret_end)) = edit else {
                     return false;
                 };
                 buffer.edit.text.replace_range(from..to, &text);
@@ -25159,6 +25331,65 @@ mod tests {
             Some((0, 8, "a\nb".into(), 0, 2))
         );
         assert_eq!(tab_edit("a\nb", 0, 3, true, "  "), None);
+    }
+
+    #[test]
+    fn typing_matches_v1_code_editing() {
+        let enter = |text: &str, at: usize, path: &str| {
+            typing_edit(text, at, at, CodeKey::Enter, "  ", path)
+        };
+        // Enter keeps indent; after an opener it adds a
+        // unit, and a pair splits onto three lines.
+        assert_eq!(enter("  foo", 5, "a.rs"), Some((5, 5, "\n  ".into(), 8, 8)));
+        assert_eq!(
+            enter("  foo(", 6, "a.rs"),
+            Some((6, 6, "\n    ".into(), 11, 11))
+        );
+        assert_eq!(
+            enter("  foo()", 6, "a.rs"),
+            Some((6, 6, "\n    \n  ".into(), 11, 11))
+        );
+        // Caret inside the indent cuts it there.
+        assert_eq!(
+            enter("    foo", 2, "a.rs"),
+            Some((2, 2, "\n  ".into(), 5, 5))
+        );
+        // A Python block opens after `:` (any case);
+        // other files do not.
+        assert_eq!(enter("if x:", 5, "a.PY"), Some((5, 5, "\n  ".into(), 8, 8)));
+        assert_eq!(enter("if x:", 5, "a.rs"), Some((5, 5, "\n".into(), 6, 6)));
+        // Backspace between a pair deletes both sides;
+        // a selection or a lone opener falls through.
+        assert_eq!(
+            typing_edit("()", 1, 1, CodeKey::Backspace, "  ", "a.rs"),
+            Some((0, 2, String::new(), 0, 0))
+        );
+        assert_eq!(
+            typing_edit("()", 0, 1, CodeKey::Backspace, "  ", "a.rs"),
+            None
+        );
+        assert_eq!(
+            typing_edit("(x", 1, 1, CodeKey::Backspace, "  ", "a.rs"),
+            None
+        );
+        let typed = |text: &str, start: usize, end: usize, c: char| {
+            typing_edit(text, start, end, CodeKey::Char(c), "  ", "a.rs")
+        };
+        // Typing a closer over itself steps over it,
+        // unless the quote is escaped.
+        assert_eq!(typed("()", 1, 1, ')'), Some((1, 1, String::new(), 2, 2)));
+        assert_eq!(typed("\\\"", 1, 1, '"'), None);
+        // An opener wraps the selection, keeping it
+        // selected; quotes refuse a multi-line one.
+        assert_eq!(typed("foo", 0, 3, '('), Some((0, 3, "(foo)".into(), 1, 4)));
+        assert_eq!(typed("a\nb", 0, 3, '"'), None);
+        // At a caret an opener auto-pairs only when what
+        // follows is free; a quote after a word character
+        // stays a plain apostrophe (native).
+        assert_eq!(typed("foo ", 4, 4, '('), Some((4, 4, "()".into(), 5, 5)));
+        assert_eq!(typed("foo", 0, 0, '('), None);
+        assert_eq!(typed("don", 3, 3, '\''), None);
+        assert_eq!(typed("= ", 2, 2, '"'), Some((2, 2, "\"\"".into(), 3, 3)));
     }
 
     #[test]
