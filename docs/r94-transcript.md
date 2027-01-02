@@ -35,3 +35,12 @@ Residual transcript gaps: fences inside quote/list
 prefixes, nested lists, indented code blocks, link
 reference definitions painting as prose, inline-code
 padding advance (above).
+
+Measured: CI snap (run 53288657566, linux green:
+fmt, clippy `-D warnings`, workspace tests, snap
+capture) scored Δ8 vs `reference-4dcaca7`
+rich-bottom: light 94.1463 -> 94.1540, dark
+94.1681 -> 94.1724 (base = main 8decc2a CI snap,
+run 53275200385). Chip now x525-730 vs ref
+x531-737 — width matches, left edge still ~6px
+early from the unreserved padding advance above.
