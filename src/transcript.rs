@@ -1126,20 +1126,35 @@ enum Block {
     Rule,
 }
 
-/// One list item line: `- `/`* ` bullet (`None` start) or
-/// `N. `/`N) ` ordered (1-9 digits, CommonMark), returning
-/// the start number and the item text.
-fn list_item(line: &str) -> Option<(Option<u32>, &str)> {
-    if let Some(item) = line.strip_prefix("- ").or(line.strip_prefix("* ")) {
-        return Some((None, item.trim()));
+/// One list item line: a `-`/`+`/`*` bullet (`None`
+/// start) or `N.`/`N)` ordered (1-9 digits), as v1's
+/// `STRUCTURAL_LINE` (`[-+*](?:[ \t]|$)` /
+/// `\d{1,9}[.)](?:[ \t]|$)`) admits: a space/tab or
+/// end of line after the marker, so `+ item`, a tab
+/// separator, and an empty `-` item all lift. Returns
+/// the start number, the marker byte (bullet char or
+/// ordered delimiter — changing it starts a new list,
+/// CommonMark), and the item text.
+fn list_item(line: &str) -> Option<(Option<u32>, u8, &str)> {
+    let bytes = line.as_bytes();
+    if matches!(bytes.first(), Some(b'-' | b'+' | b'*'))
+        && bytes.get(1).is_none_or(|b| matches!(b, b' ' | b'\t'))
+    {
+        return Some((None, bytes[0], line[1..].trim()));
     }
     let digits = line.bytes().take_while(u8::is_ascii_digit).count();
-    if (1..=9).contains(&digits) {
-        let rest = &line[digits..];
-        if let Some(item) = rest.strip_prefix(". ").or(rest.strip_prefix(") ")) {
-            // 1-9 digits always fit a u32.
-            return Some((line[..digits].parse().ok(), item.trim()));
-        }
+    if (1..=9).contains(&digits)
+        && matches!(bytes.get(digits), Some(b'.' | b')'))
+        && bytes
+            .get(digits + 1)
+            .is_none_or(|b| matches!(b, b' ' | b'\t'))
+    {
+        // 1-9 digits always fit a u32.
+        return Some((
+            line[..digits].parse().ok(),
+            bytes[digits],
+            line[digits + 1..].trim(),
+        ));
     }
     None
 }
@@ -1401,7 +1416,7 @@ fn parse_blocks(md: &str) -> Vec<Block> {
                 }
             }
             blocks.push(Block::Quote(text));
-        } else if let Some((start, first)) = list_item(trimmed)
+        } else if let Some((start, marker, first)) = list_item(trimmed)
             // CommonMark: an ordered list only interrupts a
             // paragraph when it starts at 1 ("…in 2026. Next"
             // style lines stay prose).
@@ -1411,13 +1426,14 @@ fn parse_blocks(md: &str) -> Vec<Block> {
             let mut items = vec![first.to_owned()];
             while i < lines.len() {
                 match list_item(lines[i].trim()) {
-                    // Same kind continues the list; a bullet
-                    // after numbers (or vice versa) is a new
-                    // block, parsed on the next pass.
-                    // A thematic break ends the list
-                    // (`- - -` after an item is a rule).
-                    Some((next_start, item))
-                        if next_start.is_some() == start.is_some() && !thematic_break(lines[i]) =>
+                    // Same marker continues the list; a
+                    // changed bullet/delimiter (or bullet
+                    // after numbers) is a new block, parsed
+                    // on the next pass. A thematic break
+                    // ends the list (`- - -` after an item
+                    // is a rule).
+                    Some((_, next_marker, item))
+                        if next_marker == marker && !thematic_break(lines[i]) =>
                     {
                         items.push(item.to_owned());
                         i += 1;
@@ -12041,6 +12057,62 @@ mod tests {
         // Marker column pinned to v1: indent 2.5*14, gap 5.
         assert_eq!(LIST_INDENT, 35.0);
         assert_eq!(LIST_MARKER_GAP, 5.0);
+    }
+
+    #[test]
+    fn bullet_markers_lift_like_v1() {
+        // `+` bullets, tab separators, and empty items
+        // lift (v1 `STRUCTURAL_LINE` admits all three
+        // markers with `[ \t]` or end of line).
+        let blocks = parse_blocks("+ one\n+\ttwo\n+");
+        assert!(matches!(
+            blocks[..],
+            [Block::List {
+                start: None,
+                ref items
+            }] if items == &["one", "two", ""]
+        ));
+        let blocks = parse_blocks("1.\n2. two");
+        assert!(matches!(
+            blocks[..],
+            [Block::List {
+                start: Some(1),
+                ref items
+            }] if items == &["", "two"]
+        ));
+        // Changing the bullet marker or the ordered
+        // delimiter starts a new list (CommonMark), so
+        // the second list keeps its own start number.
+        let blocks = parse_blocks("- a\n+ b\n* c");
+        assert!(matches!(
+            blocks[..],
+            [
+                Block::List { start: None, .. },
+                Block::List { start: None, .. },
+                Block::List { start: None, .. }
+            ]
+        ));
+        let blocks = parse_blocks("1. a\n2) b\n3) c");
+        assert!(matches!(
+            blocks[..],
+            [
+                Block::List {
+                    start: Some(1),
+                    ..
+                },
+                Block::List {
+                    start: Some(2),
+                    ref items
+                }
+            ] if items == &["b", "c"]
+        ));
+        // No separator, no item: `-foo`/`+foo`/`1.foo`
+        // stay prose.
+        let blocks = parse_blocks("-foo\n\n+foo\n\n1.foo");
+        assert!(matches!(
+            blocks[..],
+            [Block::Para(_), Block::Para(_), Block::Para(_)]
+        ));
     }
 
     #[test]
