@@ -53,9 +53,9 @@ fn flag(v: &Value, key: &str) -> bool {
 /// `4dcaca7`, #426): a stop in the reading order, linked
 /// to the exact hunks it covers when it names a path and
 /// line range. The daemon stores mechanical steps after
-/// every other step; the Guide tab that paints this is
-/// not in v1 yet (storage/contract slice), so this is
-/// client recognition ahead of that surface.
+/// every other step; the Guide tab that paints this
+/// landed in v1 at `2f5f43a` (`pulls/guide/Guide.tsx`,
+/// #426).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrGuideStep {
     /// Step heading.
@@ -164,6 +164,63 @@ pub fn parse_pr_guide(result: &Value) -> PrGuideResult {
         stale: guide.is_some() && flag(result, "stale"),
         guide,
     }
+}
+
+/// Guide words and grouping (v1 `guideModel.ts` at
+/// `2f5f43a`): the story steps, then the mechanical
+/// ones, each in stored order. The daemon stores
+/// mechanical steps after the story, so the tab only
+/// splits the two groups for its heading.
+pub fn guide_groups(guide: &PrReviewGuide) -> (Vec<&PrGuideStep>, Vec<&PrGuideStep>) {
+    (
+        guide.steps.iter().filter(|step| !step.mechanical).collect(),
+        guide.steps.iter().filter(|step| step.mechanical).collect(),
+    )
+}
+
+/// Where a step points: `src/app.ts`, `src/app.ts:40`,
+/// or `src/app.ts:40-58`. Empty when it points nowhere
+/// (v1 `stepAnchor`; a zero start line is no line, as
+/// v1's falsy check reads it).
+pub fn guide_step_anchor(step: &PrGuideStep) -> String {
+    let Some(path) = &step.path else {
+        return String::new();
+    };
+    match step.start_line {
+        None | Some(0) => path.clone(),
+        Some(start) => match step.end_line {
+            Some(end) if end != start => format!("{path}:{start}-{end}"),
+            _ => format!("{path}:{start}"),
+        },
+    }
+}
+
+/// Screen reader name for a step row: its place, title,
+/// marks, and anchor (v1 `stepLabel`).
+pub fn guide_step_label(index: usize, step: &PrGuideStep) -> String {
+    let mut parts = vec![format!("Step {}", index + 1), step.title.clone()];
+    if step.look_closely {
+        parts.push("Look closely".to_owned());
+    }
+    if step.mechanical {
+        parts.push("Mechanical".to_owned());
+    }
+    let anchor = guide_step_anchor(step);
+    if !anchor.is_empty() {
+        parts.push(anchor);
+    }
+    parts.join(", ")
+}
+
+/// The stale line names both heads, so a moved head is
+/// never read as current (v1 `staleLine`, 8-char heads).
+pub fn guide_stale_line(guide_head: &str, current_head: &str) -> String {
+    let short = |head: &str| head.chars().take(8).collect::<String>();
+    format!(
+        "Written for commit {}. The current commit is {}, so steps may point at moved code.",
+        short(guide_head),
+        short(current_head)
+    )
 }
 
 /// `assets.pin` params (#1877): pin uploads a composer
@@ -917,6 +974,64 @@ mod tests {
                 PrGuideResult::default()
             );
         }
+    }
+
+    #[test]
+    fn pr_guide_words_follow_v1_guide_model() {
+        // v1 guideModel.test.ts at 2f5f43a, same fixture.
+        let guide = parse_pr_guide(&json!({ "guide": {
+            "head_sha": "abcdef1234567", "summary": "The story.",
+            "written_at": "2027-01-02T00:00:00Z",
+            "steps": [
+                {"title": "Core", "body": "Read it.", "path": "src/core.ts",
+                 "start_line": 40, "end_line": 58, "look_closely": true},
+                {"title": "Wiring", "body": "Then this.", "path": "src/app.ts",
+                 "start_line": 12, "end_line": 12},
+                {"title": "Renames", "body": "Skim.", "mechanical": true}]},
+            "stale": false }))
+        .guide
+        .expect("guide held");
+        let (story, mechanical) = guide_groups(&guide);
+        assert_eq!(
+            story
+                .iter()
+                .map(|step| step.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Core", "Wiring"]
+        );
+        assert_eq!(
+            mechanical
+                .iter()
+                .map(|step| step.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Renames"]
+        );
+        assert_eq!(guide_step_anchor(&guide.steps[0]), "src/core.ts:40-58");
+        assert_eq!(guide_step_anchor(&guide.steps[1]), "src/app.ts:12");
+        assert_eq!(guide_step_anchor(&guide.steps[2]), "");
+        let bare = PrGuideStep {
+            title: "T".into(),
+            body: "B".into(),
+            path: Some("README.md".into()),
+            start_line: None,
+            end_line: None,
+            look_closely: false,
+            mechanical: false,
+        };
+        assert_eq!(guide_step_anchor(&bare), "README.md");
+        assert_eq!(
+            guide_step_label(0, &guide.steps[0]),
+            "Step 1, Core, Look closely, src/core.ts:40-58"
+        );
+        assert_eq!(
+            guide_step_label(2, &guide.steps[2]),
+            "Step 3, Renames, Mechanical"
+        );
+        let stale = guide_stale_line("abcdef1234567", "1234567abcdef");
+        assert!(
+            stale.contains("abcdef12") && stale.contains("1234567a"),
+            "{stale}"
+        );
     }
 
     #[test]
