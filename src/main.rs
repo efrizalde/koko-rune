@@ -37866,20 +37866,39 @@ mod tests {
             rt.state.projects[0].threads[1].unread,
             "disabled press left no focus to activate"
         );
-        // Enabled: pointer press clears and focuses, so
-        // Return re-activates on the next unread.
-        rt.pointer_move(640.0, 400.0);
-        rt.frame(0.18);
+        // Enabled from the start: pointer press clears
+        // in-scope only and focuses, so Return
+        // re-activates on the next unread.
+        let mut state = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
+        for th in state
+            .projects
+            .iter_mut()
+            .flat_map(|p| &mut p.threads)
+            .chain(&mut state.recents)
+        {
+            th.unread = false;
+        }
+        state.projects[0].threads[0].unread = true;
+        state.projects[0].threads[0].snoozed = true;
+        state.projects[0].threads[1].unread = true;
+        assert_eq!(rest::mark_all_read_count(&state), 1);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
         let (x, y) = rt.find("mark-all-read").expect("button present");
+        rt.pointer_move(x, y);
+        rt.frame(0.05);
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
-        rt.frame(0.25);
+        rt.frame(0.1);
         assert!(!rt.state.projects[0].threads[1].unread, "press clears");
         assert!(rt.state.projects[0].threads[0].unread, "snoozed kept");
         rt.state.projects[0].threads[1].unread = true;
-        rt.frame(0.3);
+        rt.frame(0.15);
         rt.key(key(rune::Key::Enter));
-        rt.frame(0.35);
+        rt.frame(0.2);
         assert!(
             !rt.state.projects[0].threads[1].unread,
             "Return activates the focused stop"
