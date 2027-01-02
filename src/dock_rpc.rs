@@ -993,6 +993,11 @@ pub struct IssueRow {
     /// Labels with dot colours (first two paint in
     /// the list, all in the detail).
     pub labels: Vec<PrLabel>,
+    /// Assignee logins (v1 `assignees[]`), when any.
+    pub assignees: Vec<String>,
+    /// Milestone title (v1 `milestone`); empty when
+    /// the issue has none.
+    pub milestone: String,
     /// PR numbers that close it.
     pub linked: Vec<u64>,
 }
@@ -4505,6 +4510,19 @@ pub fn parse_pulls(result: &Value) -> LinksData {
     }
 }
 
+/// Assignee logins (v1 `PrPerson[]`): nameless rows
+/// drop, as the detail arm has always read them.
+fn parse_assignees(rows: Option<&Value>) -> Vec<String> {
+    rows.and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|row| str_field(row, "login").to_owned())
+                .filter(|login| !login.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Parses `github.issue.list`.
 pub fn parse_issues(result: &Value) -> LinksData {
     let issues = result
@@ -4529,6 +4547,8 @@ pub fn parse_issues(result: &Value) -> LinksData {
                         state: str_field(row, "state").to_owned(),
                         state_reason: str_field(row, "state_reason").to_owned(),
                         labels,
+                        assignees: parse_assignees(row.get("assignees")),
+                        milestone: str_field(row, "milestone").to_owned(),
                         linked,
                     })
                 })
@@ -4640,16 +4660,7 @@ pub fn parse_pr_detail(result: &Value) -> Option<PrDetail> {
         body: str_field(result, "body").to_owned(),
         base: str_field(pr, "base").to_owned(),
         reviewer_rows: reviewer_rows(result),
-        assignees: result
-            .get("assignees")
-            .and_then(Value::as_array)
-            .map(|rows| {
-                rows.iter()
-                    .map(|row| str_field(row, "login").to_owned())
-                    .filter(|login| !login.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default(),
+        assignees: parse_assignees(result.get("assignees")),
         labels: parse_labels(pr.get("labels")),
         auto_merge: pr
             .get("auto_merge")
@@ -5816,7 +5827,10 @@ mod tests {
                 "issues": numbers.iter().map(|n| json!({
                     "number": n, "title": format!("i{n}"),
                     "url": format!("https://x/issues/{n}"),
-                    "state": "CLOSED", "state_reason": "NOT_PLANNED"})).collect::<Vec<_>>(),
+                    "state": "CLOSED", "state_reason": "NOT_PLANNED",
+                    "assignees": [{"login": "ana"}, {"login": ""}],
+                    "milestone": "v0.6",
+                    "linked_pull_requests": [9]})).collect::<Vec<_>>(),
                 "has_more": has_more
             }))
         };
@@ -5831,6 +5845,12 @@ mod tests {
         // row snapshot (v1 `stateWord`).
         assert_eq!(loaded.issues[0].state, "CLOSED");
         assert_eq!(loaded.issues[0].state_reason, "NOT_PLANNED");
+        // The sidebar fields ride the list row (v1
+        // `Issue`): assignees drop nameless rows, as
+        // the PR detail arm reads them.
+        assert_eq!(loaded.issues[0].assignees, ["ana"]);
+        assert_eq!(loaded.issues[0].milestone, "v0.6");
+        assert_eq!(loaded.issues[0].linked, [9]);
     }
 
     #[test]
