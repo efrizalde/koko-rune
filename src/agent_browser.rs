@@ -1803,7 +1803,12 @@ fn menu(thread_id: &str, view: &View, t: Tokens) -> El {
             web,
             Box::new(move |s: &mut State| {
                 s.dock.browser.menu_open = false;
-                let _ = crate::copy_file::write_clipboard_text(&copy);
+                // v1 977ea21: success silent, a failed
+                // copy says so in the notice pill.
+                let result = crate::copy_file::write_clipboard_text(&copy);
+                if let Some(notice) = crate::copy_file::copy_failure_notice("the address", result) {
+                    s.rest.notice = Some(notice);
+                }
             }),
         ))
         .child(item(

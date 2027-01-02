@@ -440,6 +440,18 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     )
 }
 
+/// Notice for one text copy (v1 `copyText` after
+/// `977ea21`): success stays silent, as v1 shows no
+/// toast for it, but a failed copy says so instead of
+/// reading as copied. `what` names the thing copied
+/// ("the relative path"); `None` keeps any notice
+/// already showing.
+pub fn copy_failure_notice(what: &str, result: Result<(), String>) -> Option<String> {
+    result
+        .err()
+        .map(|reason| format!("Couldn't copy {what}. {reason}"))
+}
+
 /// The Copy file action over one absolute local path (v1
 /// `actOnThreadFile` copy arm): refusal sentences are
 /// v1's; success is its toast, one line for the notice
@@ -981,6 +993,24 @@ mod tests {
             Some("/work/app/src/lib.rs")
         );
         assert_eq!(absolute_file("", "src/lib.rs"), None);
+    }
+
+    #[test]
+    fn failed_text_copy_says_so_and_success_stays_silent() {
+        // v1 977ea21: a failed copy must not read as
+        // copied; the success arm keeps v1's no-toast.
+        assert_eq!(copy_failure_notice("the relative path", Ok(())), None);
+        assert_eq!(
+            copy_failure_notice(
+                "the relative path",
+                Err("Copying needs xclip. Install it, then try again.".to_owned()),
+            )
+            .as_deref(),
+            Some(
+                "Couldn't copy the relative path. \
+                 Copying needs xclip. Install it, then try again."
+            )
+        );
     }
 
     #[test]

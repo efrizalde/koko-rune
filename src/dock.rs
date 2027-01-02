@@ -15287,15 +15287,26 @@ fn editor_bar(key: &str, text: &str, t: Tokens, actions: Vec<El>) -> El {
 }
 
 /// Copy file outcome into the notice pill (v1
-/// toast.success / toastProblem, one line here). The
-/// Copy relative/absolute path rows are silent instead:
-/// v1 `copyText` shows no toast and swallows a
-/// clipboard failure, like Copy contents.
+/// toast.success / toastProblem, one line here).
 fn copy_notice(s: &mut State, result: Result<String, String>) {
     s.rest.notice = Some(match result {
         Ok(line) => line,
         Err(reason) => reason,
     });
+}
+
+/// Copy text from a dock row (v1 `copyText` after
+/// `977ea21`): success is silent, a clipboard failure
+/// lands in the notice pill instead of reading as
+/// copied. Returns whether the copy landed, for rows
+/// that flash a Copied state.
+fn copy_dock_text(s: &mut State, text: &str, what: &str) -> bool {
+    let result = crate::copy_file::write_clipboard_text(text);
+    let landed = result.is_ok();
+    if let Some(notice) = crate::copy_file::copy_failure_notice(what, result) {
+        s.rest.notice = Some(notice);
+    }
+    landed
 }
 
 /// Copy the file itself for a project-relative path (v1
@@ -15692,8 +15703,8 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
             "Copy relative path",
             None,
             true,
-            Box::new(move |_s: &mut State| {
-                let _ = crate::copy_file::write_clipboard_text(&copy_relative);
+            Box::new(move |s: &mut State| {
+                copy_dock_text(s, &copy_relative, "the relative path");
             }),
         ))
         .child(item(
@@ -15701,9 +15712,9 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
             "Copy absolute path",
             None,
             absolute.is_some(),
-            Box::new(move |_s: &mut State| {
+            Box::new(move |s: &mut State| {
                 if let Some(absolute) = &absolute {
-                    let _ = crate::copy_file::write_clipboard_text(absolute);
+                    copy_dock_text(s, absolute, "the absolute path");
                 }
             }),
         ));
@@ -15720,7 +15731,7 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
                     s.dock.file.data(),
                     s.dock.buffer.as_ref().map(|b| b.edit.text.as_str()),
                 ) {
-                    let _ = crate::copy_file::write_clipboard_text(&text);
+                    copy_dock_text(s, &text, "the file contents");
                 }
             }),
         ));
@@ -16717,7 +16728,7 @@ fn editor_pane(dock: &Dock, reader: &crate::transcript::ReaderState<'_>, t: Toke
                                 .buffer
                                 .as_ref()
                                 .map_or_else(String::new, |buffer| buffer.edit.text.clone());
-                            let _ = crate::copy_file::write_clipboard_text(&text);
+                            copy_dock_text(s, &text, "the file contents");
                         },
                     ),
                     button(
@@ -20667,9 +20678,11 @@ fn link_detail_pane(
                                 .radius(6.0)
                                 .hover(t.wash(0.08))
                                 .on_press(move |s: &mut State| {
-                                    if crate::copy_file::write_clipboard_text(&head_sha).is_ok() {
-                                        s.dock.pr_head_copied = true;
-                                    }
+                                    // A failed copy clears any
+                                    // earlier Copied flash: it
+                                    // must not read as copied.
+                                    s.dock.pr_head_copied =
+                                        copy_dock_text(s, &head_sha, "the head commit");
                                 })
                                 .child(
                                     icon(if head_copied { &CHECK } else { &COPY }, 12.0)
