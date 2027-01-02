@@ -1193,6 +1193,36 @@ fn setext_level(line: &str) -> Option<u8> {
     }
 }
 
+/// A thematic break (v1 `THEMATIC_BREAK` in
+/// `dock/markdownOutline.ts` at 4dcaca7, and what
+/// native GFM paints as `hr`): up to 3 leading
+/// spaces, then 3+ of one `-`/`_`/`*` marker, spaces
+/// or tabs between allowed, nothing else. Beats a
+/// list item (`- - -` is a rule, not a nested item);
+/// a `---` under paragraph text never reaches here,
+/// the setext branch claims it first.
+fn thematic_break(line: &str) -> bool {
+    let indent = line.bytes().take_while(|b| *b == b' ').count();
+    if indent > 3 {
+        return false;
+    }
+    let mut marker = 0u8;
+    let mut count = 0usize;
+    for byte in line[indent..].bytes() {
+        match byte {
+            // Spaces/tabs only between or after markers;
+            // a leading tab is indent, not a break.
+            b' ' | b'\t' if count > 0 => {}
+            b'-' | b'_' | b'*' if marker == 0 || marker == byte => {
+                marker = byte;
+                count += 1;
+            }
+            _ => return false,
+        }
+    }
+    count >= 3
+}
+
 /// Heading font size for a level: v1 `HEADING_SCALE`
 /// (`.chat-markdown h1..h6`, in em) over the 14px chat
 /// text; line height is the size at 1.25
@@ -1341,7 +1371,7 @@ fn parse_blocks(md: &str) -> Vec<Block> {
                 level,
                 text: head.to_owned(),
             });
-        } else if trimmed == "---" || trimmed == "***" {
+        } else if thematic_break(line) {
             flush(&mut para, &mut blocks);
             blocks.push(Block::Rule);
         } else if let Some(quote) = trimmed.strip_prefix("> ") {
@@ -1371,7 +1401,11 @@ fn parse_blocks(md: &str) -> Vec<Block> {
                     // Same kind continues the list; a bullet
                     // after numbers (or vice versa) is a new
                     // block, parsed on the next pass.
-                    Some((next_start, item)) if next_start.is_some() == start.is_some() => {
+                    // A thematic break ends the list
+                    // (`- - -` after an item is a rule).
+                    Some((next_start, item))
+                        if next_start.is_some() == start.is_some() && !thematic_break(lines[i]) =>
+                    {
                         items.push(item.to_owned());
                         i += 1;
                     }
@@ -11262,6 +11296,39 @@ mod tests {
         ));
         assert_eq!(setext_level("  --  "), Some(2));
         assert_eq!(setext_level("- -"), None);
+    }
+
+    #[test]
+    fn thematic_breaks_lift_like_v1() {
+        // v1 THEMATIC_BREAK: 3+ of one marker, spaces
+        // between, up to 3 leading spaces — `___`,
+        // `- - -`, `* * *`, `----` are rules, not prose
+        // or list items; two markers, mixed markers, or
+        // a 4-space indent stay prose, and a spaced
+        // break under paragraph text interrupts it
+        // instead of claiming it as a setext heading.
+        let blocks = parse_blocks(
+            "___\n\n- - -\n\n* * *\n\n----\n\n--\n\n-*- \n\n    ---\n\nwords\n- - -\n\n- item\n- - -",
+        );
+        assert!(matches!(
+            blocks[..],
+            [
+                Block::Rule,
+                Block::Rule,
+                Block::Rule,
+                Block::Rule,
+                Block::Para(_),
+                Block::Para(_),
+                Block::Para(_),
+                Block::Para(ref words),
+                Block::Rule,
+                Block::List { ref items, .. },
+                Block::Rule,
+            ] if words == "words" && items == &["item"]
+        ));
+        assert!(thematic_break("  _ _ _  "));
+        assert!(!thematic_break("___x"));
+        assert!(!thematic_break("\t---"));
     }
 
     #[test]
